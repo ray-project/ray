@@ -205,6 +205,8 @@ class NodeTypeConfig:
     launch_config_hash: str = ""
     # Optional multi-worker replica metadata for atomic replica scaling.
     replica_config: Optional[WorkerReplicaConfig] = None
+    # Whether this node type represents the cluster's head node group.
+    is_head_node_type: bool = False
 
     def __post_init__(self):
         assert self.min_worker_nodes <= self.max_worker_nodes
@@ -224,6 +226,14 @@ class NodeTypeConfig:
             self.replica_config.workers_per_replica
             if self.replica_config is not None
             else 1
+        )
+
+    @property
+    def domain_label_key(self) -> Optional[str]:
+        return (
+            self.replica_config.domain_label_key
+            if self.replica_config is not None
+            else None
         )
 
 
@@ -466,6 +476,7 @@ class AutoscalingConfig:
                 labels=node_config.get("labels", {}),
                 launch_config_hash=launch_config_hash,
                 replica_config=replica_config,
+                is_head_node_type=(node_type == head_node_type),
             )
         return node_type_configs
 

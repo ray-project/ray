@@ -408,12 +408,12 @@ class TestReadAndChunk:
         assert by_idx[2] is True
         assert by_idx[3] is True
 
-    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+    def test_footer_answer_columns_zeroes_only_matched_runs(self, four_row_groups):
         path, size = four_row_groups
 
-        def runs(stub_fully_matched):
+        def runs(footer_answer_columns):
             reader = _reader(
-                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
+                filter_expr=col("id") >= 30, footer_answer_columns=footer_answer_columns
             )
             chunked = reader._read_and_chunk(FileInfo(path, size))
             return {
@@ -421,10 +421,10 @@ class TestReadAndChunk:
                 for rg in chunked.row_groups
             }
 
-        read, stubbed = runs(False), runs(True)
+        read, answered = runs(None), runs(frozenset())
         # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
         assert (0, 0) not in read.values()
-        assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}
+        assert answered == {1: read[1], 2: (0, 0), 3: (0, 0)}
 
     def test_predicate_matching_nothing_yields_no_row_groups(self, four_row_groups):
         path, size = four_row_groups
@@ -481,6 +481,35 @@ class TestReadAndChunk:
 
         assert filtered == union
         assert all(a > b for a, b in zip(filtered, projection_only))
+
+    def test_records_the_read_columns_uncompressed_size(self, four_row_groups):
+        # ``uncompressed_size_bytes`` is the footer's uncompressed bytes of the
+        # columns the read decodes: the projection's and the predicate's.
+        path, size = four_row_groups
+        metadata = pq.read_metadata(path)
+
+        def footer(leaves):
+            return [
+                sum(
+                    metadata.row_group(i).column(j).total_uncompressed_size
+                    for j in leaves
+                )
+                for i in range(metadata.num_row_groups)
+            ]
+
+        def recorded(**kwargs):
+            chunked = _reader(**kwargs)._read_and_chunk(FileInfo(path, size))
+            return [rg.uncompressed_size_bytes for rg in chunked.row_groups]
+
+        assert recorded() == footer([0, 1])
+        assert recorded(projected_cols=["id"]) == footer([0])
+        predicate = col("pad") != "y"
+        assert recorded(projected_cols=["id"], filter_expr=predicate) == footer([0, 1])
+        # A count answers row groups 2 and 3 from the footer, so they're never read.
+        answered = recorded(
+            filter_expr=col("id") >= 30, footer_answer_columns=frozenset()
+        )
+        assert answered == [footer([0, 1])[1], None, None]
 
     def test_coalescing_merges_contiguous_groups(self, four_row_groups):
         path, size = four_row_groups

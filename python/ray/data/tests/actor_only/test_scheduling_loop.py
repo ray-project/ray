@@ -2,6 +2,7 @@
 shutdown ordering, and when a step waits instead of spinning."""
 import sys
 import threading
+from types import SimpleNamespace
 from typing import Any, Callable, List, Optional, Set
 from unittest.mock import MagicMock
 
@@ -23,7 +24,11 @@ from ray.data._internal.execution.streaming_executor import (
     StreamingExecutor,
     get_streaming_executor_cls,
 )
-from ray.data._internal.execution.streaming_executor_state import CompletedTasks
+from ray.data._internal.execution.streaming_executor_state import (
+    CompletedTasks,
+    Topology,
+)
+from ray.data._internal.execution.util import FireAndForgetRunner
 from ray.data._internal.experimental.execution import (
     streaming_executor as executor_mod,
     streaming_executor_state as state_mod,
@@ -39,17 +44,23 @@ from ray.data.context import DataContext
 
 def test_executor_is_selected_per_call_from_the_flag(monkeypatch):
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
-    assert get_streaming_executor_cls() is ExperimentalStreamingExecutor
+    assert (
+        get_streaming_executor_cls(DataContext.get_current())
+        is ExperimentalStreamingExecutor
+    )
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
-    assert get_streaming_executor_cls() is StreamingExecutor
+    assert get_streaming_executor_cls(DataContext.get_current()) is StreamingExecutor
 
 
 def test_executor_selection_honors_dataset_override(monkeypatch):
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
     ctx = DataContext.get_current().copy()
     ctx._actor_only_backend_override = False
-    assert get_streaming_executor_cls(ctx) is StreamingExecutor
-    assert get_streaming_executor_cls() is ExperimentalStreamingExecutor
+    # The override applies only to the dataset's own context.
+    assert (
+        get_streaming_executor_cls(ctx),
+        get_streaming_executor_cls(DataContext.get_current()),
+    ) == (StreamingExecutor, ExperimentalStreamingExecutor)
 
 
 def test_shutdown_flushes_metrics_after_the_loop_stops():
@@ -69,6 +80,26 @@ def test_shutdown_flushes_metrics_after_the_loop_stops():
     executor.shutdown(force=False)
 
     assert calls == ["base_shutdown", "flush", "finalize"]
+
+
+def test_shutdown_runs_queued_actor_kills():
+    """Kills queued by the scheduling loop, up to its last step, run before
+    shutdown returns, and the killer thread stops with the execution."""
+    killed = []
+    killer = FireAndForgetRunner(name="test-actor-killer")
+    executor = _bare_executor(
+        base_shutdown=lambda force, exception=None: killer.submit(
+            lambda: killed.append("actor")
+        ),
+        resource_bank=MagicMock(),
+        metrics=MagicMock(),
+    )
+    executor._actor_killer = killer
+
+    executor.shutdown(force=False)
+
+    assert killed == ["actor"]
+    assert killer._thread is not None and not killer._thread.is_alive()
 
 
 def test_progress_resources_use_logical_usage_under_actor_only():
@@ -113,6 +144,42 @@ def _bare_executor(
     executor._shutdown = False
     executor._shutdown_lock = threading.RLock()
     return executor
+
+
+def _executor_with(**private_fields: Any) -> ExperimentalStreamingExecutor:
+    """An executor built without ``__init__``, with only the given private
+    fields and methods set. Name each without its leading underscore."""
+    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
+    for name, value in private_fields.items():
+        setattr(executor, f"_{name}", value)
+    return executor
+
+
+def _finalize_step(
+    topology: Topology, completed: CompletedTasks, num_dispatched: int
+) -> bool:
+    """Stands in for the shared end of a step: keep running."""
+    return True
+
+
+class _Recorder:
+    """A stand-in that defines only the methods it is given. Each call
+    appends the method's name to ``calls`` and returns the given value; any
+    other attribute raises ``AttributeError``."""
+
+    def __init__(self, calls: List[str], **returns: Any):
+        self._calls = calls
+        self._returns = returns
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name.startswith("_") or name not in self._returns:
+            raise AttributeError(name)
+
+        def method(*args: Any, **kwargs: Any) -> Any:
+            self._calls.append(name)
+            return self._returns[name]
+
+        return method
 
 
 class _FakeBank(ResourceBankBase):
@@ -203,25 +270,218 @@ def test_escape_hatch_sees_consumption_queued_this_step(
     )
 
     calls: List[Any] = []
-    bank = MagicMock()
-    bank.drain_consumed_blocks.side_effect = lambda: calls.append("drain")
     monkeypatch.setattr(
         executor_mod,
         "relieve_output_deadlock",
         lambda **kwargs: calls.append(kwargs["external_consumer_waiting"]),
     )
-    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
-    executor._last_detection_timestamp = 0.0
-    executor._idle_detection_interval_s = 0.0
     output_state = MagicMock(num_waiting_consumers=num_waiting_consumers)
     output_state.has_pending_output_bundles.return_value = has_queued_outputs
-    executor._output_node = (MagicMock(), output_state)
-    executor._resource_bank = bank
-    executor._topology = {}
+    executor = _executor_with(
+        last_detection_timestamp=0.0,
+        idle_detection_interval_s=0.0,
+        output_node=(object(), output_state),
+        resource_bank=_Recorder(calls, drain_consumed_blocks=None),
+        topology={},
+    )
 
     executor._maybe_run_escape_hatch()
 
-    assert calls == ["drain", expected_waiting]
+    assert calls == ["drain_consumed_blocks", expected_waiting]
+
+
+def test_bottleneck_observer_samples_after_tasks_launch():
+    """The observer reads slots at one instant. Sampled before the launch,
+    every slot a task freed this step looks idle though the launch refills
+    it, which made producers look self-limited. It samples after."""
+    calls: List[str] = []
+    others: List[str] = []
+    executor = _executor_with(
+        resource_reporter=_Recorder(
+            others,
+            get_cluster_view=SimpleNamespace(
+                reserved_by_node={}, recompute_inflight=False
+            ),
+            seconds_since_allocation_change=0.0,
+        ),
+        resource_bank=_Recorder(others, set_node_view=None, drain_consumed_blocks=None),
+        actor_only_metrics=_Recorder(others, maybe_update=None),
+        cluster_autoscaler=_Recorder(others, try_trigger_scaling=None),
+        sizer=_Recorder(
+            calls, maybe_build_cluster_state_snapshot=None, observe_after_launch=None
+        ),
+        metadata_fetcher=_Recorder(others, emit_ready=[], fire_done_callbacks=[]),
+        lineage_tracker=None,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+        topology={},
+        # No consumer waits, so the step keeps taken outputs.
+        output_node=(
+            object(),
+            SimpleNamespace(
+                num_waiting_consumers=0, has_pending_output_bundles=lambda: False
+            ),
+        ),
+        # Not due: the escape hatch returns at once.
+        last_detection_timestamp=float("inf"),
+        idle_detection_interval_s=0.0,
+        launch_tasks=lambda: calls.append("launch") or 0,
+        report_current_usage=lambda: None,
+        finalize_scheduling_loop_step=_finalize_step,
+        scheduler_wakeup=threading.Event(),
+    )
+
+    executor._scheduling_loop_step({})
+
+    assert calls.index("launch") < calls.index("observe_after_launch")
+
+
+class _PlacementFailedOp(ExperimentalActorPoolMapOperator):
+    """An actor-pool op whose last actor placement may have failed.
+    Skips the operator's ``__init__``."""
+
+    def __init__(self, placement_failed: bool):
+        self._placement_failed = placement_failed
+
+
+class _RecomputingReporter:
+    """Serves cluster views and records recompute requests. A requested
+    recompute stays pending until the test says otherwise, and each view
+    carries whether one is."""
+
+    def __init__(self, recompute_inflight: bool):
+        self.recompute_inflight = recompute_inflight
+        self.num_recompute_requests = 0
+
+    def get_cluster_view(self, *, recompute: bool = False) -> Any:
+        if recompute:
+            self.num_recompute_requests += 1
+            self.recompute_inflight = True
+        return SimpleNamespace(
+            reserved_by_node={"n1": None}, recompute_inflight=self.recompute_inflight
+        )
+
+    def seconds_since_allocation_change(self) -> float:
+        return 0.0
+
+
+class _ViewSink:
+    """Records each node view the bank receives and each cluster view the
+    sizer builds its snapshot from."""
+
+    def __init__(self):
+        self.node_views: List[Any] = []
+        self.cluster_views: List[Any] = []
+
+    def set_node_view(self, *, node_view: Any) -> None:
+        self.node_views.append(node_view)
+
+    def drain_consumed_blocks(self) -> None:
+        pass
+
+    def maybe_build_cluster_state_snapshot(self, *, cluster_view: Any, **kwargs):
+        self.cluster_views.append(cluster_view)
+        return None
+
+    def observe_after_launch(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "placement_failed, recompute_inflight, num_requests, num_snapshots",
+    [
+        pytest.param(False, False, 0, 1, id="placed"),
+        pytest.param(True, False, 1, 0, id="placement-failed"),
+        pytest.param(False, True, 0, 0, id="recompute-in-flight"),
+    ],
+)
+def test_failed_placement_asks_for_recompute_and_holds_sizing(
+    monkeypatch, placement_failed, recompute_inflight, num_requests, num_snapshots
+):
+    """A placement that failed while completed tasks are processed asks for a
+    recomputed reservation without waiting for it. Until it arrives the step
+    skips sizing, since its view may still list the lost node, but launches
+    tasks as usual. The op's flag is cleared either way."""
+    from ray.data._internal.experimental.execution import (
+        streaming_executor as executor_mod,
+    )
+
+    monkeypatch.setattr(
+        executor_mod,
+        "process_completed_tasks",
+        lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=False),
+    )
+    op = _PlacementFailedOp(placement_failed)
+    reporter = _RecomputingReporter(recompute_inflight)
+    sink = _ViewSink()
+    launches: List[str] = []
+    others: List[str] = []
+    executor = _executor_with(
+        resource_reporter=reporter,
+        resource_bank=sink,
+        sizer=sink,
+        actor_only_metrics=_Recorder(others, maybe_update=None),
+        cluster_autoscaler=_Recorder(others, try_trigger_scaling=None),
+        metadata_fetcher=None,
+        lineage_tracker=None,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+        topology={},
+        # No consumer waits, so the step keeps taken outputs.
+        output_node=(
+            object(),
+            SimpleNamespace(
+                num_waiting_consumers=0, has_pending_output_bundles=lambda: False
+            ),
+        ),
+        # Not due: the escape hatch returns at once.
+        last_detection_timestamp=float("inf"),
+        idle_detection_interval_s=0.0,
+        # Steps that read the op's pool, which this op does not have.
+        expire_pending_actors=lambda topology: None,
+        release_drained_actors_of_completed_ops=lambda topology: None,
+        sample_output_backpressure=lambda topology: None,
+        launch_tasks=lambda: launches.append("launch") or 0,
+        report_current_usage=lambda: None,
+        finalize_scheduling_loop_step=_finalize_step,
+        scheduler_wakeup=threading.Event(),
+    )
+    topology: Any = {op: None}
+
+    executor._scheduling_loop_step(topology)
+
+    assert (
+        reporter.num_recompute_requests,
+        len(sink.cluster_views),
+        launches,
+        op.get_and_reset_placement_failed_flag(),
+    ) == (num_requests, num_snapshots, ["launch"], False)
+
+
+def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
+    """Consumers launch before their producers, and consumption is drained
+    after each operator, so a producer launches against the output budget its
+    consumers just freed."""
+    calls: List[str] = []
+
+    def op(name):
+        mock = MagicMock(spec=ExperimentalActorPoolMapOperator)
+        mock.can_submit_task.side_effect = [True, False]
+        mock.launch_task.side_effect = lambda: calls.append(f"launch {name}")
+        mock.has_queued_bundle.return_value = False
+        return mock
+
+    producer, consumer = op("producer"), op("consumer")
+    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
+    executor._topology = {producer: MagicMock(), consumer: MagicMock()}
+    executor._resource_bank = MagicMock()
+    executor._resource_bank.drain_consumed_blocks.side_effect = lambda: calls.append(
+        "drain"
+    )
+    executor._last_progress_refresh_timestamp = float("inf")
+
+    assert executor._launch_tasks() == 2
+    assert calls == ["launch consumer", "drain", "launch producer", "drain"]
 
 
 class _DrainingOp:

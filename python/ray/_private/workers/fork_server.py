@@ -1,6 +1,9 @@
 """Pre-initialized Python worker fork server daemon and launcher."""
 
 import argparse
+import asyncio
+import copy
+import errno
 import gc
 import importlib
 import importlib.metadata
@@ -34,10 +37,12 @@ _PRE_FORK_ENV_OVERRIDES = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
-    "JE_ARROW_MALLOC_CONF": "background_thread:false",
-    "_RJEM_MALLOC_CONF": "background_thread:false",
     "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
     "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+}
+_PRE_FORK_ENV_DEFAULTS = {
+    "JE_ARROW_MALLOC_CONF": "background_thread:false",
+    "_RJEM_MALLOC_CONF": "background_thread:false",
 }
 
 # Must match kMaxForkRequestBytes in src/ray/raylet/worker_pool.cc.
@@ -45,6 +50,13 @@ _MAX_FORK_REQUEST_BYTES = 4 * 1024 * 1024
 _CHILD_SETUP_TIMEOUT_S = 5
 # Omit POLLRDHUP so half-closed (SHUT_WR) clients are served; full close sets POLLHUP.
 _PEER_DISCONNECTED_MASK = getattr(select, "POLLHUP", 0) | getattr(select, "POLLERR", 0)
+_AGENT_SCRUBBED_ENV_VARS = (
+    "RAY_RUNTIME_ENV_CREATE_WORKING_DIR",
+    "MALLOC_CONF",
+    "RAY_NODE_ID",
+    "RAY_enable_pipe_based_agent_to_parent_health_check",
+    "RAY_preload_python_modules",
+)
 _worker_lifetime_pipe_w: Optional[int] = None
 _at_fork_registered = False
 
@@ -105,6 +117,55 @@ def _recv_line(conn: socket.socket, timeout_s: float = 2.0) -> bytes:
         buffer.extend(chunk)
 
 
+def _normalize_pythonpath(raw_pythonpath: str) -> str:
+    if not raw_pythonpath:
+        return ""
+    return os.pathsep.join(
+        os.path.abspath(p) if p and "$" not in p else p
+        for p in raw_pythonpath.split(os.pathsep)
+    )
+
+
+def _changes_cwd(context: "RuntimeEnvContext") -> bool:
+    prefix = context.command_prefix
+    return any(
+        prefix[i] == "cd" and prefix[i + 2] == "&&" for i in range(len(prefix) - 2)
+    )
+
+
+def _redirect_post_preload_stdio(
+    logs_dir: Optional[str],
+    worker_stdout_fd: Optional[int],
+    worker_stderr_fd: Optional[int],
+) -> None:
+    """Switches fork-server fd 1/2 from setup logs to raylet.out/err or container stdio."""
+    with suppress(OSError):
+        sys.stdout.flush()
+    with suppress(OSError):
+        sys.stderr.flush()
+    if worker_stdout_fd is not None and worker_stderr_fd is not None:
+        try:
+            os.dup2(worker_stdout_fd, 1)
+            os.dup2(worker_stderr_fd, 2)
+        finally:
+            for fd in {worker_stdout_fd, worker_stderr_fd}:
+                if fd > 2:
+                    with suppress(OSError):
+                        os.close(fd)
+        return
+    # Fallback for standalone callers that did not pass the raylet's pre-redirect stdio FDs.
+    if logs_dir:
+        os.makedirs(logs_dir, exist_ok=True)
+        for target_fd, filename in ((1, "raylet.out"), (2, "raylet.err")):
+            path = os.path.join(logs_dir, filename)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.dup2(fd, target_fd)
+            finally:
+                if fd != target_fd:
+                    os.close(fd)
+
+
 def _bind_staging_socket(
     sock: socket.socket, socket_dir: str, tmp_name: str, tmp_socket_path: str
 ) -> None:
@@ -131,26 +192,68 @@ class ForkServerProcess:
         cgroup_path: Optional[str] = None,
         wait_ready: bool = True,
         timeout_s: float = 120.0,
+        logs_dir: Optional[str] = None,
+        setup_log_path: Optional[str] = None,
+        worker_stdout_fd: Optional[int] = None,
+        worker_stderr_fd: Optional[int] = None,
+        pre_fork_env_keys: Optional[Sequence[str]] = None,
     ):
         self.socket_path = os.path.abspath(socket_path)
         ray._private.utils.validate_socket_filepath(self.socket_path)
+        self.ready_at: Optional[float] = None
+        self._stopped = False
+        self._socket_id: Optional[Tuple[int, int]] = None
+        self._tracks_cwd = context is not None and _changes_cwd(context)
+
+        os.makedirs(os.path.dirname(self.socket_path), exist_ok=True)
         Path(self.socket_path).unlink(missing_ok=True)
 
         workers_dir = os.path.dirname(os.path.abspath(__file__))
-        cmd = [sys.executable]
-        if context is not None:
-            cmd += [
-                os.path.join(workers_dir, "setup_worker.py"),
-                f"--serialized-runtime-env-context={context.serialize()}",
-                "--language=PYTHON",
-            ]
-        cmd += [
+        cluster_pythonpath = _normalize_pythonpath(os.environ.get("PYTHONPATH", ""))
+        merged_preload = _split_csv(
+            os.environ.get("RAY_preload_python_modules", ""), *(preload_modules or ())
+        )
+        fork_server_args = [
             os.path.abspath(__file__),
             f"--socket-path={self.socket_path}",
-            f"--preload-modules={','.join(preload_modules or [])}",
-            f"--cluster-pythonpath={os.environ.get('PYTHONPATH', '')}",
+            f"--preload-modules={','.join(merged_preload)}",
+            f"--cluster-pythonpath={cluster_pythonpath}",
             "--monitor-stdin",
         ]
+        if pre_fork_env_keys:
+            fork_server_args.append(
+                f"--pre-fork-env-keys={','.join(sorted(set(pre_fork_env_keys)))}"
+            )
+        if logs_dir:
+            fork_server_args.append(f"--logs-dir={logs_dir}")
+
+        pass_fds: List[int] = []
+        if worker_stdout_fd is not None and worker_stderr_fd is not None:
+            fork_server_args.extend(
+                [
+                    f"--worker-stdout-fd={worker_stdout_fd}",
+                    f"--worker-stderr-fd={worker_stderr_fd}",
+                ]
+            )
+            pass_fds.extend([worker_stdout_fd, worker_stderr_fd])
+
+        launch_ctx = None
+        if context is not None:
+            launch_ctx = copy.copy(context)
+            launch_ctx.env_vars = dict(context.env_vars)
+            if not self._tracks_cwd and "PYTHONPATH" in launch_ctx.env_vars:
+                launch_ctx.env_vars["PYTHONPATH"] = _normalize_pythonpath(
+                    launch_ctx.env_vars["PYTHONPATH"]
+                )
+            cmd = [
+                sys.executable,
+                os.path.join(workers_dir, "setup_worker.py"),
+                "--language=PYTHON",
+                *fork_server_args,
+            ]
+        else:
+            cmd = [sys.executable, *fork_server_args]
+
         if cgroup_path and sys.platform.startswith("linux"):
             cmd = [
                 sys.executable,
@@ -160,30 +263,100 @@ class ForkServerProcess:
                 *cmd,
             ]
 
-        self.process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            start_new_session=True,
+        # Scrub agent-inherited internal/allocator vars unless explicitly requested.
+        popen_env = os.environ.copy()
+        if cluster_pythonpath:
+            popen_env["PYTHONPATH"] = cluster_pythonpath
+        ctx_env_vars = context.env_vars if context is not None else {}
+        for scrubbed_key in _AGENT_SCRUBBED_ENV_VARS:
+            if scrubbed_key not in ctx_env_vars:
+                popen_env.pop(scrubbed_key, None)
+        # Pass the serialized context via env instead of argv so env_vars values stay
+        # out of /proc/<pid>/cmdline; setup_worker.py pops it before exec.
+        popen_env.pop("RAY_SERIALIZED_RUNTIME_ENV_CONTEXT", None)
+        if launch_ctx is not None:
+            popen_env["RAY_SERIALIZED_RUNTIME_ENV_CONTEXT"] = launch_ctx.serialize()
+
+        # Redirect pre-fork bootstrap output so forked workers never inherit
+        # RuntimeEnvAgent's PipeLogger pipes (which can deadlock agent teardown).
+        resolved_setup_log = setup_log_path or (
+            os.path.join(logs_dir, "fork_server_default.log") if logs_dir else None
         )
-        self._socket_id = None
+        if resolved_setup_log is not None:
+            os.makedirs(os.path.dirname(resolved_setup_log), exist_ok=True)
+            log_fd = os.open(
+                resolved_setup_log,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o644,
+            )
+        else:
+            log_fd = os.open(os.devnull, os.O_WRONLY)
+
+        try:
+            self.process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=log_fd,
+                stderr=log_fd,
+                env=popen_env,
+                close_fds=True,
+                pass_fds=tuple(pass_fds),
+                start_new_session=True,
+            )
+        finally:
+            os.close(log_fd)
+
         if wait_ready:
             self.wait_ready(timeout_s=timeout_s)
+
+    @property
+    def stopped(self) -> bool:
+        """Returns True if stop() has been called on this fork server."""
+        return self._stopped
+
+    def is_alive(self) -> bool:
+        """Returns True if the fork server has not been stopped and is still running."""
+        return not self._stopped and self.process.poll() is None
+
+    def has_valid_cwd(self) -> bool:
+        """Returns False if a working-dir fork server's cwd was deleted on Linux."""
+        if not self.is_alive():
+            return False
+        if not self._tracks_cwd or not sys.platform.startswith("linux"):
+            return True
+        try:
+            return not os.readlink(f"/proc/{self.process.pid}/cwd").endswith(
+                " (deleted)"
+            )
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            return True
+
+    def _check_running(self) -> None:
+        if self._stopped or self.process.poll() is not None:
+            raise RuntimeError(
+                f"ForkServer exited prematurely with code {self.process.returncode}"
+            )
+
+    def _record_ready_state(self) -> None:
+        self._check_running()
+        st = os.lstat(self.socket_path)
+        self._socket_id = (st.st_dev, st.st_ino)
+        if self.ready_at is None:
+            self.ready_at = time.monotonic()
 
     def wait_ready(self, timeout_s: float = 120.0) -> None:
         try:
             deadline = time.monotonic() + timeout_s
             while not os.path.exists(self.socket_path):
-                if self.process.poll() is not None:
-                    raise RuntimeError(
-                        f"ForkServer exited prematurely with code {self.process.returncode}"
-                    )
+                self._check_running()
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"Timed out waiting for ForkServer socket at {self.socket_path}"
                     )
                 time.sleep(0.01)
-            st = os.lstat(self.socket_path)
-            self._socket_id = (st.st_dev, st.st_ino)
+            self._record_ready_state()
         except BaseException as e:
             if isinstance(e, Exception):
                 logger.warning(
@@ -192,12 +365,35 @@ class ForkServerProcess:
             self.stop()
             raise
 
-    def stop(self) -> None:
+    async def wait_ready_async(self, timeout_s: float = 120.0) -> None:
+        """Asynchronously waits until the fork server socket is published.
+
+        Unlike wait_ready(), does not call stop() on timeout or failure so callers
+        can let a shared default server finish preloading.
+        """
+        deadline = time.monotonic() + timeout_s
+        while not os.path.exists(self.socket_path):
+            self._check_running()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for ForkServer socket at {self.socket_path}"
+                )
+            await asyncio.sleep(0.01)
+        self._record_ready_state()
+
+    def begin_stop(self) -> bool:
+        """Closes stdin, unlinks the socket up front, and sends SIGTERM without waiting.
+
+        Returns True if the process is still running and needs to be reaped.
+        """
+        if self._stopped:
+            return self.process.poll() is None
+        self._stopped = True
         if self.process.stdin is not None:
             try:
                 self.process.stdin.close()
             except OSError as e:
-                logger.debug(f"Failed to close ForkServer stdin: {e}")
+                logger.debug("Failed to close ForkServer stdin: %s", e)
         if self._socket_id is not None:
             try:
                 st = os.lstat(self.socket_path)
@@ -207,17 +403,45 @@ class ForkServerProcess:
                 pass
             except OSError as e:
                 logger.warning(
-                    f"Failed to unlink ForkServer socket {self.socket_path}: {e}"
+                    "Failed to unlink ForkServer socket %s: %s", self.socket_path, e
                 )
             self._socket_id = None
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        else:
+            with suppress(OSError):
+                os.unlink(self.socket_path)
+        if self.process.poll() is None:
+            self._send_signal(signal.SIGTERM)
+        return self.process.poll() is None
+
+    def force_kill(self) -> None:
+        """Sends SIGKILL to the fork server process group if still running."""
+        if self.process.poll() is None:
+            self._send_signal(signal.SIGKILL)
+
+    def _send_signal(self, sig: signal.Signals) -> None:
+        try:
+            os.killpg(self.process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError as e:
+            logger.warning(
+                "Failed to stop ForkServer pid=%s with %s: %s",
+                self.process.pid,
+                sig.name,
+                e,
+            )
+
+    def finish_stop(self, force: bool = False) -> None:
+        """Waits for a stopped fork server to exit, escalating to SIGKILL if needed."""
+        sigs = (signal.SIGKILL,) if force else (signal.SIGTERM, signal.SIGKILL)
+        for sig in sigs:
             if self.process.poll() is not None:
-                break
+                return
+            if sig == signal.SIGKILL:
+                self.force_kill()
             try:
-                os.killpg(self.process.pid, sig)
                 self.process.wait(timeout=1.0)
-            except ProcessLookupError:
-                break
+                return
             except subprocess.TimeoutExpired:
                 log_fn = logger.debug if sig == signal.SIGTERM else logger.warning
                 log_fn(
@@ -225,24 +449,30 @@ class ForkServerProcess:
                     self.process.pid,
                     sig.name,
                 )
-            except OSError as e:
-                logger.warning(
-                    f"Failed to stop ForkServer pid={self.process.pid} with {sig.name}: {e}"
-                )
+
+    def stop(self) -> None:
+        self.begin_stop()
+        self.finish_stop(force=False)
+
+
+def _split_csv(*raw_values: str) -> List[str]:
+    return list(
+        dict.fromkeys(
+            item.strip()
+            for raw in raw_values
+            for item in raw.split(",")
+            if item.strip()
+        )
+    )
 
 
 def _preload_modules(preload_arg: str) -> None:
-    raw_items = (os.environ.get("RAY_preload_python_modules", ""), preload_arg)
-    modules = list(
-        dict.fromkeys(
-            m.strip() for raw in raw_items for m in raw.split(",") if m.strip()
-        )
-    )
+    modules = _split_csv(os.environ.get("RAY_preload_python_modules", ""), preload_arg)
     for module in modules:
         try:
             importlib.import_module(module)
         except Exception:
-            logger.warning(f"Failed to preload module '{module}'", exc_info=True)
+            logger.warning("Failed to preload module '%s'", module, exc_info=True)
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -259,9 +489,14 @@ def _prepare_child_environment(
     runtime_env_vars: Optional[Dict[str, str]] = None,
     plugin_py_dirs: Sequence[str] = (),
     cluster_py_dirs: Sequence[str] = (),
+    entrypoint_file: Optional[str] = None,
+    pre_fork_env_keys: Sequence[str] = (),
 ) -> None:
     ray._private.worker.t0 = time.time()
-    runtime_env_vars = runtime_env_vars or {}
+    pre_fork_keys = frozenset(pre_fork_env_keys)
+    runtime_env_vars = {
+        k: v for k, v in (runtime_env_vars or {}).items() if k not in pre_fork_keys
+    }
     changed_keys = {*child_env, *runtime_env_vars}
     for key, val in saved_pre_fork_env.items():
         if val is None:
@@ -315,7 +550,10 @@ def _prepare_child_environment(
             ]
             sys.path[idx:idx] = merged_py_dirs
             importlib.invalidate_caches()
-    ray._private.utils._torch_backends_autoload_pending = "torch" in sys.modules
+    ray._private.utils._torch_backends_autoload_pending = (
+        "torch" in sys.modules
+        and os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0"
+    )
 
     omp_threads = _env_int("OMP_NUM_THREADS")
     if omp_threads > 0:
@@ -402,7 +640,7 @@ def _prepare_child_environment(
         if mod is not None and hasattr(mod, "seed"):
             mod.seed()
 
-    sys.argv = [sys.argv[0], *child_args]
+    sys.argv = [entrypoint_file or sys.argv[0], *child_args]
 
 
 def _handle_forked_child(
@@ -412,6 +650,8 @@ def _handle_forked_child(
     saved_pre_fork_env: Mapping[str, Optional[str]],
     plugin_py_dirs: Sequence[str],
     cluster_py_dirs: Sequence[str],
+    entrypoint_file: Optional[str] = None,
+    pre_fork_env_keys: Sequence[str] = (),
 ) -> None:
     """Reads the fork request in the child, prepares its env, and replies with its PID.
 
@@ -473,6 +713,8 @@ def _handle_forked_child(
             runtime_env_vars,
             plugin_py_dirs=plugin_py_dirs,
             cluster_py_dirs=cluster_py_dirs,
+            entrypoint_file=entrypoint_file,
+            pre_fork_env_keys=pre_fork_env_keys,
         )
 
         life_r, _worker_lifetime_pipe_w = os.pipe()
@@ -496,10 +738,15 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
     parser = argparse.ArgumentParser(description="Ray Python worker fork server")
     parser.add_argument("--socket-path", required=True, type=str)
     parser.add_argument("--preload-modules", default="", type=str)
+    parser.add_argument("--logs-dir", default=None, type=str)
     parser.add_argument("--cluster-pythonpath", default=None, type=str)
+    parser.add_argument("--pre-fork-env-keys", default="", type=str)
+    parser.add_argument("--worker-stdout-fd", default=None, type=int)
+    parser.add_argument("--worker-stderr-fd", default=None, type=int)
     parser.add_argument("--monitor-stdin", action="store_true")
     args = parser.parse_args(argv)
 
+    pre_fork_env_keys = tuple(_split_csv(args.pre_fork_env_keys))
     raw_cluster_pythonpath = (
         os.environ.get("PYTHONPATH", "")
         if args.cluster_pythonpath is None
@@ -511,11 +758,15 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
         )
     )
     cluster_py_set = set(cluster_py_dirs)
-    plugin_py_dirs = tuple(
-        dict.fromkeys(
-            os.path.abspath(p)
-            for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-            if p and os.path.abspath(p) not in cluster_py_set
+    plugin_py_dirs = (
+        ()
+        if "PYTHONPATH" in pre_fork_env_keys
+        else tuple(
+            dict.fromkeys(
+                os.path.abspath(p)
+                for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                if p and os.path.abspath(p) not in cluster_py_set
+            )
         )
     )
 
@@ -530,13 +781,60 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
         finally:
             os.close(devnull_fd)
 
+    for passed_fd in (args.worker_stdout_fd, args.worker_stderr_fd):
+        if passed_fd is not None and passed_fd > 2:
+            with suppress(OSError):
+                os.set_inheritable(passed_fd, False)
+
+    passed_stdio_fds = {
+        fd for fd in (args.worker_stdout_fd, args.worker_stderr_fd) if fd is not None
+    }
+
+    def _close_unredirected_stdio_fds() -> None:
+        for fd in list(passed_stdio_fds):
+            if fd > 2:
+                with suppress(OSError):
+                    os.close(fd)
+        passed_stdio_fds.clear()
+
+    if lifeline_fd is not None:
+        close_early = False
+        try:
+            if sys.platform.startswith("linux"):
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.prctl.argtypes = [ctypes.c_int, *(ctypes.c_ulong,) * 4]
+                libc.prctl.restype = ctypes.c_int
+                if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+            close_early = _is_lifeline_closed(lifeline_fd)
+        except BaseException:
+            close_early = True
+            raise
+        finally:
+            if close_early:
+                _close_unredirected_stdio_fds()
+                with suppress(OSError):
+                    os.close(lifeline_fd)
+        if close_early:
+            return None
+
     _register_lifetime_pipe_at_fork_once()
 
-    # Keep library imports single-threaded before fork().
-    saved_pre_fork_env = {k: os.environ.get(k) for k in _PRE_FORK_ENV_OVERRIDES}
+    # Keep library imports single-threaded before fork(). Preserve any explicit
+    # exec-bound jemalloc config via setdefault() instead of overwriting it.
+    saved_pre_fork_env = {
+        k: os.environ.get(k)
+        for k in (*_PRE_FORK_ENV_OVERRIDES, *_PRE_FORK_ENV_DEFAULTS)
+    }
     os.environ.update(_PRE_FORK_ENV_OVERRIDES)
+    for key, default_val in _PRE_FORK_ENV_DEFAULTS.items():
+        os.environ.setdefault(key, default_val)
 
     import ray._common.usage.usage_lib as _usage_lib  # noqa: F401
+    import ray._private.accelerators as _accelerators  # noqa: F401
     import ray._private.workers.default_worker as default_worker
 
     try:
@@ -548,9 +846,10 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
         )
     _preload_modules(args.preload_modules)
     ray._private.utils.cache_native_thread_pool_setters()
-    ray._private.utils._cached_torch_backend_eps = list(
-        importlib.metadata.entry_points(group="torch.backends")
-    )
+    if "torch" in sys.modules:
+        ray._private.utils._cached_torch_backend_eps = list(
+            importlib.metadata.entry_points(group="torch.backends")
+        )
     if getattr(sys.modules.get("torch.cuda"), "_initialized", False):
         raise RuntimeError(
             "Preloaded module initialized CUDA before fork(); refusing to start ForkServer"
@@ -602,6 +901,14 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
         tmp_stat = os.lstat(tmp_socket_path)
         server_sock.listen(128)
         server_sock.setblocking(False)
+        _redirect_post_preload_stdio(
+            args.logs_dir, args.worker_stdout_fd, args.worker_stderr_fd
+        )
+        if args.worker_stdout_fd is not None and args.worker_stderr_fd is not None:
+            passed_stdio_fds.clear()
+        else:
+            _close_unredirected_stdio_fds()
+
         if stop_requested:
             return None
         if lifeline_fd is not None and _is_lifeline_closed(lifeline_fd):
@@ -681,10 +988,13 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
                 saved_pre_fork_env=saved_pre_fork_env,
                 plugin_py_dirs=plugin_py_dirs,
                 cluster_py_dirs=cluster_py_dirs,
+                entrypoint_file=default_worker.__file__,
+                pre_fork_env_keys=pre_fork_env_keys,
             )
             return default_worker
     finally:
         if os.getpid() == server_pid:
+            _close_unredirected_stdio_fds()
             with suppress(ValueError, OSError):
                 signal.set_wakeup_fd(-1)
             with suppress(OSError):

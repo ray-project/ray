@@ -67,8 +67,122 @@ _JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP = {
     JoinType.LEFT_ANTI: "anti",
 }
 
+_SEMI_ANTI_JOIN_TYPES = frozenset(
+    {
+        JoinType.LEFT_SEMI,
+        JoinType.LEFT_ANTI,
+        JoinType.RIGHT_SEMI,
+        JoinType.RIGHT_ANTI,
+    }
+)
+
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _JoinInputSchema:
+    """Columns a join input declares, resolved once at planning time."""
+
+    # Columns that can be restored when a partition lacks them.
+    restorable: "pa.Schema"
+    # Every declared column in order, including those that can't be restored.
+    column_names: Tuple[str, ...]
+    # Whether the types account for every block. A pandas schema comes from the
+    # first block only, where an all-NaN column of any type can look like float64.
+    is_unified: bool
+
+
+def _resolve_join_input_schema(
+    schema: Optional[Schema], key_columns: Tuple[str, ...]
+) -> Optional[_JoinInputSchema]:
+    """Resolve a join input's schema without reading data.
+
+    Skips pandas payload columns whose Arrow type isn't known or isn't a scalar
+    that Polars handles directly. Returns ``None`` if the schema has no columns
+    or a key column can't be resolved: V2 takes an empty side's key types from the
+    other side only when this side has no schema at all.
+    """
+    import pandas as pd
+    import pyarrow as pa
+
+    from ray.data._internal.pandas_block import PandasBlockSchema
+
+    if isinstance(schema, pa.Schema):
+        if len(schema) == 0:
+            return None
+        return _JoinInputSchema(schema, tuple(schema.names), is_unified=True)
+    if not isinstance(schema, PandasBlockSchema):
+        return None
+
+    fields = []
+    for name, dtype in zip(schema.names, schema.types):
+        try:
+            arrow_type = pa.array(pd.array([], dtype=dtype)).type
+        except Exception:
+            # Extension dtypes can raise anything here.
+            logger.debug(f"Can't convert dtype {dtype} of column {name!r} to Arrow.")
+            continue
+        # An object column converts to null, because its type depends on its values.
+        if _is_pa_extension_type(arrow_type) or JoinOperator._is_pa_join_not_supported(
+            arrow_type
+        ):
+            continue
+        fields.append(pa.field(name, arrow_type))
+
+    if not set(key_columns).issubset(field.name for field in fields):
+        return None
+    return _JoinInputSchema(pa.schema(fields), tuple(schema.names), is_unified=False)
+
+
+def _conform_join_input(
+    table: "pa.Table",
+    schema: Optional[_JoinInputSchema],
+    key_columns: Tuple[str, ...],
+) -> "pa.Table":
+    """Restore declared columns absent from an empty or sparse partition.
+
+    Put declared columns in schema order, followed by extra columns in their
+    original order. Preserve existing types, except that null-typed columns take
+    their declared type: always for keys, which can't be joined on otherwise, and
+    for payload only if the declared types account for every block. Only empty
+    partitions can recover missing keys from the declared schema.
+    """
+    import pyarrow as pa
+
+    if schema is None or table.schema.equals(schema.restorable):
+        return table
+    if table.num_rows == 0 and table.num_columns == 0:
+        return _create_empty_table(schema.restorable)
+    actual_names = set(table.column_names)
+    missing = [field for field in schema.restorable if field.name not in actual_names]
+    if table.num_rows and any(field.name in key_columns for field in missing):
+        missing_keys = [field.name for field in missing if field.name in key_columns]
+        raise ValueError(f"Join input is missing key columns: {missing_keys}")
+    for field in missing:
+        if table.num_rows:
+            field = field.with_nullable(True)
+        table = table.append_column(field, pa.nulls(table.num_rows, type=field.type))
+    for field in schema.restorable:
+        if field.name not in key_columns and not schema.is_unified:
+            continue
+        index = table.schema.get_field_index(field.name)
+        if (
+            index < 0
+            or not pa.types.is_null(table.schema.field(index).type)
+            or pa.types.is_null(field.type)
+        ):
+            continue
+        if table.num_rows:
+            field = field.with_nullable(True)
+        table = table.set_column(
+            index, field, pa.nulls(table.num_rows, type=field.type)
+        )
+    available_names = set(table.column_names)
+    names = [name for name in schema.column_names if name in available_names]
+    declared_names = set(names)
+    names.extend(name for name in table.column_names if name not in declared_names)
+    return table.select(names)
 
 
 class JoiningAggregation(ShuffleAggregation):
@@ -92,6 +206,8 @@ class JoiningAggregation(ShuffleAggregation):
         left_condition_key_col_names: Tuple[str, ...] = (),
         right_condition_key_col_names: Tuple[str, ...] = (),
         condition: Optional[Expr] = None,
+        left_schema: Optional[_JoinInputSchema] = None,
+        right_schema: Optional[_JoinInputSchema] = None,
         data_context: DataContext,
     ):
         assert (
@@ -115,6 +231,8 @@ class JoiningAggregation(ShuffleAggregation):
         self._left_condition_key_col_names = left_condition_key_col_names
         self._right_condition_key_col_names = right_condition_key_col_names
         self._condition = condition
+        self._left_schema = left_schema
+        self._right_schema = right_schema
 
     def finalize(self, partition_shards_map: Dict[int, List[Block]]) -> Iterator[Block]:
         """Performs join on blocks from left (seq 0) and right (seq 1) sequences."""
@@ -126,8 +244,16 @@ class JoiningAggregation(ShuffleAggregation):
         left_partition_shards = partition_shards_map[0]
         right_partition_shards = partition_shards_map[1]
 
-        left_table = _combine(left_partition_shards)
-        right_table = _combine(right_partition_shards)
+        left_table = _conform_join_input(
+            _combine(left_partition_shards),
+            self._left_schema,
+            self._left_key_col_names + self._left_condition_key_col_names,
+        )
+        right_table = _conform_join_input(
+            _combine(right_partition_shards),
+            self._right_schema,
+            self._right_key_col_names + self._right_condition_key_col_names,
+        )
 
         yield from _join_tables_iter(
             left_table,
@@ -153,22 +279,25 @@ def _make_join_reduce_fn(
     left_condition_key_col_names: Tuple[str, ...] = (),
     right_condition_key_col_names: Tuple[str, ...] = (),
     condition: Optional[Expr] = None,
-    left_schema: Optional[Schema] = None,
-    right_schema: Optional[Schema] = None,
+    left_schema: Optional[_JoinInputSchema] = None,
+    right_schema: Optional[_JoinInputSchema] = None,
 ) -> ReduceFn:
     """Build a V2-shuffle reduce fn that joins two co-partitioned inputs."""
-    import pyarrow as pa
-
     left_match_col_names = left_key_col_names + left_condition_key_col_names
     right_match_col_names = right_key_col_names + right_condition_key_col_names
 
     def _side_table(
-        tables: List[Block], schema: Optional[Schema]
+        tables: List[Block],
+        schema: Optional[_JoinInputSchema],
+        keys: Tuple[str, ...],
     ) -> Optional["pa.Table"]:
         if tables:
-            return _combine(tables)
-        if isinstance(schema, pa.Schema):
-            return _create_empty_table(schema)
+            table = _combine(tables)
+            if table.num_columns or table.num_rows:
+                # An unknown empty peer may need this side's restored keys.
+                return _conform_join_input(table, schema, keys)
+        if schema is not None:
+            return _create_empty_table(schema.restorable)
         return None
 
     def _empty_table_with_key_schema(
@@ -186,30 +315,27 @@ def _make_join_reduce_fn(
         assert (
             len(tables_by_input) == 2
         ), f"Join reduce expects two inputs (got {len(tables_by_input)})"
-        left_table = _side_table(tables_by_input[0], left_schema)
-        right_table = _side_table(tables_by_input[1], right_schema)
+        left_table = _side_table(tables_by_input[0], left_schema, left_match_col_names)
+        right_table = _side_table(
+            tables_by_input[1], right_schema, right_match_col_names
+        )
 
         if left_table is None and right_table is None:
             return
 
         # Synthesize an unknown empty side's join-key schema from the known side.
-        # Such a side lacks the columns a condition references, and with no
-        # rows on it there is no pair to evaluate the condition on anyway.
-        partition_condition = condition
         if left_table is None:
             left_table = _empty_table_with_key_schema(
                 right_table,
                 right_match_col_names,
                 left_match_col_names,
             )
-            partition_condition = None
         elif right_table is None:
             right_table = _empty_table_with_key_schema(
                 left_table,
                 left_match_col_names,
                 right_match_col_names,
             )
-            partition_condition = None
         yield from _join_tables_iter(
             left_table,
             right_table,
@@ -220,7 +346,7 @@ def _make_join_reduce_fn(
             right_columns_suffix=right_columns_suffix,
             left_condition_key_col_names=left_condition_key_col_names,
             right_condition_key_col_names=right_condition_key_col_names,
-            condition=partition_condition,
+            condition=condition,
         )
 
     return _reduce
@@ -267,162 +393,6 @@ def join_tables(
     return pa.concat_tables(blocks)
 
 
-_SEMI_ANTI_JOIN_TYPES = frozenset(
-    {
-        JoinType.LEFT_SEMI,
-        JoinType.LEFT_ANTI,
-        JoinType.RIGHT_SEMI,
-        JoinType.RIGHT_ANTI,
-    }
-)
-
-
-@dataclass(frozen=True)
-class _PolarsJoin:
-    """How a Ray join runs as one Polars join; see ``_plan_polars_join``.
-
-    ``left_on`` / ``right_on`` are in Polars' orientation, i.e. already
-    swapped when ``swap_sides`` is set.
-    """
-
-    how: str
-    left_on: Tuple[str, ...]
-    right_on: Tuple[str, ...]
-    suffix: str
-    swap_sides: bool
-    rename_collisions: bool
-
-    def join(self, left_df: "pl.LazyFrame", right_df: "pl.LazyFrame") -> "pl.LazyFrame":
-        return left_df.join(
-            right_df,
-            how=self.how,
-            left_on=list(self.left_on),
-            right_on=list(self.right_on),
-            suffix=self.suffix,
-            coalesce=True,
-        )
-
-
-def _plan_polars_join(
-    join_type: JoinType,
-    left_on: List[str],
-    right_on: List[str],
-    right_columns_suffix: Optional[str],
-    has_residual: bool,
-) -> _PolarsJoin:
-    """Decide the Polars join that implements ``join_type``.
-
-    - A semi/anti join with a residual condition runs as an inner join: the
-      residual needs both sides' columns, which a semi/anti join doesn't emit,
-      and ``_ResidualJoin`` applies the semi/anti afterwards. The inner pass's
-      right columns are never output, so their suffix only has to avoid the
-      right input's own names.
-    - Polars has no right-semi / right-anti: the sides are swapped and the
-      left form runs.
-    - Every other join runs as itself. Only joins that output both sides
-      rename colliding columns; a semi/anti join must leave the kept side's
-      names alone.
-    """
-    if has_residual and join_type in _SEMI_ANTI_JOIN_TYPES:
-        return _PolarsJoin(
-            how=_JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP[JoinType.INNER],
-            left_on=tuple(left_on),
-            right_on=tuple(right_on),
-            suffix="__ray_join_right__",
-            swap_sides=False,
-            rename_collisions=False,
-        )
-    # Polars' suffix defaults to ``_right`` even when the caller passed none.
-    suffix = right_columns_suffix or "_right"
-    if join_type in (JoinType.RIGHT_SEMI, JoinType.RIGHT_ANTI):
-        mirrored = (
-            JoinType.LEFT_SEMI
-            if join_type is JoinType.RIGHT_SEMI
-            else JoinType.LEFT_ANTI
-        )
-        return _PolarsJoin(
-            how=_JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP[mirrored],
-            left_on=tuple(right_on),
-            right_on=tuple(left_on),
-            suffix=suffix,
-            swap_sides=True,
-            rename_collisions=False,
-        )
-    return _PolarsJoin(
-        how=_JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP[join_type],
-        left_on=tuple(left_on),
-        right_on=tuple(right_on),
-        suffix=suffix,
-        swap_sides=False,
-        rename_collisions=join_type not in _SEMI_ANTI_JOIN_TYPES,
-    )
-
-
-def _validate_output_column_suffixes(
-    left_table: "pa.Table",
-    right_table: "pa.Table",
-    left_on: List[str],
-    right_on: List[str],
-    left_columns_suffix: Optional[str],
-    right_columns_suffix: Optional[str],
-) -> None:
-    """Eagerly validate suffix conflicts so callers get a clear error instead
-    of an opaque schema-merge failure."""
-    left_cols = set(left_table.schema.names)
-    # Right key columns are coalesced into the left keys, so only right
-    # non-key columns can collide with left columns. Subtracting only
-    # right_on (not left_on) correctly handles asymmetric key names.
-    right_output_cols = set(right_table.schema.names) - set(right_on)
-    collisions = left_cols & right_output_cols
-    if left_columns_suffix is None and right_columns_suffix is None and collisions:
-        raise ValueError(
-            "Left and right columns suffixes cannot be both None "
-            f"(overlapping columns: {sorted(collisions)})"
-        )
-
-    # The renamed sets mirror ``_rename_colliding_columns``, including the left
-    # side's exclusion of its own key columns.
-    _validate_suffix_collision(
-        "left", left_columns_suffix, left_cols, collisions - set(left_on)
-    )
-    _validate_suffix_collision(
-        "right",
-        right_columns_suffix,
-        set(right_table.schema.names),
-        collisions,
-    )
-
-
-def _rename_colliding_columns(
-    left_df: "pl.LazyFrame",
-    right_df: "pl.LazyFrame",
-    left_on: Tuple[str, ...],
-    right_on: Tuple[str, ...],
-    left_columns_suffix: Optional[str],
-    right_columns_suffix: Optional[str],
-) -> Tuple["pl.LazyFrame", "pl.LazyFrame"]:
-    """Polars only suffixes the right side of name collisions
-    (https://github.com/pola-rs/polars/issues/12418). Pre-rename colliding
-    columns so left_suffix / right_suffix match Arrow join behavior."""
-    left_cols = set(left_df.collect_schema().names())
-    right_output_cols = set(right_df.collect_schema().names()) - set(right_on)
-    collisions = left_cols & right_output_cols
-
-    if left_columns_suffix:
-        # Exclude left keys: left_on still references their original names.
-        renameable_on_left = collisions - set(left_on)
-        if renameable_on_left:
-            left_df = left_df.rename(
-                {c: f"{c}{left_columns_suffix}" for c in renameable_on_left}
-            )
-
-    if right_columns_suffix and collisions:
-        right_df = right_df.rename(
-            {c: f"{c}{right_columns_suffix}" for c in collisions}
-        )
-    return left_df, right_df
-
-
 def _join_tables_iter(
     left_table: "pa.Table",
     right_table: "pa.Table",
@@ -443,52 +413,65 @@ def _join_tables_iter(
     both columns stay in the output with their own values, as with a SQL
     ``ON left.a = right.b``.
 
-    ``condition`` is the residual join condition, an expression over the
-    input column names (each on exactly one side). It is evaluated on every
+    ``condition`` is the residual predicate, an expression over the input
+    column names (each on exactly one side). It is evaluated on every
     key-matched pair as the join streams, with SQL ``ON`` semantics: a pair
     that fails it is not an output row, and an outer join still emits a row
-    none of whose pairs passed, padded with nulls. See ``_ResidualJoin``.
+    none of whose pairs passed, padded with nulls. See ``_ResidualFilter``.
     """
     pl = _require_polars()
 
-    left_keys = list(left_key_col_names)
-    right_keys = list(right_key_col_names)
-    # Skip for semi/anti joins: only one side's columns appear in the result,
-    # so overlapping non-key names between left and right are harmless.
-    if join_type not in _SEMI_ANTI_JOIN_TYPES:
-        _validate_output_column_suffixes(
-            left_table,
-            right_table,
-            left_keys,
-            right_keys,
-            left_columns_suffix,
-            right_columns_suffix,
-        )
+    left_on = list(left_key_col_names)
+    right_on = list(right_key_col_names)
+    is_semi_or_anti = join_type in _SEMI_ANTI_JOIN_TYPES
 
-    condition_match_cols = [
-        f"__ray_join_condition_key_{i}__"
-        for i in range(len(left_condition_key_col_names))
-    ]
-    polars_join = _plan_polars_join(
-        join_type,
-        left_keys + condition_match_cols,
-        right_keys + condition_match_cols,
-        right_columns_suffix,
-        has_residual=condition is not None,
-    )
-    residual: Optional[_ResidualJoin] = None
-    if condition is not None:
-        residual = _ResidualJoin.bind(
-            condition, join_type, left_table, right_table, polars_join
+    # Bound to the input column names, before a suffix renames any of them.
+    # With no rows on a side there is no pair to evaluate the residual on.
+    residual: Optional[_ResidualFilter] = None
+    if condition is not None and left_table.num_rows and right_table.num_rows:
+        residual = _ResidualFilter.bind(condition, join_type, left_table, right_table)
+
+    # Eagerly validate suffix conflicts so callers get a clear error instead
+    # of an opaque schema-merge failure. Skip for semi/anti joins: only one
+    # side's columns appear in the result, so overlapping non-key names
+    # between left and right are harmless.
+    if not is_semi_or_anti:
+        left_cols = set(left_table.schema.names)
+        # Right key columns are coalesced into the left keys, so only right
+        # non-key columns can collide with left columns. Subtracting only
+        # right_on (not left_on) correctly handles asymmetric key names.
+        right_output_cols = set(right_table.schema.names) - set(right_on)
+        collisions = left_cols & right_output_cols
+        if left_columns_suffix is None and right_columns_suffix is None and collisions:
+            raise ValueError(
+                "Left and right columns suffixes cannot be both None "
+                f"(overlapping columns: {sorted(collisions)})"
+            )
+
+        # Apply explicit suffixes to the whole input, including payload that
+        # will be set aside during preprocessing. Ordinary join keys keep
+        # their names; condition keys are payload as well as match inputs.
+        left_table, left_condition_key_col_names = _suffix_join_columns(
+            "left",
+            left_table,
+            left_columns_suffix,
+            collisions - set(left_on),
+            left_condition_key_col_names,
+        )
+        right_table, right_condition_key_col_names = _suffix_join_columns(
+            "right",
+            right_table,
+            right_columns_suffix,
+            collisions,
+            right_condition_key_col_names,
         )
 
     preprocess_result_l, preprocess_result_r = _preprocess(
         left_table,
         right_table,
-        left_keys + list(left_condition_key_col_names),
-        right_keys + list(right_condition_key_col_names),
+        left_on + list(left_condition_key_col_names),
+        right_on + list(right_condition_key_col_names),
         join_type,
-        residual.reads_unjoinable if residual is not None else (False, False),
     )
 
     left_df = pl.from_arrow(
@@ -498,7 +481,24 @@ def _join_tables_iter(
         preprocess_result_r.supported_projection, rechunk=False
     ).lazy()
 
-    if condition_match_cols:
+    right_suffix = right_columns_suffix or "_right"
+    condition_match_cols = []
+    if left_condition_key_col_names:
+        # A temporary key must be free both before the join and after Polars
+        # applies its suffix to any remaining overlap.
+        left_names = set(left_table.column_names)
+        right_names = set(right_table.column_names)
+        occupied = (
+            left_names
+            | right_names
+            | {name + right_suffix for name in left_names & right_names}
+        )
+        for i in range(len(left_condition_key_col_names)):
+            name = f"__ray_join_condition_key_{i}__"
+            while name in occupied:
+                name += "_"
+            condition_match_cols.append(name)
+
         left_df = left_df.with_columns(
             [
                 pl.col(key).alias(match_col)
@@ -515,84 +515,116 @@ def _join_tables_iter(
                 )
             ]
         )
+        left_on = left_on + condition_match_cols
+        right_on = right_on + condition_match_cols
+
     if residual is not None:
         left_df, right_df = residual.add_columns(left_df, right_df)
-    if polars_join.swap_sides:
+
+    target_join_type = join_type
+    if residual is not None and is_semi_or_anti:
+        # The residual reads both sides, which a semi/anti join doesn't emit:
+        # ``_ResidualFilter`` picks the rows from the pairs of an inner join.
+        target_join_type = JoinType.INNER
+    # Polars has no right-semi / right-anti; swap sides and run the left form.
+    elif target_join_type in (JoinType.RIGHT_SEMI, JoinType.RIGHT_ANTI):
         left_df, right_df = right_df, left_df
-    if polars_join.rename_collisions:
-        left_df, right_df = _rename_colliding_columns(
-            left_df,
-            right_df,
-            polars_join.left_on,
-            polars_join.right_on,
-            left_columns_suffix,
-            right_columns_suffix,
+        left_on, right_on = right_on, left_on
+        right_suffix = left_columns_suffix or "_right"
+        target_join_type = (
+            JoinType.LEFT_SEMI
+            if target_join_type is JoinType.RIGHT_SEMI
+            else JoinType.LEFT_ANTI
         )
 
-    # Names present on either input before the join. Used so we do not
-    # drop a user payload column that happens to be named like a suffixed
-    # right key (e.g. ``id_right`` on an ``id`` join).
-    preexisting_cols = set(left_df.collect_schema().names()) | set(
-        right_df.collect_schema().names()
-    )
-    joined = polars_join.join(left_df, right_df)
+    deferred_l = preprocess_result_l.unsupported_projection
+    deferred_r = preprocess_result_r.unsupported_projection
+    polars_renames: Dict[str, str] = {}
+    if not is_semi_or_anti and (deferred_l.num_columns or deferred_r.num_columns):
+        # Polars suffixes remaining collisions on the right. Account for
+        # fields it couldn't see, including the retained key of a right join.
+        left_output = set(left_table.column_names)
+        right_output = set(right_table.column_names)
+        if join_type is JoinType.RIGHT_OUTER:
+            left_output.difference_update(left_on)
+        else:
+            right_output.difference_update(right_on)
+        polars_renames, arrow_renames = _resolve_deferred_column_collisions(
+            left_output,
+            right_output,
+            set(deferred_l.column_names),
+            set(deferred_r.column_names),
+            right_suffix,
+        )
+        if arrow_renames:
+            deferred_r = deferred_r.rename_columns(arrow_renames)
 
-    drop_cols = list(condition_match_cols)
-    if join_type not in (JoinType.FULL_OUTER, JoinType.RIGHT_OUTER):
-        # Inner/left: drop coalesced-away right keys if Polars still emits
-        # them as suffixed duplicates. Skip right_outer: it coalesces into
-        # the right keys, so ``{right_key}{suffix}`` is the coalesced key
-        # itself whenever the left already has that name.
-        # Skip names that already existed on an input — those are payload
-        # columns, not duplicate keys.
-        joined_cols = joined.collect_schema().names()
-        drop_cols += [
-            col
-            for col in (
-                f"{right_key}{polars_join.suffix}" for right_key in polars_join.right_on
-            )
-            if col in joined_cols and col not in preexisting_cols
-        ]
-    if drop_cols:
-        joined = joined.drop(drop_cols)
+    def _polars_join(left: "pl.LazyFrame", right: "pl.LazyFrame") -> "pl.LazyFrame":
+        # Names present on either input before the join. Used so we do not
+        # drop a user payload column that happens to be named like a suffixed
+        # right key (e.g. ``id_right`` on an ``id`` join).
+        preexisting_cols = set(left.collect_schema().names()) | set(
+            right.collect_schema().names()
+        )
+        joined = left.join(
+            right,
+            how=_JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP[target_join_type],
+            left_on=left_on,
+            right_on=right_on,
+            suffix=right_suffix,
+            coalesce=True,
+        )
 
-    def _postprocess_batches(frame: "pl.LazyFrame") -> Iterator["pa.Table"]:
-        for batch in frame.collect_batches(engine="streaming"):
-            yield _postprocess(
-                batch.to_arrow(),
-                preprocess_result_l.unsupported_projection,
-                preprocess_result_r.unsupported_projection,
-            )
+        if join_type not in (JoinType.FULL_OUTER, JoinType.RIGHT_OUTER):
+            # Inner/left: drop coalesced-away right keys if Polars still emits
+            # them as suffixed duplicates. Skip right_outer: it coalesces into
+            # the right keys, so ``{right_key}{suffix}`` is the coalesced key
+            # itself whenever the left already has that name.
+            # Skip names that already existed on an input — those are payload
+            # columns, not duplicate keys. Polars' suffix defaults to
+            # ``_right`` even when the caller passed none.
+            joined_cols = joined.collect_schema().names()
+            duplicate_columns = [
+                col
+                for col in (f"{right_key}{right_suffix}" for right_key in right_on)
+                if col in joined_cols and col not in preexisting_cols
+            ]
+            if duplicate_columns:
+                joined = joined.drop(duplicate_columns)
+
+        if condition_match_cols:
+            joined = joined.drop(condition_match_cols)
+        if polars_renames:
+            joined = joined.rename(polars_renames)
+        return joined
 
     if residual is None:
-        batches = _postprocess_batches(joined)
-        empty_schema_frame = joined
+        joined = _polars_join(left_df, right_df)
+        batches = _collect_batches(joined)
     else:
-        batches = residual.apply(
-            _postprocess_batches(joined),
-            left_df,
-            right_df,
-            lambda frame: _postprocess_batches(frame.drop(drop_cols, strict=False)),
+        joined = residual.output_frame(
+            left_df, right_df, _polars_join, condition_match_cols
         )
-        empty_schema_frame = residual.output_frame(joined, left_df, right_df).drop(
-            drop_cols, strict=False
+        batches = residual.apply(
+            left_df, right_df, left_on, right_on, _polars_join, condition_match_cols
         )
 
     has_output = False
-    for table in batches:
+    for batch in batches:
         has_output = True
-        yield table
+        yield _postprocess(batch, deferred_l, deferred_r)
 
     # Streaming collect can return no batches for a 0-row join. Yield a
     # schema-carrying empty table so downstream joins don't see a 0-column
     # sentinel.
     if not has_output:
-        empty = pl.DataFrame(schema=empty_schema_frame.collect_schema()).to_arrow()
-        yield _postprocess(
-            empty,
-            preprocess_result_l.unsupported_projection,
-            preprocess_result_r.unsupported_projection,
-        )
+        empty = pl.DataFrame(schema=joined.collect_schema()).to_arrow()
+        yield _postprocess(empty, deferred_l, deferred_r)
+
+
+def _collect_batches(frame: "pl.LazyFrame") -> Iterator["pa.Table"]:
+    for batch in frame.collect_batches(engine="streaming"):
+        yield batch.to_arrow()
 
 
 _ROW_INDEX_COLS = {
@@ -601,62 +633,67 @@ _ROW_INDEX_COLS = {
 }
 
 
-class _ResidualTail(Enum):
-    """What a join type emits for a side once the key matches are filtered."""
+class _UnmatchedRows(Enum):
+    """What a join type does with the rows of a side it preserves that have no
+    pair passing the residual predicate."""
 
-    # The rows without a passing pair, padded with nulls for the other side.
-    PADDED_REST = "padded_rest"
-    # The rows with a passing pair.
-    MATCHED = "matched"
-    # The rows without one.
-    REST = "rest"
+    # Emitted, padded with nulls for the other side.
+    NULL_PADDED = "null_padded"
+    # Emitted as they are.
+    KEPT = "kept"
+    # Left out: the rows that do have a passing pair are the output.
+    DROPPED = "dropped"
 
 
-_RESIDUAL_TAILS: Dict[JoinType, Tuple[Tuple[JoinSide, _ResidualTail], ...]] = {
-    JoinType.LEFT_OUTER: ((JoinSide.LEFT, _ResidualTail.PADDED_REST),),
-    JoinType.RIGHT_OUTER: ((JoinSide.RIGHT, _ResidualTail.PADDED_REST),),
+_UNMATCHED_ROWS_BY_JOIN_TYPE: Dict[
+    JoinType, Tuple[Tuple[JoinSide, _UnmatchedRows], ...]
+] = {
+    JoinType.LEFT_OUTER: ((JoinSide.LEFT, _UnmatchedRows.NULL_PADDED),),
+    JoinType.RIGHT_OUTER: ((JoinSide.RIGHT, _UnmatchedRows.NULL_PADDED),),
     JoinType.FULL_OUTER: (
-        (JoinSide.LEFT, _ResidualTail.PADDED_REST),
-        (JoinSide.RIGHT, _ResidualTail.PADDED_REST),
+        (JoinSide.LEFT, _UnmatchedRows.NULL_PADDED),
+        (JoinSide.RIGHT, _UnmatchedRows.NULL_PADDED),
     ),
-    JoinType.LEFT_SEMI: ((JoinSide.LEFT, _ResidualTail.MATCHED),),
-    JoinType.LEFT_ANTI: ((JoinSide.LEFT, _ResidualTail.REST),),
-    JoinType.RIGHT_SEMI: ((JoinSide.RIGHT, _ResidualTail.MATCHED),),
-    JoinType.RIGHT_ANTI: ((JoinSide.RIGHT, _ResidualTail.REST),),
+    JoinType.LEFT_SEMI: ((JoinSide.LEFT, _UnmatchedRows.DROPPED),),
+    JoinType.LEFT_ANTI: ((JoinSide.LEFT, _UnmatchedRows.KEPT),),
+    JoinType.RIGHT_SEMI: ((JoinSide.RIGHT, _UnmatchedRows.DROPPED),),
+    JoinType.RIGHT_ANTI: ((JoinSide.RIGHT, _UnmatchedRows.KEPT),),
 }
 
 
 @dataclass(frozen=True)
-class _ResidualJoin:
-    """Evaluates the residual join condition on the streamed key matches.
+class _ResidualFilter:
+    """Filters the key-matched pairs of a join by its residual predicate.
 
     The hash join only matches on the key columns, so the pairs it produces
-    are a superset of the result; the residual is evaluated on each streamed
-    batch of them, before the batch becomes an output block, and the failing
-    pairs are dropped there. Its columns are carried through the join as
-    copies under reserved names (``_aliases``), so neither the suffix renames
-    nor the coalescing of key columns can move them; a column of an
-    unjoinable type has no copy and is read after ``_postprocess`` re-attaches
-    it under its own name.
+    are a superset of the result. The residual predicate is evaluated on each
+    streamed batch of pairs and the failing pairs are dropped there, before
+    ``_postprocess`` re-attaches the unjoinable columns and the batch becomes
+    an output block. The columns the predicate reads are carried through the
+    join as copies under reserved names, which no suffix and no coalescing of
+    key columns can move. A column of an unjoinable type can't go through the
+    join, so its values are looked up by row index for each batch.
 
     Outer, semi and anti joins keep SQL ``ON`` semantics. Both inputs get a
-    row-index column, and an inner-style pass over the matches records, in a
-    bitmap over the preserved side's rows, those that had a passing pair.
-    ``_RESIDUAL_TAILS`` says what follows: an outer join emits the rest of
-    that side null-padded (a join against the other side with no rows, so
-    Polars does the padding and naming), a semi join emits exactly the
-    recorded rows and an anti join their complement.
+    row-index column, and the pass over the pairs records, in a bitmap over
+    each preserved side's rows, those that had a passing pair.
+    ``_UNMATCHED_ROWS_BY_JOIN_TYPE`` says what happens to the other rows: an
+    outer join emits them null-padded (a join against the other side with no
+    rows, so Polars does the padding and naming), an anti join emits them as
+    they are, and a semi join emits the recorded rows instead. A semi/anti
+    join outputs no pair, so its pass carries only the key columns and the
+    ones added here.
     """
 
     join_type: JoinType
     expr: Expr
-    aliases: Tuple[Dict[str, str], Dict[str, str]]
-    row_index_cols: Tuple[str, ...]
+    # Per side, the referenced columns that go through the join, each mapped
+    # to the reserved name of its copy.
+    carried: Tuple[Dict[str, str], Dict[str, str]]
+    # Per side, the referenced columns of unjoinable types, under their
+    # reserved names.
+    looked_up: Tuple["pa.Table", "pa.Table"]
     num_rows: Tuple[int, int]
-    # Per side, whether the residual reads a column of an unjoinable type, which
-    # ``_preprocess`` must then index so that ``_postprocess`` re-attaches it.
-    reads_unjoinable: Tuple[bool, bool]
-    polars_join: _PolarsJoin
 
     @classmethod
     def bind(
@@ -665,8 +702,7 @@ class _ResidualJoin:
         join_type: JoinType,
         left_table: "pa.Table",
         right_table: "pa.Table",
-        polars_join: _PolarsJoin,
-    ) -> "_ResidualJoin":
+    ) -> "_ResidualFilter":
         from ray.data._internal.planner.plan_expression.expression_visitors import (
             _ColumnSubstitutionVisitor,
             get_column_references,
@@ -677,44 +713,54 @@ class _ResidualJoin:
             raise column_free_join_condition_error(condition)
         tables = (left_table, right_table)
         left_columns, right_columns = (set(table.schema.names) for table in tables)
-        aliases: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
-        reads_unjoinable = [False, False]
+        names_by_side: Tuple[List[str], List[str]] = ([], [])
         for name in names:
             side = resolve_condition_column_side(name, left_columns, right_columns)
-            if _is_joinable_type(tables[side.value].schema.field(name).type):
-                aliases[side.value][name] = (
-                    f"__ray_join_residual_{side.name.lower()}_"
-                    f"{len(aliases[side.value])}__"
+            names_by_side[side.value].append(name)
+
+        carried: List[Dict[str, str]] = []
+        looked_up: List["pa.Table"] = []
+        substitutions: Dict[str, Expr] = {}
+        for side in JoinSide:
+            aliases = {
+                name: f"__ray_join_residual_{side.name.lower()}_{i}__"
+                for i, name in enumerate(names_by_side[side.value])
+            }
+            joinable, unjoinable = _split_unsupported_columns(
+                tables[side.value].select(list(aliases))
+            )
+            carried.append({name: aliases[name] for name in joinable.column_names})
+            looked_up.append(
+                unjoinable.rename_columns(
+                    [aliases[name] for name in unjoinable.column_names]
                 )
-            else:
-                reads_unjoinable[side.value] = True
-        substitutions = {
-            name: col(alias) for side in aliases for name, alias in side.items()
-        }
-        expr = (
-            _ColumnSubstitutionVisitor(substitutions).visit(condition)
-            if substitutions
-            else condition
-        )
-        row_index_cols = (
-            tuple(_ROW_INDEX_COLS.values()) if join_type in _RESIDUAL_TAILS else ()
-        )
+            )
+            substitutions.update({name: col(alias) for name, alias in aliases.items()})
         return cls(
-            join_type,
-            expr,
-            aliases,
-            row_index_cols,
-            (left_table.num_rows, right_table.num_rows),
-            (reads_unjoinable[0], reads_unjoinable[1]),
-            polars_join,
+            join_type=join_type,
+            expr=_ColumnSubstitutionVisitor(substitutions).visit(condition),
+            carried=(carried[0], carried[1]),
+            looked_up=(looked_up[0], looked_up[1]),
+            num_rows=(left_table.num_rows, right_table.num_rows),
         )
 
+    def _has_row_index(self, side: JoinSide) -> bool:
+        return (
+            self.join_type in _UNMATCHED_ROWS_BY_JOIN_TYPE
+            or self.looked_up[side.value].num_columns > 0
+        )
+
+    def _added_columns(self, side: JoinSide) -> List[str]:
+        columns = list(self.carried[side.value].values())
+        if self._has_row_index(side):
+            columns.append(_ROW_INDEX_COLS[side])
+        return columns
+
     @property
-    def _temp_cols(self) -> List[str]:
+    def _all_added_columns(self) -> List[str]:
         return [
-            *self.aliases[0].values(),
-            *self.aliases[1].values(),
-            *self.row_index_cols,
+            *self._added_columns(JoinSide.LEFT),
+            *self._added_columns(JoinSide.RIGHT),
         ]
 
     def add_columns(
@@ -726,19 +772,20 @@ class _ResidualJoin:
             frame = frame.with_columns(
                 [
                     pl.col(name).alias(alias)
-                    for name, alias in self.aliases[side.value].items()
+                    for name, alias in self.carried[side.value].items()
                 ]
             )
-            if self.row_index_cols:
+            if self._has_row_index(side):
                 frame = frame.with_row_index(_ROW_INDEX_COLS[side])
             frames.append(frame)
         return frames[0], frames[1]
 
     def output_frame(
         self,
-        joined: "pl.LazyFrame",
         left_df: "pl.LazyFrame",
         right_df: "pl.LazyFrame",
+        join: Callable[["pl.LazyFrame", "pl.LazyFrame"], "pl.LazyFrame"],
+        condition_match_cols: List[str],
     ) -> "pl.LazyFrame":
         """A frame with the output schema, for a join that produced no row."""
         if self.join_type in (JoinType.LEFT_SEMI, JoinType.LEFT_ANTI):
@@ -746,18 +793,32 @@ class _ResidualJoin:
         elif self.join_type in (JoinType.RIGHT_SEMI, JoinType.RIGHT_ANTI):
             frame = right_df
         else:
-            frame = joined
-        return frame.drop(self._temp_cols, strict=False)
+            frame = join(left_df, right_df)
+        return frame.drop(self._all_added_columns + condition_match_cols, strict=False)
+
+    def _with_looked_up_columns(self, pairs: "pa.Table") -> "pa.Table":
+        for side in JoinSide:
+            columns = self.looked_up[side.value]
+            if columns.num_columns:
+                values = ArrowBlockAccessor(columns).take(pairs[_ROW_INDEX_COLS[side]])
+                pairs = ArrowBlockAccessor(pairs).hstack(values)
+        return pairs
 
     def apply(
         self,
-        matches: Iterator["pa.Table"],
         left_df: "pl.LazyFrame",
         right_df: "pl.LazyFrame",
-        stream: Callable[["pl.LazyFrame"], Iterator["pa.Table"]],
+        left_on: List[str],
+        right_on: List[str],
+        join: Callable[["pl.LazyFrame", "pl.LazyFrame"], "pl.LazyFrame"],
+        condition_match_cols: List[str],
     ) -> Iterator["pa.Table"]:
-        """Filter ``matches`` (post-processed batches of the key-matched
-        pairs) by the residual, then stream the rows the join type preserves."""
+        """Yield the join's output, ready for ``_postprocess``: the pairs that
+        pass the residual predicate, then the rows the join type preserves.
+
+        ``join`` already drops ``condition_match_cols`` from its result; a
+        semi/anti join's rows come from an input, which still has them.
+        """
         import numpy as np
         import pyarrow.compute as pc
 
@@ -766,91 +827,123 @@ class _ResidualJoin:
         )
 
         pl = _require_polars()
-        tails = _RESIDUAL_TAILS.get(self.join_type, ())
+        unmatched_rows = _UNMATCHED_ROWS_BY_JOIN_TYPE.get(self.join_type, ())
         emits_pairs = self.join_type not in _SEMI_ANTI_JOIN_TYPES
-        preserved: Dict[JoinSide, np.ndarray] = {
-            side: np.zeros(self.num_rows[side.value], dtype=bool) for side, _ in tails
+        has_passing_pair: Dict[JoinSide, np.ndarray] = {
+            side: np.zeros(self.num_rows[side.value], dtype=bool)
+            for side, _ in unmatched_rows
         }
-        temp_cols = self._temp_cols
-        for table in matches:
+        added_cols = self._all_added_columns
+        if emits_pairs:
+            pairs = join(left_df, right_df)
+        else:
+            pairs = join(
+                left_df.select(left_on + self._added_columns(JoinSide.LEFT)),
+                right_df.select(right_on + self._added_columns(JoinSide.RIGHT)),
+            )
+        for table in _collect_batches(pairs):
             if table.num_rows == 0:
                 continue
-            keep = eval_expr(self.expr, table)
-            if self.row_index_cols:
+            keep = eval_expr(self.expr, self._with_looked_up_columns(table))
+            if unmatched_rows:
                 # A row an outer join padded with nulls has no pair to
                 # evaluate; it is kept as is. Nulls elsewhere mean "failed".
-                left_index_col, right_index_col = self.row_index_cols
-                unmatched = pc.or_(
-                    pc.is_null(table[left_index_col]),
-                    pc.is_null(table[right_index_col]),
+                padded = pc.or_(
+                    pc.is_null(table[_ROW_INDEX_COLS[JoinSide.LEFT]]),
+                    pc.is_null(table[_ROW_INDEX_COLS[JoinSide.RIGHT]]),
                 )
-                keep = pc.fill_null(pc.or_kleene(keep, unmatched), False)
+                keep = pc.fill_null(pc.or_kleene(keep, padded), False)
             table = table.filter(keep)
-            for side, mask in preserved.items():
+            for side, mask in has_passing_pair.items():
                 mask[pc.drop_null(table[_ROW_INDEX_COLS[side]]).to_numpy()] = True
-            if emits_pairs:
-                yield table.drop_columns(temp_cols)
+            if emits_pairs and table.num_rows:
+                yield table.drop_columns(added_cols)
 
         frames = (left_df, right_df)
-        for side, tail in tails:
+        for side, unmatched in unmatched_rows:
             index_col = _ROW_INDEX_COLS[side]
             matched = pl.LazyFrame(
-                {index_col: np.flatnonzero(preserved[side]).astype(np.uint32)}
+                {index_col: np.flatnonzero(has_passing_pair[side]).astype(np.uint32)}
             )
             rows = frames[side.value].join(
                 matched,
                 on=index_col,
-                how="semi" if tail is _ResidualTail.MATCHED else "anti",
+                how="semi" if unmatched is _UnmatchedRows.DROPPED else "anti",
             )
-            if tail is _ResidualTail.PADDED_REST:
+            if unmatched is _UnmatchedRows.NULL_PADDED:
                 no_rows = frames[1 - side.value].limit(0)
                 rows = (
-                    self.polars_join.join(rows, no_rows)
+                    join(rows, no_rows)
                     if side is JoinSide.LEFT
-                    else self.polars_join.join(no_rows, rows)
+                    else join(no_rows, rows)
                 )
-            yield from stream(rows.drop(temp_cols, strict=False))
+            yield from _collect_batches(
+                rows.drop(added_cols + condition_match_cols, strict=False)
+            )
 
 
-def _validate_suffix_collision(
-    side: str,
-    suffix: Optional[str],
-    side_col_names: Set[str],
-    renamed_col_names: Set[str],
-) -> None:
-    """Reject a suffix that renames a column onto a name already in use.
-
-    A suffix can create a duplicate instead of resolving one: renaming ``c``
-    to ``f"{c}{suffix}"`` collides when a column of that name already exists
-    on the same side. Polars reports this from deep inside the lazy plan as a
-    DuplicateError naming only the result, so name the inputs here.
-
-    Only a column that keeps its name can be collided with. Polars applies a
-    rename mapping in one step, so ``value`` -> ``value{suffix}`` is fine when
-    ``value{suffix}`` -> ``value{suffix}{suffix}`` moves the occupant aside in
-    the same mapping -- the shape a self-join or a chained join produces once
-    an earlier join has already left suffixed columns behind. Two renamed
-    columns can never collide with each other either, since appending one
-    suffix to distinct names keeps them distinct.
+def _resolve_deferred_column_collisions(
+    left_output: Set[str],
+    right_output: Set[str],
+    deferred_left: Set[str],
+    deferred_right: Set[str],
+    right_suffix: str,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Resolve output overlaps hidden from Polars by deferred payload columns.
 
     Args:
-        side: ``"left"`` or ``"right"``, used in the error message.
-        suffix: The suffix to apply, or None to skip the check.
-        side_col_names: Every column name on that side.
-        renamed_col_names: The subset that the suffix will be applied to.
-    """
-    if not suffix:
-        return
+        left_output: Left output names after suffixing and key coalescing.
+        right_output: Right output names after suffixing and key coalescing.
+        deferred_left: Left names set aside during preprocessing.
+        deferred_right: Right names set aside during preprocessing.
+        right_suffix: Suffix Polars applies to remaining right-side overlaps.
 
-    unmoved_col_names = side_col_names - renamed_col_names
-    conflicting = sorted(
-        f"{c}{suffix}" for c in renamed_col_names if f"{c}{suffix}" in unmoved_col_names
-    )
+    Returns:
+        Rename mappings for the Polars output and deferred right Arrow table,
+        respectively. Deferred left columns retain their names.
+    """
+    collisions = left_output & right_output
+    occupied = left_output | (right_output - collisions)
+    polars_renames = {}
+    arrow_renames = {}
+    for name in sorted(collisions):
+        target = name + right_suffix
+        if target in occupied:
+            pl = _require_polars()
+            raise pl.exceptions.DuplicateError(
+                f"duplicate join output column: {target}"
+            )
+        if name in deferred_right:
+            arrow_renames[name] = target
+        elif name in deferred_left:
+            polars_renames[name] = target
+    return polars_renames, arrow_renames
+
+
+def _suffix_join_columns(
+    side: str,
+    table: "pa.Table",
+    suffix: Optional[str],
+    renamed_col_names: Set[str],
+    condition_keys: Tuple[str, ...],
+) -> Tuple["pa.Table", Tuple[str, ...]]:
+    """Rename payload fields and keep condition-key references bound to them."""
+    if not suffix or not renamed_col_names:
+        return table, condition_keys
+
+    # A chained rename (v -> v_l, v_l -> v_l_l) vacates its targets.
+    # Only an unrenamed column can already occupy a destination.
+    renames = {c: f"{c}{suffix}" for c in renamed_col_names}
+    unmoved_col_names = set(table.column_names) - renamed_col_names
+    conflicting = sorted(unmoved_col_names.intersection(renames.values()))
     if conflicting:
         raise ValueError(
             f"{side.capitalize()} columns suffix {suffix!r} collides with existing "
             f"{side} columns: {conflicting}"
         )
+    return table.rename_columns(renames), tuple(
+        renames.get(c, c) for c in condition_keys
+    )
 
 
 def _require_polars():
@@ -870,13 +963,8 @@ def _preprocess(
     left_on: List[str],
     right_on: List[str],
     join_type: JoinType,
-    index_sides: Tuple[bool, bool] = (False, False),
 ) -> Tuple[_DatasetPreprocessingResult, _DatasetPreprocessingResult]:
-    """Split inputs into supported/unsupported columns and add indices.
-
-    ``index_sides`` forces the index on a side whose unsupported columns the
-    join reads itself (a residual condition), even if that side isn't output.
-    """
+    """Split inputs into supported/unsupported columns and add indices."""
     supported_l, unsupported_l = _split_unsupported_columns(left_table)
     supported_r, unsupported_r = _split_unsupported_columns(right_table)
 
@@ -898,12 +986,8 @@ def _preprocess(
         )
 
     # Index if we have unsupported columns
-    should_index_l = index_sides[0] or _should_index_side(
-        "left", supported_l, unsupported_l, join_type
-    )
-    should_index_r = index_sides[1] or _should_index_side(
-        "right", supported_r, unsupported_r, join_type
-    )
+    should_index_l = _should_index_side("left", supported_l, unsupported_l, join_type)
+    should_index_r = _should_index_side("right", supported_r, unsupported_r, join_type)
 
     # Add index columns for back-referencing if we have unsupported columns
     if should_index_l:
@@ -995,13 +1079,6 @@ def _should_index_side(
         return join_type not in [JoinType.LEFT_SEMI, JoinType.LEFT_ANTI]
 
 
-def _is_joinable_type(col_type: "pa.DataType") -> bool:
-    return not (
-        _is_pa_extension_type(col_type)
-        or JoinOperator._is_pa_join_not_supported(col_type)
-    )
-
-
 def _split_unsupported_columns(
     table: "pa.Table",
 ) -> Tuple["pa.Table", "pa.Table"]:
@@ -1020,10 +1097,15 @@ def _split_unsupported_columns(
     """
     supported, unsupported = [], []
     for idx in range(len(table.columns)):
-        if _is_joinable_type(table.column(idx).type):
-            supported.append(idx)
-        else:
+        col: "pa.ChunkedArray" = table.column(idx)
+        col_type: "pa.DataType" = col.type
+
+        if _is_pa_extension_type(col_type) or JoinOperator._is_pa_join_not_supported(
+            col_type
+        ):
             unsupported.append(idx)
+        else:
+            supported.append(idx)
 
     return table.select(supported), table.select(unsupported)
 
@@ -1071,6 +1153,8 @@ class JoinOperator(HashShufflingOperatorBase):
         left_condition_key_columns: Tuple[str, ...] = (),
         right_condition_key_columns: Tuple[str, ...] = (),
         condition: Optional[Expr] = None,
+        left_schema: Optional[_JoinInputSchema] = None,
+        right_schema: Optional[_JoinInputSchema] = None,
     ):
         # Use new stateless JoiningAggregation factory
         def _create_joining_aggregation() -> JoiningAggregation:
@@ -1092,6 +1176,8 @@ class JoinOperator(HashShufflingOperatorBase):
                 left_condition_key_col_names=tuple(left_condition_key_columns),
                 right_condition_key_col_names=tuple(right_condition_key_columns),
                 condition=condition,
+                left_schema=left_schema,
+                right_schema=right_schema,
                 data_context=data_context,
             )
 

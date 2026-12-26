@@ -465,6 +465,14 @@ def _infer_pyarrow_type(
     if dtype_with_timestamp_type is not None:
         return dtype_with_timestamp_type
 
+    # fast path for supported dtype otherwise `infer_type` need to iterate the whole array
+    if (
+        isinstance(column_values, np.ndarray)
+        and column_values.ndim == 1
+        and column_values.dtype.kind in "biufm"  # bool/int/uint/float/timedelta
+    ):
+        return pa.from_numpy_dtype(column_values.dtype)
+
     inferred_pa_dtype = pa.infer_type(column_values)
 
     def _len_gt_overflow_threshold(obj: Any) -> bool:
