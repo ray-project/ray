@@ -20,7 +20,7 @@ from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
-from ray.data.expressions import col
+from ray.data.expressions import col, lit
 
 
 @pytest.fixture
@@ -59,17 +59,10 @@ def orc_pruning_trace(tmp_path, monkeypatch):
 
             def trace(fragment, scan_kwargs, schema, predicate):
                 def record(kind):
-                    with open(trace_path, "a") as stream:
-                        stream.write(
-                            json.dumps(
-                                {
-                                    "kind": kind,
-                                    "path": fragment.path,
-                                    "pid": os.getpid(),
-                                }
-                            )
-                            + "\n"
-                        )
+                    if predicate is not None:
+                        event = (os.getpid(), kind, Path(fragment.path).name)
+                        with open(trace_path, "a") as stream:
+                            stream.write(json.dumps(event) + "\n")
 
                 class Fragment:
                     def __getattr__(self, name):
@@ -80,14 +73,12 @@ def orc_pruning_trace(tmp_path, monkeypatch):
 
                         class Scanner:
                             def scan_batches(self):
-                                if predicate is not None:
-                                    record("scan")
-                                yield from native.scan_batches()
+                                record("scan")
+                                return native.scan_batches()
 
                         return Scanner()
 
-                if predicate is not None:
-                    record("consider")
+                record("consider")
                 yield from original(Fragment(), scan_kwargs, schema, predicate)
 
             reader._scan_with_statistics = trace
@@ -102,19 +93,11 @@ def orc_pruning_trace(tmp_path, monkeypatch):
     monkeypatch.setattr(OrcDatasourceV2, "create_scanner", create_scanner)
 
     def check(paths, expected_scanned):
-        records = [
-            json.loads(line) for line in Path(trace_path).read_text().splitlines()
-        ]
-        records = [record for record in records if record["pid"] != driver_pid]
-        assert {
-            Path(record["path"]).name
-            for record in records
-            if record["kind"] == "consider"
-        } == {path.name for path in paths}
-        scanned = {
-            Path(record["path"]).name for record in records if record["kind"] == "scan"
-        }
-        assert scanned == {path.name for path in expected_scanned}
+        events = map(json.loads, Path(trace_path).read_text().splitlines())
+        actual = [(kind, name) for pid, kind, name in events if pid != driver_pid]
+        expected = [("consider", Path(p).name) for p in paths]
+        expected += [("scan", Path(p).name) for p in expected_scanned]
+        assert sorted(actual) == sorted(expected)
 
     return check
 
@@ -167,6 +150,35 @@ def test_orc_file_statistics_pruning_public_worker(
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_orc_file_statistics_s3(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    s3_fs,
+    s3_path,
+    orc_pruning_trace,
+):
+    restore_data_context.orc_statistics_pruning = "file"
+    root = s3_path.removeprefix("s3://")
+    paths = [f"{root}/excluded.orc", f"{root}/candidate.orc"]
+    tables = [
+        pa.table({"x": [-3, -1], "flag": [False, None]}),
+        pa.table({"x": [1, 2, 3, 4], "flag": [False, True, None, True]}),
+    ]
+    for path, table in zip(paths, tables):
+        with s3_fs.open_output_stream(path) as sink:
+            orc.write_table(table, sink, compression="zlib")
+
+    predicate = col("flag").is_not_null() & ~(col("flag") != lit(True))
+    rows = ray.data.read_orc(paths, filesystem=s3_fs).filter(expr=predicate).take_all()
+    assert sorted(rows, key=lambda row: row["x"]) == [
+        {"x": 2, "flag": True},
+        {"x": 4, "flag": True},
+    ]
+    orc_pruning_trace(paths, paths[1:])
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 @pytest.mark.parametrize(
     "mode", [pytest.param("off", id="off"), pytest.param("file", id="file")]
 )
@@ -210,7 +222,8 @@ def test_orc_file_statistics_pruning_with_partitions(
     for year, name, values in (
         (2, "partition-excluded", [100, 101]),
         (10, "statistics-excluded", [-20, -10]),
-        (10, "candidate", [100, 101, 102, 103]),
+        # The data filter drops 99 and the mixed partition filter drops 101.
+        (10, "candidate", [99, 100, 101, 102, 103, 104]),
     ):
         directory = Path(*(part.format(year) for part in parts))
         paths.append(
@@ -230,12 +243,16 @@ def test_orc_file_statistics_pruning_with_partitions(
             partitioning=partitioning,
             override_num_blocks=1,
         )
-        .filter(expr=(col("year") > 2) & (col("x") >= 100))
+        .filter(
+            expr=(col("year") > 2)
+            & (col("x") >= 100)
+            & ((col("year") != 10) | (col("x") != 101))
+        )
         .select_columns(["payload"])
         .limit(3)
         .take_all()
     )
-    assert rows == [{"payload": str(value)} for value in (100, 101, 102)]
+    assert rows == [{"payload": str(value)} for value in (100, 102, 103)]
     assert partitioning.field_types == {}
     orc_pruning_trace(paths[1:], paths[2:])
 

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import ray
 from ray._common.utils import binary_to_hex
-from ray._raylet import GcsClient
+from ray._raylet import IMPLICIT_RESOURCE_PREFIX, GcsClient
 from ray.autoscaler._private import constants
 from ray.autoscaler._private.util import (
     format_pg,
@@ -239,6 +239,59 @@ class ResourceRequestUtil(ProtobufUtil):
                 request.label_selectors.append(selector_proto)
 
         return request
+
+    @staticmethod
+    def collect_unique_resource_shapes(
+        requests: List[ResourceRequest],
+    ) -> List[Dict[str, float]]:
+        """Collect unique resource shapes from all requests for feasibility checks.
+
+        Returns a deduplicated list of resource bundles (shapes). Each shape is a
+        dict mapping resource names to their required amounts. Used by
+        `can_fit_any_request` to perform per-shape AND checks.
+        """
+        seen = set()
+        shapes = []
+        for r in requests:
+            bundle = {k: v for k, v in r.resources_bundle.items() if v > 0}
+            # An empty shape ({}) fits on any node, so keep it as a shape:
+            # dropping it would let the pre-filter reject nodes that could
+            # actually schedule zero-resource requests.
+            key = frozenset(bundle.items())
+            if key not in seen:
+                seen.add(key)
+                shapes.append(bundle)
+        return shapes
+
+    @staticmethod
+    def can_fit_any_request(
+        available: Dict[str, float],
+        resource_shapes: List[Dict[str, float]],
+    ) -> bool:
+        """Quick pre-check: can this node possibly fit any pending request?
+
+        Returns False only when the node definitely cannot schedule any request.
+        For each unique request shape, checks that ALL resource dimensions are
+        satisfied simultaneously (AND within a shape, OR across shapes).
+
+        This is a conservative check (no false negatives): it ignores placement
+        constraints and labels, so if it returns True the node may or may not
+        actually fit a request (try_schedule decides precisely).
+
+        Runs in O(S * D) where S is the number of unique shapes (typically small)
+        and D is the number of resource dimensions per shape (typically 2-4).
+        """
+        if not resource_shapes:
+            return True
+
+        for shape in resource_shapes:
+            if all(
+                available.get(k, 1.0 if k.startswith(IMPLICIT_RESOURCE_PREFIX) else 0.0)
+                >= v
+                for k, v in shape.items()
+            ):
+                return True
+        return False
 
     @staticmethod
     def combine_requests_with_affinity(

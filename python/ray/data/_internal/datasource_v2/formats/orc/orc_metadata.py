@@ -22,8 +22,8 @@ class MetadataUnavailable(ValueError):
 class ColumnStatistics:
     kind: int
     values: Optional[int] = None
-    minimum: object = None
-    maximum: object = None
+    minimum: Optional[int] = None
+    maximum: Optional[int] = None
     true_count: Optional[int] = None
 
 
@@ -34,7 +34,7 @@ class OrcMetadata:
     physical_schema: Schema
 
 
-def _statistics(raw, rows, columns, string_safe):
+def _statistics(raw, rows, columns):
     result = {}
     for name, (index, kind) in columns.items():
         if index >= len(raw):
@@ -71,20 +71,6 @@ def _statistics(raw, rows, columns, string_safe):
                 continue
             if len(counts) == 1:
                 true = counts[0]
-        elif kind == 7 and string_safe and stat.HasField("string_statistics"):
-            bounds = stat.string_statistics
-            if (
-                bounds.HasField("minimum")
-                and bounds.HasField("maximum")
-                and not bounds.HasField("lower_bound")
-                and not bounds.HasField("upper_bound")
-            ):
-                # Some proto2 runtimes return bytes for malformed UTF-8 rather
-                # than raising DecodeError. Those bytes are not string bounds.
-                if isinstance(bounds.minimum, str) and isinstance(bounds.maximum, str):
-                    low, high = bounds.minimum, bounds.maximum
-                    if low > high:
-                        low = high = None
         result[name] = ColumnStatistics(kind, count, low, high, true)
     return result
 
@@ -205,14 +191,8 @@ def read_metadata(source) -> OrcMetadata:
         or reader.nstripes != len(footer.stripes)
     ):
         raise MetadataUnavailable("Inconsistent ORC row or stripe counts")
-    # Only this qualified Java writer is known to emit exact, ordered bounds.
-    string_safe = (
-        footer.writer == 0
-        and footer.software_version == "2.2.1"
-        and ps.writer_version == 9
-    )
     return OrcMetadata(
         footer.number_of_rows,
-        _statistics(footer.statistics, footer.number_of_rows, columns, string_safe),
+        _statistics(footer.statistics, footer.number_of_rows, columns),
         reader.schema,
     )

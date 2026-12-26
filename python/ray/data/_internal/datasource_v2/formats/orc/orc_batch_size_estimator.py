@@ -52,13 +52,7 @@ def _file_tail_message_type() -> Type[Message]:
             ("minimum", 1, field.TYPE_SINT64, False, ""),
             ("maximum", 2, field.TYPE_SINT64, False, ""),
         ],
-        "StringStatistics": [
-            ("minimum", 1, field.TYPE_STRING, False, ""),
-            ("maximum", 2, field.TYPE_STRING, False, ""),
-            ("sum", 3, field.TYPE_SINT64, False, ""),
-            ("lower_bound", 4, field.TYPE_STRING, False, ""),
-            ("upper_bound", 5, field.TYPE_STRING, False, ""),
-        ],
+        "StringStatistics": [("sum", 3, field.TYPE_SINT64, False, "")],
         "BucketStatistics": [("count", 1, field.TYPE_UINT64, True, "")],
         "BinaryStatistics": [("sum", 1, field.TYPE_SINT64, False, "")],
         "ColumnStatistics": [

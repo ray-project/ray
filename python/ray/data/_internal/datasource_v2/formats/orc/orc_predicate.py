@@ -19,8 +19,7 @@ from ray.data.expressions import (
 )
 
 _UNKNOWN = frozenset((True, False, None))
-_COMPARISONS = (Op.EQ, Op.NE, Op.LT, Op.LE, Op.GT, Op.GE)
-_REVERSE = {
+_REVERSED_COMPARISONS = {
     Op.EQ: Op.EQ,
     Op.NE: Op.NE,
     Op.LT: Op.GT,
@@ -122,11 +121,11 @@ class OrcPredicate:
             return None
         left, right, op = expr.left, expr.right, expr.op
         if (
-            op in _COMPARISONS
+            op in _REVERSED_COMPARISONS
             and isinstance(right, ColumnExpr)
             and isinstance(left, LiteralExpr)
         ):
-            left, right, op = right, left, _REVERSE[op]
+            left, right, op = right, left, _REVERSED_COMPARISONS[op]
         if not isinstance(left, ColumnExpr) or not isinstance(right, LiteralExpr):
             return None
         if left.name not in self._columns:
@@ -142,7 +141,7 @@ class OrcPredicate:
             ):
                 return None
             value = frozenset(value)
-        elif op not in _COMPARISONS:
+        elif op not in _REVERSED_COMPARISONS:
             return None
         elif value is None:
             pass
@@ -151,9 +150,6 @@ class OrcPredicate:
                 return None
         elif kind == 0:
             if type(value) is not bool or op not in (Op.EQ, Op.NE):
-                return None
-        elif kind == 7:
-            if type(value) is not str:
                 return None
         else:
             return None
@@ -223,7 +219,7 @@ class OrcPredicate:
                 members = value - {None}
                 if not members:
                     values.add(False)
-                elif stat.minimum is None:
+                elif stat.minimum is None or stat.maximum is None:
                     values.update((False, True))
                 else:
                     covered = sum(

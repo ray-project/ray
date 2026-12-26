@@ -44,7 +44,7 @@ def _write_jsonl(path, rows) -> str:
     return str(path)
 
 
-def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None) -> list:
+def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None, limit=None) -> list:
     """List, plan and read ``paths`` in-process, as one read task."""
     sample = FileManifest.construct_manifest(
         paths=paths,
@@ -62,12 +62,18 @@ def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None) -> list:
     scanner = datasource.create_scanner(schema=schema)
     if columns is not None:
         scanner = scanner.prune_columns(columns)
+    if limit is not None:
+        scanner = scanner.push_limit(limit)
     return list(scanner.create_reader().read(manifest))
 
 
-def _read_all(datasource: JsonDatasourceV2, paths, columns=None) -> pa.Table:
-    blocks = _read_blocks(datasource, paths, columns)
-    if blocks and isinstance(blocks[0], pd.DataFrame):
+def _read_all(
+    datasource: JsonDatasourceV2, paths, columns=None, limit=None
+) -> pa.Table:
+    blocks = _read_blocks(datasource, paths, columns, limit=limit)
+    if not blocks:
+        return pa.table({})
+    if isinstance(blocks[0], pd.DataFrame):
         return pa.Table.from_pandas(pd.concat(blocks, ignore_index=True))
     return pa.concat_tables(blocks, promote_options="permissive")
 
@@ -355,6 +361,22 @@ def test_lines_true_reports_the_file_of_a_bad_line(tmp_path):
     path.write_text('{"a": 1}\n{"a":\n')
     with pytest.raises(ValueError, match=f"line-delimited JSON from file: {path}"):
         _read_all(JsonDatasourceV2([str(path)], lines=True), [str(path)])
+
+
+@pytest.mark.parametrize(
+    "limit,expected",
+    [
+        pytest.param(0, [], id="zero"),
+        pytest.param(2, [{"id": 0}, {"id": 1}], id="two-frames"),
+    ],
+)
+def test_lines_true_respects_limit(tmp_path, restore_data_context, limit, expected):
+    restore_data_context.target_max_block_size = 1
+    path = tmp_path / "a.jsonl"
+    path.write_text('{"id": 0}\n{"id": 1}\n{"id": 2}\n')
+
+    datasource = JsonDatasourceV2([str(path)], lines=True)
+    assert _read_all(datasource, [str(path)], limit=limit).to_pylist() == expected
 
 
 @pytest.mark.parametrize(

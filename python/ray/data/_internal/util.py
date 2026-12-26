@@ -607,6 +607,8 @@ def get_compute_strategy(
     fn_constructor_args: Optional[Iterable[Any]] = None,
     compute: Optional[Union[str, "ComputeStrategy"]] = None,
     concurrency: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
+    *,
+    data_context: DataContext,
 ) -> "ComputeStrategy":
     """Get `ComputeStrategy` based on the function or class, and concurrency
     information.
@@ -618,6 +620,8 @@ def get_compute_strategy(
         compute: Either "tasks" (default) to use Ray Tasks or an
                 :class:`~ray.data.ActorPoolStrategy` to use an autoscaling actor pool.
         concurrency: The number of Ray workers to use concurrently.
+        data_context: The dataset context used to resolve the actor-only backend
+            override.
 
     Returns:
        The `ComputeStrategy` for execution.
@@ -658,7 +662,7 @@ def get_compute_strategy(
             # Under the actor-only backend, all map ops run on actors regardless of
             # UDF type, so an explicit ActorPoolStrategy must be passable downstream
             # (e.g. to control pool size or prevent operator fusion).
-            if not actor_only_backend_enabled():
+            if not actor_only_backend_enabled(data_context):
                 raise ValueError(
                     f"You specified the function {fn} as your UDF with the compute "
                     f"{compute}, but Ray Data can't schedule regular functions with the actor "
@@ -883,6 +887,7 @@ def find_insertion_index(
     descending: List[bool],
     has_nulls: Optional[List[bool]] = None,
     start_from_idx: int = 0,
+    null_masks: Optional[List[Optional[np.ndarray]]] = None,
 ) -> int:
     """For the given list of *sorted* columns, find the index where ``pivot`` value
     should be added, while maintaining sorted order.
@@ -907,6 +912,10 @@ def find_insertion_index(
                    pass ``False`` for that column to skip the O(n) strip.
         start_from_idx: The index to start the search from. Rows before this
             index are assumed to already precede ``pivot`` in sorted order.
+        null_masks: Optional per-column boolean array marking the column's null
+            rows, or ``None`` for a column without one. A column with a mask
+            holds placeholder values at its null rows, and ``has_nulls`` is
+            ignored for it.
 
     Returns:
         Index where the pivot value would have been inserted into to maintain sorted
@@ -944,7 +953,13 @@ def find_insertion_index(
         # told us the column has no nulls (Arrow's null_count is O(1),
         # so the caller can cheaply check once per column instead of us
         # paying ``pd.isna`` per boundary).
-        if has_nulls is None or has_nulls[col_idx]:
+        null_mask = null_masks[col_idx] if null_masks is not None else None
+        if null_mask is not None:
+            # Nulls sort last, so the mask is sorted and the non-null rows
+            # are a prefix: found by binary search and taken without a copy.
+            num_non_null = np.searchsorted(null_mask[left:right], True)
+            column_range_view = column_range_view[:num_non_null]
+        elif has_nulls is None or has_nulls[col_idx]:
             column_range_view = column_range_view[~pd.isna(column_range_view)]
         if cur_pivot_val is None:
             return left + len(column_range_view)

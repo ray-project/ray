@@ -582,6 +582,99 @@ cryptography==50.0.2 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
     #   pyopenssl
+cuda-bindings==12.9.11 ; sys_platform != 'darwin' \
+    --hash=sha256:12797959c769acf91e3ceb1380cb99a5d3e01380d39a3b46ec32c6793b1fd41c \
+    --hash=sha256:2018c9a3c51d46178bc5fed3099e5a545219c12a021439c3b620a7eb9559eb4a \
+    --hash=sha256:2188d81b9c3a495691503bc527e018419a9c7ed8b822b2c02d2e0721da55348c \
+    --hash=sha256:38736592f53faed06bcc075522bc19f149c5993988c0f0050fd018ea41dbd40c \
+    --hash=sha256:43e4c49f4c17c2219d05ec0a40eb5edfa9b040d847e1295bdf8bb8e483011786 \
+    --hash=sha256:4f85457b741b1f108d204ff617000aed9918b939246293aea9a693b7b0040a09 \
+    --hash=sha256:53c249573fade93529973adf34bd3f3a091785fae856ed3ded8b82f8d41e3f87 \
+    --hash=sha256:5b621aef506f5777d54860a0251f24541d05916a6011b73fa4b076e0875ae8fd \
+    --hash=sha256:6383bf12da2b0d361aae30d991fb38cc0016ceed1395f4be99ae85a7cd151a35 \
+    --hash=sha256:81c2cca411b119d80c0e820bf4436dadd45c322ee8a01406de82e0d9dc3c9c03 \
+    --hash=sha256:94ab46323a074eae38c1150d64875f59279a38b80f4406be89c55fe36e473b5e \
+    --hash=sha256:aa3ec1be24f58595b9d3b95c6a571bf7b05e7f6577ff0e008def8cfd029e9f40 \
+    --hash=sha256:ab4344aa69141879e072f6e4d30a0bb2d0d6cbd7cbfe67a2b585bad527adec77 \
+    --hash=sha256:adb9cac062e58b263429b874aced61957a0abf730d6e774cff464eaaed4a7293 \
+    --hash=sha256:b1c90cb8d8612079524e32b6853bff12c40f178ef416359fae94091cead21988 \
+    --hash=sha256:b89c62a338c51e421572f00323d7c7a24bfca7d54d75232e611a3790e205d043 \
+    --hash=sha256:d4043381163dfd7909d714cdb681ca790a996f51e575c6ff147c98d6a462f5ff \
+    --hash=sha256:dd11bcd4180f3aeae37dd2a7100f09e57149f4779a0f2d87bd838bcebef0bdfb \
+    --hash=sha256:e32b5ed4d584cc9a633fc3f7fa5b7ba145d1c757a392548263446e2f2e127a68 \
+    --hash=sha256:eaeb24634aed297b21ed3dade3afad6070f081ecf580b7bd02fc1cd23aa1a667 \
+    --hash=sha256:fc91cc7a2d7339afa68f16f3378d0220531e094194e43fbac786e508eb1817c4
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   cuda-core
+    #   cupy-cuda12x
+    #   nvmath-python
+cuda-core==1.3.1 ; sys_platform != 'darwin' \
+    --hash=sha256:03482ba1db608066a2444e49b176aeaf4d5ea64a5da122641bd58f6cbc53d9b6 \
+    --hash=sha256:07d84dabb3208df065bdf300f21ea6f824ac3e1caad1bc6aad09de2a403f6e18 \
+    --hash=sha256:0ae885913486a647745d3669cb2743e26732a9d7002f521b25095cf3296a7e7a \
+    --hash=sha256:0e6609547cca06002f9279ea66b6c6342a73e7b6dd6d4d4edd47bade85077300 \
+    --hash=sha256:1aa46fa42d9cff50eb2f141fb92bcdecd9f7c4ed661b1b1654348610b2d81fdb \
+    --hash=sha256:20860d7953dcdf8c01c649f0b3f89d06b0d8ecd20937075f35df61e75af597f5 \
+    --hash=sha256:22ae812e5cf8e971c3a976637182a6f050eaa59efe783cdc6f5d9b71278084f8 \
+    --hash=sha256:2684a11dfbc874fec17bba2d309073dacb55c81f2e798dfc6aef83d5fd0bc763 \
+    --hash=sha256:30d4a0e2b8859b05a70f4f2b0b3acb050d391fa669f6960c0ef9d658d843054f \
+    --hash=sha256:5dea3a7e44b75e0c4dade08444931305e7d4d79211967929c401af3d80c38689 \
+    --hash=sha256:63e9f479ee629af9af3e3895dead969b52c6a2c8c1c2c29cd803f3c8786c12fb \
+    --hash=sha256:6a412d94cf1290747ba5aef6a7c2f2ec7069c9a1f52f08a99123a3a12527119e \
+    --hash=sha256:6fd47b84bb018779c73ae03d3edfbf73f28d27fa7e5bdbee81640e138484d06d \
+    --hash=sha256:7461cd981e1ac4f942f15560a79f74a1320957e3d052a499fa931a662826d643 \
+    --hash=sha256:75e22a820c00d5a2d736c3856f1fb4d51e97dcead42f367746371b6d9fb8874a \
+    --hash=sha256:77d9f60ec5e284ecd171218d81565d0ae5c9a041afa1f56b35a7fc6e8c2c7a25 \
+    --hash=sha256:780cf7d2e894dfe89528d70ae0c20ec3632fe9d92f13784afb5b4cd2e4cd86b3 \
+    --hash=sha256:8c36aa82e5d29012c997af9e68cff0d5a6f56273d494d0adaf9130ab13c2aec9 \
+    --hash=sha256:8c82f89eca14b40c96b651781c482f1c671dc82f42aa900bf0a4c3ad47e6394d \
+    --hash=sha256:8cc38b1a68d3900a897d2dbc59428107be4660a7c4e8be44a75a95f12ad3ae16 \
+    --hash=sha256:8f5dff7210a49638afee8e2151a1736476d00ae21bf8fba32913162e013c9402 \
+    --hash=sha256:a5a3644b878add1eec164c3fc47f0af1d0f61b9c2a8e6e72f0f045166d6ed502 \
+    --hash=sha256:adcaff4a55679a3cfc16a9600a4ff843bb33f085e0d28001d0b86a196ee0cf52 \
+    --hash=sha256:b758328de9d73e52f755c3791c895594ed4df2c26d774a7cb36a4e02cb161682 \
+    --hash=sha256:bbddc7ac4f7ac3b3c9e46ed710b2c78cb0715910dff1431cd97f3c2737da400e \
+    --hash=sha256:da243cf2b8860279d1669a90d90b7d1a69d4c8365e91a13694f49fe010b134dd \
+    --hash=sha256:ea393dd8592f640138d140df12d7559e2a4bbe6f7fad754c5153712aee85313c \
+    --hash=sha256:edf4e88b864eeeab356ec3724ee8fea034499f92eea827c30eda489941904a67
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   cupy-cuda12x
+    #   nvmath-python
+cuda-pathfinder==1.10.1 ; sys_platform != 'darwin' \
+    --hash=sha256:54c5ae13b720864004609693c8db3f239e64ff16639a47a183ca85796e94605e
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   cuda-bindings
+    #   cuda-core
+    #   cupy-cuda12x
+    #   nvmath-python
+cupy-cuda12x==14.3.0 ; sys_platform != 'darwin' \
+    --hash=sha256:25220ea985559999d3495c411e34cf95654cdf54ec9c787c088fd4bbf80171d3 \
+    --hash=sha256:38a33ffc85b1f11542f1226f643360063b82508841651c738412aca7cec94d6d \
+    --hash=sha256:3c96406f7618fcad95c0f5afba41373adabd95d4d5b4dda9ec71259dbd64ab2b \
+    --hash=sha256:4700047beee2cd3b6f14b16b00ac93c50380573779efc84c2f3240d5c9fef932 \
+    --hash=sha256:4a3b21e0d7e8cb5402cb2029bd0a0297fcb6c1a3a295b97fdf5156a3a2dae4d6 \
+    --hash=sha256:50d7b1c0e9f92fce35fb9222e519640245371070a29f3bef7fea7f2f773bda12 \
+    --hash=sha256:612803b9de7ab6c8cc8e1ff1c024030bad74b81d39a8bbf3a342d6488feba2ac \
+    --hash=sha256:79d51f05a59bb2e9cfb5c344909d328ae5a77cab7fb11fef33738366c536e322 \
+    --hash=sha256:8bb895c0d1165bf1040b10713c4455c625d60b669942263987254ce9a175d5af \
+    --hash=sha256:95f725934951786c3b40060055f64b2568e0b499acf60e289a928773964320ed \
+    --hash=sha256:a9756dd9dc0fd94ed3b9b9083647bacb2f2a06dceab61949defeece84c45e514 \
+    --hash=sha256:afdb10506e16e6dc513c42d6211b50f2edcb61e74ed2a7e4b59eed05ace68986 \
+    --hash=sha256:b1cf767a12e759796b1834bdbf0d95cff0abce031afc4bfdca9494ef5cc9bcc9 \
+    --hash=sha256:ca0be7b6907ddee29fd54a15db55f2eb5b0fa160892bb4ecfe4f33d5a4b81174 \
+    --hash=sha256:d74bdbe04660679d4188f2b197d3262907646a533798dbd4c5c0b10582b4084b \
+    --hash=sha256:d84a31c40c8cfd545a6f2a5baf991599f8512583f0a24bf1ed1f81299b29fdc1 \
+    --hash=sha256:dbf4b823b96fcca72e4f8c484b01990c89c6b382080ea835c38fb64ff4a61e1b \
+    --hash=sha256:f006c9bf8ba28a6ec003e7a394a77c35329fdf76699fdd77086b11a27e38f786 \
+    --hash=sha256:f83dc94423c91047764b18b4d22c2615cb213d67eb9283478c9a81b66062d40b \
+    --hash=sha256:f92267ab4cfdf8356dcc0eec747d4f01617a649ff03f47a8cc8de8b5aabc60fe \
+    --hash=sha256:fe351ee5a06aaa2eb38d866f42680f7012f6378c872a8b83851ecc56d124212d
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   ray
 distlib==0.4.3 \
     --hash=sha256:4b0ce306c966eb73bc3a7b6abad017c556dadd92c44701562cd528ac7fde4d5b \
     --hash=sha256:f152097224a0ae24be5a0f6bae1b9359af82133bce63f98a95f86cae1aede9ed
@@ -1757,11 +1850,46 @@ numpy==2.5.4 \
     --hash=sha256:ffa6ce09a1c6a08e9667dd9c97aa0b14184e8d18f2a14b78b2a2328c9147f076
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   cuda-core
+    #   cupy-cuda12x
     #   gymnasium
+    #   nvmath-python
     #   pandas
     #   ray
     #   scipy
     #   tensorboardx
+nvmath-python==1.1.0 ; sys_platform != 'darwin' \
+    --hash=sha256:006c870e80c5815b1c01622ef8f0dbc50d4e9f48901caded00337f8f011a93a3 \
+    --hash=sha256:09cbab6a0041c2fbf99d3fe72504145db474e0dfe660c16902a4bba3ed1450f8 \
+    --hash=sha256:0edbfb80fa045202de431f79a1e9808d6b43c855d9a2eab01af34384c3f27075 \
+    --hash=sha256:11b246afb84aa06561d83e9b82c6293efd664f06de78b625f96ec2930f1d9d18 \
+    --hash=sha256:18580caa81a6c1ef5e88c5f29cde4a6f5d7b007beddd1c2f0555fc01cf205398 \
+    --hash=sha256:1d1120219eb282c3261dbc40403a3844db6231449225483d99183978590572f5 \
+    --hash=sha256:1dbd67318cf2865257b1c598c6f0137a52fcc898b447a5e4ddd55538a905f1d0 \
+    --hash=sha256:22027f494df8f15b92213e168a232071f834dfd2791ed3269621265d9d81b5c9 \
+    --hash=sha256:253162a8e26fd1a24e9d1342a31d7cf52a8df56a05fcdb230f55e4a1648be9c9 \
+    --hash=sha256:36148598120516e29be23d9bf8f32f555ef1f35fe736211be877ec93c60f4b16 \
+    --hash=sha256:3dcb6265e100b5c226225fd3efcb57cd03fad45cc7e04b6f8acaceb20a1463c7 \
+    --hash=sha256:49ff184cf1fc43ed721a70e50aa03ab8a9ec16b74c0c68e769dc525af6391f0f \
+    --hash=sha256:4a20b61668f35e057d6f2e3847f25b3d735b6477ade0b9e8e7760c87674e18de \
+    --hash=sha256:50b135c5a991b837fe8d9c525314485dc58f9d72a24865fc801db78941796c78 \
+    --hash=sha256:6e3d034df2980279c763c253a882aab532fca8a149857d9186db953f08c15ba8 \
+    --hash=sha256:82fe63617cd093c8933eab60764d9d14103f9af66bb59b1215da35e792d42771 \
+    --hash=sha256:8a14980d6c826288cb9348fd07f920ad8b4f136b89a1ac2f0e4e94c6d972fd4f \
+    --hash=sha256:8c1866be8611c6e4676a4f3cbfcc8cd0d586b822907742f6366367872e18aef9 \
+    --hash=sha256:a2642a2cd29edc3ff2a9b15c8fe89858ebfad9cdc9bb09abab170963ae9fd682 \
+    --hash=sha256:adf4ad276917cdf98002043e814eb7adbe7af470294194ec9bfc2fddab4a9e62 \
+    --hash=sha256:b220d3d06d9946ad7e997b2ffb82d039f2eb747872418aecc4da39398a21704c \
+    --hash=sha256:c887b20879d8e429c3ef76255014637d6ce4c13185b64f2bb2a0b20b75145b00 \
+    --hash=sha256:cdca63fdee2c11910ccccef3f794248ec5b79867b92538270c2cb029f9136e8c \
+    --hash=sha256:cec0fe8921e712c1129317e32b776c2c6affc1353fdec26691d9a9c967e41405 \
+    --hash=sha256:dcc30b6c40331daa372629550537f1da14eec776da8f45e37d2a3467f7ebaa9d \
+    --hash=sha256:ddd1fca98d3bf8fbb46452e9407ecc774005f2dbe34230060fb79b4a5f41a4b4 \
+    --hash=sha256:e3493ea9637487188f9ff51e3d940354d6a27c03bc5de47be9f1eebd588e0113 \
+    --hash=sha256:e8e1641a7b5566ae2809f946a6cee1ea42b269d99e178a26d17ac29cc4c48611
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
+    #   cupy-cuda12x
 opencensus==0.11.4 \
     --hash=sha256:a18487ce68bc19900336e0ff4655c5a116daf10c1b3685ece8d971bddad6a864 \
     --hash=sha256:cbef87d8b8773064ab60e5c2a1ced58bbaa38a6d052c41aec224958ce544eff2
@@ -2232,15 +2360,16 @@ protobuf==6.33.6 \
     #   proto-plus
     #   ray
     #   tensorboardx
-py-spy==0.4.2 \
-    --hash=sha256:142887e984a4e541071c99a4401ff8c3770f255d329dbd0f64e8c1dd51882cce \
-    --hash=sha256:1ccf688393105111684435f035bc14ec3f22117dd2b85b2414612cf27a22755a \
-    --hash=sha256:24720573f95230653b457671a1dcc3c5a381fcf4e92677761e328a430ad251b2 \
-    --hash=sha256:7f1c6d9b0e2379ead5bf792df43f4cf36153aa79e6dda4fb8ac7740cf8017110 \
-    --hash=sha256:8b06a353c177677e4e1701b288d8c58e2f8d4208ee81a8048d9f72ba800918f8 \
-    --hash=sha256:90e600b27bb6bb40479637baca5a5b4bc2ba3395c93d889e672315d93042c4ae \
-    --hash=sha256:a0e6f6810ccf0fc5e64e85e0182a5b626c4496eec01b14fb8755154b363a4831 \
-    --hash=sha256:aeb0323409199c785f730645e9f4bb7a7b9ca2c481f2c331a55642b5d13fa52f
+py-spy==0.4.4 \
+    --hash=sha256:1991e9d7dc55bd0a9239d91717aa9fba31068ff5269e1a66ac5041e98d0e2691 \
+    --hash=sha256:286a9ab113d255ffc10bf7e7fe2ae78c82d0dedb95259888e72935cdbd8f41d2 \
+    --hash=sha256:358c97827dfe53fb30e2068862367f3ee4bfacaec7a1ba37a184779a2a899dc3 \
+    --hash=sha256:8a5adbb5b3ef11bf5132edbd9f841052053abab572f18d3beec166c3f3c14790 \
+    --hash=sha256:a91503bfd625a8ebb304f02ebfe34dd8a5e9873043e6e39138d310840cec18cb \
+    --hash=sha256:aaf9a921788fa48fcbc13068f8171af422eb2024888e70406a790fee3613555e \
+    --hash=sha256:b6a19affdc08b2080f1cd6a05b70865700b92b146c3423f57335e0c06866e3a0 \
+    --hash=sha256:d3d3acf5a0cfe7fa8f5b7101dc7d964832e6dc11b0e81877270a071b8ffd6ba0 \
+    --hash=sha256:f8999a122ca2e17875e76114216b3821429f22e0a5d76c10a0a3ff966dca5f3b
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.15.txt
     #   ray

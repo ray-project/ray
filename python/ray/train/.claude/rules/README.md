@@ -3,7 +3,7 @@
 <!-- Example:
 ---
 paths:
-  - "python/ray/train/**/*.py"
+  - "**/*.py"
 ---
 - Use the base trainer interface for new training backends
 -->

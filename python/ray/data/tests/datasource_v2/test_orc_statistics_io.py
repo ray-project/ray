@@ -4,7 +4,6 @@ import itertools
 import random
 from dataclasses import replace
 from functools import partial
-from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -74,13 +73,16 @@ def test_possible_values_against_arrow_oracle():
         [rng.choice([None, -3, -1, 0, 2, 3]) for _ in range(rng.randrange(1, 16))]
         for _ in range(40)
     ]
-    for values, expr in itertools.product(cases, expressions):
-        table = pa.table({"x": pa.array(values, type=pa.int64())})
-        bound = OrcPredicate(expr, schema, schema)
-        actual = pds.dataset(table).to_table(filter=expr.to_pyarrow()).num_rows
-        assert not actual or bound.can_match(_integer_stats(values), len(values)), repr(
-            expr
-        )
+    predicates = [
+        (expr.to_pyarrow(), OrcPredicate(expr, schema, schema)) for expr in expressions
+    ]
+    for values in cases:
+        dataset = pds.dataset(pa.table({"x": pa.array(values, type=pa.int64())}))
+        stats = _integer_stats(values)
+        for arrow_filter, bound in predicates:
+            actual = dataset.to_table(filter=arrow_filter).num_rows
+            assert not actual or bound.can_match(stats, len(values)), arrow_filter
+
     for expr in [
         col("x") > 3,
         col("x") == 3,
@@ -255,22 +257,12 @@ def test_serialized_footer_statistics_and_file_pruning(tmp_path, monkeypatch, co
     path = tmp_path / "values.orc"
     table = pa.table({"x": [1, 2, 3], "flag": [True, False, None]})
     _write(path, table, codec)
-    native_orc_file = orc.ORCFile
 
-    class MetadataOnlyFile:
-        def __init__(self, source):
-            self._file = native_orc_file(source)
+    def fail(*args, **kwargs):
+        pytest.fail("Metadata inspection decoded ORC data")
 
-        def __getattr__(self, name):
-            return getattr(self._file, name)
-
-        def read(self, *args, **kwargs):
-            pytest.fail("Metadata inspection read data")
-
-        def read_stripe(self, *args, **kwargs):
-            pytest.fail("Metadata inspection read a stripe")
-
-    monkeypatch.setattr(metadata_module.orc, "ORCFile", MetadataOnlyFile)
+    monkeypatch.setattr(orc.ORCFile, "read", fail)
+    monkeypatch.setattr(orc.ORCFile, "read_stripe", fail)
     with pa.OSFile(str(path), "rb") as source:
         metadata = read_metadata(source)
     assert metadata.rows == 3
@@ -284,63 +276,17 @@ def test_serialized_footer_statistics_and_file_pruning(tmp_path, monkeypatch, co
     )
 
 
-@pytest.fixture
-def override_serialized_tail(monkeypatch):
-    original = orc.ORCFile
-
-    def override(get_tail):
-        def open_file(source):
-            file = original(source)
-            native = file.reader
-            file.reader = Mock(wraps=native)
-            file.reader.serialized_file_tail.side_effect = partial(get_tail, native)
-            return file
-
-        monkeypatch.setattr(metadata_module.orc, "ORCFile", open_file)
-
-    return override
-
-
-def test_qualified_java_and_unqualified_cpp_string_statistics(
-    tmp_path, override_serialized_tail
-):
-    path = (
-        Path(__file__).parent.parent
-        / "unit"
-        / "datasource_v2"
-        / "fixtures"
-        / "orc_java_strings.orc"
-    )
-    table = orc.ORCFile(str(path)).read()
+def test_string_statistics_only_support_null_checks(tmp_path):
+    path = tmp_path / "strings.orc"
+    table = pa.table({"s": ["a\x00z", "a\x00b"], "empty": pa.nulls(2, pa.string())})
+    _write(path, table)
     with pa.OSFile(str(path), "rb") as source:
         stats = read_metadata(source).statistics
-    assert stats["s"].minimum == "a"
-    assert stats["s"].maximum == "😁"
-    assert not OrcPredicate(col("s") < "a", table.schema, table.schema).can_match(
-        stats, table.num_rows
-    )
-    for predicate in (col("s") < "a", col("s") == "a\x00z", ~(col("s") < "b")):
-        scanner = OrcScanner(
-            schema=table.schema, predicate=predicate, statistics_pruning="file"
-        )
-        assert _rows(scanner, path) == table.filter(predicate.to_pyarrow()).to_pylist()
-    cpp = tmp_path / "cpp.orc"
-    cpp_table = pa.table({"s": ["a\x00z", "a\x00b", None]})
-    _write(cpp, cpp_table, "zlib")
-    with pa.OSFile(str(cpp), "rb") as source:
-        stats = read_metadata(source).statistics
-    assert stats["s"].minimum is None
-    assert stats["s"].values == 2
-
-    def snapshot(native):
-        tail = _file_tail(native)
-        tail.footer.software_version = "2.2.1-SNAPSHOT"
-        return tail.SerializeToString()
-
-    override_serialized_tail(snapshot)
-    with pa.OSFile(str(path), "rb") as source:
-        stats = read_metadata(source).statistics
-    assert stats["s"].minimum is None
+    assert stats == {"s": ColumnStatistics(7, 2), "empty": ColumnStatistics(7, 0)}
+    schema = table.schema
+    predicate = col("s").is_null() | col("empty").is_not_null()
+    assert not OrcPredicate(predicate, schema, schema).can_match(stats, 2)
+    assert not OrcPredicate(col("s") < "z", schema, schema).eligible
 
 
 def _missing_tail(native):
@@ -351,33 +297,16 @@ def _broken_tail(native):
     return b"\xff"
 
 
-def _invalid_writer(footer):
-    footer.writer = 42
-    footer.statistics[1].bucket_statistics.count[0] = 0
-
-
-def _invalid_count(footer):
-    footer.number_of_rows += 1
-    footer.statistics[1].bucket_statistics.count[0] = 0
-
-
-def _invalid_boolean(footer):
-    # The original true count now contradicts the zero non-NULL count.
-    pass
-
-
-def _file_tail(native):
-    return cast(
-        Any,
-        _file_tail_message_type().FromString(native.serialized_file_tail()),
+def _altered_tail(native, true_count, **fields):
+    tail = cast(
+        Any, _file_tail_message_type().FromString(native.serialized_file_tail())
     )
-
-
-def _altered_tail(native, mutate):
-    tail = _file_tail(native)
-    # The physical file contains a True row, but these statistics say otherwise.
-    tail.footer.statistics[1].number_of_values = 0
-    mutate(tail.footer)
+    for name, value in fields.items():
+        setattr(tail.footer, name, value)
+    # A zero bucket makes the false all-NULL claim internally consistent.
+    flag = tail.footer.statistics[1]
+    flag.number_of_values = 0
+    flag.bucket_statistics.count[0] = true_count
     return tail.SerializeToString()
 
 
@@ -386,18 +315,29 @@ def _altered_tail(native, mutate):
     [
         pytest.param(_missing_tail, id="missing"),
         pytest.param(_broken_tail, id="broken"),
-        pytest.param(partial(_altered_tail, mutate=_invalid_writer), id="writer"),
-        pytest.param(partial(_altered_tail, mutate=_invalid_count), id="count"),
-        pytest.param(partial(_altered_tail, mutate=_invalid_boolean), id="boolean"),
+        pytest.param(partial(_altered_tail, true_count=0, writer=42), id="writer"),
+        pytest.param(
+            partial(_altered_tail, true_count=0, number_of_rows=3), id="count"
+        ),
+        pytest.param(partial(_altered_tail, true_count=1), id="boolean"),
     ],
 )
 def test_serialized_footer_unavailable_or_contradictory_retains_rows(
-    tmp_path, override_serialized_tail, serialized_tail
+    tmp_path, monkeypatch, serialized_tail
 ):
     path = tmp_path / "values.orc"
     table = pa.table({"flag": [True, None], "x": [1, 2]})
     _write(path, table)
-    override_serialized_tail(serialized_tail)
+    original = orc.ORCFile
+
+    def open_file(source):
+        file = original(source)
+        native = file.reader
+        file.reader = Mock(wraps=native)
+        file.reader.serialized_file_tail.side_effect = partial(serialized_tail, native)
+        return file
+
+    monkeypatch.setattr(metadata_module.orc, "ORCFile", open_file)
     predicate = col("flag") == lit(True)
     scanner = OrcScanner(
         schema=table.schema, predicate=predicate, statistics_pruning="file"
