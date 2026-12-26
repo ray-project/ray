@@ -644,9 +644,10 @@ def _disk_shuffle_reduce_task(
                             yield output_buffer.next()
 
             def _reduce_output_blocks():
-                # O_RDWR: same fd serves ``os.pwrite`` from fetch threads AND
-                # ``os.pread`` from decode. Plain file I/O (no ``pa.memory_map``).
-                fd = os.open(prefetch_file, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                # Fetch threads and decode share this fd. Windows text mode
+                # would translate newlines and treat 0x1a as EOF in IPC data.
+                flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+                fd = os.open(prefetch_file, flags, 0o644)
                 try:
                     if total_size > 0:
                         try:
