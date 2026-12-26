@@ -997,6 +997,33 @@ def test_read_parquet_v2_uses_footer_indexer_with_bin_packer(tmp_path, restore_c
     assert restore_ctx.read_op_min_num_blocks == original
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "open_cost, expected_blocks",
+    [
+        pytest.param(0, 1, id="size-only"),
+        pytest.param(256 * 1024**2, 2, id="half-bin-per-file"),
+    ],
+)
+def test_file_open_cost_splits_small_parquet_reads(
+    tmp_path,
+    datasource_v2,
+    restore_data_context,
+    open_cost,
+    expected_blocks,
+    monkeypatch,
+):
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", str(512 * 1024**2))
+    for i in range(2):
+        _write(tmp_path / f"f{i}.parquet", pa.table({"a": [i]}))
+
+    restore_data_context.file_open_cost_bytes = open_cost
+    restore_data_context.execution_options.preserve_order = True
+    ds = ray.data.read_parquet(str(tmp_path)).materialize()
+    assert ds.num_blocks() == expected_blocks
+    assert ds.take_all() == [{"a": 0}, {"a": 1}]
+
+
 def _physical_row_groups(directory):
     """``(path, rg_id)`` pairs and total rows from parquet footers on disk."""
     pairs = []

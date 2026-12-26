@@ -1188,6 +1188,9 @@ class DataContext:
             whose input carries a memory estimate, such as a Parquet read's
             estimated decode peak, requests it as its logical ``memory``, unless
             you specified ``memory`` for the read. Defaults to ``True``.
+        file_open_cost_bytes: Non-negative virtual bytes charged once per distinct
+            file in each Parquet V2 read task. Increase this to spread small files
+            across more tasks without changing memory estimates. Defaults to 0.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1453,6 +1456,8 @@ class DataContext:
     object_store_memory_pressure_fraction: Optional[
         float
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
+
+    file_open_cost_bytes: int = 0
 
     def __post_init__(self):
         if self.io_retry_max_attempts < 1:
