@@ -1,4 +1,5 @@
 import os
+import sys
 from io import BytesIO
 
 import pytest
@@ -166,7 +167,16 @@ def test_read_binary_files_http(ray_start_regular_shared, http_server, url, expe
     assert extract_values("bytes", ds.take_all()) == [expected]
 
 
-if __name__ == "__main__":
-    import sys
+@pytest.mark.skipif(sys.platform != "linux", reason="procfs is Linux only")
+def test_read_binary_files_file_reporting_zero_size(ray_start_regular_shared):
+    path = "/proc/version"
+    with open(path, "rb") as f:
+        expected = f.read()
 
+    ds = ray.data.read_binary_files(path)
+
+    assert extract_values("bytes", ds.take_all()) == [expected]
+
+
+if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

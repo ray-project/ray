@@ -36,8 +36,8 @@ class BinaryReader(FileStreamReader, FixedRowsPerFileMetadata):
 
     An uncompressed file is opened for random access: its size is then known,
     so it is read into one buffer. A compressed file, or one whose size the
-    filesystem can't tell, is read as a stream, which holds about twice the
-    file's size at its peak.
+    filesystem can't tell or reports as 0, is read as a stream, which holds
+    about twice the file's size at its peak.
     """
 
     @override
@@ -54,12 +54,15 @@ class BinaryReader(FileStreamReader, FixedRowsPerFileMetadata):
             return super()._open_stream(path)
         file = (self._filesystem or LocalFileSystem()).open_input_file(path)
         try:
-            file.size()
+            size_is_known = file.size() > 0
         except ValueError:
-            # Unknown size, e.g. an HTTP response without ``Content-Length``.
-            file.close()
-            return super()._open_stream(path)
-        return file
+            size_is_known = False
+        if size_is_known:
+            return file
+        # No size (an HTTP response without ``Content-Length``) or a size of 0
+        # that isn't the content's (procfs): read to the end of a stream.
+        file.close()
+        return super()._open_stream(path)
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
