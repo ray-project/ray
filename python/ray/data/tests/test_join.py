@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 from typing import Optional
 from unittest.mock import patch
 
@@ -2709,6 +2710,77 @@ def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus)
     assert sorted(rows, key=lambda row: row["k"]) == [
         {"k": k, "score_l": 7, "score_r": 9 if k == 1 else None} for k in range(1, 6)
     ]
+
+
+def test_join_timestamp_units_across_blocks(ray_start_regular_shared_2_cpus):
+    days = [datetime(2024, 1, 1) + timedelta(days=i) for i in range(20)]
+    precise = datetime(2024, 5, 1, 12, 30, 0, 123456)
+
+    def table(times, column):
+        return ray.data.from_items(
+            [{"t": t, column: 1} for t in times], override_num_blocks=1
+        )
+
+    # The first block has only whole seconds, so Ray stores it as timestamp[s].
+    # One value of the second block has microseconds, so that block is
+    # timestamp[us].
+    seconds = table(days, "v")
+    microseconds = table(days + [precise], "w")
+    left = seconds.union(table(days + [precise], "v"))
+
+    assert left.join(microseconds, "inner", 4, on=("t",)).count() == 41
+    # A unit mismatch on only one side reaches the reducer with both units.
+    assert seconds.join(microseconds, "inner", 4, on=("t",)).count() == 20
+
+
+def test_join_condition_timestamp_units_across_blocks(
+    ray_start_regular_shared_2_cpus,
+):
+    left = ray.data.from_arrow(
+        pa.table(
+            {
+                "k": [1, 2, 3],
+                "a": pa.array([0, 1, 2], type=pa.timestamp("s")),
+            }
+        )
+    )
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "j": [1, 2, 3],
+                "b": pa.array([0, 1_000_000, 2_000_000], type=pa.timestamp("us")),
+            }
+        )
+    )
+    joined = left.join(
+        right,
+        "inner",
+        num_partitions=4,
+        on=("k",),
+        right_on=("j",),
+        condition=col("a") == col("b"),
+    )
+    assert joined.count() == 3
+
+
+def test_join_duration_units_across_blocks(ray_start_regular_shared_2_cpus):
+    left = ray.data.from_arrow(
+        pa.table(
+            {
+                "d": pa.array([0, 1, 2], type=pa.duration("s")),
+                "v": [1, 2, 3],
+            }
+        )
+    )
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "d": pa.array([0, 1_000_000, 2_000_000], type=pa.duration("us")),
+                "w": [3, 4, 5],
+            }
+        )
+    )
+    assert left.join(right, "inner", 4, on=("d",)).count() == 3
 
 
 if __name__ == "__main__":
