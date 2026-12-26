@@ -93,3 +93,16 @@ class PartitionPredicatePruner(FilePruner):
         return self._parser.evaluate_predicate_on_partition(
             path, self.predicate, schema=self.schema
         )
+
+
+def _partition_predicate_pruner(
+    partitioning: Optional["Partitioning"],
+    predicate: Optional["Expr"],
+    schema: Optional["pyarrow.Schema"],
+) -> Optional[FilePruner]:
+    """Return a pruner for a pushed-down partition predicate, if fully specified."""
+    if partitioning is None or predicate is None:
+        return None
+    return PartitionPredicatePruner(
+        partitioning, predicate, schema=schema, keep_unknown=True
+    )

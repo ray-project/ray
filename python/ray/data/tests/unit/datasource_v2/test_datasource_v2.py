@@ -22,6 +22,7 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data.read_api import _read_datasource_v2
+from ray.util.annotations import RayDeprecationWarning
 
 _SCHEMA = pa.schema([("x", pa.int64())])
 
@@ -167,6 +168,12 @@ def test_read_forwards_file_source_members():
 def test_read_rejects_direct_base_subclass():
     with pytest.raises(TypeError, match="FileDataSourceV2.*DataSourceWithMetadata"):
         _plan_read(_BareSource())
+
+
+def test_local_paths_disable_distributed_reads(tmp_path):
+    with pytest.warns(RayDeprecationWarning):
+        source = ParquetDatasourceV2([f"local://{tmp_path}"])
+    assert source.supports_distributed_reads is False
 
 
 if __name__ == "__main__":

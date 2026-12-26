@@ -558,6 +558,14 @@ def test_read_text_routes_to_v1_when_v2_is_disabled(monkeypatch, tmp_path):
     assert captured["kwargs"]["override_num_blocks"] == 3
 
 
+def test_partition_pruner_needs_partitioning_and_predicate():
+    spec = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    cases = ({"partitioning": spec}, {"partition_predicate": col("year") == 2024})
+    for kwargs in cases:
+        scanner = TextScanner(schema=TEXT_SCHEMA, **kwargs)
+        assert scanner.pushed_partition_pruner() is None
+
+
 if __name__ == "__main__":
     import sys
 

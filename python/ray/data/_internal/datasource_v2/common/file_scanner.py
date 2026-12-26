@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Literal, Optional, Set, Union
+from typing import Literal, Optional, Sequence, Set, Union
 
 import pyarrow as pa
 from typing_extensions import override
@@ -23,6 +23,18 @@ from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
 
 logger = logging.getLogger(__name__)
+
+
+def _project_schema(schema: pa.Schema, columns: Optional[Sequence[str]]) -> pa.Schema:
+    """Return ``schema`` pruned to ``columns`` in that order; unchanged for None."""
+    if columns is None:
+        return schema
+    fields = []
+    for name in columns:
+        idx = schema.get_field_index(name)
+        assert idx >= 0, f"Column {name} not found in schema"
+        fields.append(schema.field(idx))
+    return pa.schema(fields)
 
 
 @DeveloperAPI

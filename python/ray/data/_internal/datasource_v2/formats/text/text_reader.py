@@ -13,6 +13,10 @@ from pyarrow.fs import FileSystem, LocalFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.text_datasource import TEXT_COLUMN_NAME
+from ray.data._internal.datasource_v2.common.file_stream_reader import (
+    _append_synthesized_columns,
+    _fill_missing_planned_columns,
+)
 from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
@@ -21,7 +25,6 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
-    ReadUnitPosition,
     SynthesizedColumn,
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
@@ -175,8 +178,10 @@ class TextReader(Reader[FileManifest]):
         num_rows = table.num_rows
         unit = ReadUnit(id=path, source=path, count=1)
         table = self._append_partition_columns(table, path, wanted)
-        table = self._append_synthesized_columns(table, unit, wanted)
-        table = self._fill_missing_planned_columns(table, wanted)
+        table = _append_synthesized_columns(
+            table, unit, 0, self._synthesized_columns, wanted
+        )
+        table = _fill_missing_planned_columns(table, self._schema, wanted)
         if self._columns is not None:
             produced = set(table.column_names)
             kept = [c for c in self._columns if c in produced]
@@ -189,24 +194,6 @@ class TextReader(Reader[FileManifest]):
                 kept = [_BATCH_SIZE_PRESERVING_STUB_COL_NAME]
             table = table.select(kept)
         return table
-
-    def _fill_missing_planned_columns(
-        self, table: pa.Table, wanted: Optional[Set[str]]
-    ) -> pa.Table:
-        """Null-fill planned columns this file's path lacks, in schema order."""
-        schema = self._schema
-        if schema is None:
-            return table
-        num_rows = table.num_rows
-        for field in schema:
-            if field.name in table.column_names:
-                continue
-            if wanted is not None and field.name not in wanted:
-                continue
-            table = table.append_column(field.name, pa.nulls(num_rows, type=field.type))
-        planned = [name for name in schema.names if name in table.column_names]
-        extra = [name for name in table.column_names if name not in schema.names]
-        return table.select(planned + extra)
 
     def _append_partition_columns(
         self, table: pa.Table, path: str, wanted: Optional[Set[str]]
@@ -225,20 +212,6 @@ class TextReader(Reader[FileManifest]):
             table = table.append_column(
                 name, self._partition_value_array(name, value, num_rows)
             )
-        return table
-
-    def _append_synthesized_columns(
-        self, table: pa.Table, unit: ReadUnit, wanted: Optional[Set[str]]
-    ) -> pa.Table:
-        """Append the wanted synthesized columns, replacing any of the same name."""
-        num_rows = table.num_rows
-        position = ReadUnitPosition(unit=unit, rows_before=0)
-        for column in self._synthesized_columns:
-            if wanted is not None and column.name not in wanted:
-                continue
-            if column.name in table.column_names:
-                table = table.drop([column.name])
-            table = table.append_column(column.name, column.compute(position, num_rows))
         return table
 
     def _partition_value_array(self, name: str, value: Any, num_rows: int) -> pa.Array:

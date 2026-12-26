@@ -22,6 +22,7 @@ from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
+from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
@@ -310,6 +311,28 @@ def test_read_orc_routes_to_v1_when_v2_is_disabled(monkeypatch, tmp_path):
     assert captured["v1_init_kwargs"]["file_extensions"] == ["orc"]
     assert captured["kwargs"]["parallelism"] == 2
     assert captured["kwargs"]["override_num_blocks"] == 3
+
+
+def test_orc_filesystem_is_not_wrapped_in_retry(tmp_path):
+    datasource = OrcDatasourceV2([str(tmp_path)])
+    assert not isinstance(datasource.filesystem, RetryingPyFileSystem)
+
+
+def test_infer_schema_replaces_path_column_and_skips_partition(tmp_path):
+    file = tmp_path / "a.orc"
+    _write_orc(file, pa.table({"id": [1], "path": [2]}))
+    datasource = OrcDatasourceV2([str(tmp_path)], include_paths=True)
+    schema = datasource.infer_schema(_manifest_of([file]))
+    assert schema == pa.schema([("id", pa.int64()), ("path", pa.string())])
+
+    part = tmp_path / "year=2024" / "b.orc"
+    part.parent.mkdir()
+    _write_orc(part, pa.table({"year": [2024]}))
+    schema = OrcDatasourceV2(
+        [str(tmp_path)],
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+    ).infer_schema(_manifest_of([part]))
+    assert schema == pa.schema([("year", pa.int64())])
 
 
 if __name__ == "__main__":
