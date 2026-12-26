@@ -365,10 +365,16 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         self._output_queue.clear()
 
     def _cleanup_node_ids(self, reduce_selector: Optional[Dict[str, str]]) -> List[str]:
-        alive = [node for node in ray.nodes() if node.get("Alive")]
-        all_ids = [node["NodeID"] for node in alive]
-        if not reduce_selector or not self.input_dependencies:
-            return all_ids
+        try:
+            alive = [node for node in ray.nodes() if node.get("Alive")]
+            all_ids = [node["NodeID"] for node in alive]
+        except Exception:
+            logger.warning(
+                "Could not retrieve active Ray nodes for shuffle cleanup",
+                exc_info=True,
+            )
+            # Teardown can still attempt cleanup on known file-server nodes.
+            return []
 
         # After fusion a previous reducer may also be this shuffle's writer.
         selectors = [reduce_selector]
