@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import Iterable, Sequence
 
-from pyarrow.parquet import ColumnChunkMetaData, RowGroupMetaData
+from pyarrow.parquet import ColumnChunkMetaData, RowGroupMetaData, Statistics
 
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size.arrow_layout import (
     _BINARY,
@@ -69,11 +70,20 @@ class LeafChunk:
                 and 0 <= statistics.null_count <= chunk.num_values
             ):
                 self._null_count = statistics.null_count
-        # The values' bytes without their length prefixes: SizeStatistics', or for a
-        # string chunk without a dictionary page, a bound from the footer.
+        # The values' bytes without their length prefixes: SizeStatistics', or from
+        # the footer a guess for a string chunk with a dictionary page and a bound
+        # for one without. Either needs the chunk's levels.
         self.string_bytes = self.size_statistics_bytes
-        if self.string_bytes is None and profile.nodes[-1].kind == _BINARY:
-            self.string_bytes = self._plain_string_bytes()
+        if (
+            self.string_bytes is None
+            and profile.nodes[-1].kind == _BINARY
+            and self.levels_known()
+        ):
+            self.string_bytes = (
+                self._dictionary_string_bytes()
+                if chunk.has_dictionary_page
+                else self._plain_string_bytes()
+            )
 
     def modelled(self) -> bool:
         """Whether every count is exact; a string leaf needs its values' bytes."""
@@ -86,11 +96,7 @@ class LeafChunk:
         """At least the values' bytes of a string chunk without a dictionary page,
         from its footer; ``None`` for any other chunk."""
         chunk = self.chunk
-        if (
-            chunk.has_dictionary_page
-            or not set(chunk.encodings) <= _PLAIN_STRING_ENCODINGS
-            or not self.levels_known()
-        ):
+        if not set(chunk.encodings) <= _PLAIN_STRING_ENCODINGS:
             return None
         # PLAIN stores each value as a 4-byte length and its bytes; the levels and
         # page headers also in the uncompressed size only raise the bound.
@@ -98,6 +104,56 @@ class LeafChunk:
         if "DELTA_LENGTH_BYTE_ARRAY" not in chunk.encodings:
             bound -= 4 * (chunk.num_values - self._below(self._max_def))
         return max(bound, 0)
+
+    def _dictionary_string_bytes(self) -> int | None:
+        """A guess at the values' bytes of a string chunk with a dictionary page,
+        from its footer: low when its min and max are shorter than most values."""
+        chunk = self.chunk
+        values = chunk.num_values - self._below(self._max_def)
+        if values <= 0:
+            return 0
+        statistics = chunk.statistics
+        if statistics is None:
+            return None
+        if statistics.has_min_max:
+            length = max(len(statistics.min_raw), len(statistics.max_raw))
+        else:
+            length = self._mean_dictionary_value_length(statistics=statistics)
+        if length is None:
+            return None
+        # The uncompressed bytes hold most values' bytes once the dictionary outgrows
+        # its page and the rest are written PLAIN, or when every value is distinct.
+        return max(
+            math.ceil(_STRING_LENGTH_FACTOR * length * values),
+            chunk.total_uncompressed_size,
+        )
+
+    def _mean_dictionary_value_length(self, statistics: Statistics) -> float | None:
+        """A guess at the mean length of the dictionary page's values, from the
+        footer's distinct count: low when the page compresses more than
+        ``_DICTIONARY_PAGE_COMPRESSION`` times."""
+        chunk = self.chunk
+        if not statistics.has_distinct_count or chunk.compression not in _LIGHT_CODECS:
+            return None
+        distinct_count = statistics.distinct_count
+        # The dictionary page as the file stores it: with its header, and compressed
+        # if the chunk is.
+        stored = chunk.data_page_offset - chunk.dictionary_page_offset
+        if distinct_count <= 0 or stored <= 0:
+            return None
+        smallest = max(stored - _SMALLEST_PAGE_HEADER, 1)
+        # Uncompressed, the page is at most its stored bytes plus all that
+        # compression saved the chunk.
+        saved = max(chunk.total_uncompressed_size - chunk.total_compressed_size, 0)
+        largest = min(stored + saved, chunk.total_uncompressed_size)
+        if smallest <= _INCOMPRESSIBLE_PAGE_BYTES:
+            page = smallest
+        else:
+            page = min(largest, _DICTIONARY_PAGE_COMPRESSION * smallest)
+        # A dictionary page stores each value as a 4-byte length and its bytes. This
+        # mean counts each distinct value once, however many rows hold it: low when
+        # the common values are the long ones, high when they are the short ones.
+        return max(page / distinct_count - 4, 1)
 
     def levels_known(self) -> bool:
         """Whether every array length and null count is exact."""
@@ -192,6 +248,31 @@ def leaf_chunks(
     )
     return {leaf.index: leaf for leaf in chunks if leaf.modelled()}
 
+
+# A dictionary-encoded string chunk's values are guessed at this many times the
+# longer of its min and max: on TPC-H and synthetic web logs that alone ran from
+# 0.94 to 1.25 times the true bytes. Without min and max, at this many times the
+# mean length of its dictionary page's values.
+_STRING_LENGTH_FACTOR = 1.1
+
+# A dictionary page's header is at least this long in Thrift's compact encoding: a
+# field byte and a one-byte value each for the page type, the two page sizes, the
+# value count and the encoding, the nested header's field byte, and two stop bytes.
+# So the page's values take at most its stored bytes less this.
+_SMALLEST_PAGE_HEADER = 13
+
+# A stored dictionary page this small is taken as its uncompressed size: a few
+# short values barely compress.
+_INCOMPRESSIBLE_PAGE_BYTES = 256
+
+# A larger dictionary page is guessed at this many times its stored bytes: Snappy
+# and LZ4 shrank synthetic codes, dates, ids and UUIDs 1.0 to 4.4 times, and URLs
+# with a shared prefix 10 times.
+_DICTIONARY_PAGE_COMPRESSION = 4
+
+# The codecs that guess holds for: Zstandard and gzip shrank the same sequential
+# codes, dates and ids 6 to 37 times.
+_LIGHT_CODECS = frozenset({"UNCOMPRESSED", "SNAPPY", "LZ4"})
 
 # A string chunk's encodings when its footer bounds its values' bytes: no
 # dictionary or shared prefixes, and RLE or BIT_PACKED only for its levels.

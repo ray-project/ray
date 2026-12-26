@@ -1,3 +1,4 @@
+import contextvars
 import functools
 import importlib
 import logging
@@ -190,7 +191,7 @@ def _autodetect_parallelism(
     max_reasonable_parallelism = sys.maxsize
 
     if mem_size is None and datasource_or_legacy_reader:
-        mem_size = datasource_or_legacy_reader.estimate_inmemory_data_size()
+        mem_size = datasource_or_legacy_reader.guarded_estimate_inmemory_data_size()
     if (
         mem_size is not None
         # Guard against non-scalar types (e.g. numpy arrays) that would cause
@@ -606,6 +607,8 @@ def get_compute_strategy(
     fn_constructor_args: Optional[Iterable[Any]] = None,
     compute: Optional[Union[str, "ComputeStrategy"]] = None,
     concurrency: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
+    *,
+    data_context: DataContext,
 ) -> "ComputeStrategy":
     """Get `ComputeStrategy` based on the function or class, and concurrency
     information.
@@ -617,6 +620,8 @@ def get_compute_strategy(
         compute: Either "tasks" (default) to use Ray Tasks or an
                 :class:`~ray.data.ActorPoolStrategy` to use an autoscaling actor pool.
         concurrency: The number of Ray workers to use concurrently.
+        data_context: The dataset context used to resolve the actor-only backend
+            override.
 
     Returns:
        The `ComputeStrategy` for execution.
@@ -657,7 +662,7 @@ def get_compute_strategy(
             # Under the actor-only backend, all map ops run on actors regardless of
             # UDF type, so an explicit ActorPoolStrategy must be passable downstream
             # (e.g. to control pool size or prevent operator fusion).
-            if not actor_only_backend_enabled():
+            if not actor_only_backend_enabled(data_context):
                 raise ValueError(
                     f"You specified the function {fn} as your UDF with the compute "
                     f"{compute}, but Ray Data can't schedule regular functions with the actor "
@@ -882,6 +887,7 @@ def find_insertion_index(
     descending: List[bool],
     has_nulls: Optional[List[bool]] = None,
     start_from_idx: int = 0,
+    null_masks: Optional[List[Optional[np.ndarray]]] = None,
 ) -> int:
     """For the given list of *sorted* columns, find the index where ``pivot`` value
     should be added, while maintaining sorted order.
@@ -906,6 +912,10 @@ def find_insertion_index(
                    pass ``False`` for that column to skip the O(n) strip.
         start_from_idx: The index to start the search from. Rows before this
             index are assumed to already precede ``pivot`` in sorted order.
+        null_masks: Optional per-column boolean array marking the column's null
+            rows, or ``None`` for a column without one. A column with a mask
+            holds placeholder values at its null rows, and ``has_nulls`` is
+            ignored for it.
 
     Returns:
         Index where the pivot value would have been inserted into to maintain sorted
@@ -943,7 +953,13 @@ def find_insertion_index(
         # told us the column has no nulls (Arrow's null_count is O(1),
         # so the caller can cheaply check once per column instead of us
         # paying ``pd.isna`` per boundary).
-        if has_nulls is None or has_nulls[col_idx]:
+        null_mask = null_masks[col_idx] if null_masks is not None else None
+        if null_mask is not None:
+            # Nulls sort last, so the mask is sorted and the non-null rows
+            # are a prefix: found by binary search and taken without a copy.
+            num_non_null = np.searchsorted(null_mask[left:right], True)
+            column_range_view = column_range_view[:num_non_null]
+        elif has_nulls is None or has_nulls[col_idx]:
             column_range_view = column_range_view[~pd.isna(column_range_view)]
         if cur_pivot_val is None:
             return left + len(column_range_view)
@@ -1282,8 +1298,11 @@ def make_async_gen(
             output_queue.put(e)
 
     # Start workers threads
+    # Run workers in a copy of the caller's context so context variables (e.g.
+    # the untrusted-unpickling guard around reads) carry over to them.
     filling_worker_thread = threading.Thread(
-        target=_run_filling_worker,
+        target=contextvars.copy_context().run,
+        args=(_run_filling_worker,),
         name=f"map_tp_filling_worker-{gen_id}",
         daemon=True,
     )
@@ -1291,9 +1310,13 @@ def make_async_gen(
 
     transforming_worker_threads = [
         threading.Thread(
-            target=_run_transforming_worker,
+            target=contextvars.copy_context().run,
+            args=(
+                _run_transforming_worker,
+                input_queues[idx % num_input_queues],
+                output_queues[idx],
+            ),
             name=f"map_tp_transforming_worker-{gen_id}-{idx}",
-            args=(input_queues[idx % num_input_queues], output_queues[idx]),
             daemon=True,
         )
         for idx in range(num_workers)
@@ -1361,11 +1384,13 @@ class RetryingContextManager:
         self,
         f: pyarrow.NativeFile,
         context: DataContext,
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         self._f = f
         self._data_context = context
+        if max_attempts is None:
+            max_attempts = context.io_retry_max_attempts
         self._max_attempts = max_attempts
         self._max_backoff_s = max_backoff_s
 
@@ -1410,7 +1435,7 @@ class RetryingPyFileSystem(pyarrow.fs.PyFileSystem):
         cls,
         fs: "pyarrow.fs.FileSystem",
         retryable_errors: List[str],
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         if isinstance(fs, RetryingPyFileSystem):
@@ -1441,7 +1466,7 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         self,
         fs: "pyarrow.fs.FileSystem",
         retryable_errors: List[str] = tuple(),
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         """Initialize the retrying filesystem wrapper.
@@ -1449,7 +1474,8 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         Args:
             fs: The underlying filesystem to wrap
             retryable_errors: Error substrings that should trigger a retry
-            max_attempts: Maximum number of retry attempts
+            max_attempts: Maximum total attempts (the first try plus retries).
+                Defaults to ``DataContext.io_retry_max_attempts`` at construction.
             max_backoff_s: Maximum backoff time in seconds
         """
         assert not isinstance(
@@ -1457,6 +1483,8 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         ), "Cannot wrap a RetryingPyFileSystem"
         self._fs = fs
         self._retryable_errors = retryable_errors
+        if max_attempts is None:
+            max_attempts = DataContext.get_current().io_retry_max_attempts
         self._max_attempts = max_attempts
         self._max_backoff_s = max_backoff_s
 
@@ -1610,17 +1638,17 @@ def filesystem_for_sized_opens(
     ``RetryingPyFileSystem`` opens a file by path alone, which drops a known
     size, so S3 sends a HEAD request to look it up again. That request is all
     the wrapper retries: the file it returns reads from S3 directly. Given the
-    size, ``S3FileSystem`` opens without any request, so it is returned
-    unwrapped. Other filesystems keep the wrapper.
+    size, ``S3FileSystem`` opens without any request, and so does a
+    ``SubTreeFileSystem`` over one (what a catalog's vended credentials give),
+    so these are returned unwrapped. Other filesystems keep the wrapper.
     """
+    if not isinstance(filesystem, RetryingPyFileSystem):
+        return filesystem
+    inner = filesystem.unwrap()
     # ``type_name``, not ``isinstance``: a pyarrow build without S3 support
     # raises ImportError on any reference to ``pyarrow.fs.S3FileSystem``.
-    if (
-        isinstance(filesystem, RetryingPyFileSystem)
-        and filesystem.unwrap().type_name == "s3"
-    ):
-        return filesystem.unwrap()
-    return filesystem
+    base = inner.base_fs if inner.type_name == "subtree" else inner
+    return inner if base.type_name == "s3" else filesystem
 
 
 def _annotate_exception_with_retry_context(
@@ -2112,9 +2140,26 @@ def merge_resources_to_ray_remote_args(
 
 
 @DeveloperAPI
-def infer_compression(path: str) -> Optional[str]:
+def infer_compression(path: Union[str, "os.PathLike[str]"]) -> Optional[str]:
+    """Return the compression codec named by the path's extension, or None.
+
+    The match is case-insensitive and covers ``.br`` and ``.snappy``, which
+    pyarrow doesn't detect. V1 file-based datasources and the V2 text, CSV, JSON
+    and WebDataset readers use it, so a ``.br`` file is decompressed on read,
+    including by ``read_binary_files``.
+
+    Args:
+        path: The file path, a ``str`` or ``os.PathLike``.
+
+    Returns:
+        The pyarrow codec name, such as ``"gzip"``, or None if uncompressed.
+    """
     import pyarrow as pa
 
+    # pyarrow's detection is case-sensitive and doesn't know ".br".
+    path = os.fspath(path).lower()
+    if path.endswith(".br"):
+        return "brotli"
     compression = None
     try:
         # Try to detect compression codec from path.

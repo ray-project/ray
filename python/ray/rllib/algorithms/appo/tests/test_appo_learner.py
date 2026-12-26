@@ -3,7 +3,6 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray
 import ray.rllib.algorithms.appo as appo
@@ -12,6 +11,7 @@ from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.metrics import (
     ALL_MODULES,
     LEARNER_RESULTS,

@@ -57,7 +57,7 @@ class MockAutoscalingActorPool(AutoscalingActorPool):
     def max_size(self):
         return self._max_size
 
-    def current_size(self):
+    def total_size(self):
         return self._current_size
 
     def num_running_actors(self):
@@ -71,6 +71,21 @@ class MockAutoscalingActorPool(AutoscalingActorPool):
 
     def num_pending_actors(self):
         return self._num_pending_actors
+
+    def num_draining_actors(self) -> int:
+        return 0
+
+    def get_logical_ids(self):
+        return [str(i) for i in range(self._current_size)]
+
+    def get_actor_logical_id(self, actor):
+        return str(id(actor))
+
+    def current_logical_usage(self):
+        return self._per_actor_resource_usage.scale(self._current_size)
+
+    def pending_logical_usage(self):
+        return self._per_actor_resource_usage.scale(self._num_pending_actors)
 
     def max_tasks_in_flight_per_actor(self):
         return self._max_tasks_in_flight_per_actor
@@ -102,10 +117,10 @@ class MockAutoscalingActorPool(AutoscalingActorPool):
     def refresh_actor_state(self) -> None:
         pass
 
-    def on_task_submitted(self, actor) -> None:
+    def on_task_submitted(self, actor, input_bundle) -> None:
         pass
 
-    def on_task_completed(self, actor) -> None:
+    def on_task_completed(self, actor, input_bundle) -> None:
         pass
 
     def select_actors(
@@ -240,7 +255,7 @@ class TestActorPoolAutoscaling:
         #   - min required size = ceil(17 / (1 * 1.0)) = 17
         #   - Uncapped delta = 17 - 2 = 15, capped by max_size to 6
         autoscaler.try_trigger_scaling()
-        assert actor_pool.current_size() == max_size  # 2 + 6 = 8
+        assert actor_pool.total_size() == max_size  # 2 + 6 = 8
 
         # Mark all actors as running.
         for _ in range(actor_pool.num_pending_actors()):
@@ -253,7 +268,7 @@ class TestActorPoolAutoscaling:
         )
         # Scale-up should not be triggered since already at max_size.
         autoscaler.try_trigger_scaling()
-        assert actor_pool.current_size() == max_size  # still 8
+        assert actor_pool.total_size() == max_size  # still 8
 
         # Updated the number of used task slots and check the util.
         actor_pool._current_in_flight_tasks = 3
@@ -263,7 +278,7 @@ class TestActorPoolAutoscaling:
         )  # 3 / (1 * 8) = 0.375 < 0.5
         # Scale-down should be triggered.
         autoscaler.try_trigger_scaling()
-        assert actor_pool.current_size() == max_size - 1  # current_size = 8 - 1 = 7
+        assert actor_pool.total_size() == max_size - 1  # total_size = 8 - 1 = 7
 
         # Check the util again.
         actor_pool._current_in_flight_tasks = 4
@@ -273,7 +288,7 @@ class TestActorPoolAutoscaling:
         )  # 4 / (1 * 7) = 0.5714 > 0.5
         # Neither scale-up nor scale-down should be triggered.
         autoscaler.try_trigger_scaling()
-        assert actor_pool.current_size() == max_size - 1
+        assert actor_pool.total_size() == max_size - 1
 
     def test_downscale_not_blocked_by_pending_actors(self):
         """Pending actors don't pin a pool the visible work no longer justifies.
@@ -301,7 +316,7 @@ class TestActorPoolAutoscaling:
         autoscaler.try_trigger_scaling()
 
         # One actor was released, and it was a pending one.
-        assert actor_pool.current_size() == 3
+        assert actor_pool.total_size() == 3
         assert actor_pool.num_pending_actors() == 1
         assert actor_pool.num_running_actors() == 2
 
@@ -339,7 +354,7 @@ class TestActorPoolAutoscaling:
 
         assert requests[-1].delta == 0
         assert requests[-1].reason == "no downscaling while pending actors are needed"
-        assert actor_pool.current_size() == 8
+        assert actor_pool.total_size() == 8
         assert actor_pool.num_pending_actors() == 6
 
         # At exactly the required size (delta == 0) the pending actors are
@@ -348,14 +363,14 @@ class TestActorPoolAutoscaling:
         autoscaler.try_trigger_scaling()
         assert requests[-1].delta == 0
         assert requests[-1].reason == "no downscaling while pending actors are needed"
-        assert actor_pool.current_size() == 8
+        assert actor_pool.total_size() == 8
 
         # Once the backlog drains, the visible work only needs 6 actors and the
         # pool scales down, releasing one of the pending actors.
         actor_pool._current_in_flight_tasks = 0
         autoscaler.try_trigger_scaling()
 
-        assert actor_pool.current_size() == 7
+        assert actor_pool.total_size() == 7
         assert actor_pool.num_pending_actors() == 5
         assert actor_pool.num_running_actors() == 2
 
@@ -391,7 +406,7 @@ class TestActorPoolAutoscaling:
 
         assert requests[-1].delta == 0
         assert requests[-1].reason == "no downscaling while pending actors are needed"
-        assert actor_pool.current_size() == 8
+        assert actor_pool.total_size() == 8
         assert actor_pool.num_pending_actors() == 6
 
     def test_pending_actors_released_when_backlog_shrinks(self):
@@ -426,7 +441,7 @@ class TestActorPoolAutoscaling:
 
         assert requests[-1].delta == -1
         assert requests[-1].reason == "utilization of 0.25 <= 0.5"
-        assert actor_pool.current_size() == 7
+        assert actor_pool.total_size() == 7
         assert actor_pool.num_pending_actors() == 5
         assert actor_pool.num_running_actors() == 2
 
@@ -456,7 +471,7 @@ class TestActorPoolAutoscaling:
 
         assert requests[-1].delta == 0
         assert requests[-1].reason == "no downscaling while all actors are starting"
-        assert actor_pool.current_size() == 3
+        assert actor_pool.total_size() == 3
         assert actor_pool.num_pending_actors() == 3
 
     @pytest.mark.parametrize(
@@ -499,7 +514,7 @@ class TestActorPoolAutoscaling:
         actor_pool._current_in_flight_tasks = in_flight_tasks
 
         autoscaler.try_trigger_scaling()
-        assert actor_pool.current_size() == expected_size
+        assert actor_pool.total_size() == expected_size
 
     # Default per-actor in-flight capacity used by the helper below. Tests that
     # need full task-slot saturation can set ``in_flight_tasks`` to
@@ -600,7 +615,7 @@ class TestActorPoolAutoscaling:
             in_flight_tasks=min_size * self._MAX_TASKS_IN_FLIGHT_PER_ACTOR,
             budget=budget,
         )
-        assert actor_pool.current_size() - min_size == expected_scale_up
+        assert actor_pool.total_size() - min_size == expected_scale_up
 
     @pytest.mark.parametrize(
         "min_size, initial_size, per_actor_resource_usage, allocation, op_usage, expected_scale_down",
@@ -659,7 +674,7 @@ class TestActorPoolAutoscaling:
             allocation=allocation,
             op_usage=op_usage,
         )
-        assert initial_size - actor_pool.current_size() == expected_scale_down
+        assert initial_size - actor_pool.total_size() == expected_scale_down
 
 
 @pytest.mark.parametrize(

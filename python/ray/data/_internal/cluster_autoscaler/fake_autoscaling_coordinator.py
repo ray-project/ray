@@ -1,16 +1,17 @@
 import time
 from dataclasses import dataclass
-from typing import Callable, FrozenSet, List, Optional
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional
 
 from .base_autoscaling_coordinator import (
     AutoscalingCoordinator,
     LabelSelector,
-    NodeResources,
+    ReservedResourcesBreakdown,
     ResourceDict,
     ResourceRequestPriority,
     ResourceRequestStrategy,
     ResourceType,
 )
+from ray.data._internal.execution.interfaces.common import PlacementGroupIdStr
 
 
 class FakeAutoscalingCoordinator(AutoscalingCoordinator):
@@ -31,6 +32,8 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
         self,
         get_time: Callable[[], float] = time.time,
         initial_cluster_resources: Optional[List[ResourceDict]] = None,
+        initial_cluster_resources_by_node: Optional[Dict[str, ResourceDict]] = None,
+        placement_group_resources_by_node: Optional[Dict[str, ResourceDict]] = None,
     ):
         """Initialize the coordinator.
 
@@ -42,13 +45,26 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
                 resources (filtered to the requested remaining types) to the
                 requester. Otherwise, the coordinator reserves the requested
                 resources.
+            initial_cluster_resources_by_node: Per-node allocation returned by
+                ``get_reserved_resources`` while an unexpired
+                allocation exists.
+            placement_group_resources_by_node: Per-node placement-group part
+                returned by ``get_reserved_resources`` while an unexpired
+                allocation exists.
         """
         if initial_cluster_resources is None:
             initial_cluster_resources = []
+        if initial_cluster_resources_by_node is None:
+            initial_cluster_resources_by_node = {}
 
         self._get_time = get_time
         self._initial_cluster_resources = initial_cluster_resources
+        self._initial_cluster_resources_by_node = initial_cluster_resources_by_node
+        self._placement_group_resources_by_node = (
+            placement_group_resources_by_node or {}
+        )
         self._allocation: Optional[FakeAutoscalingCoordinator.Allocation] = None
+        self.placement_group_ids: FrozenSet[PlacementGroupIdStr] = frozenset()
 
     def request_resources(
         self,
@@ -83,13 +99,39 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
     def cancel_request(self) -> None:
         self._allocation = None
 
-    def get_reserved_resources(self) -> NodeResources:
-        """Return the reserved resources if they haven't expired."""
+    def set_placement_groups(
+        self, placement_group_ids: Iterable[PlacementGroupIdStr]
+    ) -> None:
+        """Record them; the fake reserves every requested bundle regardless."""
+        self.placement_group_ids = frozenset(placement_group_ids)
+
+    def get_reserved_resources(
+        self, recompute: bool = False
+    ) -> ReservedResourcesBreakdown:
+        """Return unexpired reservations; recompute is a no-op for this fake."""
         if self._allocation is None:
-            return {}
+            return ReservedResourcesBreakdown({}, {})
 
         if self._allocation.expiration_time_s < self._get_time():
             self._allocation = None
-            return {}
+            return ReservedResourcesBreakdown({}, {})
 
-        return {f"node_{i}": r.copy() for i, r in enumerate(self._allocation.resources)}
+        placement_group = {
+            n: r.copy() for n, r in self._placement_group_resources_by_node.items()
+        }
+        # An explicit per-node seed wins (its docstring promises exactly this);
+        # otherwise synthesize one node per reserved bundle.
+        if self._initial_cluster_resources_by_node:
+            return ReservedResourcesBreakdown(
+                non_placement_group={
+                    n: r.copy()
+                    for n, r in self._initial_cluster_resources_by_node.items()
+                },
+                placement_group=placement_group,
+            )
+        return ReservedResourcesBreakdown(
+            non_placement_group={
+                f"node_{i}": r.copy() for i, r in enumerate(self._allocation.resources)
+            },
+            placement_group=placement_group,
+        )

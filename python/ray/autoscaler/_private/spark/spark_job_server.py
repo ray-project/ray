@@ -8,6 +8,13 @@ from pathlib import Path
 
 from pyspark.util import inheritable_thread_target
 
+from ray._private.authentication.authentication_constants import (
+    AUTHORIZATION_HEADER_NAME,
+)
+from ray._private.authentication.authentication_utils import (
+    is_token_auth_enabled,
+    validate_request_token,
+)
 from ray.util.spark.cluster_init import _start_ray_worker_nodes
 
 
@@ -142,6 +149,14 @@ class SparkJobServerRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Reads post request body"""
+        if is_token_auth_enabled():
+            auth_header = self.headers.get(AUTHORIZATION_HEADER_NAME)
+            if not auth_header:
+                self.send_error(401, "Missing authentication token")
+                return
+            if not validate_request_token(auth_header):
+                self.send_error(403, "Invalid authentication token")
+                return
         self._set_headers()
         content_len = int(self.headers["content-length"])
         content_type = self.headers["content-type"]

@@ -19,7 +19,10 @@ from ray.data._internal.execution.interfaces import (
     ExecutionResources,
     RefBundle,
 )
-from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
+from ray.data._internal.execution.interfaces.physical_operator import (
+    DataOpTask,
+    TaskPullRequest,
+)
 from ray.data._internal.execution.metadata_fetcher import ThreadedMetadataFetcher
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
@@ -50,7 +53,7 @@ from ray.data.block import (
 from ray.data.context import DataContext
 from ray.data.tests.conftest import *  # noqa: F401, F403
 from ray.data.tests.conftest import noop_counter
-from ray.data.tests.util import run_op_tasks_sync
+from ray.data.tests.util import emit_and_fire_done_callbacks, run_op_tasks_sync
 from ray.exceptions import RayTaskError
 from ray.tests.conftest import *  # noqa: F401, F403
 
@@ -1025,13 +1028,15 @@ def test_top_n_delayed_metadata_does_not_commit_or_resurrect_state(
         task: DataOpTask = active_task
 
         def defer_output() -> bool:
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
             fetcher.submit(operator.id, [task])
             return task.has_pending_emits()
 
         wait_for_condition(defer_output)
 
-        assert not fetcher.emit_ready_and_fire_done_callbacks()
+        assert not emit_and_fire_done_callbacks(fetcher)
 
         operator.refresh_state()
 
@@ -1048,9 +1053,11 @@ def test_top_n_delayed_metadata_does_not_commit_or_resurrect_state(
         release_metadata.set()
 
         def finish_fetch() -> bool:
-            assert not fetcher.emit_ready_and_fire_done_callbacks()
+            assert not emit_and_fire_done_callbacks(fetcher)
 
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
             fetcher.submit(operator.id, [task])
             return task.has_finished and not task.has_pending_emits()
 

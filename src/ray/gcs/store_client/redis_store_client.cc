@@ -149,6 +149,44 @@ RedisStoreClient::RedisStoreClient(instrumented_io_context &io_service,
       << kClusterSeparator << ".";
 }
 
+void RedisStoreClient::EnableWriteWatermark(const std::string &name) {
+  primary_context_->EnableWriteWatermark(
+      RedisKey{external_storage_namespace_, "WriteWatermark"}.ToString(), name);
+}
+
+void RedisStoreClient::EnableFencing(int64_t epoch,
+                                     const std::string &owner,
+                                     std::function<void(const std::string &)> on_fenced) {
+  // HDEL is the only write with one argument per key of a batch; see
+  // GenCommandsBatched(). Fail here rather than at the first large batch.
+  RAY_CHECK_LE(RayConfig::instance().maximum_gcs_storage_operation_batch_size(),
+               static_cast<uint32_t>(RedisAsyncContext::kMaxFencedWriteArguments))
+      << "With GCS leader election enabled, maximum_gcs_storage_operation_batch_size "
+         "must not exceed "
+      << RedisAsyncContext::kMaxFencedWriteArguments << ".";
+  primary_context_->async_context().EnableFencing(
+      RedisAsyncContext::Fencing{
+          RedisKey{external_storage_namespace_, "GCS_LEADER_EPOCH"}.ToString(),
+          epoch,
+          owner},
+      std::move(on_fenced));
+}
+
+void RedisStoreClient::AsyncClaimFencingEpoch(Postable<void()> on_claimed) {
+  auto fencing = primary_context_->async_context().GetFencing();
+  RAY_CHECK(fencing.has_value()) << "EnableFencing() must be called first.";
+  // A fenced write checks and records the epoch and owner before it runs its
+  // command, so any write claims the epoch. This one changes nothing else: by
+  // the time the SETNX runs, the epoch key is set.
+  primary_context_->RunArgvAsync(
+      {"SETNX", fencing->epoch_key, std::to_string(fencing->epoch)},
+      [on_claimed =
+           std::move(on_claimed)](const std::shared_ptr<CallbackReply> &) mutable {
+        std::move(on_claimed).Post("GcsStore.ClaimFencingEpoch");
+      },
+      kNoTable);
+}
+
 void RedisStoreClient::AsyncPut(const std::string &table_name,
                                 const std::string &key,
                                 std::string data,
@@ -285,6 +323,20 @@ void RedisStoreClient::SendRedisCmdWithKeys(std::vector<std::string> keys,
       ray::move_mapped(std::move(keys), [&command](std::string &&key) {
         return RedisConcurrencyKey{command.redis_key.table_name, std::move(key)};
       });
+  // A key listed twice would queue this request behind its own entry in that key's
+  // queue, so it would never fire and every later request on the key would wait.
+  if (concurrency_keys.size() > 1) {
+    absl::flat_hash_set<RedisConcurrencyKey> seen;
+    seen.reserve(concurrency_keys.size());
+    std::vector<RedisConcurrencyKey> distinct_keys;
+    distinct_keys.reserve(concurrency_keys.size());
+    for (auto &key : concurrency_keys) {
+      if (seen.insert(key).second) {
+        distinct_keys.push_back(std::move(key));
+      }
+    }
+    concurrency_keys = std::move(distinct_keys);
+  }
 
   // The number of keys that's ready for this request.
   // For a query reading or writing multiple keys, we need a counter
@@ -334,8 +386,8 @@ void RedisStoreClient::SendRedisCmdWithKeys(std::vector<std::string> keys,
     *num_ready_keys += keys_ready;
     // If all queues are empty for each key this request depends on
     // we are safe to fire the request immediately.
-    if (*num_ready_keys == keys.size()) {
-      *num_ready_keys = keys.size() - 1;
+    if (*num_ready_keys == concurrency_keys.size()) {
+      *num_ready_keys = concurrency_keys.size() - 1;
     } else {
       send_redis = nullptr;
     }
@@ -515,16 +567,32 @@ void RedisStoreClient::AsyncExists(const std::string &table_name,
 }
 
 void RedisStoreClient::AsyncCheckHealth(Postable<void(Status)> callback) {
-  auto redis_callback = [callback = std::move(callback)](
-                            const std::shared_ptr<CallbackReply> &reply) mutable {
-    Status status = Status::OK();
-    if (reply->IsNil()) {
-      status = Status::IOError("Unexpected connection error.");
-    } else if (reply->IsError()) {
-      status = reply->ReadAsStatus();
+  {
+    absl::MutexLock lock(&health_check_waiters_->mu);
+    health_check_waiters_->callbacks.push_back(std::move(callback));
+    if (health_check_waiters_->in_flight) {
+      return;
     }
-    std::move(callback).Dispatch("RedisStoreClient.AsyncCheckHealth", status);
-  };
+    health_check_waiters_->in_flight = true;
+  }
+  auto redis_callback =
+      [waiters = health_check_waiters_](const std::shared_ptr<CallbackReply> &reply) {
+        Status status = Status::OK();
+        if (reply->IsNil()) {
+          status = Status::IOError("Unexpected connection error.");
+        } else if (reply->IsError()) {
+          status = Status::RedisError(reply->ReadAsError());
+        }
+        std::vector<Postable<void(Status)>> callbacks;
+        {
+          absl::MutexLock lock(&waiters->mu);
+          callbacks.swap(waiters->callbacks);
+          waiters->in_flight = false;
+        }
+        for (auto &cb : callbacks) {
+          std::move(cb).Dispatch("RedisStoreClient.AsyncCheckHealth", status);
+        }
+      };
 
   primary_context_->RunArgvAsync({"PING"}, redis_callback, kNoTable);
 }

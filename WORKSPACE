@@ -63,6 +63,15 @@ http_archive(
 # protobuf_deps() and rules_foreign_cc_dependencies() skips theirs.
 http_archive(
     name = "rules_python",
+    patch_args = ["-p1"],
+    patches = [
+        # The launcher sets PYTHONSAFEPATH=1, which Python 3.11+ honors by
+        # leaving the script's directory off sys.path. Tests that import a
+        # sibling file (doc examples, release smoke tests, accelerator mocks)
+        # then fail, and the variable leaks into every subprocess. Drop it so
+        # 3.11+ behaves as 3.10 always has.
+        "//thirdparty/patches:rules_python-no-safepath.patch",
+    ],
     sha256 = "690e0141724abb568267e003c7b6d9a54925df40c275a870a4d934161dc9dd53",
     strip_prefix = "rules_python-0.40.0",
     urls = [
@@ -130,18 +139,18 @@ hedron_compile_commands_setup()
 load("@rules_python//python:repositories.bzl", "python_register_toolchains")
 
 python_register_toolchains(
-    name = "python3_10",
+    name = "python3_11",
     # rules_python >= ~0.23 chmods the hermetic interpreter read-only and then fails
     # if the current user can still write to it. Ray's CI containers run as root, so
     # that check fires on every job. The read-only install exists to keep .pyc writes
     # out of the fetched tree; this toolchain is CI-infra only (see bazel/BUILD.bazel)
     # and the containers are ephemeral, so the determinism it protects is not at risk.
     ignore_root_user_error = True,
-    python_version = "3.10",
+    python_version = "3.11",
     register_toolchains = False,
 )
 
-load("@python3_10//:defs.bzl", python310 = "interpreter")
+load("@python3_11//:defs.bzl", python311 = "interpreter")
 load("@rules_python//python/pip_install:repositories.bzl", "pip_install_dependencies")
 
 # The pip that whl_library shells out to, overridden ahead of the one rules_python
@@ -214,20 +223,20 @@ load("@rules_python//python:pip.bzl", "pip_parse")
 
 # For CI scripts use only; not for ray testing.
 pip_parse(
-    name = "py_deps_py310",
-    python_interpreter_target = python310,
-    requirements_lock = "//release:requirements_py310.txt",
+    name = "py_deps_py311",
+    python_interpreter_target = python311,
+    requirements_lock = "//release:requirements_py311.txt",
 )
 
-load("@py_deps_py310//:requirements.bzl", install_py_deps_py310 = "install_deps")
+load("@py_deps_py311//:requirements.bzl", install_py_deps_py311 = "install_deps")
 
-install_py_deps_py310()
+install_py_deps_py311()
 
-register_toolchains("//bazel:py310_toolchain")
+register_toolchains("//bazel:py311_toolchain")
 
 register_execution_platforms(
     "@local_config_platform//:host",
-    "//bazel:py310_platform",
+    "//bazel:py311_platform",
 )
 
 http_archive(
@@ -242,6 +251,12 @@ filegroup(
     sha256 = "daa629648e1d1d10fc8bde5e6ce4176cbc0cd48a32211b28c3fd806e0fa5f29b",
     urls = ["https://github.com/google/go-containerregistry/releases/download/v0.19.0/go-containerregistry_Linux_x86_64.tar.gz"],
 )
+
+# The Trivy pin lives in its own file, owned by ray-ci, so a bump never edits
+# WORKSPACE.
+load("//ci/ray_ci/automation/trivy/pin:trivy_versions.bzl", "trivy_repositories")
+
+trivy_repositories()
 
 http_archive(
     name = "registry_x86_64",

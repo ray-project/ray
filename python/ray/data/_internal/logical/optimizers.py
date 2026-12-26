@@ -28,6 +28,7 @@ from ray.data._internal.logical.rules import (
     PredicatePushdown,
     ProjectionPushdown,
     PushdownCountFiles,
+    PushdownMinMaxFiles,
     SetReadParallelismRule,
     TopNRewriteRule,
 )
@@ -44,6 +45,7 @@ _LOGICAL_RULESET = Ruleset(
         CombineShuffles,
         CombineDownloads,
         PushdownCountFiles,
+        PushdownMinMaxFiles,
         TopNRewriteRule,
     ]
 )
@@ -60,6 +62,25 @@ _PHYSICAL_RULESET = Ruleset(
 )
 
 
+class _FuseOperatorsForPlan(Rule):
+    """Select fusion using the plan's context without mutating shared rules."""
+
+    def apply(self, plan: PhysicalPlan) -> PhysicalPlan:
+        from ray.data._internal.execution.execution_flags import (
+            actor_only_backend_enabled,
+        )
+        from ray.data._internal.experimental.logical.rules.operator_fusion import (
+            FuseOperators as ExperimentalFuseOperators,
+        )
+
+        rule_cls = (
+            ExperimentalFuseOperators
+            if actor_only_backend_enabled(plan.context)
+            else FuseOperators
+        )
+        return rule_cls().apply(plan)
+
+
 @DeveloperAPI
 def get_logical_ruleset() -> Ruleset:
     return _LOGICAL_RULESET
@@ -67,6 +88,11 @@ def get_logical_ruleset() -> Ruleset:
 
 @DeveloperAPI
 def get_physical_ruleset() -> Ruleset:
+    """Return the shared, configurable physical ruleset.
+
+    The default fusion rule is dispatched by PhysicalOptimizer using each
+    plan's DataContext; backend selection does not mutate this ruleset.
+    """
     return _PHYSICAL_RULESET
 
 
@@ -98,7 +124,10 @@ class PhysicalOptimizer(Optimizer):
 
     @property
     def rules(self) -> List[Rule]:
-        return [rule_cls() for rule_cls in get_physical_ruleset()]
+        return [
+            _FuseOperatorsForPlan() if rule_cls is FuseOperators else rule_cls()
+            for rule_cls in get_physical_ruleset()
+        ]
 
 
 def get_execution_plan(
