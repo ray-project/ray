@@ -361,8 +361,8 @@ class TorchSquashedGaussian(TorchDistribution):
         # Return class instance.
         return cls(loc=loc, scale=scale, low=low, high=high, **kwargs)
 
-    @override(TorchDistribution)
-    def to_deterministic(self) -> Distribution:
+    @override(Distribution)
+    def to_deterministic(self) -> "TorchDeterministic":
         """Return the Gaussian location squashed and scaled to the action bounds."""
         return TorchDeterministic(loc=self._squash(self._dist.loc))
 
