@@ -1,13 +1,17 @@
+import asyncio
 import concurrent.futures
 import os
 import sys
 import threading
 from tempfile import NamedTemporaryFile
+from types import SimpleNamespace
 
 import pytest
 
+import ray
 from ray.dashboard.modules.job.common import JobSubmitRequest
 from ray.dashboard.modules.job.job_log_storage_client import JobLogStorageClient
+from ray.dashboard.modules.job.job_supervisor import JobSupervisor
 from ray.dashboard.modules.job.utils import (
     fast_tail_last_n_lines,
     file_tail_iterator,
@@ -261,6 +265,31 @@ class TestIterLine:
 
         # Calls should continue returning None after file deleted.
         assert await anext(it) is None
+
+
+class TestNonUtf8AndWindows:
+    @pytest.mark.asyncio
+    async def test_file_tail_iterator_non_utf8_bytes(self, tmp):
+        """Bad bytes are replaced, and don't look like a rotation."""
+        with open(tmp, "wb") as f:
+            f.write(b"caf\xe9\n")
+        it = file_tail_iterator(tmp)
+        assert await anext(it) == ["caf\ufffd\n"]
+
+        with open(tmp, "ab") as f:
+            f.write(b"ok\n")
+        assert await anext(it) == ["ok\n"]
+        assert await anext(it) is None
+
+    @pytest.mark.asyncio
+    async def test_rotation_skipped_on_windows(self, monkeypatch):
+        node = SimpleNamespace(max_bytes=1, backup_count=1)
+        monkeypatch.setattr(ray._private.worker, "_global_node", node)
+        monkeypatch.setattr(sys, "platform", "win32")
+        # Returns straight away instead of entering the polling loop.
+        await asyncio.wait_for(
+            JobSupervisor._rotate_driver_log_if_needed(None, "unused"), timeout=1
+        )
 
 
 class TestJobLogStorageClientRotation:

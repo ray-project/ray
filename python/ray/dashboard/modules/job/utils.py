@@ -88,8 +88,11 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
     # line.encode(file_encoding), always matches what was actually
     # decoded from disk.
     file_encoding = "utf-8"
+    # Drivers can write bytes that aren't valid UTF-8. surrogateescape lets us
+    # encode a line back to its exact original bytes for the count below.
+    errors = "surrogateescape"
 
-    with open(path, "r", encoding=file_encoding) as f:
+    with open(path, "r", encoding=file_encoding, errors=errors) as f:
         lines = []
 
         chunk_char_count = 0
@@ -165,9 +168,11 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
             #   - '\n' for an empty line in the file
             if curr_line != EOF:
                 # Add line to current chunk
-                lines.append(curr_line)
+                raw = curr_line.encode(file_encoding, errors)
+                # Surrogates can't be sent to clients, so replace bad bytes.
+                lines.append(raw.decode(file_encoding, "replace"))
                 chunk_char_count += len(curr_line)
-                bytes_read += len(curr_line.encode(file_encoding))
+                bytes_read += len(raw)
                 last_seen_size = max(last_seen_size, bytes_read)
             else:
                 # If EOF is reached sleep for 1s before continuing

@@ -340,6 +340,11 @@ class JobSupervisor:
         if max_bytes <= 0:
             # Rotation disabled, matches convention used elsewhere in Ray.
             return
+        if sys.platform == "win32":
+            # copytruncate relies on the driver writing in O_APPEND mode. On
+            # Windows the inherited handle doesn't keep append mode
+            # (CPython bpo-45237), so truncating would corrupt the log.
+            return
         check_period_s = float(
             os.environ.get(
                 "RAY_JOB_LOG_ROTATION_CHECK_PERIOD_S",
