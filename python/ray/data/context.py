@@ -839,8 +839,8 @@ class DataContext:
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
             ``ray.data.read_text()``, ``ray.data.read_json()``,
             ``ray.data.read_audio()``, ``ray.data.read_webdataset()``,
-            ``ray.data.read_delta()`` and ``ray.data.read_iceberg()`` route through
-            the DataSourceV2 pipeline.
+            ``ray.data.read_binary_files()``, ``ray.data.read_delta()`` and
+            ``ray.data.read_iceberg()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
         small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
