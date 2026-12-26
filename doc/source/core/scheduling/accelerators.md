@@ -55,6 +55,12 @@ Ray Core natively supports the following accelerators:
 * - Mobilint MBLT
   - MBLT
   - Experimental, supported by the community
+* - Enflame GCU
+  - GCU
+  - Experimental, supported by the community
+* - Hygon DCU
+  - DCU
+  - Experimental, supported by the community
 ```
 
 ## Starting Ray nodes with accelerators
@@ -160,6 +166,20 @@ llm = LLM(model_path, devices=os.environ["FURIOSA_DEVICES"])
 :sync: Mobilint MBLT
 :::{tip}
 You can set the `QBRUNTIME_VISIBLE_DEVICES` environment variable before starting a Ray node to limit the Mobilint MBLTs that are visible to Ray. For example, `QBRUNTIME_VISIBLE_DEVICES=1,3 ray start --head --resources='{"MBLT": 2}'` lets Ray only see devices 1 and 3.
+:::
+::::
+
+::::{tab-item} Enflame GCU
+:sync: Enflame GCU
+:::{tip}
+You can set the `ENFLAME_VISIBLE_DEVICES` environment variable before starting a Ray node to limit the Enflame GCUs that are visible to Ray. For example, `ENFLAME_VISIBLE_DEVICES=1,3 ray start --head --resources='{"GCU": 2}'` lets Ray only see devices 1 and 3. Ray also reads the legacy `TOPS_VISIBLE_DEVICES` variable used by older TopsRider releases.
+:::
+::::
+
+::::{tab-item} Hygon DCU
+:sync: Hygon DCU
+:::{tip}
+You can set the `DCU_VISIBLE_DEVICES` environment variable before starting a Ray node to limit the Hygon DCUs that are visible to Ray. For example, `DCU_VISIBLE_DEVICES=1,3 ray start --head --resources='{"DCU": 2}'` lets Ray only see devices 1 and 3. DTK exposes DCUs to PyTorch as CUDA-like devices, so Ray also reads and sets `HIP_VISIBLE_DEVICES`, which is the variable that narrows the device view of the runtime.
 :::
 ::::
 :::::
@@ -653,6 +673,78 @@ ray.get(mblt_task.remote())
 (MBLTActor pid=52420) QBRUNTIME_VISIBLE_DEVICES: 0
 (mblt_task pid=51830) MBLT IDs: [1]
 (mblt_task pid=51830) QBRUNTIME_VISIBLE_DEVICES: 1
+```
+:::
+
+:::{tab-item} Enflame GCU
+:sync: Enflame GCU
+```python
+import os
+import ray
+
+ray.init(resources={"GCU": 2})
+
+@ray.remote(resources={"GCU": 1})
+class GCUActor:
+    def ping(self):
+        print("GCU IDs: {}".format(ray.get_runtime_context().get_accelerator_ids()["GCU"]))
+        print("ENFLAME_VISIBLE_DEVICES: {}".format(os.environ["ENFLAME_VISIBLE_DEVICES"]))
+
+@ray.remote(resources={"GCU": 1})
+def gcu_task():
+    print("GCU IDs: {}".format(ray.get_runtime_context().get_accelerator_ids()["GCU"]))
+    print("ENFLAME_VISIBLE_DEVICES: {}".format(os.environ["ENFLAME_VISIBLE_DEVICES"]))
+
+gcu_actor = GCUActor.remote()
+ray.get(gcu_actor.ping.remote())
+# The actor uses the first GCU so the task uses the second one.
+ray.get(gcu_task.remote())
+```
+
+```text
+(GCUActor pid=52420) GCU IDs: ['0']
+(GCUActor pid=52420) ENFLAME_VISIBLE_DEVICES: 0
+(gcu_task pid=51830) GCU IDs: ['1']
+(gcu_task pid=51830) ENFLAME_VISIBLE_DEVICES: 1
+```
+
+Ray sets both `ENFLAME_VISIBLE_DEVICES` and `TOPS_VISIBLE_DEVICES` to the assigned GCU IDs.
+:::
+
+:::{tab-item} Hygon DCU
+:sync: Hygon DCU
+```python
+import os
+import ray
+
+ray.init(resources={"DCU": 2})
+
+@ray.remote(resources={"DCU": 1})
+class DCUActor:
+    def ping(self):
+        print("DCU IDs: {}".format(ray.get_runtime_context().get_accelerator_ids()["DCU"]))
+        print("DCU_VISIBLE_DEVICES: {}".format(os.environ["DCU_VISIBLE_DEVICES"]))
+        print("HIP_VISIBLE_DEVICES: {}".format(os.environ["HIP_VISIBLE_DEVICES"]))
+
+@ray.remote(resources={"DCU": 1})
+def dcu_task():
+    print("DCU IDs: {}".format(ray.get_runtime_context().get_accelerator_ids()["DCU"]))
+    print("DCU_VISIBLE_DEVICES: {}".format(os.environ["DCU_VISIBLE_DEVICES"]))
+    print("HIP_VISIBLE_DEVICES: {}".format(os.environ["HIP_VISIBLE_DEVICES"]))
+
+dcu_actor = DCUActor.remote()
+ray.get(dcu_actor.ping.remote())
+# The actor uses the first DCU so the task uses the second one.
+ray.get(dcu_task.remote())
+```
+
+```text
+(DCUActor pid=52420) DCU IDs: ['0']
+(DCUActor pid=52420) DCU_VISIBLE_DEVICES: 0
+(DCUActor pid=52420) HIP_VISIBLE_DEVICES: 0
+(dcu_task pid=51830) DCU IDs: ['1']
+(dcu_task pid=51830) DCU_VISIBLE_DEVICES: 1
+(dcu_task pid=51830) HIP_VISIBLE_DEVICES: 1
 ```
 :::
 ::::
