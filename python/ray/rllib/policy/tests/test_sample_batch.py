@@ -1,12 +1,14 @@
 import copy
 import functools
 import os
+import tracemalloc
 import unittest
 
 import numpy as np
 import torch
 
 import ray
+from ray.rllib.core.columns import Columns
 from ray.rllib.models.repeated_values import RepeatedValues
 from ray.rllib.policy.sample_batch import (
     SampleBatch,
@@ -361,6 +363,147 @@ class TestSampleBatch(unittest.TestCase):
         # Make sure, intercepted values are NOT the original ones (before the shuffle),
         # but have also been shuffled.
         check(s["a"], [2, 3, 4, 3, 4, 5, 4, 5, 6, 5, 6, 7, 6, 7, 8], false=True)
+
+    @staticmethod
+    def _reference_shuffled_columns(batch_data, permutation):
+        """Reference `v[permutation]` shuffle semantics for every column."""
+        reference = {}
+        for key, value in batch_data.items():
+            if key == Columns.INFOS:
+                continue
+
+            reference[key] = tree.map_structure(
+                lambda v: v[permutation], value
+            )
+
+        infos = batch_data.get(Columns.INFOS)
+        if infos is not None:
+            if isinstance(infos, list):
+                reference[Columns.INFOS] = [infos[int(i)] for i in permutation]
+            else:
+                reference[Columns.INFOS] = infos[permutation]
+        return reference
+
+    def test_shuffle_docstring_example(self):
+        np.random.seed(0)
+        batch = SampleBatch({"a": [1, 2, 3, 4]})
+        check(batch.shuffle()["a"], [3, 4, 2, 1])
+
+    def test_shuffle_row_order_matches_reference(self):
+        original = {
+            "a": np.arange(8, dtype=np.int32),
+            "b": np.arange(8 * 4, dtype=np.float32).reshape(8, 4),
+            "nested": {"c": np.arange(8 * 2, dtype=np.float64).reshape(8, 2)},
+        }
+        readonly = np.arange(8, dtype=np.int32)
+        readonly.flags.writeable = False
+        original["readonly"] = readonly
+
+        infos_list = [{"t": i} for i in range(8)]
+        original[Columns.INFOS] = copy.deepcopy(infos_list)
+
+        np.random.seed(7)
+        permutation = np.random.permutation(8)
+
+        batch = SampleBatch(copy.deepcopy(original))
+        np.random.seed(7)
+        batch.shuffle()
+
+        reference = self._reference_shuffled_columns(original, permutation)
+        for key in reference:
+            check(batch[key], reference[key])
+
+        for i, ref_info in enumerate(reference[Columns.INFOS]):
+            self.assertEqual(batch[Columns.INFOS][i], ref_info)
+        self.assertFalse(original["readonly"].flags.writeable)
+        check(batch["readonly"], reference["readonly"])
+
+    def test_shuffle_zero_padded_seq_lens(self):
+        seq_lens = np.array([2, 3, 1], dtype=np.int32)
+        original = {
+            "a": np.arange(len(seq_lens) * 4, dtype=np.int32).reshape(len(seq_lens), 4),
+            SampleBatch.SEQ_LENS: seq_lens.copy(),
+        }
+
+        np.random.seed(11)
+        permutation = np.random.permutation(len(seq_lens))
+
+        batch = SampleBatch(copy.deepcopy(original), _zero_padded=True)
+        np.random.seed(11)
+        batch.shuffle()
+
+        reference = self._reference_shuffled_columns(original, permutation)
+        check(batch["a"], reference["a"])
+        check(batch[SampleBatch.SEQ_LENS], reference[SampleBatch.SEQ_LENS])
+
+    def test_shuffle_peak_memory_overhead(self):
+        n_rows, n_cols = 2048, 512
+        column_data = {
+            f"col_{i}": np.random.randn(n_rows, n_cols).astype(np.float32)
+            for i in range(4)
+        }
+
+        def legacy_shuffle_peak():
+            tracemalloc.start()
+            batch = SampleBatch({k: v.copy() for k, v in column_data.items()})
+            permutation = np.random.permutation(batch.count)
+            shuffled = tree.map_structure(lambda v: v[permutation], dict(batch))
+            batch.update(shuffled)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            return peak
+
+        def per_column_shuffle_peak():
+            tracemalloc.start()
+            batch = SampleBatch({k: v.copy() for k, v in column_data.items()})
+            batch.shuffle()
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            return peak
+
+        np.random.seed(99)
+        legacy_peak = legacy_shuffle_peak()
+        np.random.seed(99)
+        per_column_peak = per_column_shuffle_peak()
+
+        self.assertGreater(
+            legacy_peak,
+            per_column_peak * 1.5,
+            msg=(
+                f"legacy shuffle peak traced memory ({legacy_peak}) should be "
+                f"substantially higher than the per-column path ({per_column_peak})"
+            ),
+        )
+
+    def test_shuffle_shared_array_columns(self):
+        np.random.seed(21)
+        permutation = np.random.permutation(6)
+        shared = np.arange(6, dtype=np.int32)
+
+        batch = SampleBatch({"a": shared, "b": shared})
+        np.random.seed(21)
+        batch.shuffle()
+
+        legacy_shuffled = tree.map_structure(
+            lambda v: v[permutation], {"a": shared, "b": shared}
+        )
+        check(batch["a"], legacy_shuffled["a"])
+        check(batch["b"], legacy_shuffled["b"])
+        check(shared, np.arange(6, dtype=np.int32))
+        check(batch["a"], batch["b"])
+
+    def test_shuffle_does_not_mutate_external_array_references(self):
+        np.random.seed(33)
+        external = np.arange(5, dtype=np.int32)
+        snapshot = external.copy()
+
+        batch = SampleBatch({"a": external, "nested": {"b": external}})
+        np.random.seed(33)
+        batch.shuffle()
+
+        check(external, snapshot)
+        self.assertIsNot(batch["a"], external)
+        self.assertIsNot(batch["nested"]["b"], external)
 
     def test_to_device(self):
         """Tests whether to_device works properly under different circumstances"""
