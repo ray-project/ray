@@ -551,7 +551,7 @@ def _normalize_numpy_tensor_array(
     tensors as ``timestamp[s]`` instead), and NumPy accepts non-native byte
     order while Arrow reads numbers as native-endian.
     """
-    if arr.dtype.kind in "iufmM" and not arr.dtype.isnative:
+    if arr.dtype.kind in "iufmM" and arr.dtype.newbyteorder("=") != arr.dtype:
         arr = arr.astype(arr.dtype.newbyteorder("="))
     timestamp_dtype = _try_infer_pa_timestamp_type(arr)
     if timestamp_dtype:
