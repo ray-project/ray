@@ -429,7 +429,11 @@ class OnlineBinPacker(FilePartitioner):
         requires_global_input: bool = True,
         file_open_cost_bytes: int = 0,
     ):
-        if type(file_open_cost_bytes) is not int or file_open_cost_bytes < 0:
+        if (
+            isinstance(file_open_cost_bytes, bool)
+            or not isinstance(file_open_cost_bytes, int)
+            or file_open_cost_bytes < 0
+        ):
             raise ValueError("file_open_cost_bytes must be a non-negative integer")
         # ``max_bin_bytes`` doubles as the "file turns heavy" isolate threshold.
         self._cap = max_bin_bytes

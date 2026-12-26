@@ -142,7 +142,7 @@ def test_open_cost_skips_metadata_only_runs() -> None:
 
 
 def test_open_cost_larger_than_capacity_still_emits_each_unit() -> None:
-    assert _pack([_units("a", [1, 1])], 1, file_open_cost_bytes=2) == [
+    assert _pack([_units("a", [1, 1])], 2, file_open_cost_bytes=3) == [
         {"a": [0]},
         {"a": [1]},
     ]
