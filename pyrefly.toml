@@ -21,6 +21,7 @@ ignore-missing-imports = [
     "delta_sharing.*",
     "deltalake.*",
     "fastavro.*",
+    "filelock.*",
     "freezegun.*",
     "fsspec.*",
     "google.cloud.*",
