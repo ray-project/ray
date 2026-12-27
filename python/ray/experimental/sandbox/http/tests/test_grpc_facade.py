@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,7 +44,7 @@ from ray.experimental.sandbox.http.tests.conftest import (
 
 # Each test gets its own port so a leftover HTTP/2 connection from a prior test
 # can never bleed into the next one.
-_next_port = iter(range(50917, 50947))
+_next_port = iter(range(50857, 50957))
 
 _TOKEN = "facade-test-token"
 # The token as the client SDK presents it on the control plane (its token
@@ -374,6 +375,164 @@ class _DeadHandle:
                 return asyncio.get_running_loop().create_task(_raise())
 
         return _Method()
+
+
+def _watch_describe(monkeypatch, host: Any, on_call: Any = None) -> List[Tuple]:
+    """Record each ``describe`` that ``host`` answers: the wait it was asked
+    for and the status it answered with."""
+    answers: List[Tuple] = []
+    describe = host.describe
+
+    async def watched(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        if on_call is not None:
+            on_call()
+        info = await describe(*args, **kwargs)
+        answers.append((kwargs.get("wait_seconds", 0.0), info["status"]))
+        return info
+
+    monkeypatch.setattr(host, "describe", watched)
+    return answers
+
+
+async def _wait_for_start(runtime: FakeSandboxRuntime) -> None:
+    """Return once the sandbox on ``runtime`` is starting."""
+
+    async def poll() -> None:
+        while not runtime.create_calls:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout=5.0)
+
+
+def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
+    """The SDK sleeps half a second after each empty answer, so the call is
+    held while the sandbox boots and answers once it runs, rather than on
+    each step of the boot."""
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[List[Tuple], List[Tuple], str, str]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.pull_gate = threading.Event()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                # The host observes the completed pull on this event loop, so
+                # its long poll starts before it yields to that transition.
+                answers = _watch_describe(
+                    monkeypatch,
+                    resolver.handles[sandbox_id].host,
+                    on_call=runtime.pull_gate.set,
+                )
+                call = asyncio.ensure_future(
+                    control.SandboxGetTaskId(
+                        api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                    )
+                )
+                await _wait_for_start(runtime)
+                # Pulled, and now starting: the earlier facade answered here
+                # with an empty task id. The host runs on this loop, so a
+                # describe woken by that step has answered a few turns later.
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                while_starting = list(answers)
+                runtime.create_gate.set()
+                reply = await asyncio.wait_for(call, timeout=5.0)
+                return while_starting, answers, reply.task_id, sandbox_id
+            finally:
+                runtime.pull_gate.set()
+                runtime.create_gate.set()
+                await channel.close()
+
+    while_starting, answers, task_id, sandbox_id = asyncio.run(scenario())
+    assert while_starting == []
+    assert answers == [(grpc_facade._TASK_ID_HOLD_SECONDS, "running")]
+    assert task_id == sandbox_id
+
+
+def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) -> None:
+    monkeypatch.setattr(grpc_facade, "_TASK_ID_HOLD_SECONDS", 0.1)
+    # Far past the bound on the call below, so the answer can only be the
+    # host's own at the end of its hold, not the facade giving up on the host.
+    monkeypatch.setattr(grpc_facade, "_TASK_ID_GRACE_SECONDS", 60.0)
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[str, List[Tuple]]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
+                )
+                await _wait_for_start(runtime)
+                reply = await asyncio.wait_for(
+                    control.SandboxGetTaskId(
+                        api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                    ),
+                    timeout=5.0,
+                )
+                return reply.task_id, answers
+            finally:
+                runtime.create_gate.set()
+                await channel.close()
+
+    task_id, answers = asyncio.run(scenario())
+    assert task_id == ""
+    assert answers == [(0.1, "starting")]
+
+
+def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
+    """A caller whose deadline is shorter than the hold gets the empty task
+    id it polls on rather than DEADLINE_EXCEEDED, whether the sandbox is
+    still booting or its host has not answered."""
+    port = next(_next_port)
+    deadline = 3.0
+
+    async def scenario() -> Tuple[List[Tuple], List[str]]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        # An actor that never answers, as one still being scheduled.
+        never = types.SimpleNamespace(
+            remote=lambda **kwargs: asyncio.get_running_loop().create_future()
+        )
+        resolver.handles["sb-stalled0001"] = types.SimpleNamespace(describe=never)
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
+                )
+                await _wait_for_start(runtime)
+                replies = await asyncio.gather(
+                    *(
+                        control.SandboxGetTaskId(
+                            api_pb2.SandboxGetTaskIdRequest(sandbox_id=each),
+                            timeout=deadline,
+                        )
+                        for each in (sandbox_id, "sb-stalled0001")
+                    )
+                )
+                return answers, [reply.task_id for reply in replies]
+            finally:
+                runtime.create_gate.set()
+                await channel.close()
+
+    answers, task_ids = asyncio.run(scenario())
+    assert task_ids == ["", ""]
+    ((hold, status),) = answers
+    assert status == "starting"
+    assert hold == pytest.approx(deadline / 3, abs=0.2)
 
 
 def test_named_create_replaces_dead_actor() -> None:
@@ -818,14 +977,22 @@ def test_set_network_access_refusals() -> None:
     assert calls == [0, 0]
 
 
-def test_read_missing_file_is_typed() -> None:
-    """A missing file surfaces as a NotFound fs error on the exec's stderr."""
+@pytest.mark.parametrize(
+    "path, error_kind", [("/missing", "NotFound"), ("/big", "FileTooLarge")]
+)
+def test_read_failures_are_typed(path: str, error_kind: str) -> None:
+    """A missing file, or one over max_file_bytes, surfaces as the client
+    SDK's typed fs error on the exec's stderr."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
     port = next(_next_port)
 
     async def scenario() -> Tuple[int, bytes]:
         resolver = FakeResolver()
         resolver.next_runtime = FakeSandboxRuntime()
-        async with _Facade(resolver, port):
+        resolver.next_runtime.readable_files["/big"] = b"12345"
+        settings = SandboxAPISettings(max_file_bytes=4)
+        async with _Facade(resolver, port, settings):
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -836,7 +1003,7 @@ def test_read_missing_file_is_typed() -> None:
                         exec_id="ex-miss",
                         command_args=[
                             _FS_TOOLS_PATH,
-                            json.dumps({"ReadFile": {"path": "/missing"}}),
+                            json.dumps({"ReadFile": {"path": path}}),
                         ],
                     )
                 )
@@ -862,7 +1029,55 @@ def test_read_missing_file_is_typed() -> None:
 
     code, stderr = asyncio.run(scenario())
     assert code == 1
-    assert json.loads(stderr)["error_kind"] == "NotFound"
+    assert json.loads(stderr)["error_kind"] == error_kind
+
+
+def test_file_reads_count_against_max_exec_history_bytes() -> None:
+    """A read's content counts, and an evicted read answers like one the
+    count cap evicted."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[bytes, Any, bytes]:
+        resolver = FakeResolver()
+        resolver.next_runtime = FakeSandboxRuntime()
+        resolver.next_runtime.readable_files.update({"/a": b"a" * 8, "/b": b"b" * 4})
+        settings = SandboxAPISettings(
+            max_output_bytes=4, max_file_bytes=8, max_exec_history_bytes=8
+        )
+        async with _Facade(resolver, port, settings):
+            channel, control, router = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                await _wait_running(control, sandbox_id)
+
+                async def read(exec_id: str, path: str) -> None:
+                    await router.TaskExecStart(
+                        sr_pb2.TaskExecStartRequest(
+                            task_id=sandbox_id,
+                            exec_id=exec_id,
+                            command_args=[
+                                _FS_TOOLS_PATH,
+                                json.dumps({"ReadFile": {"path": path}}),
+                            ],
+                        )
+                    )
+
+                await read("ex-a", "/a")
+                first = await _read_stdout(router, sandbox_id, "ex-a")
+                await read("ex-b", "/b")
+                with pytest.raises(grpc.aio.AioRpcError) as evicted:
+                    await _read_stdout(router, sandbox_id, "ex-a")
+                second = await _read_stdout(router, sandbox_id, "ex-b")
+                return first, evicted.value.code(), second
+            finally:
+                await channel.close()
+
+    first, evicted, second = asyncio.run(scenario())
+    assert first == b"a" * 8
+    assert evicted == StatusCode.NOT_FOUND
+    assert second == b"b" * 4
 
 
 def test_build_step_images_are_rejected() -> None:
@@ -943,6 +1158,17 @@ def test_only_named_creates_are_get_or_create() -> None:
         return [options["get_if_exists"] for options in resolver.create_options]
 
     assert asyncio.run(scenario()) == [True, False]
+
+
+def test_file_too_large_without_error_detail():
+    error = grpc_facade._job_stream(
+        {"kind": "read", "status": "error", "failure_code": "too_large"},
+        want_stdout=False,
+    )
+    assert json.loads(error) == {
+        "error_kind": "FileTooLarge",
+        "message": "file exceeds the size limit",
+    }
 
 
 def test_malformed_image_and_fs_commands_are_invalid() -> None:

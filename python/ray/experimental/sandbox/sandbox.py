@@ -6,7 +6,6 @@ from ray.experimental.sandbox.backend.base import (
     SandboxStatus,
 )
 from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
-from ray.experimental.sandbox.exceptions import SandboxNotFoundError
 from ray.experimental.sandbox.runtime import SandboxRuntime
 
 
@@ -180,12 +179,7 @@ class Sandbox:
         Returns:
             SandboxConfig of the sandbox instance.
         """
-        meta = self.runtime._backend._sandbox_metadata.get(self.instance_id)
-        if not meta:
-            raise SandboxNotFoundError(
-                f"Sandbox '{self.instance_id}' not found or already deleted."
-            )
-        return meta["config"]
+        return self.runtime.backend.get_config(self.instance_id)
 
     def exec(
         self,

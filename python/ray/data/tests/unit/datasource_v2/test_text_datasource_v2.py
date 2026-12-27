@@ -27,6 +27,7 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import Partiti
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 TEXT_SCHEMA = pa.schema([(TEXT_COLUMN_NAME, pa.string())])
 
@@ -37,16 +38,8 @@ def _write(path: Path, content: str, encoding: str = "utf-8") -> Path:
     return path
 
 
-def _manifest(*paths: Path) -> FileManifest:
-    return FileManifest.construct_manifest(
-        paths=[str(path) for path in paths],
-        sizes=[path.stat().st_size for path in paths],
-        chunk_metadatas=[None] * len(paths),
-    )
-
-
 def _read(reader: TextReader, *paths: Path) -> pa.Table:
-    tables = list(reader.read(_manifest(*paths)))
+    tables = list(reader.read(manifest_of(*paths)))
     if not tables:
         return TEXT_SCHEMA.empty_table()
     return pa.concat_tables(tables)
@@ -63,7 +56,7 @@ def test_reader_yields_one_table_per_file_in_manifest_order(tmp_path):
     first = _write(tmp_path / "a.txt", "hello\nworld\n")
     second = _write(tmp_path / "b.txt", "goodbye")
 
-    tables = list(TextReader().read(_manifest(first, second)))
+    tables = list(TextReader().read(manifest_of(first, second)))
 
     assert [table.column(TEXT_COLUMN_NAME).to_pylist() for table in tables] == [
         ["hello", "world"],
@@ -101,7 +94,7 @@ def test_reader_decodes_with_the_requested_encoding(tmp_path):
 
 def test_reader_empty_file_yields_no_tables(tmp_path):
     path = _write(tmp_path / "empty.txt", "")
-    assert list(TextReader().read(_manifest(path))) == []
+    assert list(TextReader().read(manifest_of(path))) == []
 
 
 def test_reader_limit_stops_within_and_across_files(tmp_path):
@@ -129,7 +122,7 @@ def test_reader_empty_projection_preserves_rows(tmp_path):
     path = _write(tmp_path / "data.txt", "a\nb\nc\n")
 
     scanner = TextScanner(schema=TEXT_SCHEMA).prune_columns([])
-    tables = list(scanner.create_reader().read(_manifest(path)))
+    tables = list(scanner.create_reader().read(manifest_of(path)))
 
     assert scanner.read_schema().names == []
     assert sum(table.num_rows for table in tables) == 3
@@ -184,7 +177,7 @@ def test_reader_null_fills_partition_columns_of_root_files(tmp_path):
         schema=schema,
     )
 
-    tables = list(reader.read(_manifest(root, nested)))
+    tables = list(reader.read(manifest_of(root, nested)))
 
     assert [table.schema for table in tables] == [schema, schema]
     assert pa.concat_tables(tables).to_pylist() == [
@@ -201,7 +194,7 @@ def test_reader_rejects_partition_field_named_text(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Partition field 'text'"):
-        list(reader.read(_manifest(path)))
+        list(reader.read(manifest_of(path)))
 
 
 def test_reader_rejects_root_file_when_partition_type_is_declared(tmp_path):
@@ -213,7 +206,7 @@ def test_reader_rejects_root_file_when_partition_type_is_declared(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Expected partition field 'year'"):
-        list(reader.read(_manifest(root)))
+        list(reader.read(manifest_of(root)))
 
 
 def _snappy_stream_compress(data: bytes) -> bytes:
@@ -306,7 +299,7 @@ def test_scanner_options_and_pushdowns_reach_the_reader(tmp_path):
         .push_limit(9)
     )
 
-    tables = list(scanner.create_reader().read(_manifest(path)))
+    tables = list(scanner.create_reader().read(manifest_of(path)))
 
     assert pa.concat_tables(tables).column(TEXT_COLUMN_NAME).to_pylist() == [
         "café",
@@ -328,7 +321,7 @@ def test_scanner_prunes_partitions_by_typed_path_values_and_keeps_root_files(
         ),
     ).prune_partitions(col("year") == 2024)
 
-    pruned = scanner.prune_input_split(_manifest(kept, dropped, root))
+    pruned = scanner.prune_input_split(manifest_of(kept, dropped, root))
     rows = pa.concat_tables(list(scanner.create_reader().read(pruned))).to_pylist()
 
     assert pruned.paths.tolist() == [str(kept), str(root)]
@@ -362,7 +355,7 @@ def test_datasource_infer_schema_adds_partition_and_path_columns(tmp_path):
         include_paths=True,
     )
 
-    schema = datasource.infer_schema(_manifest(first, second))
+    schema = datasource.infer_schema(manifest_of(first, second))
 
     assert schema == pa.schema(
         [(TEXT_COLUMN_NAME, pa.string()), ("year", pa.int64()), ("path", pa.string())]
@@ -377,7 +370,7 @@ def test_datasource_infer_schema_with_untyped_root_file(tmp_path):
         partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
     )
 
-    schema = datasource.infer_schema(_manifest(root, nested))
+    schema = datasource.infer_schema(manifest_of(root, nested))
 
     assert schema == pa.schema([(TEXT_COLUMN_NAME, pa.string()), ("year", pa.string())])
 
@@ -390,7 +383,7 @@ def test_datasource_infer_schema_rejects_partition_field_named_text(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Partition field 'text'"):
-        datasource.infer_schema(_manifest(path))
+        datasource.infer_schema(manifest_of(path))
 
 
 def test_datasource_filesystem_retries_listing_errors(tmp_path):
@@ -467,7 +460,7 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
     path = tmp_path / "data.txt"
     path.write_bytes(gzip.compress("café\n\n".encode("latin-1")))
     reader = datasource.create_scanner(schema).create_reader()
-    assert pa.concat_tables(list(reader.read(_manifest(path)))).to_pylist() == [
+    assert pa.concat_tables(list(reader.read(manifest_of(path)))).to_pylist() == [
         {TEXT_COLUMN_NAME: "café", "path": str(path)},
         {TEXT_COLUMN_NAME: "", "path": str(path)},
     ]

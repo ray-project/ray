@@ -39,6 +39,7 @@ class PushBasedDataConfig(DataConfig):
         dataset_checkpoint_configs: Optional[
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
+        equal: bool = True,
     ):
         """Construct a PushBasedDataConfig.
 
@@ -47,6 +48,13 @@ class PushBasedDataConfig(DataConfig):
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
             dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
+            equal: Whether every train worker gets the same number of rows.
+                An equal split slices a few blocks at the end of each epoch in
+                tasks Ray Data lineage reconstruction doesn't track, so losing
+                one of those fails the dataset. With
+                ``equal=False``, workers can get different numbers of batches,
+                so a training loop that runs collectives every step must stop
+                every worker at the same batch count.
         """
         super().__init__(
             datasets_to_split=datasets_to_split,
@@ -54,6 +62,7 @@ class PushBasedDataConfig(DataConfig):
             enable_shard_locality=enable_shard_locality,
             dataset_checkpoint_configs=dataset_checkpoint_configs,
         )
+        self._equal = equal
 
     def configure(
         self,
@@ -90,7 +99,7 @@ class PushBasedDataConfig(DataConfig):
                     streaming_split_push_based(
                         ds,
                         world_size,
-                        equal=True,
+                        equal=self._equal,
                         locality_hints=locality_hints,
                     )
                 ):

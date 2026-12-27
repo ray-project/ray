@@ -410,8 +410,8 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         ``wait_for_min_actors_s`` is set (> 0); otherwise actors are
         provisioned asynchronously.
 
-        The experimental operator overrides this with a size-derived budget
-        and a stall abort.
+        Under the experimental operator, ``start()`` creates no actors, so
+        this returns at once; its sizer watches min sizes instead.
         """
         configured = self.data_context.wait_for_min_actors_s
         if configured <= 0:
@@ -446,6 +446,18 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         return self._actor_pool.can_schedule_task(
             bundle=None, actor_locality_enabled=self._actor_locality_enabled
         )
+
+    def _get_actor_location_tracker(self) -> ActorHandle:
+        """The shared ``ActorLocationTracker``, looked up once per operator.
+
+        The lookup is a GCS round trip; a pool scale-up starts many actors in
+        one scheduling step, so repeating it per actor stalls the loop.
+        """
+        tracker = getattr(self, "_actor_location_tracker", None)
+        if tracker is None:
+            tracker = get_or_create_actor_location_tracker()
+            self._actor_location_tracker = tracker
+        return tracker
 
     def _start_actor(
         self,
@@ -485,7 +497,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             logical_actor_id=logical_actor_id,
             src_fn_name=self.name,
             map_transformer=self._map_transformer_ref,
-            actor_location_tracker=get_or_create_actor_location_tracker(),
+            actor_location_tracker=self._get_actor_location_tracker(),
         )
         res_ref = actor.get_location.options(
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id}
@@ -1127,7 +1139,7 @@ class _ActorPool(AutoscalingActorPool):
     @override
     def num_draining_actors(self) -> int:
         """Always 0: this pool kills actors outright rather than draining them,
-        so ``serving_size`` and ``total_size`` always agree here."""
+        so ``committed_size`` and ``total_size`` always agree here."""
         return 0
 
     @override

@@ -124,7 +124,7 @@ def test_build_anyscale_base_byod_images() -> None:
             Test(
                 name="aws",
                 env="aws",
-                python="3.10",
+                python="3.12",
                 cluster={"byod": {"type": "cu116"}},
             ),
             Test(
@@ -142,7 +142,7 @@ def test_build_anyscale_base_byod_images() -> None:
         # so GCE and AWS CPU tests resolve to the same image (6 unique, not 7).
         assert set(images) == {
             f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cpu",
-            f"{aws_cr}/anyscale/ray:a1b2c3d4-py310-cu116",
+            f"{aws_cr}/anyscale/ray:a1b2c3d4-py312-cu116",
             f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cu121",
             f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cu118",
             f"{aws_cr}/anyscale/ray-torch:a1b2c3d4-py311-cu128",

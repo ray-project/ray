@@ -54,6 +54,12 @@ LeaseMetadata ParseLeaseMetadata(const nlohmann::json &response) {
         metadata.renew_time = absl::InfiniteFuture();
       }
     }
+    // Negative or non-integer values are left at 0, like a missing field.
+    if (spec.contains("leaseTransitions") &&
+        spec["leaseTransitions"].is_number_integer() &&
+        spec["leaseTransitions"].get<int64_t>() >= 0) {
+      metadata.lease_transitions = spec["leaseTransitions"].get<int64_t>();
+    }
   }
 
   if (response.contains("metadata") && response["metadata"].is_object() &&
@@ -96,9 +102,19 @@ StatusOr<LeaseMetadata> K8sLeaseClient::GetLeaseMetadata() {
 
 Status K8sLeaseClient::CreateLease(const std::string &holder_id,
                                    int ttl_seconds,
-                                   absl::Time now) {
+                                   absl::Time now,
+                                   int64_t &lease_transitions) {
   std::string now_str =
       absl::FormatTime("%Y-%m-%dT%H:%M:%E6SZ", now, absl::UTCTimeZone());
+  // A new Lease starts at the current Unix time in seconds, not at 1. If the Lease
+  // was deleted and is created again, Redis still records the epoch of the last
+  // leader. Counting from 1 would leave every new holder fenced until the count had
+  // caught up. The time is already past that record, as long as the heads' clocks
+  // roughly agree: the old epoch was the time of an earlier creation plus one per
+  // change of holder since. The POST fails if the Lease already exists, so two
+  // creators cannot both get this epoch. The field is an int32, which holds the time
+  // until 2038.
+  const int64_t initial_transitions = absl::ToUnixSeconds(now);
   nlohmann::json create_req = {
       {"apiVersion", "coordination.k8s.io/v1"},
       {"kind", "Lease"},
@@ -106,7 +122,8 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
       {"spec",
        {{"holderIdentity", holder_id},
         {"leaseDurationSeconds", ttl_seconds},
-        {"renewTime", now_str}}}};
+        {"renewTime", now_str},
+        {"leaseTransitions", initial_transitions}}}};
 
   std::string post_path =
       "/apis/coordination.k8s.io/v1/namespaces/" + lease_namespace_ + "/leases";
@@ -114,6 +131,7 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
   Status status = post_api_(post_path, create_req, create_resp);
   if (status.ok()) {
     cached_lease_record_ = create_resp;
+    lease_transitions = initial_transitions;
   }
   return status;
 }
@@ -121,7 +139,8 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
 Status K8sLeaseClient::UpdateLease(const LeaseMetadata &metadata,
                                    const std::string &holder_id,
                                    int ttl_seconds,
-                                   absl::Time now) {
+                                   absl::Time now,
+                                   int64_t &lease_transitions) {
   std::string now_str =
       absl::FormatTime("%Y-%m-%dT%H:%M:%E6SZ", now, absl::UTCTimeZone());
   nlohmann::json update_req = metadata.lease_record;
@@ -130,26 +149,30 @@ Status K8sLeaseClient::UpdateLease(const LeaseMetadata &metadata,
   }
   update_req.erase("__api_server_date__");
 
-  // Split-brain guard: taking over a lease from a *different* holder must go through
-  // Kubernetes optimistic concurrency control (OCC). If we don't have a
+  // Split-brain guard: every write of the Lease must go through Kubernetes optimistic
+  // concurrency control (OCC), whether the lease is taken from a *different* holder,
+  // picked up after a voluntary release, or renewed. If we don't have a
   // resourceVersion to condition the PUT on, an unconditional write could overwrite a
-  // concurrent acquirer and let two nodes believe they hold the lease. In that case,
-  // refuse to acquire and let the caller retry after a fresh GET. Renewing our own
-  // lease (same holder) does not need this guard.
-  const bool is_takeover = !metadata.holder_id.empty() && metadata.holder_id != holder_id;
-  if (is_takeover && metadata.resource_version.empty()) {
+  // concurrent acquirer and let two nodes believe they hold the lease, with the same
+  // leaseTransitions; an unconditional renewal could write the holder and the
+  // leaseTransitions of a lease that has since been taken over back over its
+  // successor's. In that case, refuse and let the caller retry after a fresh GET.
+  if (metadata.resource_version.empty()) {
     return Status::Invalid(
-        "Refusing to acquire lease from another holder without a resourceVersion "
-        "(no optimistic concurrency guard available).");
+        "Refusing to write the lease without a resourceVersion (no optimistic "
+        "concurrency guard available).");
   }
+  const bool is_transition = metadata.holder_id != holder_id;
+  // The API server stores leaseTransitions but does not maintain it: the acquirer
+  // increments it, and OCC makes sure only one acquirer's increment lands.
+  const int64_t next_transitions =
+      is_transition ? metadata.lease_transitions + 1 : metadata.lease_transitions;
 
   update_req["spec"]["holderIdentity"] = holder_id;
   update_req["spec"]["leaseDurationSeconds"] = ttl_seconds;
   update_req["spec"]["renewTime"] = now_str;
-
-  if (!metadata.resource_version.empty()) {
-    update_req["metadata"]["resourceVersion"] = metadata.resource_version;
-  }
+  update_req["spec"]["leaseTransitions"] = next_transitions;
+  update_req["metadata"]["resourceVersion"] = metadata.resource_version;
 
   std::string put_path = "/apis/coordination.k8s.io/v1/namespaces/" + lease_namespace_ +
                          "/leases/" + lease_key_;
@@ -157,6 +180,7 @@ Status K8sLeaseClient::UpdateLease(const LeaseMetadata &metadata,
   Status status = put_api_(put_path, update_req, update_resp);
   if (status.ok()) {
     cached_lease_record_ = update_resp;
+    lease_transitions = next_transitions;
   }
   return status;
 }
@@ -196,11 +220,12 @@ bool K8sLeaseClient::CanAcquireLease(const LeaseMetadata &metadata,
 
 Status K8sLeaseClient::TryAcquire(const std::string &holder_id,
                                   int ttl_seconds,
-                                  std::string &current_leader) {
+                                  std::string &current_leader,
+                                  int64_t &lease_transitions) {
   auto metadata_or = GetLeaseMetadata();
   if (metadata_or.status().IsNotFound()) {
     absl::Time now = absl::Now();
-    Status create_status = CreateLease(holder_id, ttl_seconds, now);
+    Status create_status = CreateLease(holder_id, ttl_seconds, now, lease_transitions);
     if (create_status.ok()) {
       RAY_LOG(INFO) << "Successfully created Lease and acquired leadership.";
       last_observed_holder_id_ = holder_id;
@@ -232,7 +257,8 @@ Status K8sLeaseClient::TryAcquire(const std::string &holder_id,
   }
 
   if (CanAcquireLease(metadata, holder_id, now)) {
-    Status update_status = UpdateLease(metadata, holder_id, ttl_seconds, now);
+    Status update_status =
+        UpdateLease(metadata, holder_id, ttl_seconds, now, lease_transitions);
     if (update_status.ok()) {
       last_observed_holder_id_ = holder_id;
       last_observed_renew_time_ = now;
@@ -248,9 +274,13 @@ Status K8sLeaseClient::TryAcquire(const std::string &holder_id,
 
 Status K8sLeaseClient::Renew(const std::string &holder_id,
                              int ttl_seconds,
-                             std::string &current_leader) {
-  if (!cached_lease_record_.empty()) {
-    absl::Time now = absl::Now();
+                             std::string &current_leader,
+                             int64_t &lease_transitions) {
+  absl::Time now = absl::Now();
+  // The direct PUT is only safe with a resourceVersion to condition it on; a cached
+  // record without one goes through ReadAndRenew() instead.
+  const LeaseMetadata cached = ParseLeaseMetadata(cached_lease_record_);
+  if (!cached.resource_version.empty()) {
     std::string now_str =
         absl::FormatTime("%Y-%m-%dT%H:%M:%E6SZ", now, absl::UTCTimeZone());
     nlohmann::json update_req = cached_lease_record_;
@@ -262,9 +292,13 @@ Status K8sLeaseClient::Renew(const std::string &holder_id,
     std::string put_path = "/apis/coordination.k8s.io/v1/namespaces/" + lease_namespace_ +
                            "/leases/" + lease_key_;
     nlohmann::json response;
+    // A renewal keeps the leaseTransitions of the cached record, which is the Lease
+    // as the API server returned it for this holder's last write, and the cached
+    // resourceVersion makes the PUT fail if anyone else has written the Lease since.
     Status update_status = put_api_(put_path, update_req, response);
     if (update_status.ok()) {
       cached_lease_record_ = response;
+      lease_transitions = cached.lease_transitions;
       last_observed_holder_id_ = holder_id;
       last_observed_renew_time_ = now;
       local_observed_time_steady_ = std::chrono::steady_clock::now();
@@ -272,14 +306,55 @@ Status K8sLeaseClient::Renew(const std::string &holder_id,
       return Status::OK();
     }
     // If direct PUT fails (due to resourceVersion mismatch/conflict, network error,
-    // or request timeout), invalidate the cache and fall back to the slow-path
-    // TryAcquire() (which performs a GET to refresh the resource version).
+    // or request timeout), fall back to ReadAndRenew() below (which performs a GET to
+    // refresh the resource version).
     RAY_LOG(WARNING) << "Failed to renew lease directly with cached resourceVersion: "
                      << update_status.ToString();
-    cached_lease_record_ = nlohmann::json();
   }
+  cached_lease_record_ = nlohmann::json();
+  return ReadAndRenew(holder_id, ttl_seconds, current_leader, lease_transitions);
+}
 
-  return TryAcquire(holder_id, ttl_seconds, current_leader);
+Status K8sLeaseClient::ReadAndRenew(const std::string &holder_id,
+                                    int ttl_seconds,
+                                    std::string &current_leader,
+                                    int64_t &lease_transitions) {
+  // Read the Lease, then renew it only if we still hold it.
+  //
+  // This must not call TryAcquire(), which would also create a missing Lease or take
+  // one that was released or has expired. If the Lease is gone or has another holder,
+  // we have lost leadership. Taking the lease back here would be wrong: the GCS is
+  // about to step down anyway, and it would exit holding a lease that a standby
+  // could otherwise take.
+  auto metadata_or = GetLeaseMetadata();
+  if (metadata_or.status().IsNotFound()) {
+    RAY_LOG(WARNING) << "The lease no longer exists. Not renewing.";
+    current_leader = "";
+    return Status::OK();
+  }
+  if (!metadata_or.ok()) {
+    current_leader = "";
+    return metadata_or.status();
+  }
+  const auto &metadata = metadata_or.value();
+  current_leader = metadata.holder_id;
+  if (metadata.holder_id != holder_id) {
+    // Someone else holds the lease, or nobody does. Report it and write nothing.
+    return Status::OK();
+  }
+  // Take the time here, after the GET, and not before the direct PUT that Renew()
+  // may have tried first. Those requests may have been slow (for example, a request
+  // timeout). An old renewTime would make the lease look closer to expiry than it
+  // is, and a standby could take it from this leader too early.
+  absl::Time now = absl::Now();
+  Status update_status =
+      UpdateLease(metadata, holder_id, ttl_seconds, now, lease_transitions);
+  if (update_status.ok()) {
+    last_observed_holder_id_ = holder_id;
+    last_observed_renew_time_ = now;
+    local_observed_time_steady_ = std::chrono::steady_clock::now();
+  }
+  return update_status;
 }
 
 void K8sLeaseClient::Release(const std::string &holder_id) {
@@ -296,7 +371,7 @@ void K8sLeaseClient::Release(const std::string &holder_id) {
     nlohmann::json update_req = response;
     update_req.erase("__api_server_date__");
     update_req["spec"]["holderIdentity"] = "";
-    update_req["spec"]["renewTime"] = "1970-01-01T00:00:00Z";
+    update_req["spec"]["renewTime"] = "1970-01-01T00:00:00.000000Z";
 
     if (!metadata.resource_version.empty()) {
       update_req["metadata"]["resourceVersion"] = metadata.resource_version;
@@ -309,6 +384,7 @@ void K8sLeaseClient::Release(const std::string &holder_id) {
     }
   }
 
+  cached_lease_record_ = nlohmann::json();
   last_observed_holder_id_ = "";
   last_observed_renew_time_ = absl::UnixEpoch();
   local_observed_time_steady_ = std::chrono::steady_clock::time_point();

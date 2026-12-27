@@ -95,7 +95,7 @@ Ray Data can stream data through a pipeline of operators to process large datase
 With streaming execution, different operators in an execution can scale independently while they run concurrently, which makes resource allocation more flexible and fine-grained. For example, if two map operators require different amounts or types of resources, the streaming execution model can run them concurrently and independently while maintaining high performance.
 
 :::{note}
-Streaming is primarily useful for non-shuffle operations. Shuffle operations such as {meth}`ds.sort() <ray.data.Dataset.sort>` and {meth}`ds.groupby() <ray.data.Dataset.groupby>` require materializing data, which stops streaming until the shuffle is complete.
+Streaming is primarily useful for non-shuffle operations. A shuffle such as {meth}`ds.sort() <ray.data.Dataset.sort>` or {meth}`ds.groupby() <ray.data.Dataset.groupby>` streams its input through map tasks that write to local disk, but none of its reduce tasks can start until every map task has finished, so streaming pauses at the shuffle until the reduce phase starts producing output. See {ref}`Disk-based shuffle <disk-based-shuffle>`.
 :::
 
 The following example shows how streaming execution works in Ray Data:

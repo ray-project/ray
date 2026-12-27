@@ -99,6 +99,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// \param scheduler Used to schedule actor creation tasks.
   /// \param gcs_table_storage Used to flush actor data to storage.
   /// \param gcs_publisher Used to publish gcs message.
+  /// \param is_placement_group_registered Returns whether a placement group exists and
+  /// has not been removed.
   /// \param observability_publisher If non-null, used for `PublishError`.
   GcsActorManager(
       std::unique_ptr<GcsActorSchedulerInterface> scheduler,
@@ -108,6 +110,7 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
       RuntimeEnvManager &runtime_env_manager,
       GCSFunctionManager &function_manager,
       std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed,
+      std::function<bool(const PlacementGroupID &)> is_placement_group_registered,
       rpc::RayletClientPool &raylet_client_pool,
       rpc::CoreWorkerClientPool &worker_client_pool,
       observability::RayEventRecorderInterface &ray_event_recorder,
@@ -204,6 +207,15 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
       std::shared_ptr<GcsActor> actor,
       const rpc::RequestWorkerLeaseReply::SchedulingFailureType failure_type,
       const std::string &scheduling_failure_message);
+
+  /**
+   * @brief Handle the removal of a placement group. This should be called once the
+   * removal is stored. All actors that require this placement group are destroyed and
+   * are not restarted.
+   *
+   * @param placement_group_id ID of the removed placement group.
+   */
+  void OnPlacementGroupRemoved(const PlacementGroupID &placement_group_id);
 
   /// Handle actor creation task success. This should be called when the actor
   /// creation task has been scheduled successfully.
@@ -419,6 +431,32 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// exist in either map.
   const rpc::ActorTableData *GetActorTableData(const ActorID &actor_id) const;
 
+  /**
+   * @brief Check whether an actor requires a placement group that has been removed.
+   * GcsPlacementGroupManager::Initialize must run before this, or every placement group
+   * looks removed.
+   *
+   * @param actor_data The table data of the actor.
+   * @return True if the actor requires a placement group and that placement group is
+   * not registered.
+   */
+  bool RequiresRemovedPlacementGroup(const rpc::ActorTableData &actor_data) const;
+
+  /**
+   * @brief Add a registered actor to `placement_group_to_actors_` if it requires a
+   * placement group.
+   *
+   * @param actor The registered actor.
+   */
+  void AddActorToPlacementGroupIndex(const GcsActor &actor);
+
+  /**
+   * @brief Remove an actor from `placement_group_to_actors_`. No-op if it isn't there.
+   *
+   * @param actor The actor being removed from `registered_actors_`.
+   */
+  void RemoveActorFromPlacementGroupIndex(const GcsActor &actor);
+
   /// Remove a pending actor.
   ///
   /// \param actor The actor to be removed.
@@ -470,6 +508,11 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// All registered actors (unresolved and pending actors are also included).
   /// TODO(swang): Use unique_ptr instead of shared_ptr.
   absl::flat_hash_map<ActorID, std::shared_ptr<GcsActor>> registered_actors_;
+  /// Maps a placement group ID to the registered actors that require it, so that
+  /// removing a placement group does not scan all registered actors. Kept in sync with
+  /// `registered_actors_`.
+  absl::flat_hash_map<PlacementGroupID, absl::flat_hash_set<ActorID>>
+      placement_group_to_actors_;
   /// Lightweight observability snapshots of destroyed actors. Stores only
   /// `ActorTableData` (not the full `GcsActor` with `task_spec_`/`lease_spec_`)
   /// so that the heavy heap state is freed when `registered_actors_` releases
@@ -517,6 +560,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// This method MUST BE IDEMPOTENT because it can be called multiple times during
   /// actor destroy process.
   std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed_;
+  /// Whether a placement group exists and has not been removed.
+  const std::function<bool(const PlacementGroupID &)> is_placement_group_registered_;
   /// Runtime environment manager for GC purpose
   RuntimeEnvManager &runtime_env_manager_;
   /// Function manager for GC purpose
@@ -595,6 +640,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   FRIEND_TEST(GcsActorManagerTest, TestIdempotencyOfRestartActorForLineageReconstruction);
   FRIEND_TEST(GcsActorManagerTest, TestDestroyActorWhenActorIsCreating);
   FRIEND_TEST(GcsActorManagerTest, TestRestartPreemptedActor);
+  FRIEND_TEST(GcsActorManagerTest, TestRemovedPlacementGroupDestroysRunningActor);
+  FRIEND_TEST(GcsActorManagerTest, TestPlacementGroupIndexTracksRegisteredActors);
   FRIEND_TEST(GcsActorManagerTest, TestGetAllActorInfoLimit);
   FRIEND_TEST(GcsActorManagerTest, TestDestroyWhileRegistering);
   FRIEND_TEST(GcsActorManagerTest, TestNodeFailureDestroysAllOwnedActors);

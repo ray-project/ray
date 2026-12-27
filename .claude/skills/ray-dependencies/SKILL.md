@@ -38,8 +38,8 @@ These take precedence over generic packaging advice:
 1. **Source-file pins only.** Resolve conflicts by editing `python/requirements.txt`, `python/requirements/**/*.txt`, or `python/requirements/**/*.in`. Do **not** hand-edit `python/requirements_compiled*.txt` — it is a build artifact and gets overwritten on the next compile.
 2. **No `ci/ci.sh` post-process hooks** for individual package fixes. Only touch `ci/ci.sh` for genuinely structural changes (new functions, new input files passed to the compiler). Never as an after-the-fact lock mutator.
 3. **Use the dual-exact-pin-with-markers pattern** when a package needs different versions on different Python versions and the lock is consumed as a constraint across multiple Python targets. See *Marker preservation* below.
-4. **`python/requirements.txt` ↔ `python/setup.py` must stay in sync.** The packages under the `## setup.py install_requires` block in `python/requirements.txt` are mirrored into `setup_spec.install_requires` in `python/setup.py` (around line 405). When you add, remove, or change a version bound for any package in that block, edit **both** files in the same change. The list in `setup.py` is what end users actually install via `pip install ray`; `requirements.txt` is the dev-side source of truth. Drift between them ships broken installs.
-5. **`python/requirements/llm/llm-requirements.txt` ↔ `setup_spec.extras["llm"]` must stay in sync.** The `ray[llm]` extra in `python/setup.py` (around line 377) and `python/requirements/llm/llm-requirements.txt` are paired source-of-truth files for the LLM install set — both have explicit "keep in sync" comments. When you add, remove, or change a permanent version bound for any package in the LLM extra, edit **both** files. **Exception:** temporary upper-bound workaround pins (`<=X.Y.Z` to dodge a bug) may live only in `llm-requirements.txt`. They must NOT be added to `setup.py`, since `setup.py` is the public install constraint and should not advertise short-lived workarounds as future API. Strip the `<=` pin from both files once the upstream fix lands.
+4. **`python/requirements.txt` ↔ `python/setup.py` must stay in sync.** The packages under the `## setup.py install_requires` block in `python/requirements.txt` are mirrored into `setup_spec.install_requires` in `python/setup.py`. When you add, remove, or change a version bound for any package in that block, edit **both** files in the same change. The list in `setup.py` is what end users actually install via `pip install ray`; `requirements.txt` is the dev-side source of truth. Drift between them ships broken installs.
+5. **`python/requirements/llm/llm-requirements.txt` ↔ `setup_spec.extras["llm"]` must stay in sync.** The `ray[llm]` extra in `python/setup.py` (`setup_spec.extras["llm"]`) and `python/requirements/llm/llm-requirements.txt` are paired source-of-truth files for the LLM install set — both have explicit "keep in sync" comments. When you add, remove, or change a permanent version bound for any package in the LLM extra, edit **both** files. **Exception:** temporary upper-bound workaround pins (`<=X.Y.Z` to dodge a bug) may live only in `llm-requirements.txt`. They must NOT be added to `setup.py`, since `setup.py` is the public install constraint and should not advertise short-lived workarounds as future API. Strip the `<=` pin from both files once the upstream fix lands.
 6. **When presenting options, list source-file fixes first.** Mention lock or `ci.sh` edits only as fallbacks with downsides called out.
 
 ---
@@ -72,13 +72,15 @@ Ray uses a two-tier dependency management system:
 
 ## Generating the constraints (`requirements_compiled*.txt`)
 
-The unified compiled lock is produced by a single `bash` function in `ci/ci.sh`:
+The unified compiled lock is produced by `compile_pip_dependencies` in `ci/ci.sh`. The separate
+py3.14/py3.15 files come from `compile_pip_dependencies_for_python` (via `compile_pip_dependencies_py314`
+/ `_py315`), which runs `uv pip compile` with wheels only:
 
 | Function | Output | Source set |
 |---|---|---|
-| `compile_pip_dependencies` (`ci/ci.sh:16`) | `python/requirements_compiled.txt` | `python/requirements.txt` and shared `python/requirements/**` files (test, cloud, docker, `ml/*` including `ml-requirements.txt` and `third_party.txt`, security) |
+| `compile_pip_dependencies` (`ci/ci.sh`) | `python/requirements_compiled.txt` | `python/requirements.txt` and shared `python/requirements/**` files (test, cloud, docker, `ml/*` including `ml-requirements.txt` and `third_party.txt`, security) |
 
-There is one source requirement set and one compiled lock shared across all Python versions; per-version differences are expressed with `python_version` markers in the source files (see *Marker preservation* below), not with separate override directories or a separate compile function.
+There is one source requirement set for every Python version; per-version differences are expressed with `python_version` markers in the source files (see *Marker preservation* below), not with separate override directories.
 
 ### How to invoke
 
@@ -94,7 +96,7 @@ Run inside an environment matching the target Python version (the function `pip 
 
 ### What it does
 
-Both functions wrap `pip-compile` (pip-tools 7.4.1) with the same flags:
+`compile_pip_dependencies` wraps `pip-compile` (pip-tools 7.4.1) with these flags:
 
 ```
 pip-compile --verbose --resolver=backtracking \
@@ -286,7 +288,7 @@ Shell scripts that run before a depset executes. Modeled as nodes in the DAG.
 | `data_test.depsets.yaml` | Data test dependencies |
 | `docs.depsets.yaml` | Documentation build dependencies |
 | `llm_release_tests.depsets.yaml` | LLM release benchmarks |
-| `release_compiled_graph_gpu_cu130.depsets.yaml` | Compiled graph GPU tests |
+| `release_gpu_cu130.depsets.yaml` | Release GPU tests on CUDA 13.0 (compiled graphs, CUDA-availability check) |
 | `release_multimodal_inference_benchmarks_tests.depsets.yaml` | Multimodal benchmarks (audio, embedding, image, video) |
 
 ### Docker image hierarchy

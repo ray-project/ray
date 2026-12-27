@@ -12,7 +12,9 @@ budgets on, as it does Parquet's row groups. Every Parquet file is sized as
 its ``record_count`` times the most decoded bytes per row among a few sampled
 footers (``iceberg_footer_sizing``); any other file, or every file when none
 was sampled, from ``column_sizes`` (``_estimate_inmemory_file_size``). Each row
-requests ``_MEMORY_PER_DECODED_BYTE`` times its size as memory.
+requests ``_MEMORY_PER_DECODED_BYTE`` times its size as memory. Its
+``fully_matched`` flag says the file's ``record_count`` is exact after the
+filter (``iceberg_row_match``).
 
 Each manifest row also carries the planned PyIceberg ``FileScanTask``
 itself, pickled with Ray's ``cloudpickle`` as V1's read tasks are, and the
@@ -70,6 +72,8 @@ def manifest_from_scan_tasks(
     *,
     projected_field_ids: Optional[Set[int]] = None,
     sampled_bytes_per_row: Optional["Fraction"] = None,
+    fully_matched: Optional[Sequence[bool]] = None,
+    reads_no_columns: bool = False,
 ) -> FileManifest:
     """Encode PyIceberg scan tasks as one manifest block, one row per task.
 
@@ -82,16 +86,25 @@ def manifest_from_scan_tasks(
             sampled Parquet footers (``iceberg_footer_sizing``); each Parquet
             file is sized as that times its ``record_count``. Without it, or
             for any other file, the ``column_sizes`` estimate stands.
+        fully_matched: Per task, whether every row passes the filter. ``None``
+            marks no task.
+        reads_no_columns: Whether the read decodes no column (``count()``).
+            The reader then opens no ``fully_matched`` file, so such a row is
+            sized by its own bytes.
 
     Returns:
         A manifest with one row per task, in order.
     """
     from pyiceberg.manifest import FileFormat
 
+    if fully_matched is None:
+        fully_matched = [False] * len(tasks)
     pickled_tasks = [zlib.compress(cloudpickle.dumps(task), 1) for task in tasks]
     chunks: List[Optional[Dict[str, Any]]] = []
-    for task in tasks:
-        if (
+    for task, pickled, matched in zip(tasks, pickled_tasks, fully_matched):
+        if reads_no_columns and matched:
+            size_bytes = len(pickled)
+        elif (
             sampled_bytes_per_row is not None
             and task.file.file_format == FileFormat.PARQUET
         ):
@@ -105,7 +118,7 @@ def manifest_from_scan_tasks(
                 num_rows=task.file.record_count,
                 size_bytes=size_bytes,
                 peak_decoded_memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE,
-                fully_matched=False,
+                fully_matched=matched,
             ).to_metadata()
         )
     return FileManifest.construct_manifest(

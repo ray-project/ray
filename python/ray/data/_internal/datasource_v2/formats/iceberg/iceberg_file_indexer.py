@@ -14,12 +14,15 @@ wide table packs many files per read task. Every Parquet file is sized as its
 ``record_count`` times the most decoded bytes per row among the footers of up
 to 8 of the read's files (``iceberg_footer_sizing``); any other file, or every
 file when none was sampled, from Iceberg's per-column sizes. A read of no
-columns (``count()``) samples no footer.
+columns (``count()``) opens no ``fully_matched`` file, so such a row is sized by
+its own bytes, and no footer is sampled.
 
 Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
 ``row_filter`` ANDed with the predicate the scanner accepted, in the planning
-form ``iceberg_filter_pushdown`` gives it. The sampled footers are read once
-planning is done.
+form ``iceberg_filter_pushdown`` gives it. Each row is marked ``fully_matched``
+when ``iceberg_row_match`` proves every row of the file passes that filter, and
+listing stops once those files hold the pushed limit's rows, as Parquet's
+footer indexer does. The sampled footers are read once planning is done.
 
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
@@ -56,6 +59,9 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_footer_sizing impo
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     manifest_from_scan_tasks,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (
+    RowMatchCheck,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     filter_fields,
@@ -209,13 +215,14 @@ class IcebergFileIndexer(FileIndexer):
         ``read_iceberg``'s ``row_filter``. ``projected_columns`` and the
         filters' columns size every Parquet file as its rows times the most
         bytes per row in a few sampled footers, and any other file, or every
-        file without a sample, from ``column_sizes``. ``limit`` is applied by
-        the reader; stopping listing early from Iceberg's per-file row counts
-        is a follow-up. The other arguments don't apply and are ignored.
+        file without a sample, from ``column_sizes``. ``limit`` stops listing
+        once the ``fully_matched`` rows listed so far hold that many rows;
+        ``plan_files()`` still plans the whole table first. The other arguments
+        don't apply and are ignored.
         """
         from pyiceberg.schema import index_by_id
 
-        scan = self._data_scan(predicate)
+        scan, filters_after_read = self._data_scan(predicate)
         decoded = self._decoded_projection(scan, predicate, projected_columns)
         # ``column_sizes`` has entries only for primitive columns, so a struct,
         # list or map is sized by the columns under it. ``None`` sizes whole files.
@@ -226,20 +233,39 @@ class IcebergFileIndexer(FileIndexer):
                 for field_id, nested in index_by_id(decoded).items()
                 if nested.field_type.is_primitive
             }
+        row_match = RowMatchCheck(
+            schema=self._table_metadata.schema(),
+            row_filter=scan.row_filter,
+            case_sensitive=scan.case_sensitive,
+            filters_after_read=filters_after_read,
+        )
         planned_on_server = self._planning_server() is not None
+        reads_no_columns = projected_columns == []
         tasks: List["FileScanTask"] = []
+        matched: List[bool] = []
+        matched_rows = 0
         for task in scan.plan_files():
             if planned_on_server:
                 task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
                 continue
             tasks.append(task)
+            matched.append(row_match.every_row_matches(task))
+            if matched[-1]:
+                matched_rows += task.file.record_count
+            if limit is not None and matched_rows >= limit:
+                # Only exact counts are summed, so the files listed so far
+                # hold at least ``limit`` rows.
+                break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
+            end = start + _FILES_PER_MANIFEST_BLOCK
             yield manifest_from_scan_tasks(
-                tasks=tasks[start : start + _FILES_PER_MANIFEST_BLOCK],
+                tasks=tasks[start:end],
                 projected_field_ids=field_ids,
                 sampled_bytes_per_row=bytes_per_row,
+                fully_matched=matched[start:end],
+                reads_no_columns=reads_no_columns,
             )
 
     def _decoded_projection(
@@ -300,7 +326,8 @@ class IcebergFileIndexer(FileIndexer):
         Unused: this only feeds schema sampling, and the schema comes from
         table metadata.
         """
-        for task in self._data_scan().plan_files():
+        scan, _ = self._data_scan()
+        for task in scan.plan_files():
             yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
 
     def _planning_server(self) -> Optional[ServerSidePlanning]:
@@ -311,10 +338,12 @@ class IcebergFileIndexer(FileIndexer):
         """
         return self._server_side_planning if self._snapshot_id is not None else None
 
-    def _data_scan(self, predicate: Optional["Expr"] = None) -> "DataScan":
+    def _data_scan(self, predicate: Optional["Expr"] = None) -> Tuple["DataScan", bool]:
+        """The scan to plan, and whether part of ``predicate`` runs after the read."""
         from pyiceberg.table import DataScan
 
         row_filter = self._row_filter
+        filters_after_read = False
         if predicate is not None:
             schema = self._table_metadata.schema()
             case_sensitive = self._scan_kwargs.get("case_sensitive", True)
@@ -334,6 +363,7 @@ class IcebergFileIndexer(FileIndexer):
                 case_sensitive=case_sensitive,
                 nan_safe=True,
             )
+            filters_after_read = bool(parts.after_read)
         # Not ``Table.scan``: the ``Table`` stays on the driver. A ``DataScan``
         # with a catalog that plans on its server asks it for the file list.
         server = self._planning_server()
@@ -358,7 +388,7 @@ class IcebergFileIndexer(FileIndexer):
             self._snapshot_id,
             row_filter,
         )
-        return scan
+        return scan, filters_after_read
 
 
 def _residual_from_partition(
