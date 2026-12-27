@@ -884,13 +884,19 @@ class Trial:
     def has_checkpoint(self) -> bool:
         return self.checkpoint is not None
 
-    def on_checkpoint(self, checkpoint_result: _TrainingResult):
+    def on_checkpoint(self, checkpoint_result: _TrainingResult) -> None:
         """Hook for handling checkpoints taken by the Trainable.
+
+        Repeated saves of the same checkpoint do not advance the checkpoint index.
 
         Args:
             checkpoint_result: Training result containing the checkpoint taken.
         """
-        self.run_metadata.checkpoint_manager.register_checkpoint(checkpoint_result)
+        if not self.run_metadata.checkpoint_manager.register_checkpoint(
+            checkpoint_result
+        ):
+            # A repeat save did not persist another checkpoint on the worker.
+            return
         # Update the checkpoint index to keep the checkpoint index in sync.
         # This index will get restored when the trial is restored and will
         # be passed to the Trainable as the starting checkpoint index.

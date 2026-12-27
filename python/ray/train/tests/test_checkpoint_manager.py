@@ -3,8 +3,10 @@ import random
 from pathlib import Path
 from typing import List
 
+import pyarrow.fs
 import pytest
 
+import ray.cloudpickle as ray_pickle
 from ray.train import Checkpoint, CheckpointConfig
 from ray.train._internal.checkpoint_manager import _CheckpointManager, _TrainingResult
 from ray.train.constants import TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE
@@ -61,6 +63,97 @@ def test_limited_checkpoints(checkpoint_paths: List[str]):
 
     assert Path(checkpoint_paths[8]).exists()
     assert Path(checkpoint_paths[9]).exists()
+
+
+@pytest.mark.parametrize("num_to_keep", [None, 1, 3, 4])
+@pytest.mark.parametrize("order", [None, "min", "max"])
+def test_repeated_checkpoint_registration(num_to_keep, order, checkpoint_paths):
+    config = CheckpointConfig(
+        num_to_keep=num_to_keep,
+        checkpoint_score_attribute="score" if order else None,
+        checkpoint_score_order=order or "max",
+    )
+    manager = _CheckpointManager(config)
+
+    for i, path in enumerate(checkpoint_paths):
+        metrics = {"score": i, "iter": i}
+        result = _TrainingResult(Checkpoint.from_directory(path), metrics)
+        manager.register_checkpoint(result)
+        before = list(manager.best_checkpoint_results)
+
+        # A second SAVE RPC for the same function-trainable report may return
+        # a separately deserialized Checkpoint pointing to the same directory.
+        duplicate = ray_pickle.loads(ray_pickle.dumps(result))
+        assert duplicate.checkpoint is not result.checkpoint
+        manager.register_checkpoint(duplicate)
+
+        assert manager.best_checkpoint_results == before
+        assert manager.latest_checkpoint_result is result
+        assert Path(path).exists()
+        for retained in manager.best_checkpoint_results:
+            assert Path(retained.checkpoint.path).exists()
+            assert (
+                int((Path(retained.checkpoint.path) / "dummy.txt").read_text())
+                == retained.metrics["iter"]
+            )
+
+    assert len(manager.best_checkpoint_results) == (
+        len(checkpoint_paths) if num_to_keep is None else num_to_keep
+    )
+
+
+def test_repeated_checkpoint_registration_after_pbt_restore(checkpoint_paths):
+    manager = _CheckpointManager(CheckpointConfig(num_to_keep=3))
+    result = _TrainingResult(
+        Checkpoint.from_directory(checkpoint_paths[0]), {"iter": 0}
+    )
+    manager.register_checkpoint(result)
+
+    # PBT changes the latest restore result without registering another save.
+    donor = _TrainingResult(Checkpoint.from_directory(checkpoint_paths[1]), {"iter": 1})
+    manager._latest_checkpoint_result = donor
+    manager.register_checkpoint(ray_pickle.loads(ray_pickle.dumps(result)))
+    assert manager.latest_checkpoint_result is donor
+    assert manager.best_checkpoint_results == [result]
+
+    new_result = _TrainingResult(
+        Checkpoint.from_directory(checkpoint_paths[2]), {"iter": 2}
+    )
+    manager.register_checkpoint(new_result)
+    assert manager.latest_checkpoint_result is new_result
+    assert manager.best_checkpoint_results == [result, new_result]
+
+
+def test_same_checkpoint_path_different_filesystems(tmp_path):
+    # A path string is relative to its filesystem. Matching path strings are
+    # not duplicates when the underlying filesystems differ.
+    manager = _CheckpointManager(CheckpointConfig(num_to_keep=2))
+    results = []
+    for name in ("first", "second"):
+        root = tmp_path / name
+        (root / "checkpoint").mkdir(parents=True)
+        filesystem = pyarrow.fs.SubTreeFileSystem(
+            str(root), pyarrow.fs.LocalFileSystem()
+        )
+        result = _TrainingResult(
+            Checkpoint(path="checkpoint", filesystem=filesystem), {"name": name}
+        )
+        manager.register_checkpoint(result)
+        results.append(result)
+    assert manager.best_checkpoint_results == results
+
+
+def test_repeated_checkpoint_registration_after_legacy_restore(checkpoint_paths):
+    manager = _CheckpointManager(CheckpointConfig(num_to_keep=2))
+    result = _TrainingResult(
+        Checkpoint.from_directory(checkpoint_paths[0]), {"iter": 0}
+    )
+    manager.register_checkpoint(result)
+    # Simulate state persisted before the last-registration field was added.
+    manager.__dict__.pop("_last_registered_checkpoint_result", None)
+    manager.register_checkpoint(ray_pickle.loads(ray_pickle.dumps(result)))
+    assert manager.best_checkpoint_results == [result]
+    assert manager.latest_checkpoint_result is result
 
 
 @pytest.mark.parametrize("order", ["min", "max"])

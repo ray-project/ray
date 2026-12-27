@@ -1,15 +1,17 @@
 import logging
 import sys
+from pathlib import Path
 
 import pytest
 
+import ray.cloudpickle as ray_pickle
 from ray.exceptions import RayActorError, RayTaskError
 from ray.tests.conftest import propagate_logs  # noqa
 from ray.train._internal.session import _TrainingResult
 from ray.train._internal.storage import StorageContext
 from ray.train.constants import RAY_TRAIN_COUNT_PREEMPTION_AS_FAILURE
 from ray.train.tests.util import mock_storage_context
-from ray.tune import Checkpoint
+from ray.tune import Checkpoint, CheckpointConfig
 from ray.tune.experiment import Trial
 
 
@@ -104,6 +106,45 @@ def test_set_storage(tmp_path):
 
     assert result_1.checkpoint.path.startswith(new_storage.trial_fs_path)
     assert result_2.checkpoint.path.startswith(new_storage.trial_fs_path)
+
+
+@pytest.mark.parametrize("num_to_keep", [None, 1, 3, 4])
+def test_repeated_checkpoint_save_preserves_index_and_retention(tmp_path, num_to_keep):
+    storage = mock_storage_context(storage_path=str(tmp_path))
+    trial = Trial(
+        "mock",
+        stub=True,
+        storage=storage,
+        checkpoint_config=CheckpointConfig(num_to_keep=num_to_keep),
+    )
+    storage = trial.storage
+
+    for i in range(6):
+        # Emulate the worker persisting a checkpoint at the next index.
+        path = Path(storage.trial_fs_path) / f"checkpoint_{i:06d}"
+        path.mkdir()
+        (path / "step.txt").write_text(str(i))
+        metrics = {"step": i}
+        result = _TrainingResult(Checkpoint.from_directory(path), metrics)
+        trial.on_checkpoint(result)
+        assert storage.current_checkpoint_index == i
+
+        # The scheduler and normal checkpoint flow can both pull the same
+        # FunctionTrainable result. This is not a second persisted checkpoint.
+        trial.on_checkpoint(ray_pickle.loads(ray_pickle.dumps(result)))
+        assert storage.current_checkpoint_index == i
+        assert path.exists()
+        for result in trial.run_metadata.checkpoint_manager.best_checkpoint_results:
+            assert (
+                int((Path(result.checkpoint.path) / "step.txt").read_text())
+                == result.metrics["step"]
+            )
+
+    results = trial.run_metadata.checkpoint_manager.best_checkpoint_results
+    retained = 6 if num_to_keep is None else num_to_keep
+    assert len(results) == retained
+    assert len({result.checkpoint.path for result in results}) == retained
+    assert trial.checkpoint.path == str(path)
 
 
 def test_trial_logdir_length():
