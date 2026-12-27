@@ -334,6 +334,11 @@ class RunningReplica:
         """Returns current queue len for the replica.
         `deadline_s` is passed to verify backoff for testing.
 
+        The router cancels this task when `deadline_s` expires or when its routing
+        task is cancelled; implementations should handle cancellation promptly
+        (this implementation requests cancellation of the RPC and re-raises
+        `CancelledError` without awaiting the replica).
+
         Args:
             deadline_s: Deadline, in seconds, for the replica to respond. This
                 implementation doesn't use it.
