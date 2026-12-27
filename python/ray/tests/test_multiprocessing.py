@@ -727,7 +727,9 @@ def test_pool_inherits_parent_placement_group(ray_init_4_cpu_shared):
 
 
 def test_large_chunksize_does_not_stop_scheduler(pool_4_processes):
-    assert pool_4_processes.map(abs, range(2), chunksize=sys.maxsize + 1) == [0, 1]
+    for method in ("map", "imap", "imap_unordered"):
+        mapper = getattr(pool_4_processes, method)
+        assert sorted(mapper(abs, range(2), chunksize=sys.maxsize + 1)) == [0, 1]
     assert pool_4_processes.apply(abs, (-3,)) == 3
 
 

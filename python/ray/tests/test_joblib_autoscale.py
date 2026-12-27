@@ -27,9 +27,11 @@ from ray.util.multiprocessing.pool import (
 
 
 def _state_count(pool, state):
-    return sum(
-        slot_state is state for slot_state, _outstanding in pool._actor_set.snapshot()
-    )
+    scheduler = pool._actor_set.scheduler
+    states = scheduler.snapshot
+    if state is _ActorSlotState.EMPTY:
+        return scheduler.ceiling - len(states)
+    return states.count(state)
 
 
 def _current_actor_id():
@@ -60,7 +62,12 @@ class Actor:
         return ref
 
 
-def step(scheduler):
+def complete(scheduler, ref, value=None, *, error=None):
+    """Deliver one actor reply and run the resulting scheduling pass."""
+    if error is None:
+        ref.set_result(value)
+    else:
+        ref.set_exception(error)
     scheduler.handle(scheduler.events.get(timeout=1))
     scheduler.schedule()
 
@@ -84,16 +91,13 @@ def test_wait_for_ready_and_confirmed_exit():
     scheduler, actors, results = setup_work(2, limit=1)
     old = next(iter(scheduler.slots))
     assert not actors[0].calls
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     assert len(actors[0].calls) == 1
-    actors[0].calls[0].set_result([1])
-    step(scheduler)
-    assert results.get_nowait() == (0, [_TaskResult.success(1)])
+    complete(scheduler, actors[0].calls[0], [1])
+    assert results.get_nowait() == (0, [_TaskResult(value=1)])
     assert old.state is _ActorSlotState.DRAINING
     assert len(actors) == 1 and scheduler.backlog == 1
-    actors[0].exit.set_exception(ray.exceptions.ActorDiedError())
-    step(scheduler)
+    complete(scheduler, actors[0].exit, error=ray.exceptions.ActorDiedError())
     assert len(actors) == 2
     replacement = next(iter(scheduler.slots))
     scheduler.handle(("ready", old, actors[0].ready))
@@ -101,13 +105,23 @@ def test_wait_for_ready_and_confirmed_exit():
     assert not actors[1].calls
 
 
+@pytest.mark.parametrize("n, per_actor", [(2, 1), (6, 2)])
+def test_dispatch_balances_concurrent_actors_and_honors_limit(n, per_actor):
+    scheduler, actors, _ = setup_work(n, limit=2, size=2)
+    scheduler.concurrency = 3
+    for actor in actors:
+        actor.ready.set_result(None)
+        scheduler.handle(scheduler.events.get_nowait())
+    scheduler.schedule()
+    assert [len(actor.calls) for actor in actors] == [per_actor] * 2
+    assert scheduler.backlog == n - 2 * per_actor
+
+
 def test_transient_failure_preserves_actor():
     scheduler, actors, results = setup_work(2)
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     exc = ray.exceptions.ActorUnavailableError("network", None)
-    actors[0].calls[0].set_exception(exc)
-    step(scheduler)
+    complete(scheduler, actors[0].calls[0], error=exc)
     assert results.get_nowait()[1][0].error is exc
     assert len(actors) == 1 and len(actors[0].calls) == 2
 
@@ -126,18 +140,15 @@ def test_fixed_startup_requires_all_actors(clock):
     pending = iter(actors)
     scheduler = _Scheduler(lambda: next(pending), 2, 2, 60, None, wait_for_startup=True)
     scheduler.schedule()
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     error = ray.exceptions.ActorUnavailableError("network", None)
     for _ in range(2):
-        actors[1].ready.set_exception(error)
-        step(scheduler)
+        complete(scheduler, actors[1].ready, error=error)
         actors[1].ready = Ref()
         clock.now += 1
         scheduler.schedule()
-    actors[1].ready.set_exception(error)
     with pytest.raises(ray.exceptions.ActorUnavailableError):
-        step(scheduler)
+        complete(scheduler, actors[1].ready, error=error)
 
 
 def test_startup_retries_are_bounded_during_close(clock):
@@ -145,33 +156,28 @@ def test_startup_retries_are_bounded_during_close(clock):
     scheduler.handle(("close",))
     error = ray.exceptions.ActorDiedError()
     for attempt in (1, 2):
-        actors[-1].ready.set_exception(error)
-        step(scheduler)
+        complete(scheduler, actors[-1].ready, error=error)
         assert scheduler.schedule() > 0
         assert len(actors) == attempt
         clock.now += 1
         scheduler.schedule()
-    actors[-1].ready.set_exception(error)
     with pytest.raises(ray.exceptions.ActorDiedError):
-        step(scheduler)
+        complete(scheduler, actors[-1].ready, error=error)
     assert len(actors) == 3 and scheduler.backlog == 1
 
 
 def test_startup_failure_with_healthy_peer(clock):
     scheduler, actors, results = setup_work(2, size=2)
     scheduler.floor = 2
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     for _ in range(3):
-        actors[-1].ready.set_exception(ray.exceptions.ActorDiedError())
-        step(scheduler)
+        complete(scheduler, actors[-1].ready, error=ray.exceptions.ActorDiedError())
         clock.now += 1
         scheduler.schedule()
 
     for index in range(2):
-        actors[0].calls[index].set_result([index])
-        step(scheduler)
-        assert results.get_nowait() == (index, [_TaskResult.success(index)])
+        complete(scheduler, actors[0].calls[index], [index])
+        assert results.get_nowait() == (index, [_TaskResult(value=index)])
     assert len(actors) == 4
     scheduler.handle(("work", _Work(abs, iter([1]), 1, results)))
     scheduler.schedule()
@@ -181,25 +187,18 @@ def test_startup_failure_with_healthy_peer(clock):
 @pytest.mark.parametrize("late_failure", [False, True])
 def test_recycle_after_sibling_exhausts_startup_budget(clock, late_failure):
     scheduler, actors, results = setup_work(2, limit=1, size=2)
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     for _ in range(2 if late_failure else 3):
-        actors[-1].ready.set_exception(ray.exceptions.ActorDiedError())
-        step(scheduler)
+        complete(scheduler, actors[-1].ready, error=ray.exceptions.ActorDiedError())
         clock.now += 1
         scheduler.schedule()
-    actors[0].calls[0].set_result([0])
-    step(scheduler)
-    actors[0].exit.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].calls[0], [0])
+    complete(scheduler, actors[0].exit)
     if late_failure:
-        actors[-1].ready.set_exception(ray.exceptions.ActorDiedError())
-        step(scheduler)
+        complete(scheduler, actors[-1].ready, error=ray.exceptions.ActorDiedError())
     assert len(actors) == 5
-    actors[-1].ready.set_result(None)
-    step(scheduler)
-    actors[-1].calls[0].set_result([1])
-    step(scheduler)
+    complete(scheduler, actors[-1].ready)
+    complete(scheduler, actors[-1].calls[0], [1])
     assert [results.get_nowait()[0] for _ in range(2)] == [0, 1]
 
 
@@ -207,12 +206,10 @@ def test_refill_keeps_pending_actor_until_demand_stays_low(clock, monkeypatch):
     killed = []
     monkeypatch.setattr(ray, "kill", killed.append)
     scheduler, actors, results = setup_work(2, size=2)
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     for i in range(4):
         clock.now += 0.05
-        actors[0].calls[i].set_result([i])
-        step(scheduler)
+        complete(scheduler, actors[0].calls[i], [i])
         assert not killed
         if i < 3:
             scheduler.handle(("work", _Work(abs, iter([i]), 1, results)))
@@ -227,31 +224,24 @@ def test_staggered_withdrawals_get_separate_deadlines(clock, monkeypatch):
     killed = []
     monkeypatch.setattr(ray, "kill", killed.append)
     scheduler, actors, results = setup_work(3, size=3)
-    actors[0].ready.set_result(None)
-    step(scheduler)
-    actors[0].calls[0].set_result([0])
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
+    complete(scheduler, actors[0].calls[0], [0])
     clock.now = 0.09
-    actors[0].calls[1].set_result([1])
-    step(scheduler)
+    complete(scheduler, actors[0].calls[1], [1])
     clock.now = 0.11
     scheduler.schedule()
     assert killed == [actors[2]]
     scheduler.handle(("work", _Work(abs, iter([3]), 1, results)))
     scheduler.schedule()
-    actors[1].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[1].ready)
     assert len(actors[1].calls) == 1
 
 
 def test_refill_preserves_startup_backoff(clock):
     scheduler, actors, results = setup_work(2, size=2)
-    actors[0].ready.set_result(None)
-    step(scheduler)
-    actors[1].ready.set_exception(ray.exceptions.ActorDiedError())
-    step(scheduler)
-    actors[0].calls[0].set_result([0])
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
+    complete(scheduler, actors[1].ready, error=ray.exceptions.ActorDiedError())
+    complete(scheduler, actors[0].calls[0], [0])
     clock.now += 0.01
     scheduler.handle(("work", _Work(abs, iter([2]), 1, results)))
     assert scheduler.schedule() > 0
@@ -264,14 +254,16 @@ def test_refill_preserves_startup_backoff(clock):
 def test_retry_ping_without_replacing_actor(clock):
     scheduler, actors, _ = setup_work(1)
     actor = actors[0]
-    actor.ready.set_exception(ray.exceptions.ActorUnavailableError("network", None))
-    step(scheduler)
+    complete(
+        scheduler,
+        actor.ready,
+        error=ray.exceptions.ActorUnavailableError("network", None),
+    )
     assert not actor.calls
     actor.ready = Ref()
     clock.now += 1
     scheduler.schedule()
-    actor.ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actor.ready)
     assert len(actors) == len(actor.calls) == 1
 
 
@@ -279,40 +271,38 @@ def test_mixed_startup_errors_share_budget(clock, monkeypatch):
     scheduler, actors, _ = setup_work(2, size=2)
     killed = []
     monkeypatch.setattr(ray, "kill", killed.append)
-    actors[0].ready.set_result(None)
-    step(scheduler)
-    actors[1].ready.set_exception(ray.exceptions.ActorDiedError())
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
+    complete(scheduler, actors[1].ready, error=ray.exceptions.ActorDiedError())
     clock.now += 1
     scheduler.schedule()
     replacement = actors[-1]
     for _ in range(2):
-        replacement.ready.set_exception(
-            ray.exceptions.ActorUnavailableError("network", None)
+        complete(
+            scheduler,
+            replacement.ready,
+            error=ray.exceptions.ActorUnavailableError("network", None),
         )
-        step(scheduler)
         replacement.ready = Ref()
         clock.now += 1
         scheduler.schedule()
     assert killed == [replacement]
     assert len(scheduler.slots) == 2
-    replacement.exit.set_exception(ray.exceptions.ActorDiedError())
-    step(scheduler)
+    complete(scheduler, replacement.exit, error=ray.exceptions.ActorDiedError())
     assert len(scheduler.slots) == 1 and len(actors) == 3
-    actors[0].calls[0].set_result([1])
-    step(scheduler)
+    complete(scheduler, actors[0].calls[0], [1])
     assert len(actors[0].calls) == 2
 
 
 def test_ambiguous_exit_fails_pool():
     scheduler, actors, _ = setup_work(2, limit=1)
-    actors[0].ready.set_result(None)
-    step(scheduler)
-    actors[0].calls[0].set_result([1])
-    step(scheduler)
-    actors[0].exit.set_exception(ray.exceptions.ActorUnavailableError("network", None))
+    complete(scheduler, actors[0].ready)
+    complete(scheduler, actors[0].calls[0], [1])
     with pytest.raises(ray.exceptions.ActorUnavailableError):
-        step(scheduler)
+        complete(
+            scheduler,
+            actors[0].exit,
+            error=ray.exceptions.ActorUnavailableError("network", None),
+        )
     assert len(scheduler.slots) == len(actors) == 1
 
 
@@ -320,31 +310,26 @@ def test_withdraw_surplus_and_no_early_reuse(monkeypatch):
     killed = []
     monkeypatch.setattr(ray, "kill", killed.append)
     scheduler, actors, _ = setup_work(2, size=2)
-    actors[0].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[0].ready)
     for i in range(2):
-        actors[0].calls[i].set_result([i])
-        step(scheduler)
+        complete(scheduler, actors[0].calls[i], [i])
     assert killed == [actors[1]]
     assert len(scheduler.slots) == 2
-    actors[1].ready.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[1].ready)
     assert not actors[1].calls
-    actors[1].exit.set_result(None)
-    step(scheduler)
+    complete(scheduler, actors[1].exit)
     assert len(scheduler.slots) == 1
 
 
 def test_callback_registration_error_does_not_replay(monkeypatch):
     scheduler, actors, _ = setup_work(2)
-    actors[0].ready.set_result(None)
 
     def fail(*args):
         raise RuntimeError("cannot register callback")
 
     monkeypatch.setattr(Ref, "add_done_callback", fail)
     with pytest.raises(RuntimeError, match="cannot register"):
-        step(scheduler)
+        complete(scheduler, actors[0].ready)
     assert len(actors[0].calls) == 1
     assert scheduler.backlog == 1 and scheduler.inflight == 1
 
@@ -354,13 +339,12 @@ def test_starting_actor_death_uses_reported_failure_cause(init_failed, clock):
     scheduler, actors, _ = setup_work(1)
     error = ray.exceptions.ActorDiedError()
     error._actor_init_failed = init_failed
-    actors[0].ready.set_exception(error)
     if init_failed:
         with pytest.raises(ray.exceptions.ActorDiedError):
-            step(scheduler)
+            complete(scheduler, actors[0].ready, error=error)
         assert len(actors) == 1
     else:
-        step(scheduler)
+        complete(scheduler, actors[0].ready, error=error)
         clock.now += 1
         scheduler.schedule()
         assert len(actors) == 2
@@ -383,19 +367,22 @@ def test_withdrawal_failure_keeps_slot_reserved(monkeypatch):
     assert next(iter(scheduler.slots)).state is _ActorSlotState.DRAINING
 
 
-def test_pool_can_be_collected_without_explicit_shutdown(shutdown_only):
-    ray.init(num_cpus=1)
-    pool = Pool(
-        min_size=0,
-        max_size=1,
-        idle_timeout_s=60,
-    )
-    assert pool.apply(abs, (-1,)) == 1
+@pytest.mark.parametrize("cpus", [0, 1], ids=["pending", "idle"])
+def test_pool_can_be_collected_without_explicit_shutdown(shutdown_only, cpus):
+    ray.init(num_cpus=cpus)
+    pool = Pool(max_size=1, ray_remote_args={"num_cpus": 1})
+    result = pool.apply_async(abs, (-1,))
+    if cpus:
+        assert result.get(timeout=10) == 1
+    else:
+        wait_for_condition(
+            lambda pool=pool: _state_count(pool, _ActorSlotState.STARTING) == 1
+        )
+
     actor_set_ref = weakref.ref(pool._actor_set)
     pool_ref = weakref.ref(pool)
     scheduler = pool._actor_set.scheduler
-
-    del pool
+    del result, pool
     gc.collect()
     scheduler.join(timeout=10)
 
@@ -404,32 +391,11 @@ def test_pool_can_be_collected_without_explicit_shutdown(shutdown_only):
     assert not scheduler.is_alive()
 
 
-def test_pending_pool_releases_actor_set_when_abandoned(shutdown_only):
-    ray.init(num_cpus=0)
-    pool = Pool(
-        min_size=0,
-        max_size=1,
-        idle_timeout_s=60,
-        ray_remote_args={"num_cpus": 1},
-    )
-    result = pool.apply_async(str, ("pending",))
-    wait_for_condition(
-        lambda pool=pool: _state_count(pool, _ActorSlotState.STARTING) == 1
-    )
-    actor_set_ref = weakref.ref(pool._actor_set)
-    scheduler = pool._actor_set.scheduler
-
-    del result, pool
-    gc.collect()
-    scheduler.join(timeout=10)
-
-    assert actor_set_ref() is None
-    assert not scheduler.is_alive()
-
-
 @pytest.mark.parametrize(
     "options",
     [
+        {"processes": 1.5, "min_size": 0},
+        {"processes": True},
         {"max_size": 0},
         {"min_size": -1, "max_size": 1},
         {"min_size": 2, "max_size": 1},
@@ -471,6 +437,10 @@ def test_adjustable_pool_rejects_incompatible_actor_options(option, value):
     assert not ray.is_initialized()
 
 
+def wait_for_signal(gate):
+    ray.get(gate.wait.remote())
+
+
 def test_pool_scales_with_work_and_releases_idle_actors(shutdown_only):
     ray.init(num_cpus=2)
     signal = SignalActor.remote()
@@ -480,9 +450,6 @@ def test_pool_scales_with_work_and_releases_idle_actors(shutdown_only):
         idle_timeout_s=0.05,
         ray_remote_args={"num_cpus": 1},
     )
-
-    def wait_for_signal(signal):
-        ray.get(signal.wait.remote())
 
     results = [pool.apply_async(wait_for_signal, (signal,)) for _ in range(6)]
     wait_for_condition(lambda: _state_count(pool, _ActorSlotState.ACTIVE) == 2)
@@ -524,9 +491,6 @@ def test_unused_pending_actor_withdraws_resource_demand(shutdown_only):
             if demand.shape.get("CPU", 0) > 0
         )
 
-    def wait_for_signal(gate):
-        ray.get(gate.wait.remote())
-
     with Pool(
         min_size=1, max_size=4, idle_timeout_s=60, ray_remote_args={"num_cpus": 1}
     ) as pool:
@@ -553,12 +517,7 @@ def test_unused_pending_actor_withdraws_resource_demand(shutdown_only):
 def test_ready_actor_finishes_while_capacity_is_pending(shutdown_only, min_size):
     ray.init(num_cpus=1)
     signal = SignalActor.remote()
-    pool = Pool(
-        min_size=min_size,
-        max_size=2,
-        idle_timeout_s=60,
-        ray_remote_args={"num_cpus": 1},
-    )
+    pool = Pool(min_size=min_size, max_size=2, ray_remote_args={"num_cpus": 1})
 
     def wait_and_return_actor_id(signal):
         ray.get(signal.wait.remote())
@@ -583,12 +542,7 @@ def test_ready_actor_finishes_while_capacity_is_pending(shutdown_only, min_size)
 
 def test_close_drains_queued_batches(shutdown_only):
     ray.init(num_cpus=1)
-    pool = Pool(
-        maxtasksperchild=1,
-        max_size=2,
-        idle_timeout_s=60,
-        ray_remote_args={"num_cpus": 1},
-    )
+    pool = Pool(maxtasksperchild=1, max_size=2, ray_remote_args={"num_cpus": 1})
     results = [pool.apply_async(abs, (value,)) for value in range(-4, 0)]
 
     pool.close()
@@ -623,12 +577,9 @@ def test_unschedulable_actor_remains_pending_until_terminated(shutdown_only):
 def test_concurrent_close_terminate_and_submit(shutdown_only):
     ray.init(num_cpus=1)
 
-    def wait_on(signal):
-        ray.get(signal.wait.remote())
-
     pool = Pool(max_size=1, maxtasksperchild=1)
     signal = SignalActor.remote()
-    blocked = pool.apply_async(wait_on, (signal,))
+    blocked = pool.apply_async(wait_for_signal, (signal,))
     wait_for_condition(lambda: pool._actor_set.scheduler.inflight == 1)
     second = pool.apply_async(abs, (-2,))
     barrier = threading.Barrier(8)
@@ -656,12 +607,7 @@ def test_concurrent_close_terminate_and_submit(shutdown_only):
 
 def test_pool_recycles_actor_after_maxtasksperchild(shutdown_only):
     ray.init(num_cpus=1)
-    pool = Pool(
-        min_size=0,
-        max_size=1,
-        idle_timeout_s=60,
-        maxtasksperchild=2,
-    )
+    pool = Pool(max_size=1, maxtasksperchild=2)
 
     actor_ids = [pool.apply(_current_actor_id) for _ in range(4)]
 
@@ -674,7 +620,7 @@ def test_pool_recycles_actor_after_maxtasksperchild(shutdown_only):
 
 def test_pool_recovers_capacity_after_actor_death(shutdown_only):
     ray.init(num_cpus=1)
-    pool = Pool(min_size=0, max_size=1, idle_timeout_s=60)
+    pool = Pool(max_size=1)
 
     with pytest.raises(ray.exceptions.RayError):
         pool.apply(os._exit, (1,))
@@ -696,21 +642,18 @@ def test_no_replay_after_death(tmp_path, shutdown_only):
             os._exit(1)
         return x
 
-    pool = Pool(max_size=1)
-    try:
+    with Pool(max_size=1) as pool:
         result = pool.map_async(crash, range(4), chunksize=1)
         with pytest.raises(ray.exceptions.ActorDiedError):
             result.get(timeout=20)
         assert (tmp_path / "side-effects").read_text() == "0123"
         assert pool.apply(abs, (-1,)) == 1
-    finally:
-        pool.terminate()
-        pool.join()
+    pool.join()
 
 
 def test_pool_preserves_exceptions_returned_as_values(shutdown_only):
     ray.init(num_cpus=1)
-    pool = Pool(min_size=0, max_size=1, idle_timeout_s=60)
+    pool = Pool(max_size=1)
 
     for returned_exception in (
         ValueError("returned as data"),
@@ -729,21 +672,10 @@ def test_pool_preserves_exceptions_returned_as_values(shutdown_only):
     pool.join()
 
 
-def test_default_pool_uses_shared_scheduler(shutdown_only):
+@pytest.mark.parametrize("options", [{}, {"max_concurrency": 2}])
+def test_default_pool_uses_shared_scheduler(shutdown_only, options):
     ray.init(num_cpus=1)
-    pool = Pool(processes=1)
-
-    assert isinstance(pool._actor_set, _ActorSlotSet)
-    assert pool.apply(abs, (-1,)) == 1
-
-    pool.close()
-    pool.join()
-
-
-def test_default_pool_preserves_advanced_actor_options(shutdown_only):
-    ray.init(num_cpus=1)
-    pool = Pool(processes=1, ray_remote_args={"max_concurrency": 2})
-
+    pool = Pool(processes=1, ray_remote_args=options)
     assert isinstance(pool._actor_set, _ActorSlotSet)
     assert pool.apply(abs, (-1,)) == 1
 
@@ -808,24 +740,16 @@ def test_joblib_capacity_argument_entry_points(
 
 def test_joblib_configure_overrides_do_not_replace_backend_defaults(shutdown_only):
     ray.init(num_cpus=2)
-    backend = RayBackend(min_size=1, max_size=4, idle_timeout_s=60)
-    try:
-        assert (
-            backend.configure(n_jobs=-1, min_size=0, max_size=2, idle_timeout_s=10) == 2
-        )
-        assert backend.effective_n_jobs(-1) == 2
-        assert backend._pool._actor_set.max_size == 2
-        assert backend._pool._actor_set._min_size == 0
-        assert backend._pool._actor_set._idle_timeout_s == 10
-    finally:
-        backend.terminate()
-    try:
-        assert backend.configure(n_jobs=-1) == 4
-        assert backend.effective_n_jobs(-1) == 4
-        assert backend._pool._actor_set._min_size == 1
-        assert backend._pool._actor_set._idle_timeout_s == 60
-    finally:
-        backend.terminate()
+    backend = RayBackend(min_size=1, max_size=4, idle_timeout_s=60, maxtasksperchild=2)
+    overrides = dict(min_size=0, max_size=2, idle_timeout_s=10, maxtasksperchild=1)
+    for options, expected in [(overrides, (0, 2, 10, 1)), ({}, (1, 4, 60, 2))]:
+        try:
+            assert backend.configure(n_jobs=-1, **options) == expected[1]
+            assert backend.effective_n_jobs(-1) == expected[1]
+            s = backend._pool._actor_set.scheduler
+            assert (s.floor, s.ceiling, s.timeout, s.limit) == expected
+        finally:
+            backend.terminate()
 
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -876,7 +800,7 @@ def test_joblib_respects_capacity_and_maxtasksperchild(shutdown_only):
         ray_remote_args={"num_cpus": 1},
     )
     assert backend.configure(n_jobs=2) == 2
-    assert backend._pool._actor_set.max_size == 1
+    assert backend._pool._actor_set.scheduler.ceiling == 1
     backend.terminate()
 
     with joblib.parallel_backend(
@@ -895,6 +819,18 @@ def test_joblib_respects_capacity_and_maxtasksperchild(shutdown_only):
     assert actor_ids[0] == actor_ids[1]
     assert actor_ids[2] == actor_ids[3]
     assert actor_ids[0] != actor_ids[2]
+
+
+def test_joblib_cache_uses_identity(shutdown_only):
+    ray.init(num_cpus=1)
+    ints, floats = (1,) * 16, (1.0,) * 16
+    assert ints == floats
+    with Pool(1) as pool:
+        batch = joblib.parallel.BatchedCalls(
+            [(repr, (x,), {}) for x in (ints, floats, ints)], ("threading", 1)
+        )
+        assert pool.apply(batch) == [repr(ints), repr(floats), repr(ints)]
+        assert len(pool._registry) == 2
 
 
 def test_managed_joblib_reads_updated_arguments(shutdown_only):
@@ -950,69 +886,52 @@ def test_joblib_pool_argument_filter():
         _configure_pool_args({"max_sze": 2})
 
 
-def test_zero_cpu_head_creates_pending_pool_demand():
-    from ray.cluster_utils import Cluster
+@pytest.mark.parametrize(
+    "ray_start_cluster", [dict(num_nodes=1, num_cpus=0)], indirect=True
+)
+def test_zero_cpu_head_creates_pending_pool_demand(ray_start_cluster):
+    pool = Pool(max_size=1, ray_remote_args={"num_cpus": 1})
+    result = pool.apply_async(str, ("scaled",))
+    assert not result.ready()
 
-    cluster = Cluster()
-    cluster.add_node(num_cpus=0)
-    ray.init(address=cluster.address)
-    try:
-        pool = Pool(
-            min_size=0,
-            max_size=1,
-            idle_timeout_s=60,
-            ray_remote_args={"num_cpus": 1},
-        )
-        result = pool.apply_async(str, ("scaled",))
-        assert not result.ready()
-
-        cluster.add_node(num_cpus=1)
-        assert result.get(timeout=20) == "scaled"
-        pool.close()
-        pool.join()
-    finally:
-        ray.shutdown()
-        cluster.shutdown()
+    ray_start_cluster.add_node(num_cpus=1)
+    assert result.get(timeout=20) == "scaled"
+    pool.close()
+    pool.join()
 
 
 @pytest.mark.skipif(
     "backend_kwargs" not in inspect.signature(joblib.Parallel).parameters,
     reason="Parallel backend kwargs require Joblib 1.5+",
 )
-def test_managed_joblib_scales_from_zero_and_reuses_capacity():
-    from ray.cluster_utils import Cluster
-
-    cluster = Cluster()
-    cluster.add_node(num_cpus=0)
-    ray.init(address=cluster.address)
+@pytest.mark.parametrize(
+    "ray_start_cluster", [dict(num_nodes=1, num_cpus=0)], indirect=True
+)
+def test_managed_joblib_scales_from_zero_and_reuses_capacity(ray_start_cluster):
     register_ray()
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            with joblib.Parallel(
-                n_jobs=-1,
-                backend="ray",
-                min_size=0,
-                max_size=2,
-                batch_size=1,
-                ray_remote_args={"num_cpus": 1},
-            ) as parallel:
-                backend = parallel._backend
-                assert backend.effective_n_jobs(-1) == 2
-                result = executor.submit(
-                    parallel, [joblib.delayed(_current_actor_id)() for _ in range(4)]
-                )
-                wait_for_condition(
-                    lambda: _state_count(backend._pool, _ActorSlotState.STARTING) == 2
-                )
-                assert not result.done()
-                cluster.add_node(num_cpus=2)
-                actor_ids = result.result(timeout=30)
-                assert len(actor_ids) == 4 and all(actor_ids)
-                assert parallel([joblib.delayed(abs)(-1)]) == [1]
-                assert backend.effective_n_jobs(-1) == 2
-    finally:
-        ray.shutdown()
-        cluster.shutdown()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        with joblib.Parallel(
+            n_jobs=-1,
+            backend="ray",
+            min_size=0,
+            max_size=2,
+            batch_size=1,
+            ray_remote_args={"num_cpus": 1},
+        ) as parallel:
+            backend = parallel._backend
+            assert backend.effective_n_jobs(-1) == 2
+            result = executor.submit(
+                parallel, [joblib.delayed(_current_actor_id)() for _ in range(4)]
+            )
+            wait_for_condition(
+                lambda: _state_count(backend._pool, _ActorSlotState.STARTING) == 2
+            )
+            assert not result.done()
+            ray_start_cluster.add_node(num_cpus=2)
+            actor_ids = result.result(timeout=30)
+            assert len(actor_ids) == 4 and all(actor_ids)
+            assert parallel([joblib.delayed(abs)(-1)]) == [1]
+            assert backend.effective_n_jobs(-1) == 2
 
 
 if __name__ == "__main__":

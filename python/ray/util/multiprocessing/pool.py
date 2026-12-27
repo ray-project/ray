@@ -1,6 +1,7 @@
 import collections
 import concurrent.futures
 import gc
+import heapq
 import itertools
 import logging
 import math
@@ -18,7 +19,6 @@ from typing import (
     Any,
     Callable,
     Dict,
-    Hashable,
     Iterable,
     Iterator,
     List,
@@ -51,49 +51,6 @@ logger = logging.getLogger(__name__)
 RAY_ADDRESS_ENV = "RAY_ADDRESS"
 
 
-def _put_in_dict_registry(
-    obj: Any, registry_hashable: Dict[Hashable, ray.ObjectRef]
-) -> ray.ObjectRef:
-    if obj not in registry_hashable:
-        ret = ray.put(obj)
-        registry_hashable[obj] = ret
-    else:
-        ret = registry_hashable[obj]
-    return ret
-
-
-def _put_in_list_registry(
-    obj: Any, registry: List[Tuple[Any, ray.ObjectRef]]
-) -> ray.ObjectRef:
-    try:
-        ret = next((ref for o, ref in registry if o is obj))
-    except StopIteration:
-        ret = ray.put(obj)
-        registry.append((obj, ret))
-    return ret
-
-
-def ray_put_if_needed(
-    obj: Any,
-    registry: Optional[List[Tuple[Any, ray.ObjectRef]]] = None,
-    registry_hashable: Optional[Dict[Hashable, ray.ObjectRef]] = None,
-) -> ray.ObjectRef:
-    """ray.put obj in object store if it's not an ObjRef and bigger than 100 bytes,
-    with support for list and dict registries"""
-    if isinstance(obj, ray.ObjectRef) or sys.getsizeof(obj) < 100:
-        return obj
-    ret = obj
-    if registry_hashable is not None:
-        try:
-            ret = _put_in_dict_registry(obj, registry_hashable)
-        except TypeError:
-            if registry is not None:
-                ret = _put_in_list_registry(obj, registry)
-    elif registry is not None:
-        ret = _put_in_list_registry(obj, registry)
-    return ret
-
-
 def ray_get_if_needed(obj: Any) -> Any:
     """If obj is an ObjectRef, do ray.get, otherwise return obj"""
     if isinstance(obj, ray.ObjectRef):
@@ -104,47 +61,9 @@ def ray_get_if_needed(obj: Any) -> Any:
 if BatchedCalls is not None:
 
     class RayBatchedCalls(BatchedCalls):
-        """Joblib's BatchedCalls with basic Ray object store management
-
-        This functionality is provided through the put_items_in_object_store,
-        which uses external registries (list and dict) containing objects
-        and their ObjectRefs."""
-
-        def put_items_in_object_store(
-            self,
-            registry: Optional[List[Tuple[Any, ray.ObjectRef]]] = None,
-            registry_hashable: Optional[Dict[Hashable, ray.ObjectRef]] = None,
-        ) -> None:
-            """Puts all applicable (kw)args in self.items in object store
-
-            Takes two registries - list for unhashable objects and dict
-            for hashable objects. The registries are a part of a Pool object.
-            The method iterates through all entries in items list (usually,
-            there will be only one, but the number depends on joblib Parallel
-            settings) and puts all of the args and kwargs into the object
-            store, updating the registries.
-            If an arg or kwarg is already in a registry, it will not be
-            put again, and instead, the cached object ref will be used."""
-            new_items = []
-            for func, args, kwargs in self.items:
-                args = [
-                    ray_put_if_needed(arg, registry, registry_hashable) for arg in args
-                ]
-                kwargs = {
-                    k: ray_put_if_needed(v, registry, registry_hashable)
-                    for k, v in kwargs.items()
-                }
-                new_items.append((func, args, kwargs))
-            self.items = new_items
+        """Resolve cached arguments on the actor under Joblib's nested backend."""
 
         def __call__(self) -> List[Any]:
-            # Exactly the same as in BatchedCalls, with the
-            # difference being that it gets args and kwargs from
-            # object store (which have been put in there by
-            # put_items_in_object_store)
-
-            # Set the default nested backend to self._backend but do
-            # not set the change the default number of processes to -1
             with parallel_backend(self._backend, n_jobs=self._n_jobs):
                 return [
                     func(
@@ -155,16 +74,8 @@ if BatchedCalls is not None:
                 ]
 
         def __reduce__(self) -> Tuple[Callable, tuple]:
-            # Exactly the same as in BatchedCalls, with the
-            # difference being that it returns RayBatchedCalls
-            # instead
-            if self._reducer_callback is not None:
-                self._reducer_callback()
-            # no need pickle the callback.
-            return (
-                RayBatchedCalls,
-                (self.items, (self._backend, self._n_jobs), None, self._pickle_cache),
-            )
+            # Preserve Joblib's reducer callback and arguments, but restore our subclass.
+            return RayBatchedCalls, super().__reduce__()[1]
 
 else:
     RayBatchedCalls = None
@@ -393,17 +304,15 @@ class _Scheduler(threading.Thread):
         if kind == "batch":
             self.inflight -= 1
             results, index = meta
-            batch = (
-                [_TaskResult.failure(error)] if error is not None else future.result()
-            )
+            batch = [_TaskResult(error=error)] if error is not None else future.result()
             # Named actors created by older Pool versions return raw values.
             for i, item in enumerate(batch):
                 if isinstance(item, PoolTaskError):
-                    batch[i] = _TaskResult.failure(item.underlying)
+                    batch[i] = _TaskResult(error=item.underlying)
                 elif isinstance(item, Exception):
-                    batch[i] = _TaskResult.failure(item)
+                    batch[i] = _TaskResult(error=item)
                 elif not isinstance(item, _TaskResult):
-                    batch[i] = _TaskResult.success(item)
+                    batch[i] = _TaskResult(value=item)
             results.put((index, batch))
         if slot not in self.slots:
             return
@@ -441,7 +350,7 @@ class _Scheduler(threading.Thread):
         try:
             ref = slot.actor.run_batch.remote(work.func, batch)
         except Exception as exc:
-            work.results.put((index, [_TaskResult.failure(exc)]))
+            work.results.put((index, [_TaskResult(error=exc)]))
             return
         self.inflight += 1
         slot.outstanding += 1
@@ -523,23 +432,30 @@ class _Scheduler(threading.Thread):
         active = [s for s in self.slots if s.state is _ActorSlotState.ACTIVE]
         if not self.started.done() and len(active) >= self.floor:
             self.started.set_result(None)
-        while self.backlog and not self.stop.is_set():
-            slot = min(
-                (s for s in active if s.tasks_submitted != self.limit),
-                key=lambda s: (s.outstanding, s.idle_since),
-                default=None,
-            )
-            if slot is None or slot.outstanding >= self.concurrency:
-                break
-            self.dispatch(slot)
+        if self.backlog:
+            # Break ties by slot order, including when an actor can run multiple batches.
+            ready = [
+                (s.outstanding, s.idle_since, i, s)
+                for i, s in enumerate(active)
+                if s.tasks_submitted != self.limit and s.outstanding < self.concurrency
+            ]
+            heapq.heapify(ready)
+            while ready and self.backlog and not self.stop.is_set():
+                _, idle_since, i, slot = heapq.heappop(ready)
+                self.dispatch(slot)
+                if (
+                    slot.outstanding < self.concurrency
+                    and slot.tasks_submitted != self.limit
+                ):
+                    heapq.heappush(ready, (slot.outstanding, idle_since, i, slot))
 
         floor = 0 if self.closing else self.floor
         deadline = self._resize(active, floor)
-        if not self.backlog:
+        if not self.backlog and len(active) > floor:
             idle = sorted(
                 (s for s in active if not s.outstanding), key=lambda s: s.idle_since
             )
-            for slot in idle[: max(0, len(active) - floor)]:
+            for slot in idle[: len(active) - floor]:
                 expires = slot.idle_since + self.timeout
                 if not self.closing and expires > time.monotonic():
                     deadline = expires if deadline is None else min(expires, deadline)
@@ -553,7 +469,7 @@ class _Scheduler(threading.Thread):
         try:
             while not self.stop.is_set():
                 timeout = self.schedule()
-                self.snapshot = [(s.state, s.outstanding) for s in self.slots]
+                self.snapshot = [s.state for s in self.slots]
                 if self.closing and not (self.slots or self.backlog or self.inflight):
                     return
                 # Bound each burst so a stream of submissions cannot starve dispatch.
@@ -607,36 +523,15 @@ class _ActorSlotSet:
     waiting for resources.
     """
 
-    def __init__(
-        self,
-        create_actor: Callable,
-        min_size: int,
-        max_size: int,
-        idle_timeout_s: float,
-        maxtasksperchild: Optional[int] = None,
-        wait_for_startup: bool = False,
-        concurrency: int = 1,
-    ) -> None:
-        self.max_size = max_size
-        self._min_size = min_size
-        self._idle_timeout_s = idle_timeout_s
-        self.scheduler = _Scheduler(
-            create_actor,
-            min_size,
-            max_size,
-            idle_timeout_s,
-            maxtasksperchild,
-            concurrency,
-            wait_for_startup=wait_for_startup,
-        )
-        s = self.scheduler
+    def __init__(self, scheduler: _Scheduler) -> None:
+        self.scheduler = scheduler
         self._stop = weakref.finalize(
-            self, _stop_scheduler, s.stop, weakref.ref(s.events)
+            self, _stop_scheduler, scheduler.stop, weakref.ref(scheduler.events)
         )
-        s.start()
-        if wait_for_startup:
+        scheduler.start()
+        if scheduler.wait_for_startup:
             try:
-                s.started.result()
+                scheduler.started.result()
             except BaseException:
                 self.terminate()
                 raise
@@ -648,10 +543,6 @@ class _ActorSlotSet:
                 raise RuntimeError("Pool unavailable") from s.error
             s.live_results.add(work.results)
             s.events.put(("work", work))
-
-    def snapshot(self) -> List[Tuple[_ActorSlotState, int]]:
-        snapshot = self.scheduler.snapshot
-        return snapshot + [(_ActorSlotState.EMPTY, 0)] * (self.max_size - len(snapshot))
 
     def close(self) -> None:
         self.scheduler.events.put(("close",))
@@ -686,14 +577,6 @@ class _TaskResult:
 
     value: Any = None
     error: Optional[BaseException] = None
-
-    @classmethod
-    def success(cls, value: Any) -> "_TaskResult":
-        return cls(value=value)
-
-    @classmethod
-    def failure(cls, error: BaseException) -> "_TaskResult":
-        return cls(error=error)
 
 
 _Completion = Union[Tuple[int, List[_TaskResult]], Tuple[None, Optional[BaseException]]]
@@ -841,6 +724,12 @@ class AsyncResult:
         return self._results.error is None
 
 
+def _checked_chunksize(chunksize: int) -> int:
+    if not isinstance(chunksize, int) or chunksize < 1:
+        raise ValueError("chunksize must be positive")
+    return min(chunksize, sys.maxsize)  # itertools.islice requires a Py_ssize_t.
+
+
 def _snapshot_batch(batch: List[tuple]) -> Union[List[tuple], ray.ObjectRef]:
     # The pool owns the batch, but callers may still mutate its contents.
     scalars = (int, float, bool, str, bytes, type(None))
@@ -871,9 +760,7 @@ class IMapIterator:
                 chunksize = pool._calculate_chunksize(iterable)
             except (TypeError, AttributeError):
                 chunksize = 1
-        if not isinstance(chunksize, int) or chunksize < 1:
-            raise ValueError("chunksize must be positive")
-        self._chunksize = chunksize
+        self._chunksize = _checked_chunksize(chunksize)
         self._ordered = ordered
         self._events = queue.SimpleQueue()
         self._buffer = {}
@@ -984,9 +871,9 @@ class PoolActor:
             args = args or ()
             kwargs = kwargs or {}
             try:
-                results.append(_TaskResult.success(func(*args, **kwargs)))
+                results.append(_TaskResult(value=func(*args, **kwargs)))
             except Exception as e:
-                results.append(_TaskResult.failure(e))
+                results.append(_TaskResult(error=e))
         return results
 
 
@@ -1106,12 +993,8 @@ class Pool:
 
         self._closed = False
         self._pool_lock = threading.Lock()
-        if maxtasksperchild is not None and (
-            isinstance(maxtasksperchild, bool)
-            or not isinstance(maxtasksperchild, int)
-            or maxtasksperchild <= 0
-        ):
-            raise ValueError("maxtasksperchild must be a positive integer or None")
+        _validate_pool_size("processes", processes, 1)
+        _validate_pool_size("maxtasksperchild", maxtasksperchild, 1)
         _validate_pool_size("min_size", min_size, 0)
         _validate_pool_size("max_size", max_size, 1)
         if idle_timeout_s is not None and (
@@ -1120,23 +1003,18 @@ class Pool:
             or idle_timeout_s < 0
         ):
             raise ValueError("idle_timeout_s must be finite and non-negative")
-        self._registry: List[Tuple[Any, ray.ObjectRef]] = []
-        self._registry_hashable: Dict[Hashable, ray.ObjectRef] = {}
+        self._registry: Dict[int, Tuple[Any, ray.ObjectRef]] = {}
         ray_remote_args = ray_remote_args or {}
         capacity_options_provided = any(
             option is not None for option in (min_size, max_size, idle_timeout_s)
         )
-        fixed_only_actor_options = {
-            option: ray_remote_args[option]
-            for option, default in _LEGACY_ACTOR_OPTION_DEFAULTS.items()
-            if option in ray_remote_args and ray_remote_args[option] != default
-        }
-        if capacity_options_provided and fixed_only_actor_options:
-            option, value = next(iter(fixed_only_actor_options.items()))
-            raise ValueError(
-                f"Ray Pool capacity options require "
-                f"{option}={_LEGACY_ACTOR_OPTION_DEFAULTS[option]}; got {value!r}"
-            )
+        if capacity_options_provided:
+            for option, default in _LEGACY_ACTOR_OPTION_DEFAULTS.items():
+                value = ray_remote_args.get(option, default)
+                if value != default:
+                    raise ValueError(
+                        f"Ray Pool capacity options require {option}={default}; got {value!r}"
+                    )
 
         if context and log_once("context_argument_warning"):
             logger.warning(
@@ -1173,7 +1051,7 @@ class Pool:
             return pool_actor.remote(initializer, initargs)
 
         self._pool_size = max_size
-        self._actor_set = _ActorSlotSet(
+        scheduler = _Scheduler(
             create_actor,
             min_size,
             max_size,
@@ -1182,6 +1060,7 @@ class Pool:
             wait_for_startup=not capacity_options_provided,
             concurrency=ray_remote_args.get("max_concurrency") or 1,
         )
+        self._actor_set = _ActorSlotSet(scheduler)
 
     def _init_ray(
         self, processes: Optional[int] = None, ray_address: Optional[str] = None
@@ -1277,49 +1156,41 @@ class Pool:
     def _clear_joblib_cache(self) -> None:
         with self._pool_lock:
             self._registry.clear()
-            self._registry_hashable.clear()
 
     def _convert_to_ray_batched_calls_if_needed(self, func: Callable) -> Callable:
-        """Convert joblib's BatchedCalls to RayBatchedCalls for ObjectRef caching.
-
-        This converts joblib's BatchedCalls callable, which is a collection of
-        functions with their args and kwargs to be ran sequentially in an
-        Actor, to a RayBatchedCalls callable, which provides identical
-        functionality in addition to a method which ensures that common
-        args and kwargs are put into the object store just once, saving time
-        and memory. That method is then ran.
-
-        If func is not a BatchedCalls instance, it is returned without changes.
-
-        The ObjectRefs are cached inside two registries (_registry and
-        _registry_hashable). Joblib clears them before each Parallel call.
-        Closing or terminating the pool also releases them."""
+        """Cache large arguments by identity for the duration of one Parallel call."""
         if RayBatchedCalls is None:
             return func
-        orginal_func = func
-        # SafeFunction is a Python 2 leftover and can be
-        # safely removed.
-        if SafeFunction is not None and isinstance(func, SafeFunction):
-            func = func.func
-        if isinstance(func, BatchedCalls):
-            func = RayBatchedCalls(
-                func.items,
-                (func._backend, func._n_jobs),
-                func._reducer_callback,
-                func._pickle_cache,
-            )
-            # go through all the items and replace args and kwargs with
-            # ObjectRefs, caching them in registries
-            func.put_items_in_object_store(self._registry, self._registry_hashable)
-        else:
-            func = orginal_func
-        return func
+        batch = (
+            func.func
+            if SafeFunction is not None and isinstance(func, SafeFunction)
+            else func
+        )
+        if not isinstance(batch, BatchedCalls):
+            return func
+
+        def put(arg: Any) -> Any:
+            if isinstance(arg, ray.ObjectRef) or sys.getsizeof(arg) < 100:
+                return arg
+            key = id(arg)
+            if key not in self._registry:
+                # Keep the argument alive so Python cannot reuse its id.
+                self._registry[key] = (arg, ray.put(arg))
+            return self._registry[key][1]
+
+        items = (
+            (f, [put(a) for a in args], {k: put(v) for k, v in kwargs.items()})
+            for f, args, kwargs in batch.items
+        )
+        return RayBatchedCalls(
+            items,
+            (batch._backend, batch._n_jobs),
+            batch._reducer_callback,
+            batch._pickle_cache,
+        )
 
     def _calculate_chunksize(self, iterable: Iterable) -> int:
-        chunksize, extra = divmod(len(iterable), self._pool_size * 4)
-        if extra:
-            chunksize += 1
-        return max(chunksize, 1)
+        return max(1, div_round_up(len(iterable), self._pool_size * 4))
 
     def _map_async(
         self,
@@ -1339,8 +1210,7 @@ class Pool:
                 # generators too, so the default doesn't make one call per item.
                 iterable = list(iterable)
                 chunksize = self._calculate_chunksize(iterable)
-        if not isinstance(chunksize, int) or chunksize < 1:
-            raise ValueError("chunksize must be positive")
+        chunksize = _checked_chunksize(chunksize)
 
         def chunks() -> Iterator[List[tuple]]:
             iterator = iter(iterable)
@@ -1355,7 +1225,6 @@ class Pool:
 
         # Snapshot mutable arguments at admission. Ray resolves top-level refs
         # on the worker, so no user deserializer runs in the driver.
-        chunksize = min(chunksize, sys.maxsize)
         if isinstance(iterable, range):
             count = div_round_up(len(iterable), chunksize)
             batches = chunks()
@@ -1527,7 +1396,6 @@ class Pool:
             if self._closed:
                 return
             self._registry.clear()
-            self._registry_hashable.clear()
             self._closed = True
             self._actor_set.close()
         gc.collect()
@@ -1542,7 +1410,6 @@ class Pool:
         with self._pool_lock:
             self._closed = True
             self._registry.clear()
-            self._registry_hashable.clear()
         self._actor_set.terminate()
 
     def join(self) -> None:

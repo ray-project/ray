@@ -51,12 +51,6 @@ class RayBackend(MultiprocessingBackend):
         usage_lib.record_library_usage("util.joblib")
 
         self.ray_remote_args = ray_remote_args
-        # Joblib passes Pool-specific backend parameters through ``kwargs``.
-        # Consume this one before MultiprocessingBackend forwards the rest.
-        self.maxtasksperchild = kwargs.pop("maxtasksperchild", None)
-        self.min_size = min_size
-        self.max_size = max_size
-        self.idle_timeout_s = idle_timeout_s
         super().__init__(
             nesting_level=nesting_level,
             inner_max_num_threads=inner_max_num_threads,
@@ -64,10 +58,9 @@ class RayBackend(MultiprocessingBackend):
         # Joblib 1.5+ stores these arguments on ParallelBackendBase, while
         # older supported versions forward them to object.__init__ and fail.
         # Own them here so Pool arguments have the same behavior across both.
-        self.backend_kwargs = dict(kwargs)
-
-    # ray_remote_args is used both in __init__ and configure to allow for it to be
-    # set in both `parallel_backend` and `Parallel` respectively
+        self.backend_kwargs = dict(
+            kwargs, min_size=min_size, max_size=max_size, idle_timeout_s=idle_timeout_s
+        )
 
     def configure(
         self,
@@ -79,13 +72,9 @@ class RayBackend(MultiprocessingBackend):
         **memmappingpool_args,
     ) -> int:
         """Construct a Ray Pool without mutating Joblib's global pool classes."""
-        memmappingpool_args = {**self.backend_kwargs, **memmappingpool_args}
-        min_size = memmappingpool_args.pop("min_size", self.min_size)
+        options = {**self.backend_kwargs, **memmappingpool_args}
+        min_size, max_size = options["min_size"], options["max_size"]
         _validate_pool_size("min_size", min_size, 0)
-        max_size = memmappingpool_args.pop("max_size", self.max_size)
-        idle_timeout_s = memmappingpool_args.pop("idle_timeout_s", self.idle_timeout_s)
-        if self.maxtasksperchild is not None:
-            memmappingpool_args.setdefault("maxtasksperchild", self.maxtasksperchild)
 
         if n_jobs == -1 and max_size is None and not ray.is_initialized():
             import os
@@ -101,19 +90,14 @@ class RayBackend(MultiprocessingBackend):
 
         processes, eff_n_jobs = self._job_counts(n_jobs, max_size)
         if eff_n_jobs == 1:
-            return super().configure(
-                1, parallel, prefer, require, **memmappingpool_args
-            )
+            return super().configure(1, parallel, prefer, require, **options)
 
-        if any(value is not None for value in (min_size, max_size, idle_timeout_s)):
-            max_size = processes if max_size is None else min(max_size, processes)
-            memmappingpool_args["max_size"] = max_size
-            if min_size is not None:
-                memmappingpool_args["min_size"] = min(min_size, max_size)
-            if idle_timeout_s is not None:
-                memmappingpool_args["idle_timeout_s"] = idle_timeout_s
+        if max_size is not None:
+            options["max_size"] = min(max_size, processes)
+        if min_size is not None:
+            options["min_size"] = min(min_size, options["max_size"] or processes)
 
-        pool_args = _configure_pool_args(memmappingpool_args)
+        pool_args = _configure_pool_args(options)
         gc.collect()
         self._pool = Pool(
             processes,
@@ -140,7 +124,11 @@ class RayBackend(MultiprocessingBackend):
         return processes, width
 
     def effective_n_jobs(self, n_jobs: int) -> int:
-        limit = self._pool._pool_size if self._pool is not None else self.max_size
+        limit = (
+            self._pool._pool_size
+            if self._pool is not None
+            else self.backend_kwargs["max_size"]
+        )
         return self._job_counts(n_jobs, limit)[1]
 
     def start_call(self) -> None:
