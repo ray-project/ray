@@ -161,13 +161,16 @@ def _inline_footer_reader(
     # The reader resizes Arrow's process-wide IO pool, and this worker goes on to
     # run other tasks.
     io_thread_count = pa.io_thread_count()
-    reader = FooterReader(
-        io_concurrency=min(io_concurrency, _MAX_INLINE_IO_CONCURRENCY), **reader_kwargs
-    )
     try:
-        yield reader
+        reader = FooterReader(
+            io_concurrency=min(io_concurrency, _MAX_INLINE_IO_CONCURRENCY),
+            **reader_kwargs,
+        )
+        try:
+            yield reader
+        finally:
+            reader.pool.shutdown(wait=False, cancel_futures=True)
     finally:
-        reader.pool.shutdown(wait=False, cancel_futures=True)
         pa.set_io_thread_count(io_thread_count)
 
 

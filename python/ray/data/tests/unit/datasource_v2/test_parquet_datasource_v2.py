@@ -947,6 +947,30 @@ def test_footer_indexer_starts_actors_only_past_the_inline_cutoff(
     assert pa.io_thread_count() == io_thread_count
 
 
+def test_footer_indexer_restores_io_threads_when_the_inline_reader_fails(tmp_path):
+    from ray.data.datatype import DataType
+    from ray.data.expressions import udf
+
+    @udf(return_dtype=DataType.bool())  # pyrefly: ignore[missing-attribute]
+    def keep(column):
+        return column
+
+    _write_parquet(str(tmp_path / "f.parquet"), pa.table({"a": [1]}))
+    datasource = ParquetDatasourceV2([str(tmp_path)])
+    io_thread_count = pa.io_thread_count()
+
+    manifests = datasource._get_file_indexer().list_files(
+        pa.array(datasource.paths),
+        filesystem=datasource.filesystem,
+        predicate=keep(col("a")),  # pyrefly: ignore[not-callable]
+    )
+    # The reader resizes the pool, then can't lower the UDF to PyArrow.
+    with pytest.raises(TypeError, match="cannot be converted to PyArrow"):
+        list(manifests)
+
+    assert pa.io_thread_count() == io_thread_count
+
+
 def _write_multi_row_group_parquet(path, num_rows: int, row_group_size: int):
     table = pa.table({"id": list(range(num_rows))})
     pq.write_table(table, path, row_group_size=row_group_size)
