@@ -85,6 +85,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_METRICS_ENABLED,
     RAY_SERVE_METRICS_EXPORT_INTERVAL_MS,
     RAY_SERVE_RECORD_AUTOSCALING_STATS_TIMEOUT_S,
+    RAY_SERVE_REPLICA_GC_THRESHOLD,
     RAY_SERVE_REPLICA_GRPC_MAX_MESSAGE_LENGTH,
     RAY_SERVE_REPLICA_MAX_PROCESSING_LATENCY_NUM_BUCKETS,
     RAY_SERVE_REPLICA_MAX_PROCESSING_LATENCY_REPORT_INTERVAL_S,
@@ -1923,6 +1924,9 @@ class Replica:
                     # will be from user requests.
                     gc.collect()
                     gc.freeze()
+
+                if is_first_init and RAY_SERVE_REPLICA_GC_THRESHOLD is not None:
+                    gc.set_threshold(RAY_SERVE_REPLICA_GC_THRESHOLD)
 
             # A new replica should not be considered healthy until it passes
             # an initial health check. If an initial health check fails,
