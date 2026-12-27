@@ -78,6 +78,8 @@ class EagerAggregation(Rule):
 
     def apply(self, plan: Plan) -> Plan:
         assert isinstance(plan, LogicalPlan)
+        if not plan.context.enable_eager_aggregation:
+            return plan
         # Only SHUFFLE_V2 plans an Aggregate in FINAL mode. Skipping when
         # partial aggregation is disabled ("never") avoids widening rows into
         # partial-state columns without collapsing any rows before the join.

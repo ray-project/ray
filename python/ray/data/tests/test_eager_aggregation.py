@@ -168,12 +168,12 @@ def _partial_aggregates(ds: Dataset) -> List[PartialAggregate]:
 def _without_rule(build: Callable[[], Dataset]) -> Dataset:
     """Build the baseline dataset under SHUFFLE_V2 with EagerAggregation skipped."""
     ctx = DataContext.get_current()
-    previous = ctx.partial_aggregation_mode
-    ctx.partial_aggregation_mode = PartialAggMode.NEVER
+    previous = ctx.enable_eager_aggregation
+    ctx.enable_eager_aggregation = False
     try:
         ds = build()
     finally:
-        ctx.partial_aggregation_mode = previous
+        ctx.enable_eager_aggregation = previous
     assert not _partial_aggregates(ds)
     return ds
 
@@ -559,9 +559,12 @@ def test_not_applied(shuffle_v2, build: Callable[[], Dataset]):
     assert not any(isinstance(op, PartialAggregate) for op in dag.post_order_iter())
 
 
-def test_skipped_when_partial_aggregation_never(shuffle_v2):
-    """``partial_aggregation_mode='never'`` leaves the plan unrewritten."""
-    shuffle_v2.partial_aggregation_mode = "never"
+@pytest.mark.parametrize(
+    "setting,value",
+    [("enable_eager_aggregation", False), ("partial_aggregation_mode", "never")],
+)
+def test_disabled(shuffle_v2, setting: str, value):
+    setattr(shuffle_v2, setting, value)
     dag = _optimized_dag(_q3())
     assert isinstance(dag, Aggregate) and dag.mode is AggregateMode.COMPLETE
     assert not any(isinstance(op, PartialAggregate) for op in dag.post_order_iter())

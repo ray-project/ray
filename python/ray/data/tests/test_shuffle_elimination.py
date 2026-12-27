@@ -617,13 +617,11 @@ def _join_with_remote_args_overwrite_column_sum() -> Dataset:
         ),
         # TPC-H q18 shape: with a limit downstream, FuseOperators doesn't fuse
         # into the reduce, so the select stays between the join and the group-by.
-        # The aggregation reads both inputs, so EagerAggregation doesn't move
-        # the select below the join.
         pytest.param(
             lambda: _join()
-            .select_columns(["id", "lval", "rval"])
+            .select_columns(["id", "rval"])
             .groupby("id")
-            .aggregate(Sum(on="rval", alias_name="s"), Sum(on="lval", alias_name="l"))
+            .aggregate(Sum(on="rval", alias_name="s"))
             .sort(["s", "id"])
             .limit(5),
             id="downstream_limit",
@@ -640,6 +638,8 @@ def test_restored_shuffle_is_planned_as_without_elimination(
     # Keep sort().limit() as Sort + Limit so the downstream Limit still blocks
     # fusion into the reduce.
     restore_data_context.enable_top_n_rewrite = False
+    # Keep the map between the join and the group-by.
+    restore_data_context.enable_eager_aggregation = False
     ds = build()
     names = [op.name for op in _physical_dag(ds).post_order_iter()]
     assert not any("mode=complete" in name for name in names)
