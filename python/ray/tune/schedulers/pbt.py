@@ -244,6 +244,10 @@ class PopulationBasedTraining(FIFOScheduler):
     mutation is applied to their hyperparameters in the hopes of
     outperforming the current top models.
 
+    After a trial restores another trial's checkpoint, its result reports
+    the config that trained the checkpoint. Training resumes with the mutated
+    config, which appears in the result when the trial next reports.
+
     Unlike other hyperparameter search algorithms, PBT mutates hyperparameters
     during training time. This enables very fast hyperparameter discovery and
     also automatically discovers good annealing schedules.
@@ -956,14 +960,13 @@ class PopulationBasedTraining(FIFOScheduler):
         # Clone hyperparameters from the `trial_to_clone`
         trial.set_config(new_config)
 
-        # Resume training from a shallow copy of `trial_to_clone`'s latest
-        # checkpoint
         checkpoint_to_exploit: Checkpoint = copy.copy(new_state.last_checkpoint)
-
+        # Scheduler metrics can be flattened. Without a nested config, restore
+        # would attribute the donor's score to the untrained mutation.
+        assert new_state.last_result is not None
+        metrics = {"config": trial_to_clone.config, **new_state.last_result}
         trial.run_metadata.checkpoint_manager._latest_checkpoint_result = (
-            _TrainingResult(
-                checkpoint=checkpoint_to_exploit, metrics=new_state.last_result
-            )
+            _TrainingResult(checkpoint=checkpoint_to_exploit, metrics=metrics)
         )
 
         self._num_perturbations += 1
