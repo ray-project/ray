@@ -2582,6 +2582,59 @@ async def test_stop(haproxy_api_cleanup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_error", [OSError, RuntimeError])
+async def test_stop_continues_after_cleanup_errors(
+    tmp_path, monkeypatch, caplog, current_error
+):
+    api = _make_api(tmp_path, {})
+    current, remaining, failing = [
+        mock.Mock(returncode=None, wait=mock.AsyncMock()) for _ in range(3)
+    ]
+    api._proc = current
+    # stop() pops from the end, so the failing worker is processed first.
+    api._old_procs = [remaining, failing]
+    current.wait.side_effect = current_error("current worker wait failed")
+    failing.wait.side_effect = OSError("old worker wait failed")
+    monkeypatch.setattr(haproxy.logger, "handlers", [caplog.handler])
+
+    await api.stop()
+
+    assert api._proc is None
+    assert not api._old_procs
+    for proc in (current, failing, remaining):
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_awaited_once_with()
+    assert (
+        haproxy.logger.name,
+        logging.ERROR,
+        "Error during HAProxy shutdown: current worker wait failed",
+    ) in caplog.record_tuples
+    assert (
+        haproxy.logger.name,
+        logging.WARNING,
+        "Error killing old HAProxy process: old worker wait failed",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["current", "old"])
+async def test_stop_propagates_cancellation(tmp_path, worker):
+    api = _make_api(tmp_path, {})
+    proc = mock.Mock(
+        returncode=None, wait=mock.AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    if worker == "current":
+        api._proc = proc
+    else:
+        api._old_procs = [proc]
+
+    with pytest.raises(asyncio.CancelledError):
+        await api.stop()
+
+    assert api._proc is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pause_at",
     ["_wait_for_hap_availability", "_save_server_state", "_start_and_wait_for_haproxy"],

@@ -1942,9 +1942,10 @@ class HAProxyApi(ProxyApi):
             if self._proc is not None:
                 try:
                     await self._kill_and_wait(self._proc)
-                    self._proc = None
-                except RuntimeError as e:
+                except Exception as e:
                     logger.error(f"Error during HAProxy shutdown: {e}")
+                finally:
+                    self._proc = None
 
             while self._old_procs:
                 try:
