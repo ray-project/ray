@@ -433,6 +433,44 @@ async def test_batch_args_kwargs(mode, use_class):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_cancelled_batch_handler_settles_pending_requests(streaming):
+    # A downstream operation can be cancelled while both callers are still
+    # waiting. Streaming callers are waiting on the *next* result by then.
+    downstream = asyncio.get_running_loop().create_future()
+    downstream.cancel()
+
+    @serve.batch(max_batch_size=2, batch_wait_timeout_s=1000)
+    async def unary(items):
+        await downstream
+        return items
+
+    @serve.batch(max_batch_size=2, batch_wait_timeout_s=1000)
+    async def stream(items):
+        yield items
+        await downstream
+
+    async def invoke(i):
+        if streaming:
+            gen = stream(i)
+            assert await gen.__anext__() == i
+            return await gen.__anext__()
+        return await unary(i)
+
+    handler = stream if streaming else unary
+    worker = handler._is_batching_task_alive.__self__.queue._handle_batch_task
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(invoke(1), invoke(2), return_exceptions=True), timeout=2
+        )
+        assert all(isinstance(result, asyncio.CancelledError) for result in results)
+        assert await handler._is_batching_task_alive()
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_class", [True, False])
 @pytest.mark.parametrize("use_gen", [True, False])
 async def test_batch_cancellation(use_class, use_gen):
