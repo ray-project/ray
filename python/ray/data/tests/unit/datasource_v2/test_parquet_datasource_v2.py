@@ -419,6 +419,7 @@ def test_footer_listing_stops_after_proven_partition_survivors(
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     monkeypatch.setattr(ray, "kill", lambda actor: None)
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "0")
     indexer = FooterFileIndexer(
         ignore_missing_paths=False,
         partitioning=scheme,
@@ -846,6 +847,7 @@ def fake_footer_actors(monkeypatch):
             return _Builder
 
     monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", _FakeActorClass)
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "0")
     # The driver resolves refs and tears the pool down; neither needs a real Ray.
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     monkeypatch.setattr(ray, "kill", lambda _actor: None)
@@ -867,6 +869,7 @@ def test_footer_indexer_snapshots_and_forwards_io_retry_config(
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     monkeypatch.setattr(ray, "kill", lambda actor: None)
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "0")
     ctx = DataContext(io_retry_max_attempts=attempts)
     ctx.retried_io_errors = list(errors)
 
@@ -918,6 +921,30 @@ def test_footer_indexer_preserves_listing_order_across_batches(
 
     listed = [str(p) for m in manifests for p in m.paths]
     assert listed == datasource.paths
+
+
+@pytest.mark.parametrize("num_files, inline", [(2, True), (3, False)])
+def test_footer_indexer_starts_actors_only_past_the_inline_cutoff(
+    tmp_path, monkeypatch, fake_footer_actors, num_files, inline
+):
+    from ray.data._internal.datasource_v2.formats.parquet import footer_file_indexer
+
+    actor_class = Mock(wraps=footer_file_indexer.FooterReaderActor)
+    monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", actor_class)
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "2")
+    for i in range(num_files):
+        _write_parquet(str(tmp_path / f"f{i}.parquet"), pa.table({"a": [i]}))
+    datasource = ParquetDatasourceV2([str(tmp_path)])
+    io_thread_count = pa.io_thread_count()
+
+    manifests = datasource._get_file_indexer().list_files(
+        pa.array(datasource.paths), filesystem=datasource.filesystem
+    )
+
+    assert sum(len(manifest) for manifest in manifests) == num_files
+    assert actor_class.options.called != inline
+    # The inline reader resizes this pool, and the worker goes on to run other tasks.
+    assert pa.io_thread_count() == io_thread_count
 
 
 def _write_multi_row_group_parquet(path, num_rows: int, row_group_size: int):

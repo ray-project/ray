@@ -1,7 +1,7 @@
 """Which row groups the Delta listing yields.
 
-``DeltaFileIndexer`` extends ``FooterFileIndexer``, whose footer reads run in
-Ray actors, so these tests need a cluster and aren't unit tests. They build the
+``DeltaFileIndexer`` extends ``FooterFileIndexer``, whose footer reads can run
+in Ray actors, so these tests need a cluster and aren't unit tests. They build the
 indexer as ``read_delta`` does and list the table, to check which row groups a
 listing yields. ``tests/datasource/test_delta_v2.py`` checks the rows reads
 return.

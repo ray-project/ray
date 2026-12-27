@@ -578,7 +578,7 @@ class _DeltaLogListing:
 class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
     """Lists a Delta table's data files from its log, then reads their footers.
 
-    Each file's Parquet footer is read on ``FooterFileIndexer``'s actor pool,
+    Each file's Parquet footer is read by ``FooterFileIndexer``,
     so the listing emits one row per row-group run with exact stats: row groups
     are pruned by the pushed-down predicate, split into read units and skipped
     when a resumed job already finished them. For a partitioned table, each row

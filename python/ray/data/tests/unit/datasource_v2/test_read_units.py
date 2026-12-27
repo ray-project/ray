@@ -239,6 +239,7 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             return _Builder
 
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "0")
     monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", _FakeActorClass)
     monkeypatch.setattr(ray, "kill", lambda _actor: None)
 

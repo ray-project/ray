@@ -17,8 +17,8 @@ _N_PER_FILE = 400
 _N_FILES = 3
 
 
-@pytest.fixture
-def footer_parquet(tmp_path, monkeypatch):
+@pytest.fixture(params=["0", "100"], ids=["actors", "inline"])
+def footer_parquet(request, tmp_path, monkeypatch):
     """Write a small multi-row-group Parquet dataset."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -27,6 +27,7 @@ def footer_parquet(tmp_path, monkeypatch):
 
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "2")
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_BATCH_SIZE", "2")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", request.param)
 
     ctx = DataContext.get_current()
     prev_v2 = ctx.use_datasource_v2
@@ -88,8 +89,8 @@ _NULL_ROWS_PER_FILE = 100
 _NULL_TOTAL_SURVIVORS = _NULL_FILES * 10
 
 
-@pytest.fixture
-def nullable_parquet(tmp_path, monkeypatch):
+@pytest.fixture(params=["0", "100"], ids=["actors", "inline"])
+def nullable_parquet(request, tmp_path, monkeypatch):
     """Multi-file, multi-row-group data whose filtered column holds nulls."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -98,6 +99,7 @@ def nullable_parquet(tmp_path, monkeypatch):
 
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "2")
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_BATCH_SIZE", "2")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", request.param)
 
     ctx = DataContext.get_current()
     prev_v2 = ctx.use_datasource_v2

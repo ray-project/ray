@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import copy
+import functools
+import itertools
 import logging
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -13,6 +16,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Union,
 )
 
 import numpy as np
@@ -36,6 +40,7 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
+    FooterReader,
     FooterReaderActor,
     RowGroupSizingConfig,
 )
@@ -60,7 +65,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # A pool of footer-reading actors spread across the cluster, made once per
-# ``list_files`` call when the first footer batch is dispatched. Footer reads
+# ``list_files`` call that lists more than ``_DEFAULT_MAX_INLINE_FILES``. Footer reads
 # are network-bound, so several actors each driving many concurrent reads
 # keeps IO from bottlenecking on a single node.
 _DEFAULT_NUM_ACTORS = env_integer("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", 8)
@@ -78,6 +83,11 @@ _DEFAULT_RESULT_BATCH_SIZE = env_integer("RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_S
 _DEFAULT_MAX_INFLIGHT_BATCHES: Optional[int] = env_integer(
     "RAY_DATA_PARQUET_FOOTER_MAX_INFLIGHT_BATCHES", None
 )
+# A listing of at most this many files reads its footers in the listing task: starting
+# the actors takes longer than reading so few. ``0`` always uses the actors.
+_DEFAULT_MAX_INLINE_FILES = env_integer("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", 50)
+# Bounds the listing task's memory: each thread holds one file's footer.
+_MAX_INLINE_IO_CONCURRENCY = 32
 # Bin sizing now belongs to ``OnlineBinPacker``, which the datasource supplies
 # as a ``FilePartitioner``; see ``ParquetDatasourceV2.get_file_partitioner``.
 
@@ -141,6 +151,24 @@ def _shuffle_row_group_runs(
             sizes=[row[FILE_SIZE_COLUMN_NAME] for row in batch],
             chunk_metadatas=[row[FILE_CHUNK_METADATA_COLUMN_NAME] for row in batch],
         )
+
+
+@contextmanager
+def _inline_footer_reader(
+    *, io_concurrency: int, **reader_kwargs: Any
+) -> Iterator[FooterReader]:
+    """Yield a ``FooterReader`` that runs in this process."""
+    # The reader resizes Arrow's process-wide IO pool, and this worker goes on to
+    # run other tasks.
+    io_thread_count = pa.io_thread_count()
+    reader = FooterReader(
+        io_concurrency=min(io_concurrency, _MAX_INLINE_IO_CONCURRENCY), **reader_kwargs
+    )
+    try:
+        yield reader
+    finally:
+        reader.pool.shutdown(wait=False, cancel_futures=True)
+        pa.set_io_thread_count(io_thread_count)
 
 
 class FooterFileIndexer(NonSamplingFileIndexer):
@@ -242,6 +270,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         )
         self._max_inflight_batches = (
             _inflight if _inflight is not None else self._num_actors * 2
+        )
+        self._max_inline_files = env_integer(
+            "RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", _DEFAULT_MAX_INLINE_FILES
         )
         # Reads its environment variables here, on the driver, for the footer
         # readers to size with.
@@ -372,9 +403,16 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             and not (preserve_order and projected_columns)
             else None
         )
-        with reader_actor_pool(
-            FooterReaderActor,
-            num_actors=self._num_actors,
+        file_infos = iter(file_infos)
+        # One more than the cutoff tells whether the listing goes past it.
+        first_files = list(itertools.islice(file_infos, self._max_inline_files + 1))
+        if len(first_files) <= self._max_inline_files:
+            open_reader = _inline_footer_reader
+        else:
+            open_reader = functools.partial(
+                reader_actor_pool, FooterReaderActor, num_actors=self._num_actors
+            )
+        with open_reader(
             filesystem=filesystem,
             io_concurrency=self._io_concurrency,
             filter_expr=predicate,
@@ -392,7 +430,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             io_retry_max_attempts=self._io_retry_max_attempts,
             footer_answer_columns=footer_answer_columns,
         ) as pool:
-            manifests = self._read_footers(pool, file_infos, limit)
+            manifests = self._read_footers(
+                pool, itertools.chain(first_files, file_infos), limit
+            )
             if shuffle_row_groups:
                 assert shuffle_config is not None
                 manifests = _shuffle_row_group_runs(
@@ -404,11 +444,17 @@ class FooterFileIndexer(NonSamplingFileIndexer):
 
     def _read_footers(
         self,
-        pool: LazyActorPool,
+        pool: Union[LazyActorPool, FooterReader],
         file_infos: "Iterable[FileInfo]",
         limit: Optional[int],
     ) -> Iterator[FileManifest]:
-        def submit(pool: LazyActorPool, batch: List[FileInfo]) -> Any:
+        inline = isinstance(pool, FooterReader)
+
+        def submit(pool: Any, batch: List[FileInfo]) -> Any:
+            if inline:
+                return pool.read_footers(
+                    batch, partition_values=self._listed_partition_values(batch)
+                )
             # Streaming ``@ray.method``; stub types ``.remote`` as ``ObjectRef``
             # and don't preserve the method's keyword args.
             return pool.next_actor().read_footers.remote(
@@ -423,14 +469,16 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # A bounded window keeps listing roughly demand-driven (matters under a
         # limit) and memory flat; the pool is killed even on an early return.
         window = max(1, self._max_inflight_batches)
-        for _batch, gen in dispatch_batches(
-            pool, self._batches(file_infos), submit, window=window
-        ):
+        # The inline reader takes all the files at once, to read them concurrently.
+        batches = [list(file_infos)] if inline else self._batches(file_infos)
+        # Only ``submit`` uses ``pool``, so the inline reader can stand in for one.
+        # pyrefly: ignore[bad-argument-type]
+        for _batch, gen in dispatch_batches(pool, batches, submit, window=window):
             for ref in gen:  # blocks until this generator's next result lands
                 # Actor results, so they may be unpickled inside the guard. Fetch
                 # before yielding so the consumer doesn't run with the flag lifted.
                 with allow_unsafe_unpickling():
-                    chunked_files = ray.get(ref)
+                    chunked_files = ref if inline else ray.get(ref)
                 for chunked_file in chunked_files:
                     yield _chunked_file_to_manifest(chunked_file)
                     if limit is not None:
