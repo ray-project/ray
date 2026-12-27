@@ -116,11 +116,16 @@ class _CheckpointManager:
 
         previous = self._last_registered_checkpoint_result
         checkpoint = checkpoint_result.checkpoint
+        previous_uuid = (
+            getattr(previous.checkpoint, "_uuid", None)
+            if previous is not None
+            else None
+        )
+        checkpoint_uuid = getattr(checkpoint, "_uuid", None)
         if (
-            previous is not None
-            and previous.checkpoint is not None
-            and checkpoint is not None
-            and previous.checkpoint._uuid == checkpoint._uuid
+            previous_uuid is not None
+            and checkpoint_uuid is not None
+            and previous_uuid == checkpoint_uuid
         ):
             # Multiple SAVE calls can return the same FunctionTrainable
             # report. Its checkpoint UUID survives serialization, whereas a

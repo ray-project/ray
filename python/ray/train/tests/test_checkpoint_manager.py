@@ -102,6 +102,29 @@ def test_repeated_checkpoint_registration(num_to_keep, order, checkpoint_paths):
     )
 
 
+@pytest.mark.parametrize("previous_uuid_state", ["valid", "missing", "none"])
+@pytest.mark.parametrize("checkpoint_uuid_state", ["valid", "missing", "none"])
+def test_register_distinct_checkpoints_with_optional_uuids(
+    previous_uuid_state, checkpoint_uuid_state, checkpoint_paths
+):
+    manager = _CheckpointManager(CheckpointConfig(num_to_keep=2))
+    results = []
+    for i, uuid_state in enumerate((previous_uuid_state, checkpoint_uuid_state)):
+        checkpoint = Checkpoint.from_directory(checkpoint_paths[i])
+        if uuid_state == "missing":
+            del checkpoint._uuid
+        elif uuid_state == "none":
+            checkpoint._uuid = None
+        result = _TrainingResult(checkpoint, {"iter": i})
+
+        assert manager.register_checkpoint(result)
+        results.append(result)
+
+    assert manager.best_checkpoint_results == results
+    assert manager.latest_checkpoint_result is results[-1]
+    assert all(Path(result.checkpoint.path).exists() for result in results)
+
+
 def test_repeated_checkpoint_registration_after_pbt_restore(checkpoint_paths):
     manager = _CheckpointManager(CheckpointConfig(num_to_keep=3))
     result = _TrainingResult(
