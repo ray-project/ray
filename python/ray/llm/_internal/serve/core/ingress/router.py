@@ -391,7 +391,11 @@ class LLMRouter:
 
         key = uuid.uuid4().hex
         try:
-            payload = token_channel.encode_prompt_token_ids(request_token_ids)
+            payload = (
+                request_token_ids.encoded
+                if isinstance(request_token_ids, token_channel.PromptTokenIds)
+                else token_channel.encode_prompt_token_ids(request_token_ids)
+            )
         except Exception as e:
             logger.warning(
                 "Failed to encode prompt token IDs for selected replica %s; "

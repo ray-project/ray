@@ -7,6 +7,9 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest as VLLMChatCompletionRequest,
+)
 
 from ray import serve
 from ray.llm._internal.serve.core.configs.llm_config import (
@@ -252,7 +255,8 @@ async def test_prefill_runs_messages_as_chat():
 
     async def messages_to_chat_request(payload):
         converted.append(payload)
-        return ChatCompletionRequest(
+        # vLLM converts to its own class, not to the Serve LLM subclass.
+        return VLLMChatCompletionRequest(
             model="test-model", messages=[{"role": "user", "content": "hi"}]
         )
 
@@ -281,6 +285,67 @@ async def test_prefill_runs_messages_as_chat():
     assert request.max_tokens == 1
     assert request.kv_transfer_params["do_remote_decode"] is True
     assert request.kv_transfer_params["prompt_token_ids"] == [1, 2, 3]
+
+
+TEXT_CHAT = {
+    "model": "test-model",
+    "max_tokens": 8,
+    "cache_salt": "tenant-1",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [{"type": "function", "function": {"name": "f"}}],
+    "tool_choice": "required",
+}
+IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, body, prompt_dropped",
+    [
+        ("/v1/chat/completions", TEXT_CHAT, True),
+        ("/v1/messages", {**TEXT_CHAT, "system": "Be brief"}, True),
+        # P renders these from the messages.
+        ("/v1/chat/completions", {**TEXT_CHAT, "echo": True}, False),
+        (
+            "/v1/chat/completions",
+            {**TEXT_CHAT, "messages": [{"role": "user", "content": [IMAGE]}]},
+            False,
+        ),
+        ("/v1/completions", {"model": "test-model", "prompt": "hi"}, False),
+    ],
+)
+async def test_pd_router_sends_token_ids_instead_of_prompt(path, body, prompt_dropped):
+    """The prefill call carries the prompt once, as token IDs, and no tools."""
+    router = LLMPDRouter.__new__(LLMPDRouter)
+    calls = []
+
+    class Response:
+        request_id = "request-1"
+
+        def __await__(self):
+            yield from ()
+            return {"remote_engine_id": "prefill-1"}
+
+    def remote(payload, path, request_token_ids):
+        calls.append((vars(payload), request_token_ids))
+        return Response()
+
+    handle = SimpleNamespace(prefill=SimpleNamespace(remote=remote))
+    handle.options = lambda **kwargs: handle
+    router._prefill = handle
+    await router._run_prefill(path, SimpleNamespace(**body), [1, 2, 3], None)
+
+    ((sent, token_ids),) = calls
+    assert token_ids == [1, 2, 3]
+    if prompt_dropped:
+        assert sent == {
+            "model": "test-model",
+            "max_tokens": 8,
+            "cache_salt": "tenant-1",
+            "messages": [{"role": "user", "content": ""}],
+        }
+    else:
+        assert sent == body
 
 
 @pytest.mark.asyncio

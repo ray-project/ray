@@ -251,8 +251,6 @@ class PDOrchestratorMixin:
                     )
                 )
             )
-        if not isinstance(request, ChatCompletionRequest):
-            return False
         if request.echo or request.return_prompt_text:
             return False
         for message in request.messages:

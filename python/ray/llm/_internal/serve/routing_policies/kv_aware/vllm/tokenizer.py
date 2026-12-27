@@ -81,6 +81,13 @@ def build_tokenize_request(
         return None
 
 
+class _PromptRenderer(OnlineRenderer):
+    """Renders prompts only. The engine builds the tool-call grammar."""
+
+    def _request_parser(self, *args, **kwargs) -> None:
+        return None
+
+
 class Tokenizer:
     """Tokenizes requests with vLLM's ``OnlineRenderer``.
 
@@ -98,7 +105,7 @@ class Tokenizer:
 
         frontend_args = FrontendArgs(**engine_config.frontend_kwargs)
         chat_template = load_chat_template(frontend_args.chat_template)
-        self._renderer = OnlineRenderer(
+        self._renderer = _PromptRenderer(
             self._model_config,
             renderer_from_config(vllm_config),
             request_logger=None,
