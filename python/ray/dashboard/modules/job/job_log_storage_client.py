@@ -23,12 +23,12 @@ class JobLogStorageClient:
         contents = []
         for backup_path in self._get_rotated_backup_paths(log_path):
             try:
-                with open(backup_path, "r") as f:
+                with open(backup_path, "r", encoding="utf-8", errors="replace") as f:
                     contents.append(f.read())
             except FileNotFoundError:
                 pass
         try:
-            with open(log_path, "r") as f:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 contents.append(f.read())
         except FileNotFoundError:
             pass
@@ -100,7 +100,7 @@ class JobLogStorageClient:
         """
         log_path = self.get_log_file_path(job_id)
         try:
-            with open(log_path, "r") as f:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 active_line_count = sum(1 for _ in f)
         except FileNotFoundError:
             active_line_count = 0
@@ -141,7 +141,7 @@ class JobLogStorageClient:
             except FileNotFoundError:
                 pass
 
-        with open(log_path, "r") as f:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             active_text = f.read()
 
         combined = backup_text + active_text

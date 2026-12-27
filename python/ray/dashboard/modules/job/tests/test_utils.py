@@ -282,6 +282,16 @@ class TestNonUtf8AndWindows:
         assert await anext(it) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("num_lines", [1, 10])
+    async def test_log_reads_tolerate_non_utf8_bytes(self, tmp, monkeypatch, num_lines):
+        client = JobLogStorageClient()
+        monkeypatch.setattr(client, "get_log_file_path", lambda job_id: tmp)
+        with open(tmp, "wb") as f:
+            f.write(b"caf\xe9\nok\n")
+        assert (await client.get_last_n_log_lines("job", num_lines)).endswith("ok\n")
+        assert client.get_logs("job") == "caf\ufffd\nok\n"
+
+    @pytest.mark.asyncio
     async def test_rotation_skipped_on_windows(self, monkeypatch):
         node = SimpleNamespace(max_bytes=1, backup_count=1)
         monkeypatch.setattr(ray._private.worker, "_global_node", node)
