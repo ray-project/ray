@@ -32,6 +32,7 @@ from ray.data._internal.logical.operators.map_operator import (
     MapRows,
     PartialAggregate,
     Project,
+    RestoreColumns,
     ShuffleBatches,
     StreamingRepartition,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "Read",
     "ReadFiles",
     "Repartition",
+    "RestoreColumns",
     "Sort",
     "TopN",
     "StreamingRepartition",

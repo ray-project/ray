@@ -53,6 +53,7 @@ from ray.data._internal.logical.operators import (
     Project,
     Read,
     ReadFiles,
+    RestoreColumns,
     ShuffleBatches,
     StreamingRepartition,
     StreamingSplit,
@@ -72,6 +73,7 @@ from ray.data._internal.planner.plan_all_to_all_op import (
     _select_shuffle_v2_op_classes,
     plan_all_to_all_op,
     plan_partial_aggregate_op,
+    plan_restore_columns_op,
     warn_shuffle_v1_deprecated,
 )
 from ray.data._internal.planner.plan_download_op import plan_download_op
@@ -359,6 +361,7 @@ class Planner:
         Count: plan_count_op,
         Project: plan_project_op,
         PartialAggregate: plan_partial_aggregate_op,
+        RestoreColumns: plan_restore_columns_op,
         StreamingRepartition: plan_streaming_repartition_op,
         ShuffleBatches: plan_shuffle_batches_op,
         Join: plan_join_op,

@@ -25,6 +25,10 @@ from ray.data._internal.execution.operators.hash_shuffle_v2 import (
     _make_slice_partition_fn,
     _sort_reduce,
 )
+from ray.data._internal.execution.operators.join import (
+    _conform_join_input,
+    _resolve_join_input_schema,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
@@ -79,6 +83,7 @@ from ray.data._internal.logical.operators import (
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
+    RestoreColumns,
     Sort,
     TopN,
 )
@@ -711,6 +716,39 @@ def plan_partial_aggregate_op(
         physical_children[0],
         data_context,
         name=f"PartialAggregate(key_columns={key_columns})",
+        compute_strategy=TaskPoolStrategy(),
+    )
+
+
+def plan_restore_columns_op(
+    op: RestoreColumns,
+    physical_children: List[PhysicalOperator],
+    data_context: DataContext,
+) -> MapOperator:
+    """Plan a ``RestoreColumns`` with the function a join applies to its inputs."""
+    assert len(physical_children) == 1
+    key_columns = tuple(op.key_columns)
+    schema = _resolve_join_input_schema(op.infer_schema(), key_columns)
+
+    def _restore(blocks: Iterable[Block], _: TaskContext) -> Iterable[Block]:
+        for block in blocks:
+            table = BlockAccessor.for_block(block).to_arrow()
+            yield _conform_join_input(table, schema, key_columns)
+
+    return MapOperator.create(
+        MapTransformer(
+            [
+                BlockMapTransformFn(
+                    _restore,
+                    output_block_size_option=OutputBlockSizeOption.of(
+                        target_max_block_size=data_context.target_max_block_size,
+                    ),
+                )
+            ]
+        ),
+        physical_children[0],
+        data_context,
+        name="RestoreColumns",
         compute_strategy=TaskPoolStrategy(),
     )
 

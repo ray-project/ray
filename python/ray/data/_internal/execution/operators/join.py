@@ -158,6 +158,23 @@ def _conform_join_input(
     return table.select(names)
 
 
+def _narrow_decimal256(table: "pa.Table") -> "pa.Table":
+    """Cast decimal256 columns to decimal128, since Polars has no decimal256.
+
+    Arrow makes one when it combines decimal128 columns of full precision and
+    different scales, such as sums of blocks with different scales.
+    """
+    import pyarrow as pa
+
+    for i, field in enumerate(table.schema):
+        if pa.types.is_decimal256(field.type):
+            dtype = pa.decimal128(38, field.type.scale)
+            table = table.set_column(
+                i, field.with_type(dtype), table.column(i).cast(dtype)
+            )
+    return table
+
+
 class JoiningAggregation(ShuffleAggregation):
     """Stateless aggregation for distributed joining of 2 sequences.
 
@@ -261,7 +278,7 @@ def _make_join_reduce_fn(
         keys: Tuple[str, ...],
     ) -> Optional["pa.Table"]:
         if tables:
-            table = _combine(tables)
+            table = _narrow_decimal256(_combine(tables))
             if table.num_columns or table.num_rows:
                 # An unknown empty peer may need this side's restored keys.
                 return _conform_join_input(table, schema, keys)

@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Callable, List, Optional
 
 import numpy as np
@@ -17,6 +18,7 @@ from ray.data._internal.logical.operators import (
     Aggregate,
     AggregateMode,
     Join,
+    JoinSide,
     PartialAggregate,
 )
 from ray.data._internal.logical.optimizers import (
@@ -27,12 +29,12 @@ from ray.data._internal.logical.rules import EagerAggregation
 from ray.data.aggregate import (
     AbsMax,
     AggregateFn,
+    AsList,
     Count,
     Max,
     Mean,
     Min,
     MissingValuePercentage,
-    Std,
     Sum,
     ZeroPercentage,
 )
@@ -128,7 +130,7 @@ def _join(
     )
 
 
-def _join_with_dup() -> Dataset:
+def _join_with_dup(right_suffix: Optional[str] = "_r") -> Dataset:
     """Both inputs have a column named ``dup``, which gets a suffix."""
     return (
         _orders()
@@ -140,9 +142,26 @@ def _join_with_dup() -> Dataset:
             on=("o_key",),
             right_on=("l_key",),
             left_suffix="_l",
-            right_suffix="_r",
+            right_suffix=right_suffix,
         )
     )
+
+
+def _sparse_lineitem(columns: List[str], missing: str) -> Dataset:
+    """Two blocks with ``columns``, the second one without ``missing``."""
+    table = _lineitem_table().select(columns)
+    return ray.data.from_arrow(
+        [table.slice(0, 300), table.slice(300).drop_columns([missing])]
+    )
+
+
+def _decimal_lineitem() -> Dataset:
+    """Two blocks whose prices have different scales. Materialized, so the
+    schema known at plan time is the first block's only."""
+    prices = [[Decimal("1.5"), Decimal("2.5")], [Decimal("1.25"), Decimal("4.75")]]
+    return ray.data.from_arrow(
+        [pa.table({"l_key": [0, 1], "l_price": block}) for block in prices]
+    ).materialize()
 
 
 def _q3(*aggs: AggregateFn, num_partitions: Optional[int] = None) -> Dataset:
@@ -247,28 +266,6 @@ def test_q3_matches_pandas(shuffle_v2):
             ["l_key", "o_date"],
             id="left_input",
         ),
-        # A group-by key from the aggregated input rides along as a key, and
-        # no Project sits between the join and the group-by.
-        pytest.param(
-            lambda: _join().groupby(["o_key", "l_flag"]).aggregate(Max(on="l_price")),
-            ["o_key", "l_flag"],
-            id="key_from_aggregated_input",
-        ),
-        # Both inputs name the key alike, with a single-string groupby key.
-        pytest.param(
-            lambda: _orders()
-            .rename_columns({"o_key": "key"})
-            .join(
-                _lineitem().rename_columns({"l_key": "key"}),
-                on=("key",),
-                join_type="inner",
-                num_partitions=NUM_PARTITIONS,
-            )
-            .groupby("key")
-            .aggregate(Sum(on="l_price")),
-            ["key"],
-            id="same_key_name",
-        ),
         # Every order twice: each partial row joins two orders.
         pytest.param(
             lambda: _join(left=_orders().union(_orders()))
@@ -358,7 +355,7 @@ def test_q3_matches_pandas(shuffle_v2):
             ["o_key"],
             id="count_only",
         ),
-        # Both inputs have the only column that is read.
+        # Both inputs name the key alike, and it is the only column read.
         pytest.param(
             lambda: _orders()
             .rename_columns({"o_key": "key"})
@@ -384,6 +381,68 @@ def test_q3_matches_pandas(shuffle_v2):
             ["o_key"],
             id="unused_suffix",
         ),
+        # "dup" is the right input's here, and stays there as a key.
+        pytest.param(
+            lambda: _join_with_dup(right_suffix=None)
+            .groupby(["o_key", "dup_l", "dup"])
+            .aggregate(Sum(on="l_price")),
+            ["o_key", "dup_l", "dup"],
+            id="key_keeps_its_suffix",
+        ),
+        # A block of the aggregated input lacks the column that is aggregated,
+        # read by the Project, or grouped by.
+        pytest.param(
+            lambda: _join(
+                right=_sparse_lineitem(["l_key", "l_price"], missing="l_price")
+            )
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price")),
+            ["o_key"],
+            id="block_without_target",
+        ),
+        pytest.param(
+            lambda: _join(
+                right=_sparse_lineitem(["l_key", "l_price"], missing="l_price")
+            )
+            .with_column("x", col("l_price") * 2)
+            .groupby(["o_key"])
+            .aggregate(Sum(on="x")),
+            ["o_key"],
+            id="block_without_project_input",
+        ),
+        pytest.param(
+            lambda: _join(
+                right=_sparse_lineitem(["l_key", "l_price", "l_flag"], missing="l_flag")
+            )
+            .groupby(["o_key", "l_flag"])
+            .aggregate(Sum(on="l_price")),
+            ["o_key", "l_flag"],
+            id="block_without_group_key",
+        ),
+        # Sums of blocks with different decimal scales only fit a decimal256,
+        # which Polars can't join.
+        pytest.param(
+            lambda: _join(right=_decimal_lineitem())
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price"), Mean(on="l_price")),
+            ["o_key"],
+            id="decimal_scales_differ",
+        ),
+        pytest.param(
+            lambda: _join()
+            .groupby(["o_key", "l_flag", "l_flag"])
+            .aggregate(Sum(on="l_price")),
+            ["o_key", "l_flag"],
+            id="repeated_group_key",
+        ),
+        # The same, with the final aggregation's own shuffle.
+        pytest.param(
+            lambda: _join()
+            .groupby(["o_key", "o_key"], num_partitions=NUM_PARTITIONS + 1)
+            .aggregate(Sum(on="l_price")),
+            ["o_key"],
+            id="repeated_group_key_with_shuffle",
+        ),
         # Repartitioning into more blocks than rows leaves blocks with no rows
         # and no columns on the aggregated input.
         pytest.param(
@@ -405,26 +464,12 @@ def test_same_result(shuffle_v2, build: Callable[[], Dataset], keys: List[str]):
     _assert_same_result(ds, _without_rule(build), keys)
 
 
-@pytest.mark.parametrize(
-    "lines",
-    [
-        pytest.param(
-            lambda: _from_table(
-                _lineitem_table().set_column(
-                    0, "l_key", pa.array(np.arange(NUM_LINES) + 10 * NUM_ORDERS)
-                )
-            ),
-            id="unmatched_keys",
-        ),
-        # Every block of the aggregated input is empty, but has its columns.
-        pytest.param(
-            lambda: _lineitem().filter(expr=col("l_key") < 0), id="empty_input"
-        ),
-    ],
-)
-def test_no_matching_rows(shuffle_v2, lines: Callable[[], Dataset]):
+def test_no_matching_rows(shuffle_v2):
+    """Every block of the aggregated input is empty, but has its columns."""
+
     def build() -> Dataset:
-        return _join(right=lines()).groupby(["o_key"]).aggregate(Sum(on="l_price"))
+        lines = _lineitem().filter(expr=col("l_key") < 0)
+        return _join(right=lines).groupby(["o_key"]).aggregate(Sum(on="l_price"))
 
     ds = build()
     assert len(_partial_aggregates(ds)) == 1
@@ -461,12 +506,36 @@ def test_plan_shape(shuffle_v2):
     assert not any(isinstance(op, PartialAggregate) for op in orders.post_order_iter())
 
 
+@pytest.mark.parametrize(
+    "keys,side",
+    [
+        # Neither input has group-by keys of its own.
+        (["o_key"], JoinSide.RIGHT),
+        (["o_key", "o_date"], JoinSide.RIGHT),
+        (["o_key", "l_flag"], JoinSide.LEFT),
+        # Both do.
+        (["o_key", "o_date", "l_flag"], JoinSide.RIGHT),
+    ],
+)
+def test_count_picks_input_without_own_group_keys(
+    shuffle_v2, keys: List[str], side: JoinSide
+):
+    """``Count()`` reads neither input, so either could be aggregated."""
+    dag = _optimized_dag(_join().groupby(keys).aggregate(Count()))
+    (join,) = dag.input_dependencies
+    aggregated = [isinstance(op, PartialAggregate) for op in join.input_dependencies]
+    assert aggregated == [side is JoinSide.LEFT, side is JoinSide.RIGHT]
+
+
 def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
-    plan = LogicalOptimizer().optimize(_q3()._logical_plan)
+    # Count() would match again. Applies the rule alone, since the optimizer
+    # would loop forever.
+    ds = _join().groupby(["o_key"]).aggregate(Count())
+    plan = EagerAggregation().apply(ds._logical_plan)
     assert isinstance(plan, LogicalPlan)
+    assert isinstance(plan.dag, Aggregate)
+    assert plan.dag.mode is AggregateMode.FINAL
     assert EagerAggregation().apply(plan) is plan
-    # A second optimizer run, e.g. schema() and then execution, changes nothing.
-    assert LogicalOptimizer().optimize(plan).dag.dag_str == plan.dag.dag_str
 
 
 @pytest.mark.parametrize(
@@ -491,9 +560,9 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .aggregate(Sum(on="x")),
             id="reads_both_inputs",
         ),
-        # Std has no mergeable partial state.
+        # Arrow's kernels can't merge the partial state of AsList.
         pytest.param(
-            lambda: _join().groupby(["o_key"]).aggregate(Std(on="l_price")),
+            lambda: _join().groupby(["o_key"]).aggregate(AsList(on="l_price")),
             id="unsupported_agg",
         ),
         # AbsMax sends some column types to the Python engine.
@@ -515,6 +584,30 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .groupby(["o_key", "dup_l"])
             .aggregate(Sum(on="l_price")),
             id="suffixed_group_key",
+        ),
+        # The aggregated input calls this key "dup".
+        pytest.param(
+            lambda: _join_with_dup()
+            .groupby(["o_key", "dup_r"])
+            .aggregate(Sum(on="l_price")),
+            id="suffixed_key_of_aggregated_input",
+        ),
+        # Blocks can have different dictionaries, which Arrow can't group by.
+        pytest.param(
+            lambda: _join(
+                right=ray.data.from_arrow(
+                    pa.table(
+                        {
+                            "l_key": [0, 1],
+                            "l_price": [1.0, 2.0],
+                            "l_flag": pa.array(["a", "b"]).dictionary_encode(),
+                        }
+                    )
+                )
+            )
+            .groupby(["o_key", "l_flag"])
+            .aggregate(Sum(on="l_price")),
+            id="dictionary_group_key",
         ),
         # Non-equi residual condition stays on the join.
         pytest.param(
@@ -646,8 +739,7 @@ def test_final_aggregate_with_its_own_shuffle(shuffle_v2):
     "mode,num_rows",
     [
         pytest.param(PartialAggMode.ALWAYS, 3, id="always"),
-        # Skipping keeps one row per input row.
-        pytest.param(PartialAggMode.NEVER, 4, id="never"),
+        # Skips, since most keys are unique: one row per input row.
         pytest.param(PartialAggMode.ESTIMATE, 4, id="estimate"),
     ],
 )

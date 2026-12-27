@@ -1,6 +1,8 @@
 from dataclasses import replace
 from typing import Dict, List, Optional, Set, Tuple, Type
 
+import pyarrow as pa
+
 from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.execution.operators.hash_aggregate_v2 import (
     PartialAggMode,
@@ -21,6 +23,7 @@ from ray.data._internal.logical.operators import (
     JoinType,
     PartialAggregate,
     Project,
+    RestoreColumns,
 )
 from ray.data._internal.logical.rules.extract_equi_join_keys import ExtractEquiJoinKeys
 from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
@@ -47,7 +50,8 @@ class EagerAggregation(Rule):
             Join               ->         A
               A                           PartialAggregate(key=B's join keys)
               B                             Project (optional)
-                                              B
+                                              RestoreColumns
+                                                B
 
     ``B`` is the join input that every aggregation reads. ``PartialAggregate``
     aggregates each block of ``B`` by the join keys into partial state, the
@@ -58,14 +62,15 @@ class EagerAggregation(Rule):
 
     Applies under the ``SHUFFLE_V2`` strategy when all of these hold:
 
-    - The join is an inner equi-join, and no column gets a suffix.
+    - The join is an inner equi-join.
     - The group-by keys include the join keys. The join's output is then
       already partitioned for the ``Aggregate``, which needs no shuffle (see
       EliminateAggregateShuffle).
     - Every aggregation has mergeable partial state (Sum, Count, Min, Max,
       Mean, ...) and reads columns of ``B`` only, directly or through the
-      ``Project``. If either input would do (``Count()``, or only join keys
-      are read), ``B`` is the one that adds no group-by keys of its own.
+      ``Project``. If either input would do (e.g. ``Count()``), ``B`` is the
+      one that adds no group-by keys of its own.
+    - No key of the partial aggregation is dictionary-encoded.
     - The ``Project``, if any, may run before the join: it is idempotent and
       runs in tasks.
     """
@@ -145,10 +150,6 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
     side_columns = join.output_to_input_columns()
     if side_columns is None:
         return None
-    # A suffix only applies to columns both inputs have. The rewrite drops
-    # columns of one input, so the other input's could lose their suffix.
-    if _has_colliding_columns(join):
-        return None
     referenced: Set[str] = set()
     for expr in target_exprs.values():
         referenced.update(get_column_references(expr))
@@ -165,8 +166,8 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
         join_keys = join.left_key_columns + join.left_condition_key_columns
     else:
         join_keys = join.right_key_columns + join.right_condition_key_columns
-    # Pass through group-by keys that belong only to this join input
-    # (without suffixes, their names are the same before and after the join).
+    # Group-by keys that belong only to this input. The schema check at the
+    # end rejects the rewrite if one has a suffix.
     own_group_keys = [k for k in keys if k in this_side and k not in other_side]
     # Each key once: on the left input, the join keys are group-by keys too.
     partial_keys: List[str] = []
@@ -181,6 +182,14 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
     other_schema = other_input.infer_schema()
     if other_schema is None:
         return None
+    side_schema = join.input_dependencies[side.value].infer_schema()
+    if not isinstance(side_schema, pa.Schema):
+        return None
+    # Arrow's group_by fails on a key whose chunks have different dictionaries,
+    # e.g. pandas categoricals read from several Parquet files.
+    for field in side_schema:
+        if field.name in partial_keys and pa.types.is_dictionary(field.type):
+            return None
     # A column the aggregation computes must not shadow one it groups by
     # (reading the key itself is fine), and the state columns must not clash
     # with any column that reaches the join.
@@ -193,7 +202,12 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
     if state_columns & (set(other_schema.names) | set(partial_keys)):
         return None
 
-    side_input = join.input_dependencies[side.value]
+    # Blocks may lack a column that others have. The join fills it with nulls,
+    # but what now runs before the join needs it too.
+    side_input = RestoreColumns(
+        key_columns=list(join_keys),
+        input_dependencies=[join.input_dependencies[side.value]],
+    )
     if project is not None:
         side_input = Project(
             exprs=[col(k) for k in partial_keys] + [target_exprs[t] for t in computed],
@@ -209,8 +223,9 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
     join_inputs[side.value] = partial_aggregate
     new_join = join._with_new_input_dependencies(join_inputs)
 
-    # Fail closed: verify the rewritten join exposes all keys and state
-    # columns (also catches unsupported input types, where infer_schema() is None).
+    # Fail closed: verify the rewritten join exposes all keys and state columns.
+    # A key is missing if it lost its suffix with the other input's column of
+    # that name. infer_schema() is None for unsupported input types.
     joined_schema = new_join.infer_schema()
     if joined_schema is None:
         return None
@@ -260,17 +275,6 @@ def _output_exprs(
     return {column: exprs[column] for column in columns}
 
 
-def _has_colliding_columns(join: Join) -> bool:
-    """Whether both inputs have a column of the same name, so that a suffix is
-    applied (a right join key is merged into the left one and never collides)."""
-    left_schema = join.input_dependencies[0].infer_schema()
-    right_schema = join.input_dependencies[1].infer_schema()
-    # The join's own schema was inferred from both.
-    assert left_schema is not None and right_schema is not None
-    right_payload = set(right_schema.names) - set(join.right_key_columns)
-    return bool(set(left_schema.names) & right_payload)
-
-
 def _side_to_aggregate(
     join: Join,
     keys: List[str],
@@ -286,9 +290,10 @@ def _side_to_aggregate(
             sides.append(side)
     if len(sides) < 2:
         return sides[0] if sides else None
-    # Count(), or only join keys are read: either input gives the same result.
-    # Prefer the one that adds no group-by keys of its own, since its rows
-    # merge into one per join key. The right input if that doesn't decide.
+    # Count(), or only join keys that both inputs name alike are read: either
+    # input gives the same result. Prefer the one that adds no group-by keys of
+    # its own, since its rows merge into one per join key. The right input if
+    # that doesn't decide.
     join_keys = {
         *join.left_key_columns,
         *join.left_condition_key_columns,

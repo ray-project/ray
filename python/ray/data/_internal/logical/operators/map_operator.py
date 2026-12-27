@@ -53,6 +53,7 @@ __all__ = [
     "MapRows",
     "PartialAggregate",
     "Project",
+    "RestoreColumns",
     "StreamingRepartition",
     "ShuffleBatches",
     "CSE_TEMP_COLUMN_PREFIX",
@@ -677,6 +678,33 @@ class Project(
             temp_names = {expr.name for expr in self.get_common_sub_exprs()}
             fields = [field for field in fields if field.name not in temp_names]
         return pa.schema(fields)
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class RestoreColumns(AbstractMap):
+    """Adds the columns of the input's schema that a block lacks, as nulls.
+
+    ``EagerAggregation`` puts it below what it moves before a join, since the
+    join itself restores such columns only after its shuffle. A block with rows
+    must have ``key_columns``. Not user-facing.
+    """
+
+    key_columns: List[str]
+    input_dependencies: List[LogicalOperator] = field(repr=False, kw_only=True)
+    compute: ComputeStrategy = field(init=False, default_factory=TaskPoolStrategy)
+    ray_remote_args: Dict[str, Any] = field(init=False, default_factory=dict)
+    ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = field(
+        init=False, default=None
+    )
+    can_modify_num_rows: bool = field(init=False, default=False)
+    min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
+    per_block_limit: Optional[int] = field(init=False, default=None)
+
+    def __post_init__(self):
+        assert len(self.input_dependencies) == 1, len(self.input_dependencies)
+
+    def infer_schema(self) -> Optional["Schema"]:
+        return self.input_dependencies[0].infer_schema()
 
 
 @dataclass(frozen=True, repr=False, eq=False)

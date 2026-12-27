@@ -243,6 +243,14 @@ def _merge_partials(
     return pa.table({name: columns[name] for name in names})
 
 
+def _key_and_state_columns(keys: List[str], comps: List[Tuple[str, ...]]) -> List[str]:
+    """The key columns, without duplicates, then the partial-state columns."""
+    columns = list(dict.fromkeys(keys))
+    for agg_comps in comps:
+        columns.extend(agg_comps)
+    return columns
+
+
 def _supports_types(
     table: pa.Table,
     aggs: Tuple["AggregateFnV2", ...],
@@ -352,8 +360,7 @@ def _key_and_target_columns(
 def _partial_state_columns(specs: List[ArrowAggSpec]) -> List[Tuple[str, ...]]:
     """Each agg's partial-state column names, ``__agg{i}_{component}``."""
     return [
-        tuple(f"__agg{i}_{c}" for c in spec.components)
-        for i, spec in enumerate(specs)
+        tuple(f"__agg{i}_{c}" for c in spec.components) for i, spec in enumerate(specs)
     ]
 
 
@@ -440,9 +447,7 @@ def _make_partial_state_transformer(
     aggs, specs = unpacked
     keys = list(key_columns)
     comps = _partial_state_columns(specs)
-    columns = list(key_columns)
-    for agg_comps in comps:
-        columns.extend(agg_comps)
+    columns = _key_and_state_columns(keys, comps)
 
     def _merge_partial_state(block: pa.Table) -> pa.Table:
         if block.num_rows == 0:
@@ -527,9 +532,7 @@ def _make_complete_merging_block_fn(
     keys = list(key_columns)
     comps = _partial_state_columns(specs)
     # Buffer only the keys and the state columns.
-    columns = list(key_columns)
-    for agg_comps in comps:
-        columns.extend(agg_comps)
+    columns = _key_and_state_columns(keys, comps)
 
     def _merge(blocks: Iterable[Block], ctx: "TaskContext") -> Iterable[Block]:
         tables: List[pa.Table] = []
