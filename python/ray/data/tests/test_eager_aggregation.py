@@ -128,6 +128,23 @@ def _join(
     )
 
 
+def _join_with_dup() -> Dataset:
+    """Both inputs have a column named ``dup``, which gets a suffix."""
+    return (
+        _orders()
+        .with_column("dup", col("o_date"))
+        .join(
+            _lineitem().with_column("dup", col("l_flag")),
+            join_type="inner",
+            num_partitions=NUM_PARTITIONS,
+            on=("o_key",),
+            right_on=("l_key",),
+            left_suffix="_l",
+            right_suffix="_r",
+        )
+    )
+
+
 def _q3(*aggs: AggregateFn, num_partitions: Optional[int] = None) -> Dataset:
     """Revenue per order: the aggregation reads a column computed from the
     join's right input only."""
@@ -336,6 +353,37 @@ def test_q3_matches_pandas(shuffle_v2):
             ["o_key", "c_custkey", "o_prio"],
             id="three_way_join_q3",
         ),
+        pytest.param(
+            lambda: _join().groupby(["o_key"]).aggregate(Count()),
+            ["o_key"],
+            id="count_only",
+        ),
+        # Both inputs have the only column that is read.
+        pytest.param(
+            lambda: _orders()
+            .rename_columns({"o_key": "key"})
+            .join(
+                _lineitem().rename_columns({"l_key": "key"}),
+                on=("key",),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+            )
+            .groupby("key")
+            .aggregate(Count(on="key"), Sum(on="key")),
+            ["key"],
+            id="reads_shared_key",
+        ),
+        pytest.param(
+            lambda: _join().groupby(["o_key", "l_flag"]).aggregate(Sum(on="l_flag")),
+            ["o_key", "l_flag"],
+            id="target_is_partial_key",
+        ),
+        # Both inputs have "dup", but the query doesn't use it.
+        pytest.param(
+            lambda: _join_with_dup().groupby(["o_key"]).aggregate(Sum(on="l_price")),
+            ["o_key"],
+            id="unused_suffix",
+        ),
         # Repartitioning into more blocks than rows leaves blocks with no rows
         # and no columns on the aggregated input.
         pytest.param(
@@ -443,11 +491,6 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .aggregate(Sum(on="x")),
             id="reads_both_inputs",
         ),
-        # No column says which input to aggregate.
-        pytest.param(
-            lambda: _join().groupby(["o_key"]).aggregate(Count()),
-            id="count_only",
-        ),
         # Std has no mergeable partial state.
         pytest.param(
             lambda: _join().groupby(["o_key"]).aggregate(Std(on="l_price")),
@@ -466,20 +509,12 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .aggregate(Sum(on="x")),
             id="non_idempotent_expression",
         ),
-        # Suffixes on the join could change when columns are dropped.
+        # Without the right input's "dup", the left one would lose its suffix.
         pytest.param(
-            lambda: _orders()
-            .join(
-                _lineitem(),
-                join_type="inner",
-                num_partitions=NUM_PARTITIONS,
-                on=("o_key",),
-                right_on=("l_key",),
-                left_suffix="_l",
-            )
-            .groupby(["o_key"])
+            lambda: _join_with_dup()
+            .groupby(["o_key", "dup_l"])
             .aggregate(Sum(on="l_price")),
-            id="join_suffix",
+            id="suffixed_group_key",
         ),
         # Non-equi residual condition stays on the join.
         pytest.param(
@@ -511,11 +546,6 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .groupby(["o_key", "__agg0_sum"])
             .aggregate(Sum(on="l_price")),
             id="state_column_clash",
-        ),
-        # Aggregating a column that is also a partial group-by key.
-        pytest.param(
-            lambda: _join().groupby(["o_key", "l_flag"]).aggregate(Sum(on="l_flag")),
-            id="target_is_partial_key",
         ),
         # Project modifies a group-by key instead of preserving it.
         pytest.param(
