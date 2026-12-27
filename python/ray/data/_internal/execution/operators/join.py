@@ -429,7 +429,16 @@ def _join_tables_iter(
     # With no rows on a side there is no pair to evaluate the residual on.
     residual: Optional[_ResidualFilter] = None
     if condition is not None and left_table.num_rows and right_table.num_rows:
-        residual = _ResidualFilter.bind(condition, join_type, left_table, right_table)
+        residual = _ResidualFilter.bind(
+            condition,
+            join_type,
+            left_table,
+            right_table,
+            column_suffixes=(
+                left_columns_suffix or "",
+                right_columns_suffix or "_right",
+            ),
+        )
 
     # Eagerly validate suffix conflicts so callers get a clear error instead
     # of an opaque schema-merge failure. Skip for semi/anti joins: only one
@@ -494,10 +503,9 @@ def _join_tables_iter(
             | {name + right_suffix for name in left_names & right_names}
         )
         for i in range(len(left_condition_key_col_names)):
-            name = f"__ray_join_condition_key_{i}__"
-            while name in occupied:
-                name += "_"
-            condition_match_cols.append(name)
+            condition_match_cols.append(
+                _unused_column_name(f"__ray_join_condition_key_{i}__", occupied)
+            )
 
         left_df = left_df.with_columns(
             [
@@ -627,10 +635,12 @@ def _collect_batches(frame: "pl.LazyFrame") -> Iterator["pa.Table"]:
         yield batch.to_arrow()
 
 
-_ROW_INDEX_COLS = {
-    JoinSide.LEFT: "__ray_join_left_row__",
-    JoinSide.RIGHT: "__ray_join_right_row__",
-}
+def _unused_column_name(name: str, occupied: Set[str]) -> str:
+    """Extend ``name`` until no column in ``occupied`` has it, and claim it."""
+    while name in occupied:
+        name += "_"
+    occupied.add(name)
+    return name
 
 
 class _UnmatchedRows(Enum):
@@ -693,6 +703,7 @@ class _ResidualFilter:
     # Per side, the referenced columns of unjoinable types, under their
     # reserved names.
     looked_up: Tuple["pa.Table", "pa.Table"]
+    row_index_cols: Tuple[str, str]
     num_rows: Tuple[int, int]
 
     @classmethod
@@ -702,6 +713,7 @@ class _ResidualFilter:
         join_type: JoinType,
         left_table: "pa.Table",
         right_table: "pa.Table",
+        column_suffixes: Tuple[str, str],
     ) -> "_ResidualFilter":
         from ray.data._internal.planner.plan_expression.expression_visitors import (
             _ColumnSubstitutionVisitor,
@@ -718,12 +730,20 @@ class _ResidualFilter:
             side = resolve_condition_column_side(name, left_columns, right_columns)
             names_by_side[side.value].append(name)
 
+        # A reserved name must be free on both inputs, and stay free when a
+        # suffix renames a column that both of them have.
+        input_columns = left_columns | right_columns
+        occupied = input_columns | {
+            name + suffix for name in input_columns for suffix in column_suffixes
+        }
         carried: List[Dict[str, str]] = []
         looked_up: List["pa.Table"] = []
         substitutions: Dict[str, Expr] = {}
         for side in JoinSide:
             aliases = {
-                name: f"__ray_join_residual_{side.name.lower()}_{i}__"
+                name: _unused_column_name(
+                    f"__ray_join_residual_{side.name.lower()}_{i}__", occupied
+                )
                 for i, name in enumerate(names_by_side[side.value])
             }
             joinable, unjoinable = _split_unsupported_columns(
@@ -741,6 +761,10 @@ class _ResidualFilter:
             expr=_ColumnSubstitutionVisitor(substitutions).visit(condition),
             carried=(carried[0], carried[1]),
             looked_up=(looked_up[0], looked_up[1]),
+            row_index_cols=(
+                _unused_column_name("__ray_join_left_row__", occupied),
+                _unused_column_name("__ray_join_right_row__", occupied),
+            ),
             num_rows=(left_table.num_rows, right_table.num_rows),
         )
 
@@ -753,7 +777,7 @@ class _ResidualFilter:
     def _added_columns(self, side: JoinSide) -> List[str]:
         columns = list(self.carried[side.value].values())
         if self._has_row_index(side):
-            columns.append(_ROW_INDEX_COLS[side])
+            columns.append(self.row_index_cols[side.value])
         return columns
 
     @property
@@ -776,7 +800,7 @@ class _ResidualFilter:
                 ]
             )
             if self._has_row_index(side):
-                frame = frame.with_row_index(_ROW_INDEX_COLS[side])
+                frame = frame.with_row_index(self.row_index_cols[side.value])
             frames.append(frame)
         return frames[0], frames[1]
 
@@ -800,7 +824,9 @@ class _ResidualFilter:
         for side in JoinSide:
             columns = self.looked_up[side.value]
             if columns.num_columns:
-                values = ArrowBlockAccessor(columns).take(pairs[_ROW_INDEX_COLS[side]])
+                values = ArrowBlockAccessor(columns).take(
+                    pairs[self.row_index_cols[side.value]]
+                )
                 pairs = ArrowBlockAccessor(pairs).hstack(values)
         return pairs
 
@@ -848,20 +874,22 @@ class _ResidualFilter:
             if unmatched_rows:
                 # A row an outer join padded with nulls has no pair to
                 # evaluate; it is kept as is. Nulls elsewhere mean "failed".
+                left_row, right_row = self.row_index_cols
                 padded = pc.or_(
-                    pc.is_null(table[_ROW_INDEX_COLS[JoinSide.LEFT]]),
-                    pc.is_null(table[_ROW_INDEX_COLS[JoinSide.RIGHT]]),
+                    pc.is_null(table[left_row]), pc.is_null(table[right_row])
                 )
                 keep = pc.fill_null(pc.or_kleene(keep, padded), False)
             table = table.filter(keep)
             for side, mask in has_passing_pair.items():
-                mask[pc.drop_null(table[_ROW_INDEX_COLS[side]]).to_numpy()] = True
+                mask[
+                    pc.drop_null(table[self.row_index_cols[side.value]]).to_numpy()
+                ] = True
             if emits_pairs and table.num_rows:
                 yield table.drop_columns(added_cols)
 
         frames = (left_df, right_df)
         for side, unmatched in unmatched_rows:
-            index_col = _ROW_INDEX_COLS[side]
+            index_col = self.row_index_cols[side.value]
             matched = pl.LazyFrame(
                 {index_col: np.flatnonzero(has_passing_pair[side]).astype(np.uint32)}
             )

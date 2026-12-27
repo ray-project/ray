@@ -146,6 +146,36 @@ def test_join_tables_residual_reattaches_deferred_payload_to_output_rows_only(
     assert sum(reattached_rows) == joined.num_rows
 
 
+@pytest.mark.parametrize(
+    "payload_name",
+    [
+        "__ray_join_left_row__",
+        "__ray_join_right_row__",
+        "__ray_join_residual_left_0__",
+    ],
+)
+def test_join_tables_residual_keeps_payload_named_like_internal_column(payload_name):
+    left = pa.table({"id": [1, 1, 2], "v": [1, 9, 3], payload_name: [100, 200, 300]})
+    right = pa.table({"id": [1, 2, 3], "w": [5, 5, 5]})
+    joined = join_tables(
+        left,
+        right,
+        join_type=JoinType.LEFT_OUTER,
+        left_key_col_names=("id",),
+        right_key_col_names=("id",),
+        condition=col("v") < col("w"),
+    )
+    expected = pa.table(
+        {
+            "id": [1, 1, 2],
+            "v": [1, 9, 3],
+            payload_name: [100, 200, 300],
+            "w": [5, None, 5],
+        }
+    )
+    assert joined.sort_by(payload_name).equals(expected)
+
+
 @pytest.fixture
 def nested_join_tables():
     return (
