@@ -31,6 +31,7 @@ from typing import (
 
 import ray
 from ray._common.usage import usage_lib
+from ray.core.generated.gcs_pb2 import ActorTableData
 from ray.util import log_once
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
@@ -149,7 +150,7 @@ class _Work:
         return index, batch
 
 
-_STARTUP_BACKOFF = (0.1, 0.5)
+_ACTOR_RETRY_DELAYS = (0.1, 0.5)
 _WITHDRAWAL_GRACE_S = 0.1
 _Control = Literal["ready", "exit"]
 _Watch = Union[
@@ -162,6 +163,22 @@ _Event = Union[
     Tuple[_Control, _ActorSlot, concurrent.futures.Future],
     Tuple[Literal["batch"], _ActorSlot, _Results, int, concurrent.futures.Future],
 ]
+
+
+def _read_result(ref: ray.ObjectRef, event: _Watch, stop: threading.Event) -> Any:
+    try:
+        return ray.get(ref)
+    except ray.exceptions.ActorUnavailableError:
+        if event[0] != "exit":
+            raise
+        # The exit RPC can fail just before the driver learns of the death.
+        # Only a confirmed death releases a draining slot.
+        for delay in _ACTOR_RETRY_DELAYS:
+            if stop.wait(delay):
+                break
+            if event[1].actor._get_local_state() == ActorTableData.DEAD:
+                return None
+        raise
 
 
 class _Scheduler(threading.Thread):
@@ -233,12 +250,14 @@ class _Scheduler(threading.Thread):
         # ObjectRef.future() deserializes on Ray's I/O thread. A user
         # deserializer calling ray.get() there blocks its own response.
         # Even control replies need the same deserialization lock.
-        readers = self.readers
+        readers, stop = self.readers, self.stop
 
         def fetch(error: Optional[BaseException]) -> None:
             if error is None:
                 try:
-                    readers.submit(ray.get, ref).add_done_callback(completed)
+                    readers.submit(_read_result, ref, event, stop).add_done_callback(
+                        completed
+                    )
                     return
                 except RuntimeError as exc:
                     error = exc
@@ -271,7 +290,7 @@ class _Scheduler(threading.Thread):
             raise error
 
         failures = slot.startup_failures + 1
-        if failures > len(_STARTUP_BACKOFF):
+        if failures > len(_ACTOR_RETRY_DELAYS):
             if constructing:
                 # The constructor can't return a partially started fixed pool.
                 raise error
@@ -279,7 +298,7 @@ class _Scheduler(threading.Thread):
             if not dead:
                 self.retire(slot)
             return
-        deadline = time.monotonic() + _STARTUP_BACKOFF[failures - 1]
+        deadline = time.monotonic() + _ACTOR_RETRY_DELAYS[failures - 1]
         if dead:
             self.retries.append((deadline, failures))
         else:

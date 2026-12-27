@@ -293,6 +293,26 @@ def test_mixed_startup_errors_share_budget(clock, monkeypatch):
     assert len(actors[0].calls) == 2
 
 
+@pytest.mark.parametrize("dead", [False, True])
+def test_delayed_exit_confirmation(monkeypatch, dead):
+    from ray.core.generated.gcs_pb2 import ActorTableData
+    from ray.util.multiprocessing.pool import _read_result
+
+    def unavailable(ref):
+        raise ray.exceptions.ActorUnavailableError("exit", None)
+
+    monkeypatch.setattr(ray, "get", unavailable)
+    states = iter([None, ActorTableData.DEAD if dead else ActorTableData.ALIVE])
+    actor = SimpleNamespace(_get_local_state=lambda: next(states))
+    event = ("exit", SimpleNamespace(actor=actor))
+    stop = SimpleNamespace(wait=lambda _: False)
+    if dead:
+        assert _read_result(None, event, stop) is None
+    else:
+        with pytest.raises(ray.exceptions.ActorUnavailableError):
+            _read_result(None, event, stop)
+
+
 def test_ambiguous_exit_fails_pool():
     scheduler, actors, _ = setup_work(2, limit=1)
     complete(scheduler, actors[0].ready)
