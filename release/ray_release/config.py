@@ -152,14 +152,74 @@ def parse_test_definition(test_definitions: List[TestDefinition]) -> List[Test]:
             copy.deepcopy(default_definition), test_definition
         )
 
-        if "variations" in test_definition:
-            tests.extend(_parse_test_definition_with_variations(test_definition))
-        elif "matrix" in test_definition:
-            tests.extend(_parse_test_definition_with_matrix(test_definition))
-        else:
-            tests.append(Test(test_definition))
+        for definition in _expand_python_versions(test_definition):
+            if "variations" in definition:
+                tests.extend(_parse_test_definition_with_variations(definition))
+            elif "matrix" in definition:
+                tests.extend(_parse_test_definition_with_matrix(definition))
+            else:
+                tests.append(Test(definition))
 
     return tests
+
+
+def _expand_python_versions(test_definition: TestDefinition) -> List[TestDefinition]:
+    """Expand a list-valued ``python`` field into one definition per version.
+
+    A definition whose ``python`` is a single string (or unset) is returned as
+    is. For a list, each resulting definition gets a single ``python`` string
+    and every ``{{python}}`` placeholder substituted. If the test name has no
+    ``{{python}}`` placeholder, ``.py<major><minor>`` (e.g. ``.py312``) is
+    appended so that the expanded names stay unique. The expanded definitions
+    can still carry ``variations`` or ``matrix``.
+
+    Examples:
+        >>> [
+        ...     (d["name"], d["python"])
+        ...     for d in _expand_python_versions(
+        ...         {"name": "test", "python": ["3.11", "3.12"]}
+        ...     )
+        ... ]
+        [('test.py311', '3.11'), ('test.py312', '3.12')]
+    """
+    versions = test_definition.get("python")
+    if not isinstance(versions, list):
+        return [test_definition]
+
+    _test_definition_invariant(
+        test_definition,
+        versions,
+        "python field cannot be an empty list",
+    )
+    _test_definition_invariant(
+        test_definition,
+        all(isinstance(version, str) for version in versions),
+        'python versions must be strings, e.g. "3.12"',
+    )
+    _test_definition_invariant(
+        test_definition,
+        len(set(versions)) == len(versions),
+        "python field has duplicate versions",
+    )
+    _test_definition_invariant(
+        test_definition,
+        "python" not in test_definition.get("matrix", {}).get("setup", {}),
+        "python cannot be both a list and a matrix variable",
+    )
+
+    name_has_placeholder = bool(
+        re.search(_variable_pattern("python"), test_definition["name"])
+    )
+    definitions = []
+    for version in versions:
+        definition = copy.deepcopy(test_definition)
+        definition["python"] = version
+        definition = _substitute_variable(definition, "python", version)
+        if not name_has_placeholder:
+            definition["name"] += f".py{version.replace('.', '')}"
+        definitions.append(definition)
+
+    return definitions
 
 
 def _parse_test_definition_with_variations(
@@ -233,19 +293,23 @@ def _substitute_variable(data: Dict, variable: str, replacement: str) -> Dict:
         >>> _substitute_variable(test_definition, "arg", "1")
         {'name': 'test-1'}
     """
-    # Create a copy to avoid mutating the original.
-    data = copy.deepcopy(data)
+    pattern = _variable_pattern(variable)
 
-    pattern = r"\{\{\s*" + re.escape(variable) + r"\s*\}\}"
-    for key, value in data.items():
+    def substitute(value: Any) -> Any:
+        # Builds new containers, so the original is never mutated.
         if isinstance(value, dict):
-            data[key] = _substitute_variable(value, variable, replacement)
-        elif isinstance(value, list):
-            data[key] = [re.sub(pattern, replacement, string) for string in value]
-        elif isinstance(value, str):
-            data[key] = re.sub(pattern, replacement, value)
+            return {key: substitute(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [substitute(item) for item in value]
+        if isinstance(value, str):
+            return re.sub(pattern, replacement, value)
+        return copy.deepcopy(value)
 
-    return data
+    return substitute(data)
+
+
+def _variable_pattern(variable: str) -> str:
+    return r"\{\{\s*" + re.escape(variable) + r"\s*\}\}"
 
 
 def load_schema_file(path: Optional[str] = None) -> Dict:

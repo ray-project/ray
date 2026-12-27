@@ -257,7 +257,160 @@ def test_parse_test_definition_with_matrix_and_adjustments():
         assert tests[i]["cluster"]["byod"]["runtime_env"] == {"SCALING_MODE": compute}
 
 
+PYTHON_LIST_TEST = """
+    - name: sample_test
+      working_dir: sample_dir
+      frequency: nightly
+      team: sample
+      python: ["3.11", "3.12"]
+      cluster:
+        byod:
+          type: cpu
+        cluster_compute: compute.yaml
+      run:
+        timeout: 100
+        script: python script.py
+"""
+
+
+def _python_list_definition(**overrides) -> dict:
+    definition = yaml.safe_load(PYTHON_LIST_TEST)[0]
+    definition.update(overrides)
+    return definition
+
+
+def test_parse_test_definition_with_python_list():
+    tests = parse_test_definition([_python_list_definition()])
+
+    assert [(test["name"], test["python"]) for test in tests] == [
+        ("sample_test.py311", "3.11"),
+        ("sample_test.py312", "3.12"),
+    ]
+    schema = load_schema_file()
+    for test in tests:
+        assert not validate_test(test, schema)
+        assert test.get_python_version() == test["python"]
+
+
+def test_parse_test_definition_with_python_list_placeholder():
+    definition = _python_list_definition(name="sample_test_py{{python}}")
+    definition["cluster"]["byod"]["python_depset"] = "sample_py{{python}}.lock"
+
+    tests = parse_test_definition([definition])
+
+    assert [test["name"] for test in tests] == [
+        "sample_test_py3.11",
+        "sample_test_py3.12",
+    ]
+    assert [test["cluster"]["byod"]["python_depset"] for test in tests] == [
+        "sample_py3.11.lock",
+        "sample_py3.12.lock",
+    ]
+
+
+def test_parse_test_definition_with_python_list_and_variations():
+    definition = _python_list_definition(
+        variations=[
+            {"__suffix__": "aws"},
+            {
+                "__suffix__": "gce",
+                "cluster": {"cluster_compute": "gce_{{python}}.yaml"},
+            },
+        ]
+    )
+
+    tests = parse_test_definition([definition])
+
+    assert [(test["name"], test["python"]) for test in tests] == [
+        ("sample_test.py311.aws", "3.11"),
+        ("sample_test.py311.gce", "3.11"),
+        ("sample_test.py312.aws", "3.12"),
+        ("sample_test.py312.gce", "3.12"),
+    ]
+    assert tests[1]["cluster"]["cluster_compute"] == "gce_3.11.yaml"
+    assert tests[3]["cluster"]["cluster_compute"] == "gce_3.12.yaml"
+
+
+def test_parse_test_definition_with_python_list_and_matrix():
+    definition = _python_list_definition(
+        name="sample_test_{{arg}}",
+        matrix={
+            "setup": {"arg": [1, 2]},
+            "adjustments": [{"with": {"arg": 3}}],
+        },
+    )
+
+    tests = parse_test_definition([definition])
+
+    assert [(test["name"], test["python"]) for test in tests] == [
+        ("sample_test_1.py311", "3.11"),
+        ("sample_test_2.py311", "3.11"),
+        ("sample_test_3.py311", "3.11"),
+        ("sample_test_1.py312", "3.12"),
+        ("sample_test_2.py312", "3.12"),
+        ("sample_test_3.py312", "3.12"),
+    ]
+
+
+def test_parse_test_definition_with_python_list_from_defaults():
+    defaults = {"name": "DEFAULTS", "python": ["3.11", "3.12"]}
+    listed = _python_list_definition()
+    del listed["python"]
+    pinned = _python_list_definition(name="pinned_test", python="3.13")
+
+    tests = parse_test_definition([defaults, listed, pinned])
+
+    assert [(test["name"], test["python"]) for test in tests] == [
+        ("sample_test.py311", "3.11"),
+        ("sample_test.py312", "3.12"),
+        ("pinned_test", "3.13"),
+    ]
+
+
+def test_parse_test_definition_with_python_list_does_not_mutate_input():
+    definition = _python_list_definition()
+    original = copy.deepcopy(definition)
+
+    parse_test_definition([definition])
+
+    assert definition == original
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"python": []},
+        {"python": ["3.11", "3.11"]},
+        {"python": [3.11, 3.12]},
+        {
+            "name": "sample_test_{{python}}",
+            "matrix": {"setup": {"python": ["3.11"]}},
+        },
+    ],
+    ids=["empty", "duplicates", "not_strings", "also_matrix_variable"],
+)
+def test_parse_test_definition_with_invalid_python_list(overrides):
+    with pytest.raises(ReleaseTestConfigError):
+        parse_test_definition([_python_list_definition(**overrides)])
+
+
+def test_python_list_with_unsupported_version_fails_validation():
+    tests = parse_test_definition([_python_list_definition(python=["3.11", "2.7"])])
+
+    schema = load_schema_file()
+    assert not validate_test(tests[0], schema)
+    assert validate_test(tests[1], schema)
+
+
 class TestSubstituteVariable:
+    def test_substitute_variable_in_nested_list(self):
+        test_definition = {"items": [{"inner": "item-{{arg}}"}, 1, None]}
+
+        substituted = _substitute_variable(test_definition, "arg", "1")
+
+        assert substituted == {"items": [{"inner": "item-1"}, 1, None]}
+        assert test_definition == {"items": [{"inner": "item-{{arg}}"}, 1, None]}
+
     def test_does_not_mutate_original(self):
         test_definition = {"name": "test-{{arg}}"}
 
