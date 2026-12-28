@@ -175,7 +175,7 @@ def test_decode_video_on_gpu_bounds_memory(open_gop_path, restore_data_context, 
     assert torch.cuda.max_memory_allocated() - before < 50 * frame_bytes
 
 
-def test_decode_video_on_gpu_mpeg4_timestamps(ray_start_regular_shared):
+def test_decode_video_on_gpu_mpeg4_timestamps(ray_start_regular_shared_2_cpus):
     # On CUDA, torchcodec reports a duration of 0 for some frames of this
     # MPEG-4 Part 2 clip.
     uri = (
@@ -201,7 +201,7 @@ def test_decode_video_on_gpu_rejects_unsupported_video(video_dir):
         decode_video(path, device="cuda")
 
 
-def test_decode_video_in_gpu_actor(ray_start_regular_shared, video_path):
+def test_decode_video_in_gpu_actor(ray_start_regular_shared_2_cpus, video_path):
     class Decode:
         def __call__(self, batch):
             decoded = [decode_video(video, fps=10) for video in batch["bytes"]]
