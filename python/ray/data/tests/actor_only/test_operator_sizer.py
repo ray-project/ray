@@ -159,6 +159,7 @@ def _views_from_fake_ops(monkeypatch):
 class _FakeMetrics:
     def __init__(self):
         self.num_task_outputs_generated = 0
+        self.block_generation_time = 0.0
         self.num_task_inputs_processed = 0
         self.num_outputs_taken = 0
         self.num_tasks_finished = 0
