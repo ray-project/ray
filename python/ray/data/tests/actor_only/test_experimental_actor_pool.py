@@ -2437,6 +2437,7 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
     pool.alive_actor_states_by_node = lambda: {"node1": states}
     pool.max_actor_concurrency = lambda: 2
+    pool.current_tasks_in_flight_limit = lambda: 4
     pool.busy_slot_seconds = lambda: 42.0
     pool.slot_seconds = lambda: 50.0
     pool.is_output_backpressured = lambda actor_id, count_withheld=True: (
@@ -2472,6 +2473,7 @@ def test_slot_usage_leaves_out_actors_blocked_only_by_withheld_outputs():
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
     pool.alive_actor_states_by_node = lambda: {"node1": states}
     pool.max_actor_concurrency = lambda: 1
+    pool.current_tasks_in_flight_limit = lambda: 2
     pool.busy_slot_seconds = lambda: 0.0
     pool.slot_seconds = lambda: 0.0
     pool.is_output_backpressured = lambda actor_id, count_withheld=True: (
