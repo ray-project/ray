@@ -242,8 +242,6 @@ Configure these settings using the `RAY_GRAFANA_HOST`, `RAY_PROMETHEUS_HOST`, `R
 * Set `RAY_PROMETHEUS_NAME` to select a different data source to use for the Grafana dashboard panels to use. Default is "Prometheus".
 * Set `RAY_GRAFANA_IFRAME_HOST` to an address that the user's browsers can use to access Grafana and embed visualizations. If `RAY_GRAFANA_IFRAME_HOST` is not set, Ray dashboard uses the value of `RAY_GRAFANA_HOST`.
 
-Ray ignores trailing slashes in `RAY_GRAFANA_HOST` and `RAY_GRAFANA_IFRAME_HOST`.
-
 For example, if the IP of the head node is 55.66.77.88 and Grafana is hosted on port 3000. Set the value to `RAY_GRAFANA_HOST=http://55.66.77.88:3000`.
 * If you start a single-node Ray Cluster manually, make sure these environment variables are set and accessible before you start the cluster or as a prefix to the `ray start ...` command, e.g., `RAY_GRAFANA_HOST=http://55.66.77.88:3000 ray start ...`
 * If you start a Ray Cluster with {ref}`VM Cluster Launcher <cloud-vm-index>`, the environment variables should be set under `head_start_ray_commands` as a prefix to the `ray start ...` command.
@@ -323,7 +321,8 @@ If you have followed the instructions above to set up everything, run the connec
 
 
 ##### Getting an error that says `RAY_GRAFANA_HOST` is not setup
-Check that the URL includes the protocol, for example, `http://your-grafana-url.com`.
+If you have set up Grafana, check that:
+* You've included the protocol in the URL (e.g., `http://your-grafana-url.com` instead of `your-grafana-url.com`).
 
 ##### Certificate Authority (CA error)
 You may see a CA error if your Grafana instance is hosted behind HTTPS. Contact the Grafana service owner to properly enable HTTPS traffic.
