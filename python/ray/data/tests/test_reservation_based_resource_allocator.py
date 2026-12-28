@@ -48,6 +48,12 @@ class TestReservationOpResourceAllocator:
         ):
             yield
 
+    @pytest.fixture(autouse=True)
+    def dont_wait_for_min_actors(self, restore_data_context):
+        # The tests mock usage and limits and never run an actor, so starting
+        # an actor-pool operator must not wait for its actors.
+        restore_data_context.wait_for_min_actors_s = -1
+
     def test_basic(self, restore_data_context):
         DataContext.get_current().op_resource_reservation_enabled = True
         DataContext.get_current().op_resource_reservation_ratio = 0.5

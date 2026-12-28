@@ -154,6 +154,39 @@ void RedisStoreClient::EnableWriteWatermark(const std::string &name) {
       RedisKey{external_storage_namespace_, "WriteWatermark"}.ToString(), name);
 }
 
+void RedisStoreClient::EnableFencing(int64_t epoch,
+                                     const std::string &owner,
+                                     std::function<void(const std::string &)> on_fenced) {
+  // HDEL is the only write with one argument per key of a batch; see
+  // GenCommandsBatched(). Fail here rather than at the first large batch.
+  RAY_CHECK_LE(RayConfig::instance().maximum_gcs_storage_operation_batch_size(),
+               static_cast<uint32_t>(RedisAsyncContext::kMaxFencedWriteArguments))
+      << "With GCS leader election enabled, maximum_gcs_storage_operation_batch_size "
+         "must not exceed "
+      << RedisAsyncContext::kMaxFencedWriteArguments << ".";
+  primary_context_->async_context().EnableFencing(
+      RedisAsyncContext::Fencing{
+          RedisKey{external_storage_namespace_, "GCS_LEADER_EPOCH"}.ToString(),
+          epoch,
+          owner},
+      std::move(on_fenced));
+}
+
+void RedisStoreClient::AsyncClaimFencingEpoch(Postable<void()> on_claimed) {
+  auto fencing = primary_context_->async_context().GetFencing();
+  RAY_CHECK(fencing.has_value()) << "EnableFencing() must be called first.";
+  // A fenced write checks and records the epoch and owner before it runs its
+  // command, so any write claims the epoch. This one changes nothing else: by
+  // the time the SETNX runs, the epoch key is set.
+  primary_context_->RunArgvAsync(
+      {"SETNX", fencing->epoch_key, std::to_string(fencing->epoch)},
+      [on_claimed =
+           std::move(on_claimed)](const std::shared_ptr<CallbackReply> &) mutable {
+        std::move(on_claimed).Post("GcsStore.ClaimFencingEpoch");
+      },
+      kNoTable);
+}
+
 void RedisStoreClient::AsyncPut(const std::string &table_name,
                                 const std::string &key,
                                 std::string data,

@@ -102,7 +102,7 @@ def test_build_targets_uses_the_wanda_ref_and_published_tags():
 @pytest.mark.parametrize(
     ("images", "platform"),
     [
-        pytest.param([("ray-llm", "3.12")], "tpu", id="platform-the-type-lacks"),
+        pytest.param([("ray-llm", "3.12")], "tpu-jax", id="platform-the-type-lacks"),
         pytest.param([("foo", "3.12")], "cpu", id="unknown-type"),
         pytest.param([("ray", "3.12")] * 2, "cpu", id="given-twice"),
     ],

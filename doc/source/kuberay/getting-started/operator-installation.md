@@ -26,7 +26,7 @@ Install the operator into a dedicated `ray-system` namespace rather than `defaul
 helm repo add kuberay https://ray-project.github.io/kuberay-helm/
 helm repo update
 kubectl create namespace ray-system
-helm install kuberay-operator kuberay/kuberay-operator --version 1.7.0 -n ray-system
+helm install kuberay-operator kuberay/kuberay-operator --version 1.8.0 -n ray-system
 ```
 
 ### Method 2: Kustomize
@@ -38,7 +38,7 @@ mkdir -p kuberay-operator
 cat > kuberay-operator/kustomization.yaml <<EOF
 namespace: ray-system
 resources:
-- github.com/kuberay-project/kuberay/ray-operator/config/default?ref=v1.7.0
+- github.com/kuberay-project/kuberay/ray-operator/config/default?ref=v1.8.0
 EOF
 kubectl apply -k kuberay-operator
 ```

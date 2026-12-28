@@ -42,7 +42,7 @@ extern "C" {
 
 struct redisContext;
 struct redisAsyncContext;
-struct redisSSLContext;
+struct ssl_ctx_st;
 
 namespace ray::gcs {
 
@@ -441,6 +441,14 @@ class RedisContext {
                     int port,
                     std::function<void(StatusOr<std::string>)> done);
 
+  /// The name the server's certificate must be valid for when connecting to
+  /// `host`, as given before DNS resolution.
+  std::string TlsServerName(const std::string &host) const;
+
+  /// Start TLS on a connected `context`, checking the server's certificate
+  /// against TlsServerName(host) unless REDIS_VERIFY_SERVER_NAME is off.
+  Status InitiateTls(redisContext *context, const std::string &host);
+
   /// Run an arbitrary Redis command synchronously.
   ///
   /// \param args The vector of command args to pass to Redis.
@@ -467,7 +475,7 @@ class RedisContext {
   /// Sentinel discovery). A reconnect deliberately does not re-establish it,
   /// so after a failover it may still hold a socket to the old primary.
   std::unique_ptr<redisContext, RedisContextDeleter> context_;
-  redisSSLContext *ssl_context_;
+  ssl_ctx_st *ssl_ctx_;
   std::unique_ptr<RedisAsyncContext> redis_async_context_;
   int64_t redis_db_probe_timeout_milliseconds_;
 
@@ -485,6 +493,10 @@ class RedisContext {
   /// across a failover.
   std::string origin_address_;
   int origin_port_ = 0;
+  /// The address the outermost Connect() got, for TlsServerName(). Disconnect()
+  /// keeps it, since Sentinel and cluster discovery disconnect before
+  /// connecting to the node they found.
+  std::string connect_host_;
   /// Whether the primary behind this context was discovered through Sentinel.
   bool via_sentinel_ = false;
 

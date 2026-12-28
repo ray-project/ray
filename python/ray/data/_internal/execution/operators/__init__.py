@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ray.data.context import DataContext
@@ -12,7 +12,7 @@ def get_task_pool_map_operator_cls():
     return TaskPoolMapOperator
 
 
-def get_actor_pool_map_operator_cls(data_context: Optional["DataContext"] = None):
+def get_actor_pool_map_operator_cls(data_context: "DataContext"):
     from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
     from ray.data._internal.execution.operators.actor_pool_map_operator import (
         ActorPoolMapOperator,

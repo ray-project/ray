@@ -59,6 +59,8 @@ void AgentManager::StartAgent(AddProcessToCgroupHook add_to_cgroup) {
                   : "0"});
   env.insert({"RAY_enable_worker_fork_server",
               RayConfig::instance().enable_worker_fork_server() ? "1" : "0"});
+  env.insert({"RAY_max_active_fork_servers",
+              std::to_string(RayConfig::instance().max_active_fork_servers())});
   if (!RayConfig::instance().preload_python_modules().empty()) {
     env.insert({"RAY_preload_python_modules",
                 absl::StrJoin(RayConfig::instance().preload_python_modules(), ",")});

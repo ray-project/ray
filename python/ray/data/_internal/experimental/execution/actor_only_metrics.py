@@ -701,12 +701,8 @@ class ActorOnlyMetrics:
         for op, op_state in topology.items():
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
-            # Periodic observer: read the operator's cached count rather than
-            # paying for the per-actor scan; the accessor recomputes only when
-            # no exact-value caller has refreshed it recently.
-            blocked, _running = op.cached_output_backpressured_actors()
             self._op_output_backpressured_actors.set(
-                blocked,
+                op.actor_pool.num_output_backpressured_actors(),
                 tags={"dataset": self._dataset_id, "operator": op_state.op_tag()},
             )
 
@@ -737,13 +733,9 @@ class ActorOnlyMetrics:
                 ObjStoreUnit.BLOCKS: [],
             }
             for actor_id in op.actor_pool.get_logical_ids():
-                live = resource_bank.live_object_store(actor_id=actor_id)
-                withheld_by_unit[ObjStoreUnit.BYTES].append(
-                    live.num_withheld_output_bytes
-                )
-                withheld_by_unit[ObjStoreUnit.BLOCKS].append(
-                    live.num_withheld_output_blocks
-                )
+                counts = resource_bank.get_actor_output_counts(actor_id=actor_id)
+                withheld_by_unit[ObjStoreUnit.BYTES].append(counts.withheld_bytes)
+                withheld_by_unit[ObjStoreUnit.BLOCKS].append(counts.withheld_blocks)
             for unit, values in withheld_by_unit.items():
                 if not values:
                     # No live actors: flush_stale resets any prior series.

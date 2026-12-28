@@ -38,7 +38,7 @@ from ray.data._internal.execution.operators.shuffle_phase_metrics import (
     PhaseSpec,
     ShuffleOperatorMetrics,
 )
-from ray.data._internal.execution.util import merge_label_selector, merge_runtime_envs
+from ray.data._internal.execution.util import merge_label_selector
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
 from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
@@ -51,11 +51,11 @@ if typing.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_SHUFFLE_REDUCE_RUNTIME_ENV = {"env_vars": {"POLARS_MAX_THREADS": "1"}}
-
-
 class ShuffleReduceOp(PhysicalOperator):
     """Reduce phase of a shuffle.
+
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``DiskHashShuffleReduceOp`` is the disk-based replacement.
 
     Supports one or more co-partitioned upstream `ShuffleMapOp`s.  With a single
     input this is the unary reduce used by repartition/sort.  With multiple
@@ -203,7 +203,6 @@ class ShuffleReduceOp(PhysicalOperator):
         remote_args: Dict[str, Any] = {
             "num_cpus": self._DEFAULT_SHUFFLE_REDUCE_TASK_NUM_CPUS,
             "scheduling_strategy": "SPREAD",
-            "runtime_env": _SHUFFLE_REDUCE_RUNTIME_ENV,
         }
         if memory_estimate > 0:
             remote_args["memory"] = memory_estimate
@@ -214,9 +213,7 @@ class ShuffleReduceOp(PhysicalOperator):
         user_runtime_env = user_args.pop("runtime_env", None)
         remote_args.update(user_args)
         if user_runtime_env is not None:
-            remote_args["runtime_env"] = merge_runtime_envs(
-                _SHUFFLE_REDUCE_RUNTIME_ENV, user_runtime_env
-            )
+            remote_args["runtime_env"] = user_runtime_env
         remote_args["name"] = self.name
         remote_args["num_returns"] = "streaming"
 
