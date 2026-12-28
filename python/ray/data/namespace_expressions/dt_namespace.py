@@ -150,7 +150,9 @@ class _DatetimeNamespace:
         return _tz_convert(self._expr)
 
     def _timestamp_dtype(self, timezone: str) -> DataType:
-        """Return this expression's timestamp type with ``timezone``, if known."""
+        """Check ``timezone`` and return the timestamp type with it, if known."""
+        # A PyArrow cast accepts any name, and an empty one drops the timezone.
+        pc.assume_timezone(pa.scalar(0, pa.timestamp("s")), timezone)
         # Column types aren't known yet, so columns resolve to None here.
         arrow_type = self._expr.get_type(pa.schema([]))
         if arrow_type is None or not pa.types.is_timestamp(arrow_type):

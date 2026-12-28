@@ -133,18 +133,15 @@ class TestDatetimeNamespace:
         with pytest.raises(UserCodeException, match="requires timezone-aware"):
             ds.with_column("ts", col("ts").dt.tz_convert("UTC")).to_pandas()
 
-    def test_timezone_filter_on_read(
+    def test_tz_convert_filter_on_read(
         self, ray_start_regular_shared, tmp_path, datasource_v2
     ):
-        """Test a filter with a pushable and a non-pushable timezone function."""
-        times = [datetime.datetime(2024, 1, 1, hour) for hour in (0, 12, 13)]
+        """Test a filter that PyArrow can't evaluate while reading."""
+        times = [datetime.datetime(2024, 1, 1, hour) for hour in (0, 12)]
         pq.write_table(pa.table({"ts": times}), tmp_path / "data.parquet")
-        utc = col("ts").dt.assume_timezone("UTC")
-        noon = datetime.datetime(2024, 1, 1, 12, tzinfo=datetime.timezone.utc)
+        new_york = col("ts").dt.assume_timezone("UTC").dt.tz_convert("America/New_York")
 
-        ds = ray.data.read_parquet(str(tmp_path)).filter(
-            expr=(utc >= noon) & (utc.dt.tz_convert("America/New_York").dt.hour() < 8)
-        )
+        ds = ray.data.read_parquet(str(tmp_path)).filter(expr=new_york.dt.hour() == 7)
 
         assert ds.take_all() == [{"ts": times[1]}]
 

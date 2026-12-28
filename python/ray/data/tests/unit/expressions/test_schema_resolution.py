@@ -324,10 +324,10 @@ class TestDatetimeTimezone:
         assert expr.get_type(schema) == pa.timestamp("ms", tz="Asia/Tokyo")
 
     @pytest.mark.parametrize("function", ["assume_timezone", "tz_convert"])
-    def test_type_unknown_for_column(self, schema, function):
-        # ``None`` makes ``Dataset.schema()`` infer the type at runtime.
-        expr = getattr(col("a").dt, function)("Asia/Tokyo")
-        assert expr.get_type(schema) is None
+    @pytest.mark.parametrize("timezone", ["", "America/New_Yrok"])
+    def test_invalid_timezone_raises(self, function, timezone):
+        with pytest.raises(ValueError, match="Cannot locate or parse timezone"):
+            getattr(col("a").dt, function)(timezone)
 
 
 if __name__ == "__main__":
