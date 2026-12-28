@@ -28,12 +28,6 @@ pytestmark = pytest.mark.usefixtures("datasource_v2")
 _V1_ONLY = pytest.mark.parametrize("datasource_v2", [False], indirect=True)
 
 
-@pytest.fixture(autouse=True)
-def _delta_follows_use_datasource_v2(restore_data_context):
-    """``read_delta`` picks its reader by ``use_datasource_v2`` alone."""
-    restore_data_context._use_delta_datasource_v2 = True
-
-
 @pytest.mark.parametrize(
     "batch_size",
     [1, 100],
@@ -98,6 +92,23 @@ def test_delta_read_column_selection(tmp_path, columns, expected_columns):
 
     assert ds.schema().names == expected_columns
     assert rows_same(ds.to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"s.x": [100], "s": [{"x": 1}]}, {"a": [{"b.c": 1, "b": {"c": 2}}]}],
+    ids=["top-level", "in-a-struct"],
+)
+def test_delta_read_columns_whose_statistics_share_a_name(tmp_path, data):
+    """The log names the statistics of a column ``s.x`` and of the field ``x``
+    of a struct ``s`` alike."""
+    from deltalake import write_deltalake
+
+    path = os.path.join(tmp_path, "tmp_test_delta_dotted")
+    table = pa.table(data)
+    write_deltalake(path, table)
+
+    assert ray.data.read_delta(path).take_all() == table.to_pylist()
 
 
 @pytest.mark.parametrize(
@@ -245,17 +256,16 @@ def test_delta_read_rejects_multiple_paths():
         ray.data.read_delta(["path1", "path2"])
 
 
-def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
+def test_delta_read_deletion_vectors_message_is_actionable(tmp_path, datasource_v2):
     """A deletion-vector table must fail with advice that actually works.
 
-    Reading one is impossible through `to_pyarrow_dataset` -- pyarrow cannot
-    apply the deletion-vector bitmaps, so deltalake refuses rather than return
-    deleted rows, and no deltalake version changes that. The message therefore
-    has to point at the table property, not at a library upgrade.
+    Both readers read the data files with pyarrow, which cannot apply the
+    deletion-vector bitmaps, so they refuse rather than return deleted rows,
+    and no deltalake version changes that. The message therefore has to point
+    at the table property, not at a library upgrade.
 
     deltalake cannot *write* a table declaring the feature either, so the log
-    is written by hand. The DataSourceV2 reader leaves such a table to the V1
-    reader, so both readers fail the same way.
+    is written by hand.
     """
     path = os.path.join(tmp_path, "tmp_test_delta_dv_message")
     write_deletion_vector_table(path)
@@ -276,8 +286,12 @@ def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
         assert recipe not in message, f"message should not prescribe {recipe!r}"
     # Does not send anyone chasing a library upgrade that cannot help.
     assert "deltalake>=" not in message
-    # Keeps the original error for anyone debugging deeper.
-    assert "not yet supported by the deltalake reader" in message
+    # Keeps the original error for anyone debugging deeper: V1's from
+    # deltalake, V2's own check.
+    if not datasource_v2:
+        assert "not yet supported by the deltalake reader" in message
+    else:
+        assert "protocol lists the `deletionVectors` reader feature" in message
 
 
 # Reader 2 / writer 5 tables declare no reader features, so deltalake's own

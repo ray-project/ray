@@ -100,7 +100,7 @@ def relieve_output_deadlock(
             continue
 
         if isinstance(curr_op, ExperimentalActorPoolMapOperator):
-            in_output_backpressure = curr_op.is_output_backpressured()
+            all_active_actors_in_obp = curr_op.all_active_actors_output_backpressured()
             # The producer's OWN output store holds the refs its consumer waits
             # on, so that is where starvation is measured. Withheld rows are
             # pulled but not queued, so the consumer can't count on them.
@@ -110,7 +110,7 @@ def relieve_output_deadlock(
                 - producer_live.num_withheld_output_rows
             )
             consumer_starved = pulled_output_rows < downstream_rows_needed
-            if in_output_backpressure and (
+            if all_active_actors_in_obp and (
                 (consumer_starved and not downstream_has_active_tasks)
                 or not curr_op.has_enough_budget_for_prebuffered_outputs()
             ):
@@ -120,7 +120,7 @@ def relieve_output_deadlock(
             # A task-launcher drains its producer: its producer only needs to
             # feed THIS operator enough rows to launch a task, and its active
             # tasks are what relieve its producer's backpressure.
-            curr_has_active_tasks = curr_op.get_actor_info().active > 0
+            curr_has_active_tasks = curr_op.actor_pool.num_active_actors() > 0
             curr_rows_needed = num_rows_required(curr_op)
         else:
             # A pass-through launches no tasks and routes refs unchanged, so it

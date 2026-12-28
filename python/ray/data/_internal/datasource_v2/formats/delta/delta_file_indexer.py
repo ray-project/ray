@@ -14,6 +14,7 @@ carries them to the reader in a manifest column (``PARTITION_VALUES_COLUMN``).
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import logging
 import posixpath
@@ -168,11 +169,22 @@ def load_add_actions(
         gives them. Sorted by path: ``deltalake`` lists them in the order it
         replays the log, which follows the layout of the latest checkpoint, so
         a version reloaded after a checkpoint written with its rows in another
-        order would otherwise list its files in another order.
+        order would otherwise list its files in another order. Statistics
+        columns whose names repeat are left out.
     """
     # ``deltalake`` returns an arro3-core table, not a PyArrow one; ``pa.table``
     # converts it through the Arrow C stream interface.
     add_actions = pa.table(table.get_add_actions(flatten=True))
+    # ``flatten=True`` names statistics by the column's dotted path, so a
+    # top-level column ``s.x`` and the field ``x`` of a struct ``s`` both get
+    # ``min.s.x``. Their statistics can't be told apart, and ``ray.put`` fails
+    # on repeated column names, so drop them: files just aren't skipped on
+    # those columns.
+    counts = collections.Counter(add_actions.column_names)
+    if len(counts) < add_actions.num_columns:
+        add_actions = add_actions.select(
+            [i for i, name in enumerate(add_actions.column_names) if counts[name] == 1]
+        )
     if partition_filters is not None:
         add_actions = select_files(add_actions, partition_filters)
     return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)

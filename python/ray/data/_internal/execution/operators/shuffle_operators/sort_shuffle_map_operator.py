@@ -100,6 +100,9 @@ class SortShuffleMapOp(ShuffleMapOp):
     Deprecated with the object-store shuffle v2 transport, removed in Ray
     2.64; ``plan_disk_sort_shuffle_map`` is the disk-based replacement.
 
+    A map task sorts its batched input blocks as one table, so each shard it
+    emits is a single sorted run, which the reducer's merge relies on.
+
     When the user does not provide boundaries, the upstream ``SortSamplingOp``
     computes them before forwarding any inputs. Sampling lifecycle and buffering
     therefore remain separate from the regular shuffle-map implementation.
@@ -123,6 +126,7 @@ class SortShuffleMapOp(ShuffleMapOp):
             data_context,
             num_partitions=num_partitions,
             partition_fn=_uninitialized_partition_fn,
+            combine_input_blocks=True,
             map_cpus=map_cpus,
             name=name,
         )

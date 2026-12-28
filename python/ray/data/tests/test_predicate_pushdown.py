@@ -32,6 +32,7 @@ from ray.data._internal.logical.operators import (
     Sort,
 )
 from ray.data._internal.logical.optimizers import LogicalOptimizer
+from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
@@ -313,6 +314,18 @@ def test_arithmetic_filter_on_files_of_different_widths(
     )
 
 
+def _num_listed_pieces(ds: ray.data.Dataset) -> int:
+    """How many files or row groups listing keeps under ``ds``'s pushed filter."""
+    optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (list_files,) = get_operators_of_type(optimized_plan, ListFiles)
+    listed = list_files.file_indexer.list_files(
+        pa.array(list_files.paths),
+        filesystem=list_files.filesystem,
+        predicate=list_files.predicate,
+    )
+    return sum(len(manifest) for manifest in listed)
+
+
 def test_arithmetic_filter_skips_files_without_a_user_schema(
     ray_start_regular_shared, tmp_path, monkeypatch
 ):
@@ -325,16 +338,91 @@ def test_arithmetic_filter_skips_files_without_a_user_schema(
         )
     ds = ray.data.read_parquet(str(tmp_path)).filter(expr=(col("x") + 100) == 200)
 
-    optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
-    (list_files,) = get_operators_of_type(optimized_plan, ListFiles)
-    listed = list_files.file_indexer.list_files(
-        pa.array(list_files.paths),
-        filesystem=list_files.filesystem,
-        predicate=list_files.predicate,
+    assert _num_listed_pieces(ds) == 1
+    assert ds.take_all() == [{"x": 100}]
+
+
+_INT64_MAX = 2**63 - 1
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        (col("x") + 100) >= 200,
+        (col("x") - 3) < 10,
+        (100 + col("x")) <= -28,
+        lit(0) < (col("x") + _INT64_MAX),
+        col("s").str.starts_with("a\U0010ffff"),
+        col("s").str.starts_with("\ud7ff", ignore_case=False),
+    ],
+    ids=["add", "sub", "literal_first", "wraps", "max_code_point", "surrogates"],
+)
+def test_derived_predicate_rewrite_keeps_rows(
+    ray_start_regular_shared, tmp_path, monkeypatch, predicate
+):
+    """Skipping on rewritten comparisons and prefix matches keeps Ray's rows."""
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    strings = ["a", "a\U0010ffff", "a\U0010ffffz", "b", "\ud7ff", "\ud7ffx", "\ue000"]
+    # An int8 file next to an int64 file whose values make int64 ``x + c`` wrap.
+    narrow = pa.table(
+        {
+            "id": list(range(7)),
+            "x": pa.array([-128, 0, 12, 13, 100, 127, None], pa.int8()),
+            "s": strings[:6] + [None],
+        }
+    )
+    wide = pa.table(
+        {
+            "id": list(range(7, 14)),
+            "x": pa.array(
+                [
+                    -_INT64_MAX - 1,
+                    -_INT64_MAX,
+                    -1,
+                    31000,
+                    _INT64_MAX - 1,
+                    _INT64_MAX,
+                    None,
+                ]
+            ),
+            "s": strings[1:] + [None],
+        }
+    )
+    # One row per row group, so a range that misses a value skips its row.
+    pq.write_table(narrow, tmp_path / "narrow.parquet", row_group_size=1)
+    pq.write_table(wide, tmp_path / "wide.parquet", row_group_size=1)
+    table = pa.concat_tables([narrow.cast(wide.schema), wide])
+
+    for expr in (predicate, ~predicate):
+        expected = table.filter(eval_expr(expr=expr, block=table))["id"].to_pylist()
+        rows = ray.data.read_parquet(str(tmp_path)).filter(expr=expr).take_all()
+        assert sorted(row["id"] for row in rows) == sorted(expected), expr
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [(col("x") + 1) >= 901, col("s").str.starts_with("s9")],
+    ids=["shifted", "prefix"],
+)
+def test_derived_predicate_skips_row_groups(
+    ray_start_regular_shared, tmp_path, monkeypatch, predicate
+):
+    """Listing skips row groups on a shifted comparison or a prefix match."""
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    x = list(range(1000))
+    pq.write_table(
+        pa.table({"column0": x, "column1": [f"s{value:03d}" for value in x]}),
+        tmp_path / "data.parquet",
+        row_group_size=200,
+    )
+    # Renamed before the filter, as Ray's TPC-H benchmark does with every table.
+    ds = (
+        ray.data.read_parquet(str(tmp_path))
+        .rename_columns({"column0": "x", "column1": "s"})
+        .filter(expr=predicate)
     )
 
-    assert sum(len(manifest) for manifest in listed) == 1
-    assert ds.take_all() == [{"x": 100}]
+    assert _num_listed_pieces(ds) == 1
 
 
 _COMPARISONS = {

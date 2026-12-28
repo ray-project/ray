@@ -1,8 +1,10 @@
 import argparse
+import atexit
 import logging
 import os
 import socket
 import sys
+from contextlib import suppress
 
 import ray
 import ray._private.ray_constants as ray_constants
@@ -141,6 +143,19 @@ if __name__ == "__main__":
         default="",
         help="The filepath to dump runtime env agent stderr.",
     )
+    parser.add_argument(
+        "--workers-cgroup-path",
+        required=False,
+        type=str,
+        default="",
+        help="The cgroup v2 path where worker fork servers should be placed.",
+    )
+    parser.add_argument(
+        "--disable-worker-fork-server",
+        action="store_true",
+        default=False,
+        help="Disable worker fork servers (e.g. when Python site flags are active).",
+    )
 
     args = parser.parse_args()
 
@@ -159,6 +174,39 @@ if __name__ == "__main__":
         backup_count=logging_rotation_backup_count,
     )
 
+    # Preserve duplicate descriptors to the raylet's stdout/stderr before C++ PipeLogger
+    # redirects fd 1/2 to runtime_env_agent logs. That matches direct-spawned workers
+    # across console stdio, plain raylet.out/err, and rotated raylet PipeLogger pipes
+    # without pinning runtime_env_agent's own PipeLogger pipes.
+    worker_stdout_fd = None
+    worker_stderr_fd = None
+    if (
+        sys.platform.startswith("linux")
+        and not args.disable_worker_fork_server
+        and ray_constants.env_bool("RAY_enable_worker_fork_server", False)
+    ):
+        try:
+            worker_stdout_fd = os.dup(1)
+            os.set_inheritable(worker_stdout_fd, False)
+            worker_stderr_fd = os.dup(2)
+            os.set_inheritable(worker_stderr_fd, False)
+        except OSError:
+            for fd in (worker_stdout_fd, worker_stderr_fd):
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
+            worker_stdout_fd = None
+            worker_stderr_fd = None
+        else:
+
+            def _close_saved_worker_stdio() -> None:
+                for fd in (worker_stdout_fd, worker_stderr_fd):
+                    if fd is not None:
+                        with suppress(OSError):
+                            os.close(fd)
+
+            atexit.register(_close_saved_worker_stdio)
+
     # Setup stdout/stderr redirect files if redirection enabled.
     logging_utils.redirect_stdout_stderr_if_needed(
         args.stdout_filepath,
@@ -175,6 +223,12 @@ if __name__ == "__main__":
         temp_dir=args.temp_dir,
         address=args.node_ip_address,
         runtime_env_agent_port=args.runtime_env_agent_port,
+        workers_cgroup_path=args.workers_cgroup_path,
+        disable_worker_fork_server=args.disable_worker_fork_server,
+        worker_stdout_fd=worker_stdout_fd,
+        worker_stderr_fd=worker_stderr_fd,
+        session_dir=args.session_dir,
+        node_id=args.node_id,
     )
 
     ray._raylet.setproctitle(ray_constants.AGENT_PROCESS_TYPE_RUNTIME_ENV_AGENT)

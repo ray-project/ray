@@ -500,10 +500,9 @@ class TableBlockAccessor(BlockAccessor):
         columns = sort_key.get_columns()
         descending = sort_key.get_descending()
 
-        key_columns = [
-            BlockColumnAccessor.for_column(self._table[col]).to_numpy()
-            for col in columns
-        ]
+        search_columns = [_to_search_column(self._table[col]) for col in columns]
+        key_columns = [values for values, _ in search_columns]
+        null_masks = [null_mask for _, null_mask in search_columns]
 
         # Per-column null check, computed once per block instead of once per
         # boundary inside ``find_insertion_index``. Arrow's ``null_count`` is
@@ -548,6 +547,7 @@ class TableBlockAccessor(BlockAccessor):
                     boundary,
                     descending,
                     has_nulls=has_nulls,
+                    null_masks=null_masks,
                     # NOTE: Search for next insertion index could be started off the
                     #       last one, rather than 0
                     start_from_idx=(0 if idx == 0 else insertion_indices[idx - 1]),
@@ -638,6 +638,30 @@ class TableBlockAccessor(BlockAccessor):
             A new table with columns from both tables combined.
         """
         raise NotImplementedError
+
+
+def _to_search_column(column: BlockColumn) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Convert a sorted key column into the array ``find_insertion_index``
+    binary searches, with its null mask if it needs one.
+
+    ``to_numpy`` turns an Arrow integer column with nulls into float64, which
+    rounds integers above 2**53, so a block with a null would be cut at a
+    different row than one without. Such a column keeps its integer values,
+    with a placeholder at the null rows, next to a mask of those rows.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if (
+        isinstance(column, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_integer(column.type)
+        and column.null_count > 0
+    ):
+        return (
+            pc.fill_null(column, 0).to_numpy(zero_copy_only=False),
+            pc.is_null(column).to_numpy(zero_copy_only=False),
+        )
+    return BlockColumnAccessor.for_column(column).to_numpy(), None
 
 
 def _resolve_aggregated_column_names(agg_names: Sequence[str]) -> List[str]:
