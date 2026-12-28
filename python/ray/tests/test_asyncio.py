@@ -277,6 +277,51 @@ def test_asyncio_exit_actor_with_concurrency_group(ray_start_regular_shared):
     wait_for_pid_to_exit(pid)
 
 
+def test_asyncio_wait_for_all_other_tasks(ray_start_regular_shared):
+    """Ray doesn't keep a task of its own on an actor's event loop.
+
+    Otherwise, methods that wait for all other tasks would never return.
+    """
+
+    @ray.remote
+    class Actor:
+        async def wait_for_other_tasks(self):
+            await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
+            return "done"
+
+    a = Actor.remote()
+    assert ray.get(a.wait_for_other_tasks.remote(), timeout=30) == "done"
+
+
+@pytest.mark.parametrize("exit", [ray.actor.exit_actor, sys.exit])
+def test_asyncio_actor_with_main_task(ray_start_regular_shared, exit):
+    """If an actor asks for a main task, anyio reuses its threads until it exits."""
+
+    @ray.remote
+    class Actor:
+        __ray_event_loop_has_main_task__ = True
+
+        async def getpid(self):
+            return os.getpid()
+
+        async def get_thread_id(self):
+            from anyio import to_thread
+
+            return await to_thread.run_sync(threading.get_native_id)
+
+        async def exit(self):
+            exit()
+
+    a = Actor.remote()
+    pid = ray.get(a.getpid.remote())
+    assert len({ray.get(a.get_thread_id.remote()) for _ in range(10)}) == 1
+
+    # The threads that anyio keeps must not stop the process from exiting.
+    with pytest.raises(ray.exceptions.RayActorError):
+        ray.get(a.exit.remote())
+    wait_for_pid_to_exit(pid)
+
+
 def test_async_callback(ray_start_regular_shared):
     global_set = set()
 

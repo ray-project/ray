@@ -1,12 +1,15 @@
 import asyncio
 import gc
 import sys
+import threading
+from importlib.metadata import version as package_version
 
 import httpx
 import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from packaging.version import Version
 
 import ray
 from ray import serve
@@ -285,6 +288,22 @@ def test_uvicorn_duplicate_headers(serve_instance):
     resp = httpx.get("http://127.0.0.1:8000")
     # If the header duplicated, it will be "9, 9"
     assert resp.headers["content-length"] == "9"
+
+
+@pytest.mark.skipif(
+    Version(package_version("anyio")) < Version("4.16.0"),
+    reason="Older versions of anyio can lose threads, so Serve doesn't reuse them.",
+)
+def test_sync_methods_reuse_threads_on_main_loop(serve_instance):
+    env_vars = {"RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD": "0"}
+
+    @serve.deployment(ray_actor_options={"runtime_env": {"env_vars": env_vars}})
+    class NativeThreadID:
+        def __call__(self):
+            return threading.get_native_id()
+
+    handle = serve.run(NativeThreadID.bind())
+    assert len({handle.remote().result() for _ in range(10)}) == 1
 
 
 @pytest.mark.skipif(

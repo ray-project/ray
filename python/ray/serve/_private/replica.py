@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
+from importlib.metadata import version as package_version
 from typing import (
     Any,
     AsyncGenerator,
@@ -42,6 +43,7 @@ import grpc
 import starlette.responses
 from anyio import to_thread
 from fastapi import Request
+from packaging.version import Version
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ray
@@ -3417,6 +3419,13 @@ class ReplicaActor:
     All interaction with the user-provided callable is done via the
     `UserCallableWrapper` class.
     """
+
+    # If user code runs on this actor's event loop, let anyio reuse its threads there.
+    # Older versions can lose threads (https://github.com/agronholm/anyio/issues/1352).
+    __ray_event_loop_has_main_task__ = (
+        not RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD
+        and Version(package_version("anyio")) >= Version("4.16.0")
+    )
 
     # Ray actors support `async def __init__` even though type checkers require
     # `__init__` to return None.
