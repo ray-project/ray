@@ -9,18 +9,17 @@ listing, before its footer is read. The evaluator is shared with Parquet's row
 groups, so both skip on the same predicates.
 
 Skipping is conservative: a file is kept unless its statistics prove it holds
-no matching row. A file without a row count is kept.
+no matching row.
 
 Not every statistic is a true bound. Writers truncate long strings, which can
 leave ``max`` below the real maximum (a truncated ``min`` is still a lower
 bound). Delta stores timestamps in milliseconds, so timestamp bounds are
-widened by 1 ms. Floating-point bounds may be NaN when the file holds NaN.
-``deltalake`` writes decimal statistics through float64, so a decimal with
-more than 15 digits is rounded, and one beyond the int64 range is clamped to
-it. Only the bounds that are exact for their type, or made so, are used.
+widened by 1 ms. ``deltalake`` writes decimal statistics through float64, so a
+decimal with more than 15 digits is rounded, and one beyond the int64 range is
+clamped to it. Only the bounds that are exact for their type, or made so, are used.
 """
 
-from typing import Any, List, Optional, Sequence
+from typing import Optional
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -49,7 +48,7 @@ _MAX_EXACT_DECIMAL_DIGITS = 15
 _ONE_MILLISECOND = {"ms": 1, "us": 1_000, "ns": 1_000_000}
 
 # A keep-mask over the add actions; ``None`` keeps every file.
-Mask = Optional[pa.ChunkedArray]
+Mask = Optional[pa.Array]
 
 
 def statistics_keep_mask(add_actions: pa.Table, predicate: Expr) -> Mask:
@@ -64,81 +63,70 @@ def statistics_keep_mask(add_actions: pa.Table, predicate: Expr) -> Mask:
         A boolean mask, ``True`` for each file to keep, or ``None`` if the
         statistics rule out no file.
     """
-    index = add_actions.schema.get_field_index(NUM_RECORDS_STAT)
-    if add_actions.num_rows == 0 or index < 0:
-        return None
-    num_records = add_actions.column(index).to_pylist()
-    counted = [i for i, rows in enumerate(num_records) if rows is not None]
     columns = {}
     for column in get_column_references(predicate):
-        statistics = _column_statistics(
-            add_actions=add_actions, column=column, files=counted
-        )
+        statistics = _column_statistics(add_actions, column)
         if statistics is not None:
             columns[column] = statistics
     counts = count_matching_rows(
         predicate=predicate,
         columns=columns,
-        num_rows=[num_records[i] for i in counted],
+        num_rows=_statistic(add_actions, NUM_RECORDS_STAT, pa.int64()),
     )
-    keep = [True] * add_actions.num_rows
-    for i, count in zip(counted, counts):
-        keep[i] = count != 0
-    return None if all(keep) else pa.chunked_array([keep], pa.bool_())
+    # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
+    keep = pc.not_equal(counts, 0).fill_null(True)
+    return keep if keep.false_count else None
 
 
 def _column_statistics(
-    add_actions: pa.Table, column: str, files: Sequence[int]
+    add_actions: pa.Table, column: str
 ) -> Optional[ColumnStatistics]:
-    """``column``'s statistics in ``files``, or ``None`` if the log has no
-    bounds for it."""
+    """``column``'s statistics per file, or ``None`` if the log has no bounds
+    for it."""
     schema = add_actions.schema
-    bounds = [
-        schema.field(f"{prefix}{column}")
+    types = [
+        schema.field(f"{prefix}{column}").type
         for prefix in (MIN_STAT_PREFIX, MAX_STAT_PREFIX)
         if schema.get_field_index(f"{prefix}{column}") >= 0
     ]
-    if not bounds:
+    if not types:
         return None
-
-    def in_files(values: Mask) -> List[Any]:
-        if values is None:
-            return [None] * len(files)
-        return values.take(files).to_pylist()
-
-    null_counts = schema.get_field_index(f"{NULL_COUNT_STAT_PREFIX}{column}")
+    lows, highs = (
+        _statistic(add_actions, f"{prefix}{column}", types[0])
+        for prefix in (MIN_STAT_PREFIX, MAX_STAT_PREFIX)
+    )
     return ColumnStatistics(
-        arrow_type=bounds[0].type,
-        lows=in_files(_bound(add_actions, MIN_STAT_PREFIX, column)),
-        highs=in_files(_bound(add_actions, MAX_STAT_PREFIX, column)),
-        null_counts=in_files(
-            add_actions.column(null_counts) if null_counts >= 0 else None
+        lows=_true_bounds(lows, MIN_STAT_PREFIX),
+        highs=_true_bounds(highs, MAX_STAT_PREFIX),
+        null_counts=_statistic(
+            add_actions, f"{NULL_COUNT_STAT_PREFIX}{column}", pa.int64()
         ),
     )
 
 
-def _bound(add_actions: pa.Table, prefix: str, column: str) -> Mask:
-    """The ``min``/``max`` statistic of ``column``, when it is a true bound.
-
-    ``None`` when the log has no such statistic or its values can't be
-    trusted for that column's type. NaN bounds become null: unknown.
-    """
-    index = add_actions.schema.get_field_index(f"{prefix}{column}")
+def _statistic(add_actions: pa.Table, name: str, value_type: pa.DataType) -> pa.Array:
+    """The statistic ``name`` per file, all null if the log doesn't have it."""
+    index = add_actions.schema.get_field_index(name)
     if index < 0:
-        return None
-    values = add_actions.column(index)
+        return pa.nulls(add_actions.num_rows, value_type)
+    return add_actions.column(index).combine_chunks()
+
+
+def _true_bounds(values: pa.Array, prefix: str) -> pa.Array:
+    """The ``min``/``max`` statistics ``values``, made true bounds, or all null
+    if they can't be trusted for the column's type."""
     value_type = values.type
+    unknown = pa.nulls(len(values), value_type)
     if (
         pa.types.is_integer(value_type)
         or pa.types.is_date(value_type)
         or pa.types.is_boolean(value_type)
+        or pa.types.is_floating(value_type)
     ):
         return values
     if pa.types.is_decimal(value_type):
         # float64 holds every decimal of up to 15 digits exactly.
-        return values if value_type.precision <= _MAX_EXACT_DECIMAL_DIGITS else None
-    if pa.types.is_floating(value_type):
-        return pc.if_else(pc.is_nan(values), pa.scalar(None, value_type), values)
+        return values if value_type.precision <= _MAX_EXACT_DECIMAL_DIGITS else unknown
     if pa.types.is_timestamp(value_type):
         return _widened_timestamps(values, prefix)
     if prefix == MIN_STAT_PREFIX and (
@@ -147,10 +135,10 @@ def _bound(add_actions: pa.Table, prefix: str, column: str) -> Mask:
         # A truncated string is a prefix of the real minimum, so still a
         # lower bound. A truncated maximum isn't an upper bound.
         return values
-    return None
+    return unknown
 
 
-def _widened_timestamps(values: pa.ChunkedArray, prefix: str) -> Mask:
+def _widened_timestamps(values: pa.Array, prefix: str) -> pa.Array:
     """Timestamp bounds widened by 1 ms, which makes them true bounds.
 
     Delta writes timestamp statistics in milliseconds. Spark and Databricks
@@ -162,11 +150,11 @@ def _widened_timestamps(values: pa.ChunkedArray, prefix: str) -> Mask:
     """
     unit = values.type.unit
     if unit not in _ONE_MILLISECOND:
-        return None
+        return pa.nulls(len(values), values.type)
     margin = pa.scalar(_ONE_MILLISECOND[unit], pa.duration(unit))
     widen = pc.subtract_checked if prefix == MIN_STAT_PREFIX else pc.add_checked
     try:
         return widen(values, margin)
     except pa.ArrowInvalid:
         # A bound within 1 ms of the end of the timestamp range.
-        return None
+        return pa.nulls(len(values), values.type)
