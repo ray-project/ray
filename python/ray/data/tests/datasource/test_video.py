@@ -67,8 +67,10 @@ def test_read_videos_resize():
 
 def test_read_videos_keeps_each_files_resolution(tmp_path):
     # Without `resize`, files of different sizes keep their own frame shapes.
+    # Both are at least 64 pixels wide: decord 0.6 returns 4-channel frames
+    # for a 48-pixel-wide H.264 video.
     pytest.importorskip("av")
-    sizes = {"small.mp4": (5, 32, 48), "large.mp4": (7, 64, 96)}
+    sizes = {"small.mp4": (5, 48, 64), "large.mp4": (7, 96, 128)}
     for name, (num_frames, height, width) in sizes.items():
         frames = np.zeros((num_frames, height, width, 3), np.uint8)
         write_video(str(tmp_path / name), frames, fps=30)
