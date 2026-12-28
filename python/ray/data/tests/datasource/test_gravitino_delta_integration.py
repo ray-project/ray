@@ -52,7 +52,8 @@ def _read(limited=False):
     ).materialize()
 
 
-def test_delta_multitask_read(ray_start_regular_shared):
+def test_delta_multitask_read(ray_start_regular_shared, monkeypatch):
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", "1")
     ds = _read()
     assert sorted(row["id"] for row in ds.take_all()) == [0, 1, 2, 3]
     assert ds.get_stats_summary().extra_metrics["num_tasks_finished"] >= 2
