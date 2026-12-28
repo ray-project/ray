@@ -65,6 +65,25 @@ def test_read_videos_resize():
     assert ds.take(1)[0]["frame"].shape == (120, 160, 3)
 
 
+def test_read_videos_keeps_each_files_resolution(tmp_path):
+    # Without `resize`, files of different sizes keep their own frame shapes.
+    pytest.importorskip("av")
+    sizes = {"small.mp4": (5, 32, 48), "large.mp4": (7, 64, 96)}
+    for name, (num_frames, height, width) in sizes.items():
+        frames = np.zeros((num_frames, height, width, 3), np.uint8)
+        write_video(str(tmp_path / name), frames, fps=30)
+
+    rows = ray.data.read_videos(str(tmp_path), include_paths=True).take_all()
+
+    shapes = {name: [] for name in sizes}
+    for row in rows:
+        shapes[row["path"].rsplit("/", 1)[-1]].append(row["frame"].shape)
+    assert shapes == {
+        name: [(height, width, 3)] * num_frames
+        for name, (num_frames, height, width) in sizes.items()
+    }
+
+
 @pytest.fixture
 def partitioned_videos(tmp_path):
     """Two 6-frame clips, under ``year=2024/`` and ``year=2025/``."""
