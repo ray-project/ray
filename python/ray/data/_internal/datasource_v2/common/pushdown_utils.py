@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, List, Optional, Set
+from typing import TYPE_CHECKING, AbstractSet, Callable, List, Optional, Set
 
 import pyarrow as pa
 
@@ -90,8 +90,9 @@ def derive_list_files_pushdown(
 #
 # A predicate pushed into a file read has up to three destinations: conjuncts
 # over data columns go to the file scanner, conjuncts over partition columns are
-# evaluated from file paths, and anything that straddles both kinds has to stay
-# in a ``Filter`` above the read. ``_split_predicate_by_columns`` performs that
+# evaluated from file paths, and anything that straddles both kinds goes to a
+# reader that adds partition values before filtering, or else stays in a
+# ``Filter`` above the read. ``_split_predicate_by_columns`` performs that
 # classification for the ``ReadFiles`` logical operator and for the legacy
 # Parquet datasource.
 def combine_predicates(left: Optional[Expr], right: Optional[Expr]) -> Optional[Expr]:
@@ -114,6 +115,38 @@ def append_unique_predicate(predicates: List[Expr], predicate: Expr) -> None:
     """Append ``predicate`` unless a structurally equal one is already listed."""
     if not any(predicate.structurally_equals(existing) for existing in predicates):
         predicates.append(predicate)
+
+
+def derive_implied_predicate(
+    predicate: Expr, evaluable: Callable[[Expr], bool]
+) -> Optional[Expr]:
+    """The weaker predicate ``predicate`` implies, built from parts ``evaluable`` accepts.
+
+    An ``AND`` keeps the conjuncts that derive something; an ``OR`` needs every
+    branch to. With ``evaluable`` accepting predicates on ``p`` only,
+    ``((p == "a") & (x > 1)) | (p == "b")`` derives ``(p == "a") | (p == "b")``.
+    """
+    if evaluable(predicate):
+        return predicate
+    if not isinstance(predicate, BinaryExpr):
+        return None
+    if predicate.op == Operation.AND:
+        derived_conjuncts = [
+            derive_implied_predicate(conjunct, evaluable)
+            for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND)
+        ]
+        return _combine_predicate_chain(
+            [d for d in derived_conjuncts if d is not None], Operation.AND
+        )
+    if predicate.op == Operation.OR:
+        derived_branches: List[Expr] = []
+        for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
+            derived_branch = derive_implied_predicate(branch, evaluable)
+            if derived_branch is None:
+                return None
+            append_unique_predicate(derived_branches, derived_branch)
+        return _combine_predicate_chain(derived_branches, Operation.OR)
+    return None
 
 
 # Comparisons that Parquet min/max statistics answer correctly for floats.
@@ -233,8 +266,7 @@ class _SplitPredicateResult:
         residual_predicate: Conjuncts that mix partition and data columns
             and can't be split safely (e.g. an ``OR`` straddling both
             kinds), and data conjuncts ``schema`` can't type. The caller must
-            keep these as a ``Filter`` above the read; dropping them would
-            over-include rows.
+            still apply these; dropping them would over-include rows.
     """
 
     data_predicate: Optional[Expr]
@@ -258,8 +290,8 @@ def _split_predicate_by_columns(
       parser can evaluate it from file paths.
     - References both kinds (i.e. a non-``AND`` whose column set spans
       both) → residual bucket; semantics-preserving splitting is
-      impossible (e.g. ``data > 5 OR partition == "US"``), so the caller
-      must keep these as a ``Filter`` above the read.
+      impossible (e.g. ``data > 5 OR partition == "US"``), so neither the
+      path parser nor a data-only filter can evaluate them alone.
     - With ``schema``, a data conjunct PyArrow can't type against it, like a
       partition column's ``abs() * 2`` → residual bucket.
 
@@ -300,7 +332,7 @@ def _split_predicate_by_columns(
         >>> result.residual_predicate is None
         True
 
-        >>> # Mixed OR - kept as residual; caller wraps it in a Filter above:
+        >>> # Mixed OR - kept as residual:
         >>> result = _split_predicate_by_columns(
         ...     (col("data1") > 5) | (col("partition_col") == "US"),
         ...     {"partition_col"}
@@ -324,7 +356,7 @@ def _split_predicate_by_columns(
         elif referenced_cols <= partition_columns:
             partition.append(conjunct)
         else:
-            # Straddles both kinds (e.g. an ``OR``): must stay a Filter above.
+            # Straddles both kinds (e.g. an ``OR``): can't be split.
             residual.append(conjunct)
     return _SplitPredicateResult(
         data_predicate=_combine_predicate_chain(data, Operation.AND),

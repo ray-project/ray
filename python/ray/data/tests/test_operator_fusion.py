@@ -993,7 +993,7 @@ def test_read_map_chain_operator_fusion_e2e(
 
 
 @pytest.mark.skipif(
-    not actor_only_backend_enabled(),
+    not actor_only_backend_enabled(DataContext.get_current()),
     reason="Actor->Actor fusion only happens under the actor-only backend.",
 )
 def test_fused_callable_class_actor_udfs_e2e(ray_start_regular_shared_2_cpus):

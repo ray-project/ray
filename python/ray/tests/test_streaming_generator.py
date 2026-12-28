@@ -824,6 +824,81 @@ def test_streaming_generator_eager_peek_propagates_failed_actor_dependency(
     assert isinstance(completed_error.value.cause, ray.exceptions.ActorDiedError)
 
 
+# Small direct-call threshold so generator yields land in plasma and are lost
+# with the node that produced them, forcing a lineage replay.
+REPLAY_RECONSTRUCTION_CONFIG = {
+    "health_check_failure_threshold": 10,
+    "health_check_period_ms": 100,
+    "health_check_timeout_ms": 100,
+    "health_check_initial_delay_ms": 0,
+    "max_direct_call_object_size": 100,
+    "task_retry_delay_ms": 100,
+    "object_timeout_milliseconds": 200,
+    "fetch_warn_timeout_milliseconds": 1000,
+}
+
+
+def test_replay_reporting_no_stream_item_preserves_error(ray_start_cluster):
+    """A replay that reports no stream item must still surface its own error.
+
+    ``GeneratorExit`` is a ``BaseException``, so the generator executor never gets
+    to report it as a stream item and the replay finishes with zero stream returns
+    against the three pinned by the first attempt. Without the serialized
+    completion error that reads as a non-deterministic generator, and every ref
+    raises ``StreamingGeneratorReplayInconsistentError`` instead.
+    """
+    from ray.exceptions import RayTaskError
+
+    cluster = ray_start_cluster
+    cluster.add_node(
+        num_cpus=0,
+        resources={"head": 1},
+        _system_config=REPLAY_RECONSTRUCTION_CONFIG,
+        enable_object_reconstruction=True,
+    )
+    ray.init(address=cluster.address)
+    worker = cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    @ray.remote(num_cpus=0, resources={"head": 0.01})
+    class AttemptCounter:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def next(self) -> int:
+            self.n += 1
+            return self.n
+
+    AttemptCounter.options(name="counter", lifetime="detached").remote()
+
+    @ray.remote(num_returns="streaming", resources={"worker": 1}, max_retries=-1)
+    def gen():
+        if ray.get(ray.get_actor("counter").next.remote()) > 1:
+            # Not an Exception, so execute_streaming_generator_sync cannot report
+            # it: the replay produces no stream item at all.
+            raise GeneratorExit("intentional replay failure")
+        for i in range(3):
+            yield np.zeros(20_000, dtype=np.uint8) + i
+
+    gen_ref = gen.remote()
+    refs = list(gen_ref)
+    assert len(refs) == 3
+
+    # Drop the generator handle and kill the producing node so the objects are
+    # lost; the next ray.get has to replay the task on a fresh worker.
+    del gen_ref
+    cluster.remove_node(worker, allow_graceful=False)
+    cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    # Every pinned ref must terminate with the original error rather than with
+    # StreamingGeneratorReplayInconsistentError.
+    for ref in refs:
+        with pytest.raises(RayTaskError, match="intentional replay failure") as exc:
+            ray.get(ref, timeout=30)
+        assert isinstance(exc.value.cause, GeneratorExit), exc.value
+
+
 def test_streaming_generator_eager_peek_cancellation_propagates_to_remote_worker(
     shutdown_only,
 ):

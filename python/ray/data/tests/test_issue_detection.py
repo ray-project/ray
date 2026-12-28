@@ -107,8 +107,13 @@ class TestHangingExecutionIssueDetector:
         logger.addHandler(handler)
 
         # Set up mock stats to return values that will trigger adaptive threshold
-        mocked_mean = 2.0  # Increase from 0.5 to 2.0 seconds
-        mocked_stddev = 0.2  # Increase from 0.05 to 0.2 seconds
+        mocked_mean = 2.0
+        mocked_stddev = 0.2
+        # The hang threshold is mean + std_factor * stddev = 10s. It needs to be
+        # well above how long a trivial task can wait to be scheduled on a
+        # loaded CI machine, or the "no hang" check below flakes.
+        std_factor = 40
+        hang_threshold_s = mocked_mean + std_factor * mocked_stddev
         mock_stats = mock_stats_cls.return_value
         mock_stats.num_samples = 20  # Enough samples
         mock_stats.mean = mocked_mean
@@ -119,6 +124,7 @@ class TestHangingExecutionIssueDetector:
         ctx.issue_detectors_config.detectors = [HangingExecutionIssueDetector]
         detector_cfg = ctx.issue_detectors_config.hanging_detector_config
         detector_cfg.detection_time_interval_s = 0.00
+        detector_cfg.op_task_stats_std_factor = std_factor
 
         # test no hanging doesn't log hanging warning
         def f1(x):
@@ -132,7 +138,7 @@ class TestHangingExecutionIssueDetector:
 
         # # test hanging does log hanging warning
         def f2(x):
-            time.sleep(5.0)  # Increase from 1.1 to 5.0 seconds to exceed new threshold
+            time.sleep(hang_threshold_s + 2)
             return x
 
         _ = ray.data.range(1).map(f2).materialize()

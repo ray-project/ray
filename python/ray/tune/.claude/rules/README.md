@@ -3,7 +3,7 @@
 <!-- Example:
 ---
 paths:
-  - "python/ray/tune/**/*.py"
+  - "**/*.py"
 ---
 - Use the Tuner API for new search algorithm integrations
 -->

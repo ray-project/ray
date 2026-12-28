@@ -163,7 +163,10 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
                 PushBasedDataConfig,
             )
 
-            return PushBasedDataConfig(**data_config_kwargs)
+            return PushBasedDataConfig(
+                **data_config_kwargs,
+                equal=dataloader_config.ray_data_push_split_equal,
+            )
         return ray.train.DataConfig(**data_config_kwargs)
 
     def supports_mid_epoch_resume(self) -> bool:
@@ -208,7 +211,8 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
                 ),
                 collate_fn=self._get_collate_fn(),
                 prefetch_batches=dataloader_config.ray_data_prefetch_batches,
-                drop_last=True,
+                # Counting every row keeps each worker's last partial batch.
+                drop_last=not self.benchmark_config.verify_training_rows,
                 pin_memory=dataloader_config.ray_data_pin_memory,
             )
         )

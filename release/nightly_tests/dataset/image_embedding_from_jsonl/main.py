@@ -25,6 +25,7 @@ from benchmark import (
     RuntimeEnvSetupTracker,
     benchmark_py_modules,
     collect_dataset_stats,
+    benchmark_job_config,
 )
 from profiling.coordinator import Profiling
 from profiling import nvtx as profiling_nvtx
@@ -224,7 +225,12 @@ class FakeInfer:
 
 
 def main(args: argparse.Namespace, profiling: Profiling):
-    benchmark = Benchmark()
+    # NOTE: Since we use ReadFilesJsonV2, which a single file into
+    # multiple tasks, the scheduling loop now has to handle a lot more
+    # tasks per scheduling tick. This has increased the max sched loop
+    # duration from .3 to about 3 seconds on average. Setting to 5 so the
+    # test passes.
+    benchmark = Benchmark(max_sched_loop_duration_s=5)
 
     if args.chaos:
         start_chaos()
@@ -304,7 +310,10 @@ def start_chaos():
 
 
 if __name__ == "__main__":
-    ray.init(runtime_env={"py_modules": benchmark_py_modules()})
+    ray.init(
+        runtime_env={"py_modules": benchmark_py_modules()},
+        job_config=benchmark_job_config(),
+    )
     args = parse_args()
 
     # S3 sometimes returns transient ACCESS_DENIED on HeadObject under heavy

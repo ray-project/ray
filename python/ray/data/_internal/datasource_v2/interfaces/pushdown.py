@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Set, Tuple
 
 from typing_extensions import Self
 
@@ -23,12 +23,18 @@ class SupportsFilterPushdown(ABC):
     drops the ``Filter`` operator on the strength of this promise.
     """
 
+    # Set when the reader adds partition values before filtering; only then
+    # does the optimizer push conjuncts mixing partition and data columns.
+    reader_filters_partition_columns: ClassVar[bool] = False
+
     @abstractmethod
     def push_filters(self, predicate: "Expr") -> Tuple["Scanner", Optional["Expr"]]:
         """Push a filter predicate down to the scanner.
 
         Args:
-            predicate: Expression representing the filter condition.
+            predicate: Expression representing the filter condition. It names
+                partition columns only if :attr:`reader_filters_partition_columns`
+                is set.
 
         Returns:
             Tuple of (new_scanner, residual_predicate) where:
@@ -146,6 +152,42 @@ class SupportsLimitPushdown(ABC):
 
 
 @DeveloperAPI
+class SupportsMinMaxPushdown(ABC):
+    """Mixin for scanners whose reader can answer ``min()`` and ``max()`` from
+    file statistics.
+
+    The reader may replace part of a file with a few rows that have the same
+    minimum, maximum and nulls in each pushed column, so the ``Min`` and
+    ``Max`` aggregates above the read return what a full read would.
+
+    Mix this in when your file statistics give exact bounds. Your scanner
+    should:
+
+    1. Return ``None`` from :meth:`push_min_max` when a limit was pushed, or
+       when a column's values don't come from the file (folder or
+       synthesized columns) or its statistics may be rounded or truncated.
+    2. Read only the pushed columns.
+    3. Have its reader yield, in place of each part it skips, rows with that
+       part's minimum, maximum and nulls, and read the parts whose statistics
+       can't give them. Under a filter, skip only parts whose every row
+       passes it.
+    """
+
+    @abstractmethod
+    def push_min_max(self, columns: List[str]) -> Optional["Scanner"]:
+        """Push the columns of a global ``Min`` or ``Max`` down to the scanner.
+
+        Args:
+            columns: Columns whose minimum and maximum are all the read is for.
+
+        Returns:
+            A copy of this scanner that reads only ``columns`` and may answer
+            them from statistics, or ``None`` if it can't do so exactly.
+        """
+        ...
+
+
+@DeveloperAPI
 class SupportsPartitionPruning(ABC):
     """Mixin for scanners that support partition pruning.
 
@@ -158,9 +200,11 @@ class SupportsPartitionPruning(ABC):
     def partition_columns(self) -> Set[str]:
         """Names of columns that are partition keys.
 
-        Callers (e.g. the predicate-pushdown rule) use this to decide
-        whether a predicate should be routed through :meth:`push_filters`
-        (data columns) or :meth:`prune_partitions` (partition columns).
+        Callers (e.g. the predicate-pushdown rule) send conjuncts over these
+        columns alone to :meth:`prune_partitions`, with what a mixed ``OR``
+        implies about them. Conjuncts that also name data columns go to
+        ``push_filters`` only if the scanner sets
+        ``reader_filters_partition_columns``.
         Must be fully populated by schema inference at planning time.
         """
         ...

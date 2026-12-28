@@ -34,7 +34,8 @@ class LocalObjectManagerInterface {
   virtual void PinObjectsAndWaitForFree(const std::vector<ObjectID> &,
                                         std::vector<std::unique_ptr<RayObject>> &&,
                                         const rpc::Address &,
-                                        const ObjectID & = ObjectID::Nil()) = 0;
+                                        const ObjectID & = ObjectID::Nil(),
+                                        const WorkerID & = WorkerID::Nil()) = 0;
 
   virtual void SpillObjectUptoMaxThroughput() = 0;
 
@@ -51,6 +52,15 @@ class LocalObjectManagerInterface {
   virtual void FlushFreeObjects() = 0;
 
   virtual bool ObjectPendingDeletion(const ObjectID &) = 0;
+
+  /**
+   * @brief Whether this raylet holds the object's primary copy: pinned in memory,
+   * pending spill, or spilled from this node, and not freed.
+   *
+   * @param object_id The object to look up.
+   * @return True if this node holds the primary copy.
+   **/
+  virtual bool HoldsPrimaryCopy(const ObjectID &object_id) const = 0;
 
   virtual void ProcessSpilledObjectsDeleteQueue(uint32_t) = 0;
 
@@ -74,6 +84,18 @@ class LocalObjectManagerInterface {
 
   virtual std::vector<ObjectID> GetLocalObjectsOwnedByOwnersOn(
       const NodeID &node_id) const = 0;
+
+  /// The producer worker recorded when the object was pinned, or Nil if the object
+  /// isn't pinned here or was pinned without one.
+  virtual WorkerID GetProducerWorkerId(const ObjectID &object_id) const = 0;
+
+  /**
+   * @brief Whether the object has a copy on disk.
+   *
+   * @param object_id The object to look up.
+   * @return True if the object is spilled or being spilled.
+   **/
+  virtual bool HasDiskCopy(const ObjectID &object_id) const = 0;
 
   virtual std::string DebugString() const = 0;
 };

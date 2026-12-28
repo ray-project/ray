@@ -53,7 +53,7 @@ fi
 if [[ -z "${NO_INSTALL}" ]]; then
   # Strip the hashes from the constraint file
   # TODO(aslonnie): use bazel run..
-  grep '==' ./requirements_py310.txt > /tmp/requirements_nohash.txt
+  grep '==' ./requirements_py311.txt > /tmp/requirements_nohash.txt
   sed -i 's/ \\//' /tmp/requirements_nohash.txt  # Remove ending slashes.
   sed -i 's/\[.*\]//g' /tmp/requirements_nohash.txt  # Remove extras.
   pip install -c /tmp/requirements_nohash.txt -e .

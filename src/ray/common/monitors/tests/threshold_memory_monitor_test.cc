@@ -57,6 +57,7 @@ class FakeBoundedCgroupManager : public CgroupManagerInterface {
   Status AddProcessToSystemCgroup(const std::string &) override { return Status::OK(); }
   std::string GetSystemCgroupPath() const override { return ""; }
   std::string GetUserCgroupPath() const override { return "fake-user-cgroup"; }
+  std::string GetWorkersCgroupPath() const override { return ""; }
   StatusOr<std::string> GetSystemCgroupConstraintValue(
       const std::string &) const override {
     return std::string{};

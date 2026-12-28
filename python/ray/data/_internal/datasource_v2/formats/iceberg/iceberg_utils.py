@@ -6,7 +6,7 @@ Stateless pieces, among them:
   PyIceberg ``BooleanExpression`` by mapping each Ray operation to its Iceberg
   class (``RAY_DATA_OPERATION_TO_ICEBERG``), and raises ``ValueError`` or
   ``TypeError`` for anything Iceberg can't express. V1's datasource and datasink
-  use it; V2 doesn't push filters yet.
+  use it, and so does V2's ``iceberg_filter_pushdown``.
 - ``_get_empty_projection_schema``, the stub field a read projects when it needs
   no columns, because PyIceberg returns zero rows for an empty projection.
 - ``_estimate_inmemory_file_size``, a data file's decoded size for the columns
@@ -163,7 +163,7 @@ def _estimate_inmemory_file_size(
     """Estimate a data file's decoded size for the projected columns.
 
     Iceberg's column sizes are compressed on-disk bytes. For Parquet, use them
-    only when they cover every projected top-level field, then apply Ray's
+    only when they cover every projected field id, then apply Ray's
     established Parquet decoding-ratio default. For other formats, retain the
     existing whole-file estimate until Ray has a format-specific decode ratio.
     """
