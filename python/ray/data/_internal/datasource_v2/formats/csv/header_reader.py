@@ -1,4 +1,4 @@
-"""Reads each split CSV file's header line, to name its chunks' columns.
+"""Reads each split CSV file's first block, to name and type its chunks' columns.
 
 Mirrors ``parquet/footer_reader.py``: a plain class, run as a pool of Ray
 actors (see :data:`HeaderReaderActor`) so header IO spreads across the
@@ -7,15 +7,20 @@ cluster instead of bottlenecking the listing task.
 
 from __future__ import annotations
 
+import copy
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Iterable, List
 
 import pyarrow as pa
-import pyarrow.dataset as pds
+import pyarrow.csv as pcsv
 
 import ray
 from ray.data._internal.datasource_v2.common.line_chunking import read_line_aligned
+from ray.data._internal.datasource_v2.formats.csv.csv_file_reader import (
+    csv_file_format,
+    invalid_csv_error,
+)
 
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
@@ -27,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 class HeaderReader:
-    """Reads one CSV file's header line and returns its column names.
+    """Reads one CSV file's first block and returns its columns' names and types.
 
     Each :meth:`read_headers` actor call reads a batch of files' headers
     concurrently. A ``RetryingPyFileSystem`` supplies the transient-error
@@ -39,7 +44,9 @@ class HeaderReader:
         self,
         *,
         filesystem: "FileSystem",
-        file_format: pds.CsvFileFormat,
+        read_options: pcsv.ReadOptions,
+        parse_options: pcsv.ParseOptions,
+        convert_options: pcsv.ConvertOptions,
         io_concurrency: int,
     ):
         """Initialize.
@@ -47,17 +54,22 @@ class HeaderReader:
         Args:
             filesystem: Filesystem to read headers through, typically a
                 ``RetryingPyFileSystem`` wrapping the resolved one.
-            file_format: Format built with default convert options, so
-                ``include_columns`` can't drop names from a header.
+            read_options: The read's options.
+            parse_options: The read's options.
+            convert_options: The read's options. ``include_columns`` is ignored,
+                since it would drop names from a header.
             io_concurrency: Header reads to run at once per batch.
         """
         self._filesystem = filesystem
-        self._file_format = file_format
+        self._read_options = read_options
+        self._parse_options = parse_options
+        self._convert_options = copy.copy(convert_options)
+        self._convert_options.include_columns = []
         self._io_concurrency = io_concurrency
 
     @ray.method()
-    def read_headers(self, files: "Iterable[FileInfo]") -> List[List[str]]:
-        """Return each file's header column names, in input order."""
+    def read_headers(self, files: "Iterable[FileInfo]") -> List[pa.Schema]:
+        """Return the schema of each file's first block, in input order."""
         files = list(files)
         if not files:
             return []
@@ -66,14 +78,22 @@ class HeaderReader:
         ) as pool:
             return list(pool.map(self.read_header, files))
 
-    def read_header(self, file_info: "FileInfo") -> List[str]:
-        """Read one file's header line and return its column names."""
+    def read_header(self, file_info: "FileInfo") -> pa.Schema:
+        """Return the names and types pyarrow infers from one file's first block."""
         assert file_info.size is not None
+        end = min(self._read_options.block_size, file_info.size)
         with self._filesystem.open_input_file(file_info.path) as file:
-            header, _ = read_line_aligned(
-                file, start=0, end=1, file_size=file_info.size
+            block, _ = read_line_aligned(
+                file, start=0, end=end, file_size=file_info.size
             )
-        return self._file_format.inspect(pa.py_buffer(header)).names
+        # Built here, since a pickled format loses its ``invalid_row_handler``.
+        file_format = csv_file_format(
+            self._read_options, self._parse_options, self._convert_options
+        )
+        try:
+            return file_format.inspect(pa.py_buffer(block))
+        except pa.ArrowInvalid as e:
+            raise invalid_csv_error(file_info.path, e) from e
 
 
 HeaderReaderActor = ray.remote(HeaderReader)

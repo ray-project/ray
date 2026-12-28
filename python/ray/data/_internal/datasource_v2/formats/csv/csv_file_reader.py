@@ -32,8 +32,8 @@ def csv_file_format(
     )
 
 
-# Chunk metadata key for a split file's column names, read from its header.
-COLUMN_NAMES_KEY = "column_names"
+# Chunk metadata key for the schema of a split file's first block, as IPC bytes.
+FIRST_BLOCK_SCHEMA_KEY = "first_block_schema"
 
 # Keep copies small while skipping long quote-free runs in few iterations.
 _QUOTE_SCAN_BUFFER_BYTES = 64 * KiB
@@ -41,11 +41,11 @@ _MULTILINE_CSV_HINT = (
     "Pass parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True) "
     "to read the file without byte-range splitting."
 )
-
-
-def has_header(read_options: pcsv.ReadOptions) -> bool:
-    """Whether a CSV file's first line names its columns."""
-    return not (read_options.column_names or read_options.autogenerate_column_names)
+_COLUMN_TYPES_HINT = (
+    "The pieces of a split file share the column types of the file's first block. "
+    "If a column's type shows only later, for instance because the column starts "
+    "empty, pass it in convert_options=pyarrow.csv.ConvertOptions(column_types={...})."
+)
 
 
 def _chunk_ends_in_quoted_value(
@@ -157,6 +157,8 @@ def invalid_csv_chunk_error(path: str, error: Exception) -> ValueError:
             "escaped value that the piece can't see can cause a row with a "
             f"different number of columns. {_MULTILINE_CSV_HINT} "
         )
+    elif "conversion error" in str(error):
+        message += f"{_COLUMN_TYPES_HINT} "
     return ValueError(message + "See read_csv() documentation for more details.")
 
 
@@ -164,7 +166,8 @@ class CsvFileReader(LineChunkableFileReader):
     """Reads CSV files whole or in byte-range chunks.
 
     A chunk after the first has no header. It is parsed with its file's own
-    column names, which ``CsvFileIndexer`` read while listing and stored in
+    column names, and every chunk with the types of its file's first block, as V1
+    reads the file. ``CsvFileIndexer`` read both while listing and stored them in
     the chunk's metadata. By default, the reader rejects boundaries between
     chunks that fall inside a quoted value. PyArrow handles the final record.
     """
@@ -191,7 +194,7 @@ class CsvFileReader(LineChunkableFileReader):
         self._include_columns = list(convert_options.include_columns)
         self._convert_options = copy.copy(convert_options)
         self._convert_options.include_columns = []
-        self._column_names_by_path: Dict[str, List[str]] = {}
+        self._first_block_schemas: Dict[str, pa.Schema] = {}
 
     @override
     def _make_format(self) -> pds.CsvFileFormat:
@@ -205,10 +208,10 @@ class CsvFileReader(LineChunkableFileReader):
         dataset: pds.Dataset,
         manifest: FileManifest,
     ) -> List[ReadUnitFragment]:
-        self._column_names_by_path = {
-            path: [str(name) for name in metadata[COLUMN_NAMES_KEY]]
+        self._first_block_schemas = {
+            path: pa.ipc.read_schema(pa.py_buffer(metadata[FIRST_BLOCK_SCHEMA_KEY]))
             for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
-            if metadata is not None and COLUMN_NAMES_KEY in metadata
+            if metadata is not None
         }
         return super()._get_fragments_to_read(dataset, manifest)
 
@@ -321,8 +324,18 @@ class CsvFileReader(LineChunkableFileReader):
     ) -> pds.Fragment:
         read_options = copy.copy(self._read_options)
         read_options.block_size = one_block_size(lines)
-        if not starts_at_file_start and has_header(read_options):
-            read_options.column_names = self._column_names_by_path[path]
+        convert_options = self._convert_options
+        # A whole file has no entry and infers its types from all its lines.
+        first_block = self._first_block_schemas.get(path)
+        if first_block is not None:
+            if not starts_at_file_start:
+                read_options.column_names = first_block.names
+                read_options.autogenerate_column_names = False
+            # A chunk's own rows can look narrower than their column: text such as
+            # ``02139`` or ``NA`` would turn into 2139 or null. The schema holds the
+            # caller's ``column_types`` too, since it was inferred with them.
+            convert_options = copy.copy(convert_options)
+            convert_options.column_types = first_block
         return csv_file_format(
-            read_options, self._parse_options, self._convert_options
+            read_options, self._parse_options, convert_options
         ).make_fragment(pa.py_buffer(lines))

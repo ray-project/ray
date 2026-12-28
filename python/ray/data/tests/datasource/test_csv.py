@@ -416,6 +416,18 @@ def test_read_csv_v2_reads_a_split_file_with_another_column_order(
     }
 
 
+def test_read_csv_v2_keeps_text_in_later_chunks_of_a_split_file(
+    ray_start_regular_shared, tmp_path, csv_v2_small_chunks
+):
+    codes = ["SW1A 1AA"] * 100 + ["02139"] * 200 + ["NA"] * 200
+    path = tmp_path / "a.csv"
+    path.write_text("id,code\n" + "".join(f"{i},{c}\n" for i, c in enumerate(codes)))
+
+    rows = ray.data.read_csv(str(path)).take_all()
+
+    assert sorted((row["id"], row["code"]) for row in rows) == list(enumerate(codes))
+
+
 @pytest.mark.parametrize(
     "url, num_lines",
     [(data_file, 1000), (no_ranges_file, no_ranges_num_lines)],

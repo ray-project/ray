@@ -36,10 +36,9 @@ from ray.data._internal.datasource_v2.common.open_stream import (
     resolve_compression,
 )
 from ray.data._internal.datasource_v2.formats.csv.csv_file_reader import (
-    COLUMN_NAMES_KEY,
+    FIRST_BLOCK_SCHEMA_KEY,
     CsvFileReader,
     csv_file_format,
-    has_header,
     invalid_csv_error,
 )
 from ray.data._internal.datasource_v2.formats.csv.header_reader import (
@@ -78,10 +77,11 @@ _MAX_ACTOR_RETRIES = 10
 
 
 class CsvFileIndexer(LineChunkFileIndexer):
-    """Lists CSV files in chunks, storing each split file's column names.
+    """Lists CSV files in chunks, storing each split file's names and types.
 
-    A chunk after the first has no header, so the indexer reads the split
-    file's header line once and puts its column names in every chunk's
+    A chunk after the first has no header, and its own rows can suggest other
+    types than the file's, so the indexer reads the split file's first block
+    once, header included, and puts its column names and types in every chunk's
     metadata. The first ``RAY_DATA_CSV_HEADER_BATCH_SIZE`` split files read
     their headers inline in the listing task, so a few large files pay no
     actor startup. Further headers read in a spread actor pool, as Parquet
@@ -95,10 +95,10 @@ class CsvFileIndexer(LineChunkFileIndexer):
         filesystem: "FileSystem",
         read_options: pcsv.ReadOptions,
         parse_options: pcsv.ParseOptions,
+        convert_options: pcsv.ConvertOptions,
         **line_chunk_kwargs: Any,
     ):
         super().__init__(**line_chunk_kwargs)
-        self._filesystem = filesystem
         # Knobs are re-read here, not at import time, so ``monkeypatch.setenv``
         # and release-test env overrides work after import.
         self._num_actors = env_integer(
@@ -110,16 +110,15 @@ class CsvFileIndexer(LineChunkFileIndexer):
         self._header_batch_size = env_integer(
             "RAY_DATA_CSV_HEADER_BATCH_SIZE", _DEFAULT_HEADER_BATCH_SIZE
         )
-        # Default convert options, so ``include_columns`` can't drop names.
-        self._header_format = csv_file_format(
-            read_options, parse_options, pcsv.ConvertOptions()
-        )
-        self._reader = HeaderReader(
+        self._reader_kwargs: Dict[str, Any] = dict(
             filesystem=filesystem,
-            file_format=self._header_format,
+            read_options=read_options,
+            parse_options=parse_options,
+            convert_options=convert_options,
             io_concurrency=self._io_concurrency,
         )
-        self._header_names: Dict[str, List[str]] = {}
+        self._reader = HeaderReader(**self._reader_kwargs)
+        self._headers: Dict[str, pa.Schema] = {}
         self._inline_headers_read = 0
 
     @override
@@ -130,7 +129,7 @@ class CsvFileIndexer(LineChunkFileIndexer):
             yield from super()._process_file_infos_to_manifests(file_infos)
             return
         try:
-            self._header_names = {}
+            self._headers = {}
             self._inline_headers_read = 0
             with reader_actor_pool(
                 HeaderReaderActor,
@@ -140,15 +139,13 @@ class CsvFileIndexer(LineChunkFileIndexer):
                     "max_restarts": _MAX_ACTOR_RETRIES,
                     "max_task_retries": _MAX_ACTOR_RETRIES,
                 },
-                filesystem=self._filesystem,
-                file_format=self._header_format,
-                io_concurrency=self._io_concurrency,
+                **self._reader_kwargs,
             ) as pool:
                 yield from super()._process_file_infos_to_manifests(
                     self._with_prefetched_headers(file_infos, pool)
                 )
         finally:
-            self._header_names = {}
+            self._headers = {}
             self._inline_headers_read = 0
 
     def _with_prefetched_headers(
@@ -164,7 +161,7 @@ class CsvFileIndexer(LineChunkFileIndexer):
 
         def submit(
             pool: LazyActorPool, batch: List[FileInfo]
-        ) -> Optional[Tuple[List[FileInfo], Union[List[List[str]], "ray.ObjectRef"]]]:
+        ) -> Optional[Tuple[List[FileInfo], Union[List[pa.Schema], "ray.ObjectRef"]]]:
             with_headers = [info for info in batch if self._is_chunked(info)]
             if not with_headers:
                 return None
@@ -172,8 +169,8 @@ class CsvFileIndexer(LineChunkFileIndexer):
                 self._inline_headers_read += len(with_headers)
                 # ``@ray.method`` types the plain call as an actor method.
                 # pyrefly: ignore[not-callable]
-                names = self._reader.read_headers(with_headers)
-                return with_headers, names
+                schemas = self._reader.read_headers(with_headers)
+                return with_headers, schemas
             # ``ActorProxy`` stubs type ``.remote`` narrower than it is.
             ref = pool.next_actor().read_headers.remote(
                 with_headers
@@ -183,15 +180,15 @@ class CsvFileIndexer(LineChunkFileIndexer):
         batches = batch_file_infos(file_infos, self._header_batch_size)
         for batch, headers in dispatch_batches(pool, batches, submit):
             if headers is not None:
-                with_headers, names_or_ref = headers
-                if isinstance(names_or_ref, ray.ObjectRef):
+                with_headers, schemas_or_ref = headers
+                if isinstance(schemas_or_ref, ray.ObjectRef):
                     # An actor's result, so it may be unpickled inside the guard.
                     with allow_unsafe_unpickling():
-                        names_per_file = ray.get(names_or_ref)
+                        schema_per_file = ray.get(schemas_or_ref)
                 else:
-                    names_per_file = names_or_ref
-                for info, names in zip(with_headers, names_per_file):
-                    self._header_names[info.path] = names
+                    schema_per_file = schemas_or_ref
+                for info, schema in zip(with_headers, schema_per_file):
+                    self._headers[info.path] = schema
             yield from batch
 
     @override
@@ -201,13 +198,14 @@ class CsvFileIndexer(LineChunkFileIndexer):
         metadatas = super()._chunk_metadatas_of_file(file_info)
         if metadatas == [None]:
             return metadatas
-        names = self._header_names.pop(file_info.path, None)
-        if names is None:
+        schema = self._headers.pop(file_info.path, None)
+        if schema is None:
             # The inline path (``RAY_DATA_CSV_HEADER_NUM_ACTORS=0``) and
             # direct off-listing calls read the header right here.
-            names = self._reader.read_header(file_info)
+            schema = self._reader.read_header(file_info)
+        value = schema.serialize().to_pybytes()
         return [
-            None if metadata is None else {**metadata, COLUMN_NAMES_KEY: names}
+            None if metadata is None else {**metadata, FIRST_BLOCK_SCHEMA_KEY: value}
             for metadata in metadatas
         ]
 
@@ -231,8 +229,8 @@ class CsvScanner(ArrowFileScanner):
     ) -> Tuple["ArrowFileScanner", Optional[Expr]]:
         """Keep filters above the read, as V1 ``read_csv`` does.
 
-        Column types are inferred per chunk, so a filter typed against the
-        sampled schema may not bind to every chunk.
+        Column types are inferred per file, so a filter typed against the
+        sampled schema may not bind to every file.
         """
         return self, predicate
 
@@ -309,7 +307,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
 
     @override
     def _get_file_indexer(self) -> FileIndexer:
-        if self._can_split_files() and has_header(self._read_options):
+        if self._can_split_files():
             return CsvFileIndexer(
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
@@ -317,6 +315,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
                 filesystem=self._filesystem,
                 read_options=self._read_options,
                 parse_options=self._parse_options,
+                convert_options=self._convert_options,
             )
         return super()._get_file_indexer()
 
