@@ -281,6 +281,16 @@ def test_read_kafka_datetime_validation():
         )
 
 
+def test_kafka_auth_config_repr_hides_credentials():
+    auth = KafkaAuthConfig(
+        sasl_plain_username="reader",
+        sasl_plain_password="sasl-secret",
+        sasl_oauth_token_provider="token-secret",
+        ssl_password="ssl-secret",
+    )
+    assert "secret" not in repr(auth)
+
+
 # Integration Tests (require Kafka container)
 
 

@@ -13,7 +13,7 @@ Requires:
 import logging
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
@@ -152,11 +152,11 @@ class KafkaAuthConfig:
     # SASL configuration
     sasl_mechanism: Optional[str] = None
     sasl_plain_username: Optional[str] = None
-    sasl_plain_password: Optional[str] = None
+    sasl_plain_password: Optional[str] = field(default=None, repr=False)
     sasl_kerberos_name: Optional[str] = None
     sasl_kerberos_service_name: Optional[str] = None
     sasl_kerberos_domain_name: Optional[str] = None
-    sasl_oauth_token_provider: Optional[Any] = None
+    sasl_oauth_token_provider: Optional[Any] = field(default=None, repr=False)
 
     # SSL configuration
     ssl_context: Optional[Any] = None
@@ -164,7 +164,7 @@ class KafkaAuthConfig:
     ssl_cafile: Optional[str] = None
     ssl_certfile: Optional[str] = None
     ssl_keyfile: Optional[str] = None
-    ssl_password: Optional[str] = None
+    ssl_password: Optional[str] = field(default=None, repr=False)
     ssl_ciphers: Optional[str] = None
     ssl_crlfile: Optional[str] = None
 
