@@ -357,6 +357,8 @@ def create_app(
         host_settings: HostSettings = {
             "max_output_bytes": settings.max_output_bytes,
             "max_exec_history": settings.max_exec_history,
+            "max_exec_history_bytes": settings.max_exec_history_bytes,
+            "max_file_bytes": settings.max_file_bytes,
         }
         handle = await asyncio.to_thread(
             resolver.create,
@@ -548,6 +550,8 @@ def create_app(
             raise _ApiError(409, "conflict", result["message"])
         if result.get("error_code") == "file_not_found":
             raise _ApiError(404, "file_not_found", result["message"])
+        if result.get("error_code") == "too_large":
+            raise _ApiError(413, "file_too_large", result["message"])
         return Response(
             content=result["content"], media_type="application/octet-stream"
         )

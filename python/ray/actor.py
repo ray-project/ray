@@ -1259,6 +1259,9 @@ class _ActorMethodOptionsWrapper:
 
 
 # Called by Ray with the ID of an object the actor created when that object is freed.
+# These objects are the actor's task returns, its `ray.put`s, and the large arguments
+# (over 100 KiB) it passes by value to tasks, since Ray puts such an argument into the
+# object store for the actor.
 # `__on_object_freed__` is a private, experimental hook right now. It is not part of
 # the public API.
 _ON_OBJECT_FREED_HOOK = "__on_object_freed__"

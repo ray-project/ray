@@ -31,6 +31,7 @@ try:
         AuthError,
         ConflictError,
         InvalidError,
+        SandboxFilesystemFileTooLargeError,
         SandboxFilesystemNotFoundError,
     )
 
@@ -166,6 +167,19 @@ def test_filesystem_roundtrip(facade) -> None:
     assert sandbox.filesystem.read_bytes("/work/in.txt") == b"from the sandbox"
     with pytest.raises(SandboxFilesystemNotFoundError):
         sandbox.filesystem.read_bytes("/work/missing.txt")
+    sandbox.terminate()
+
+
+def test_reading_a_file_over_max_file_bytes_is_typed(facade) -> None:
+    resolver, client = facade
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/work/big.bin"] = b"12345"
+    resolver.next_runtime = runtime
+
+    sandbox = _create(client)
+    _host(resolver, sandbox)._max_file_bytes = 4
+    with pytest.raises(SandboxFilesystemFileTooLargeError):
+        sandbox.filesystem.read_bytes("/work/big.bin")
     sandbox.terminate()
 
 

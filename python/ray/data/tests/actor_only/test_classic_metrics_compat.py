@@ -70,9 +70,11 @@ def test_stats_export_fills_classic_metrics(
 
 def test_remaining_pull_bytes_sums_per_actor_budgets():
     op = SimpleNamespace(
-        actor_pool=SimpleNamespace(running_actor_ids=lambda: ["a", "b"]),
-        _actor_pull_budget=lambda actor_id: SimpleNamespace(
-            bytes_to_read={"a": 10.0, "b": 32.0}[actor_id]
+        actor_pool=SimpleNamespace(
+            running_actor_ids=lambda: ["a", "b"],
+            output_pull_budget=lambda actor_id: SimpleNamespace(
+                bytes_to_read={"a": 10.0, "b": 32.0}[actor_id]
+            ),
         ),
     )
     # pyrefly: ignore[bad-argument-type]  # partial test double
@@ -113,20 +115,20 @@ def test_budget_callback_picks_the_budget_source(actor_only):
 
 
 @pytest.mark.parametrize(
-    "queued,running,expected",
+    "queued,serving,expected",
     [
         pytest.param(True, 2, True, id="queued"),
         pytest.param(False, 2, False, id="nothing-queued"),
         # Actors still starting up: not backpressure.
-        pytest.param(True, 0, False, id="no-running-actors"),
+        pytest.param(True, 0, False, id="no-serving-actors"),
     ],
 )
-def test_launch_tasks_reports_submission_backpressure(queued, running, expected):
-    # A ready bundle no running actor will take is submission backpressure.
+def test_launch_tasks_reports_submission_backpressure(queued, serving, expected):
+    # A ready bundle no serving actor will take is submission backpressure.
     op = _actor_pool_op()
     op.can_submit_task.return_value = False
     op.has_queued_bundle.return_value = queued
-    op.actor_pool.num_running_actors.return_value = running
+    op.actor_pool.num_serving_actors.return_value = serving
     executor = _executor({op: MagicMock()}, last_updated=0.0)
 
     executor._launch_tasks()
@@ -149,7 +151,8 @@ def test_output_backpressure_is_sampled_every_step(
     blocked, running, completed, expected
 ):
     op = _actor_pool_op()
-    op.cached_output_backpressured_actors.return_value = (blocked, running)
+    op.actor_pool.num_output_backpressured_actors.return_value = blocked
+    op.actor_pool.num_serving_actors.return_value = running
     op.has_completed.return_value = completed
     topology = {op: MagicMock()}
     executor = _executor(topology, last_updated=0.0)
