@@ -1283,7 +1283,29 @@ async def test_controller_rejects_cross_env_tpu_worker_count_mismatch(monkeypatc
             r"num_workers.*multiple of 2",
             False,
         ),
-        (None, "2", "TPU-V6E", "2x4", 4, None, 2, r"num_workers.*multiple of 4", False),
+        # Single-core v6e rejects controller multiplier 2 even when TPU=4 divides 8.
+        (
+            None,
+            "2",
+            "TPU-V6E",
+            "2x4",
+            4,
+            None,
+            2,
+            r"RAY_TPU_RESOURCE_PER_CHIP \(2\).*logical TPU devices per host",
+            True,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V6E",
+            "2x4",
+            4,
+            None,
+            4,
+            r"RAY_TPU_RESOURCE_PER_CHIP \(2\).*logical TPU devices per host",
+            True,
+        ),
         # Invalid controller multiplier fails fast at startup.
         (
             None,

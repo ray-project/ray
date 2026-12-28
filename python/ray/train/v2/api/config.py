@@ -373,6 +373,15 @@ class ScalingConfig(ScalingConfigV1):
 
             logical_devices_per_host = resolved_chips_per_vm * tpu_resource_per_chip
             max_devices_per_host = resolved_chips_per_vm * cores_per_chip
+            if tpu_resource_per_chip > cores_per_chip:
+                raise ValueError(
+                    f"{RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR} ({tpu_resource_per_chip}) "
+                    f"yields {logical_devices_per_host} logical TPU devices per host, "
+                    f"exceeding the maximum ({max_devices_per_host}, "
+                    f"{cores_per_chip} per chip) for {tpu_version} with "
+                    f"chips_per_vm={resolved_chips_per_vm}."
+                )
+
             tpus_per_worker = (
                 explicit_tpus_per_worker
                 if explicit_tpus_per_worker is not None
@@ -396,13 +405,6 @@ class ScalingConfig(ScalingConfigV1):
                     f"divide the logical TPU devices per host "
                     f"({logical_devices_per_host}) for topology '{norm_topology}' "
                     f"with chips_per_vm={resolved_chips_per_vm}.{hint}"
-                )
-
-            if tpus_per_worker > max_devices_per_host:
-                raise ValueError(
-                    f"TPU resources per worker ({tpus_per_worker}) exceed the "
-                    f"maximum logical TPU devices per host ({max_devices_per_host}) "
-                    f"for {tpu_version} with chips_per_vm={resolved_chips_per_vm}."
                 )
 
             try:

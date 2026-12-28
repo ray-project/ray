@@ -604,6 +604,95 @@ def test_tpu_request_cannot_exceed_generation_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "accelerator_type,topology,chips_per_vm,rpc,tpus_per_worker,num_workers",
+    [
+        ("TPU-V6E", "2x4", 4, "2", 4, 4),
+        ("TPU-V6E", "2x4", 4, "2", 1, 16),
+        ("TPU-V6E", "2x4", 8, "2", 8, 2),
+        ("TPU-V6E", "2x4", 8, "2", 4, 4),
+        ("TPU-V5LITEPOD", "2x4", 4, "2", 4, 4),
+        ("TPU-V2", "4x4", 4, "3", 4, 12),
+        ("TPU-V3", "2x2", 4, "3", 4, 3),
+        ("TPU-V4", "2x2x2", 4, "3", 4, 6),
+        ("TPU-V5P", "2x2x2", 4, "3", 4, 6),
+        ("TPU-V7X", "2x2x2", 4, "3", 4, 6),
+        ("TPU-V7X", "2x2x2", 4, "4", 4, 8),
+        ("TPU-V7X", "2x2x2", 4, "4", 8, 4),
+    ],
+)
+def test_tpu_resource_per_chip_exceeding_generation_rejected(
+    monkeypatch,
+    accelerator_type,
+    topology,
+    chips_per_vm,
+    rpc,
+    tpus_per_worker,
+    num_workers,
+):
+    """RAY_TPU_RESOURCE_PER_CHIP above cores_per_chip is rejected even when
+    an explicit per-worker TPU count stays at or below physical host capacity."""
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, rpc)
+    with pytest.raises(ValueError, match="logical TPU devices per host"):
+        ScalingConfig(
+            num_workers=num_workers,
+            use_tpu=True,
+            accelerator_type=accelerator_type,
+            topology=topology,
+            chips_per_vm=chips_per_vm,
+            resources_per_worker={"TPU": tpus_per_worker},
+        )
+
+
+def test_tpu_resource_per_chip_exceeding_generation_rejected_without_explicit_tpu(
+    monkeypatch,
+):
+    """RAY_TPU_RESOURCE_PER_CHIP above cores_per_chip is also rejected when
+    resources_per_worker omits TPU."""
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    with pytest.raises(ValueError, match="logical TPU devices per host"):
+        ScalingConfig(
+            num_workers=4,
+            use_tpu=True,
+            accelerator_type="TPU-V6E",
+            topology="2x4",
+            chips_per_vm=4,
+        )
+
+
+@pytest.mark.parametrize(
+    "accelerator_type,topology,chips_per_vm,rpc,num_workers",
+    [
+        ("TPU-V2", "4x4", 4, "1", 4),
+        ("TPU-V2", "4x4", 4, "2", 4),
+        ("TPU-V3", "2x2", 4, "1", 1),
+        ("TPU-V3", "2x2", 4, "2", 1),
+        ("TPU-V4", "2x2x1", 4, "1", 1),
+        ("TPU-V4", "2x2x1", 4, "2", 1),
+        ("TPU-V5LITEPOD", "2x4", 4, "1", 2),
+        ("TPU-V5P", "2x2x1", 4, "1", 1),
+        ("TPU-V5P", "2x2x1", 4, "2", 1),
+        ("TPU-V6E", "2x4", 4, "1", 2),
+        ("TPU-V6E", "2x4", 8, "1", 1),
+        ("TPU-V7X", "2x2x1", 4, "1", 1),
+        ("TPU-V7X", "2x2x1", 4, "2", 1),
+    ],
+)
+def test_tpu_resource_per_chip_within_generation_accepted(
+    monkeypatch, accelerator_type, topology, chips_per_vm, rpc, num_workers
+):
+    """All supported TPU generations accept multipliers up to cores_per_chip."""
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, rpc)
+    cfg = ScalingConfig(
+        num_workers=num_workers,
+        use_tpu=True,
+        accelerator_type=accelerator_type,
+        topology=topology,
+        chips_per_vm=chips_per_vm,
+    )
+    assert cfg.num_tpus_per_worker == chips_per_vm * int(rpc)
+
+
 def _run_controller_start_offline(scaling_config: ScalingConfig):
     controller = object.__new__(TrainController)
     controller._train_run_context = MagicMock(scaling_config=scaling_config)
