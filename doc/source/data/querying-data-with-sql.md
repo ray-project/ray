@@ -47,9 +47,12 @@ print(ds.take_all())
 A query reads one table and can use the following clauses:
 
 - `SELECT` with columns, `*`, `<table>.*`, expressions, and `AS` aliases. A computed column without an alias takes the expression's SQL text as its name, such as `UPPER(name)`.
+- `SELECT DISTINCT`.
 - `FROM` with one table, optionally aliased as in `FROM users AS u`.
 - `WHERE`.
-- `ORDER BY` with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`. A key can be an output column name, a position in the `SELECT` list, or an expression over the table's columns.
+- `GROUP BY` with columns, expressions, positions in the `SELECT` list, and `SELECT` aliases that aren't also column names.
+- `HAVING`.
+- `ORDER BY` with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`. A key can be an output column name, a position in the `SELECT` list, or an expression over the table's columns. After `SELECT DISTINCT`, a key must be an output column.
 - `LIMIT` with an integer.
 
 Expressions can use the following operators and functions:
@@ -62,18 +65,34 @@ Expressions can use the following operators and functions:
 | Strings | `\|\|`, `LIKE`, `ILIKE`, `UPPER`, `LOWER`, `LENGTH`, `TRIM`, `LTRIM`, `RTRIM`, `SUBSTRING`, `REPLACE` |
 | Math | `ABS`, `CEIL`, `FLOOR`, `POWER`, `LN`, `EXP` |
 | Dates and times | `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `EXTRACT` of those parts |
+| Aggregates | `COUNT(*)`, `COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP` |
 | Types | `CAST` to `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `VARCHAR`, `DATE` or `TIMESTAMP`, and `DATE '...'` or `TIMESTAMP '...'` literals |
 
-Anything else, such as `GROUP BY`, joins, subqueries, `WITH`, `UNION`, `DISTINCT`, `OFFSET`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
+Like SQL's aggregate functions, the aggregates skip nulls, and `GROUP BY` puts the rows whose key is null in one group. For example, count the people in each city:
+
+```{testcode}
+ds = ray.data.sql(
+    "SELECT city, COUNT(*) AS n, AVG(age) AS mean_age FROM users GROUP BY city ORDER BY n DESC",
+    {"users": users},
+)
+print(ds.take_all())
+```
+
+```{testoutput}
+[{'city': 'Paris', 'n': 2, 'mean_age': 39.0}, {'city': 'Oslo', 'n': 1, 'mean_age': 25.0}]
+```
+
+Anything else, such as joins, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `DISTINCT ON`, `SUM(DISTINCT ...)`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
 
 ## Differences from DuckDB
 
 `ray.data.sql` follows DuckDB's semantics where Ray Data's operations allow it, including SQL's handling of nulls: a comparison with a null is null, `WHERE` drops rows where the condition is null, and `NOT IN` is null for a null input. Results differ from DuckDB's in these cases:
 
 - Table and column names are case-sensitive, quoted or not.
+- An aggregate query without `GROUP BY` returns no rows when its input is empty. SQL returns one row, with a `COUNT` of 0 and null for the other aggregates.
 - `//` and `%` round toward negative infinity, as in Python. DuckDB rounds toward zero, so `-7 // 2` is `-4` here and `-3` in DuckDB.
 - Dividing an integer by zero raises an error instead of returning null.
 - `CAST` of a float with a fractional part to an integer type raises an error instead of rounding.
 - A number with a decimal point, such as `1.5`, is a 64-bit float rather than a `DECIMAL`.
-- `WHERE` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works.
+- `WHERE`, `HAVING` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works, and so does a `GROUP BY` key if Ray Data knows the table's columns.
 - To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the input's column names when you call it. If Ray Data doesn't know them, it runs part of the input to find them.
