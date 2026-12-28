@@ -79,12 +79,12 @@ def _analyze_upstream_project(
     upstream_column_renaming_map = _extract_input_columns_renaming_mapping(
         upstream_project.exprs
     )
+    removed_columns = set(upstream_column_renaming_map.keys())
+    upstream_star = upstream_project.get_star_expr()
+    if upstream_star is not None:
+        removed_columns |= upstream_star.dropped
 
-    return (
-        output_column_names,
-        output_column_defs,
-        set(upstream_column_renaming_map.keys()),
-    )
+    return output_column_names, output_column_defs, removed_columns
 
 
 def _validate_fusion(
@@ -250,15 +250,6 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
         # it exactly once and downstream reads the materialized column.
         return downstream_project
 
-    if upstream_has_star and downstream_project.has_star_expr():
-        # Renaming an upstream-defined column drops its definition from the fused
-        # exprs. If the input has a column of the same name, the upstream
-        # ``StarExpr`` would then bring it back. The input schema is unknown here,
-        # so we can't rule that out: leave the two Projects unfused.
-        renamed_cols = _extract_input_columns_renaming_mapping(downstream_project.exprs)
-        if not upstream_output_cols.isdisjoint(renamed_cols):
-            return downstream_project
-
     # Following invariants are upheld for each ``Project`` logical op:
     #
     #   1. ``Project``s list of expressions are bound to op's input columns **only**
@@ -284,9 +275,16 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
     # composition/projection cases)
     v = _ColumnSubstitutionVisitor(upstream_column_defs)
 
-    rebound_downstream_exprs = [
-        v.visit(e) for e in _filter_out_star(downstream_project.exprs)
-    ]
+    rebound_downstream_exprs = []
+    for e in _filter_out_star(downstream_project.exprs):
+        rebound = v.visit(e)
+        if is_rename_expr(e):
+            upstream_def = upstream_column_defs.get(e.expr.name)
+            if isinstance(upstream_def, AliasExpr) and not is_rename_expr(upstream_def):
+                # Renaming a copy (``col("b").alias("c")``) must not rename the
+                # column it was copied from.
+                rebound = replace(rebound, _is_rename=False)
+        rebound_downstream_exprs.append(rebound)
 
     if not downstream_project.has_star_expr():
         # Projection case: this is when downstream is a *selection* (ie, not including
@@ -319,22 +317,42 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
         #   Downstream: [star({"x": "y"}), col("z")]
         #
         #   Result: [star(), col("a").alias("y"), col("b").alias("z")]
+        #
+        # Example 3 (renaming a column that upstream overwrote):
+        #   Upstream: [star(), (col("c") * 10).alias("b")],
+        #   Downstream: [star(), col("b")._rename("x")]
+        #
+        #   Result: [star(dropped={"b"}), (col("c") * 10).alias("x")]
 
         # Extract downstream's input column rename map (downstream inputs are
         # upstream's outputs)
         downstream_input_column_rename_map = _extract_input_columns_renaming_mapping(
             downstream_project.exprs
         )
+        # Upstream output columns that downstream renames or drops
+        removed_cols = (
+            downstream_input_column_rename_map.keys()
+            | downstream_project.get_star_expr().dropped
+        )
         # Collect upstream output column expression "projected" to become
         # downstream expressions
         projected_upstream_output_col_exprs = []
+        # Without its definition, a removed column no longer hides the input
+        # column it overwrote or renamed, so the fused star has to drop those.
+        star_dropped = set(removed_cols)
 
         # When fusing 2 projections
-        for e in upstream_project.exprs:
-            # NOTE: We have to filter out upstream output columns that are
-            #       being *renamed* by downstream expression
-            if e.name not in downstream_input_column_rename_map:
+        for e in _filter_out_star(upstream_project.exprs):
+            if e.name not in removed_cols:
                 projected_upstream_output_col_exprs.append(e)
+            elif is_rename_expr(e):
+                star_dropped.add(e.expr.name)
+
+        upstream_star = upstream_project.get_star_expr()
+        if upstream_star is not None:
+            projected_upstream_output_col_exprs.insert(
+                0, StarExpr(dropped=upstream_star.dropped | star_dropped)
+            )
 
         new_exprs = projected_upstream_output_col_exprs + rebound_downstream_exprs
 

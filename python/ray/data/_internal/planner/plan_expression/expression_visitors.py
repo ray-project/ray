@@ -817,7 +817,7 @@ class _StructuralFingerprintVisitor(_ExprVisitor[Hashable]):
         return _download_fingerprint_key(expr)
 
     def visit_star(self, expr: StarExpr) -> Hashable:
-        return _star_fingerprint_key()
+        return _star_fingerprint_key(expr)
 
     def visit_monotonically_increasing_id(
         self, expr: MonotonicallyIncreasingIdExpr
@@ -910,7 +910,7 @@ class _StructuralFingerprintOccurrenceCollector(_ExprVisitor[Hashable]):
         return self._record(expr, _download_fingerprint_key(expr))
 
     def visit_star(self, expr: StarExpr) -> Hashable:
-        return self._record(expr, _star_fingerprint_key())
+        return self._record(expr, _star_fingerprint_key(expr))
 
     def visit_monotonically_increasing_id(
         self, expr: MonotonicallyIncreasingIdExpr

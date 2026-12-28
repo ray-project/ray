@@ -13,6 +13,7 @@ from typing import (
     Callable,
     Collection,
     Dict,
+    FrozenSet,
     Generic,
     List,
     Optional,
@@ -2045,13 +2046,18 @@ class StarExpr(Expr):
         Project(exprs=[star(), expr.alias("new_col")])
 
         This means: keep all existing columns, then add/overwrite "new_col"
+
+    Args:
+        dropped: Input columns to leave out. Projection fusion sets this when
+            the input schema is unknown. Names missing from the input are ignored.
     """
 
     # TODO: Add UnresolvedExpr. Both StarExpr and UnresolvedExpr won't have a defined data_type.
     data_type: DataType = field(default_factory=lambda: DataType(object), init=False)
+    dropped: FrozenSet[str] = frozenset()
 
     def structurally_equals(self, other: Any) -> bool:
-        return isinstance(other, StarExpr)
+        return isinstance(other, StarExpr) and self.dropped == other.dropped
 
     def to_field(self, input_schema: "pyarrow.Schema") -> Optional["pyarrow.Field"]:
         # ``StarExpr`` represents many columns, not one. ``exprlist_to_fields``
@@ -2295,7 +2301,10 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
         if isinstance(expr, StarExpr):
             for name in input_schema.names:
                 rename = rename_by_source.get(name)
-                expanded.append(rename if rename is not None else ColumnExpr(name))
+                if rename is not None:
+                    expanded.append(rename)
+                elif name not in expr.dropped:
+                    expanded.append(ColumnExpr(name))
         elif is_rename_expr(expr) and expr.expr.name in input_names:
             # Substituted in place during star expansion above; drop the
             # trailing copy so the renamed column keeps its source position.

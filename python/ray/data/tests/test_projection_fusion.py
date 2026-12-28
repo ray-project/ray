@@ -735,10 +735,6 @@ class TestProjectionFusion:
                 [("with_column_expr", "b", "c", 10), ("rename", {"b": "x"})],
                 {"a": 1, "x": 30, "c": 3},
             ),
-            (
-                [("rename", {"a": "b"}), ("rename", {"b": "x"})],
-                {"x": 2, "c": 3},
-            ),
             ([("select", ["a", "b"]), ("select", ["a"])], {"a": 1}),
             (
                 [("with_column", "d", 4), ("with_column", "e", 5)],
@@ -799,6 +795,83 @@ class TestProjectionFusion:
         assert self._count_project_operators(optimized_plan) == 1
 
         assert ds.take_all() == [{"x": 1, "b": 1}]
+
+    @pytest.mark.parametrize(
+        "build,expected",
+        [
+            pytest.param(
+                lambda ds: ds.with_column("b", col("c") * 10).rename_columns(
+                    {"b": "x"}
+                ),
+                {"a": 1, "c": 3, "x": 30},
+                id="overwritten_column",
+            ),
+            pytest.param(
+                lambda ds: ds.with_column("d", col("b")).rename_columns({"d": "x"}),
+                {"a": 1, "b": 2, "c": 3, "x": 2},
+                id="copied_column_keeps_source",
+            ),
+            pytest.param(
+                lambda ds: ds.rename_columns({"b": "d"})
+                .with_column("d", col("a") * 10)
+                .rename_columns({"d": "x"}),
+                {"a": 1, "c": 3, "x": 10},
+                id="overwritten_rename_target",
+            ),
+            pytest.param(
+                lambda ds: ds.with_column("b", col("c") * 10)
+                .rename_columns({"b": "x"})
+                .with_column("b", col("a"))
+                .rename_columns({"b": "y"}),
+                {"a": 1, "c": 3, "x": 30, "y": 1},
+                id="dropped_column_redefined",
+            ),
+            pytest.param(
+                # The filter keeps the select out of the first round of fusion.
+                lambda ds: ds.select_columns(["c", "b"])
+                .filter(expr=col("c") > 2)
+                .with_column("b", col("b") * 10)
+                .rename_columns({"b": "x"}),
+                {"c": 3, "x": 20},
+                id="select_below_dropping_star",
+            ),
+        ],
+    )
+    def test_fused_rename_drops_overwritten_column(
+        self, ray_start_regular_shared, build, expected
+    ):
+        """Regression test for #69367: with an unknown input schema, the fused
+        star must not bring back a column that was overwritten and renamed."""
+        ds = build(ray.data.from_items([{"a": 1, "b": 2, "c": 3}]).map(lambda row: row))
+
+        optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+        assert self._count_project_operators(optimized_plan) == 1
+        assert ds.take_all() == [expected]
+
+    @pytest.mark.parametrize(
+        "use_dropped_column",
+        [
+            pytest.param(lambda ds: ds.filter(expr=col("b") > 0), id="filter"),
+            pytest.param(lambda ds: ds.with_column("y", col("b")), id="with_column"),
+        ],
+    )
+    def test_column_dropped_by_fusion_is_not_readable(
+        self, ray_start_regular_shared, use_dropped_column
+    ):
+        ds = ray.data.from_items([{"a": 1, "b": 2}]).map(lambda row: row)
+        ds = ds.with_column("b", col("a") * 10).rename_columns({"b": "x"})
+        with pytest.raises((KeyError, RayTaskError)):
+            use_dropped_column(ds).take_all()
+
+    def test_filter_after_renaming_copied_column_and_source(
+        self, ray_start_regular_shared
+    ):
+        """The copy's rename must not be mistaken for a rename of its source,
+        which would make the filter use the wrong column."""
+        ds = ray.data.from_items([{"a": 1, "b": 2, "c": 3}, {"a": 4, "b": 5, "c": 6}])
+        ds = ds.with_column("c", col("b")).rename_columns({"c": "e", "b": "c"})
+        ds = ds.filter(expr=col("c") > 2)
+        assert rows_same(ds.to_pandas(), pd.DataFrame([{"a": 4, "c": 5, "e": 5}]))
 
     @pytest.mark.parametrize(
         "key,value",

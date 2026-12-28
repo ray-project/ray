@@ -304,6 +304,7 @@ class TestStarExpr:
         """Test structural equality for star expressions."""
         assert star().structurally_equals(star())
         assert not star().structurally_equals(col("a"))
+        assert not star().structurally_equals(StarExpr(dropped=frozenset({"a"})))
 
 
 # ──────────────────────────────────────
