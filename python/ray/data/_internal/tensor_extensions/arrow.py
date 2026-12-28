@@ -206,12 +206,14 @@ class ArrowExtensionSerializeDeserializeCache(abc.ABC):
 class ArrowConversionError(Exception):
     """Error raised when there is an issue converting data to Arrow.
 
-    Native conversion errors render the column only when the message is
-    inspected or pickled. Subsequent accesses reuse the formatted message.
+    Native conversion errors keep a reference to the column until first
+    inspection or pickling. The cached message reflects its values at that time.
     """
 
     MAX_DATA_STR_LEN = 200
-    _pending = None
+    _pending: Optional[
+        Tuple[Union[List[Any], np.ndarray], str, Optional[pa.DataType]]
+    ] = None
 
     def __init__(
         self,
@@ -222,27 +224,33 @@ class ArrowConversionError(Exception):
         super().__init__(self._format_message(data_str, column_name, pa_type))
 
     @classmethod
-    def _from_column_values(cls, values, column_name, pa_type):
+    def _from_column_values(
+        cls,
+        values: Union[List[Any], np.ndarray],
+        column_name: str,
+        pa_type: Optional[pa.DataType],
+    ) -> "ArrowConversionError":
+        # Skip __init__ so a successful fallback can avoid formatting the column.
         error = cls.__new__(cls)
         error._pending = (values, column_name, pa_type)
         return error
 
-    def _format_message(self, data_str, column_name, pa_type) -> str:
+    def _format_message(
+        self, data_str: str, column_name: Optional[str], pa_type: Optional[pa.DataType]
+    ) -> str:
         if len(data_str) > self.MAX_DATA_STR_LEN:
             data_str = data_str[: self.MAX_DATA_STR_LEN] + "..."
-        if column_name is not None:
-            type_info = f" (target type: {pa_type})" if pa_type is not None else ""
-            message = (
-                f"Error converting column '{column_name}'{type_info}"
-                f" to Arrow: {data_str}"
-            )
-        else:
-            message = f"Error converting data to Arrow: {data_str}"
-        return message
+        if column_name is None:
+            return f"Error converting data to Arrow: {data_str}"
+        type_info = f" (target type: {pa_type})" if pa_type is not None else ""
+        return (
+            f"Error converting column '{column_name}'{type_info} to Arrow: {data_str}"
+        )
 
-    def _render(self):
+    def _render(self) -> None:
         if self._pending is not None:
             values, column_name, pa_type = self._pending
+            # The args setter caches the message and releases the column.
             self.args = (self._format_message(str(values), column_name, pa_type),)
 
     @property
@@ -255,11 +263,11 @@ class ArrowConversionError(Exception):
         Exception.args.__set__(self, value)
         self._pending = None
 
-    def __str__(self):
+    def __str__(self) -> str:
         self._render()
         return super().__str__()
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         self._render()
         return super().__repr__()
 

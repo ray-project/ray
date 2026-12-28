@@ -242,9 +242,11 @@ def test_pa_infer_type_failing_to_infer():
     assert pa.string().equals(inferred_dtype)
 
 
-@pytest.mark.parametrize("first_read", [str, repr, attrgetter("args"), pickle.dumps])
+@pytest.mark.parametrize(
+    "first_read", [str, repr, attrgetter("args")], ids=["str", "repr", "args"]
+)
 def test_arrow_conversion_error_renders_once(first_read):
-    class Values:
+    class Values(list):
         calls = 0
 
         def __str__(self):
@@ -264,16 +266,22 @@ def test_arrow_conversion_error_renders_once(first_read):
     assert error.args == (message,)
     assert str(error) == message
     assert repr(error) == f"ArrowConversionError({message!r})"
+    assert result == first_read(error)
     assert values.calls == 1
     del values
     assert ref() is None
 
-    if first_read is pickle.dumps:
-        restored = pickle.loads(result)
-        assert type(restored) is ArrowConversionError
-        assert restored.args == (message,)
-    else:
-        assert result == first_read(error)
+
+def test_arrow_conversion_error_pickle():
+    # A local class cannot be pickled, so the original column must be released.
+    class Column(list):
+        pass
+
+    error = ArrowConversionError._from_column_values(Column([1]), "c", pa.string())
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert type(restored) is ArrowConversionError
+    assert restored.args == error.args
 
 
 def test_object_fallback_skips_column_formatting(restore_data_context):
