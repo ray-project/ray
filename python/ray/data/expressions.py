@@ -1892,6 +1892,15 @@ def _create_pyarrow_wrapper(
         # Convert result back to pandas if input was pandas
         if input_was_pandas and isinstance(result, (pa.Array, pa.ChunkedArray)):
             result = result.to_pandas()
+            # Arrow drops the pandas index. Restore it, because pandas aligns on it
+            # when the result is combined with other columns of the block.
+            index = next(
+                val.index
+                for val in (*args, *kwargs.values())
+                if isinstance(val, pd.Series)
+            )
+            if len(result) == len(index):
+                result.index = index
 
         return result
 
