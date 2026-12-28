@@ -7417,7 +7417,9 @@ def read_kafka(
         override_num_blocks: Override the number of output blocks from all read tasks.
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources. You shouldn't manually set this
-            value in most cases.
+            value in most cases. Ignored, with a warning, when
+            ``DataContext.use_datasource_v2`` is set (the default): one task reads
+            each partition, and output blocks follow Ray's block-sizing policy.
         timeout_ms: Optional timeout in milliseconds for every read task to poll until reaching end_offset.
             If None (default), no task-level timeout is applied and each read task
             will poll until it reaches end_offset. If set, the read task will stop
@@ -7451,6 +7453,39 @@ def read_kafka(
     """  # noqa: E501
     if trigger != "once":
         raise ValueError(f"Only trigger='once' is supported. Got trigger={trigger!r}")
+
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.kafka.kafka_datasource_v2 import (
+            KafkaDatasourceV2,
+        )
+
+        if override_num_blocks is not None:
+            logger.warning(
+                "The `override_num_blocks` argument is ignored when reading Kafka "
+                "through DataSource V2. One task reads each partition, and output "
+                "blocks follow Ray's normal block-sizing policy."
+            )
+        return _read_datasource_v2(
+            KafkaDatasourceV2(
+                topics=topics,
+                bootstrap_servers=bootstrap_servers,
+                start_offset=start_offset,
+                end_offset=end_offset,
+                kafka_auth_config=kafka_auth_config,
+                consumer_config=consumer_config,
+                timeout_ms=timeout_ms,
+            ),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+        )
 
     return ray.data.read_datasource(
         KafkaDatasource(

@@ -458,6 +458,231 @@ def _resolve_offsets(
     return start_offset, end_offset
 
 
+def _validate_read_args(
+    topics: Union[str, List[str]],
+    bootstrap_servers: Union[str, List[str]],
+    start_offset: Union[int, datetime, Literal["earliest"], PerPartitionOffsets],
+    end_offset: Union[int, datetime, Literal["latest"], PerPartitionOffsets],
+    kafka_auth_config: Optional[KafkaAuthConfig],
+    consumer_config: Optional[Dict[str, Any]],
+    timeout_ms: Optional[int],
+) -> None:
+    """Raise ``ValueError`` for ``read_kafka`` arguments no read can use."""
+    if not topics:
+        raise ValueError("topics cannot be empty")
+
+    if not bootstrap_servers:
+        raise ValueError("bootstrap_servers cannot be empty")
+
+    if timeout_ms is not None and timeout_ms <= 0:
+        raise ValueError("timeout_ms must be positive")
+
+    _validate_offsets(start_offset, end_offset)
+
+    # Validate bootstrap_servers format
+    if isinstance(bootstrap_servers, str):
+        if not bootstrap_servers or ":" not in bootstrap_servers:
+            raise ValueError(
+                f"Invalid bootstrap_servers format: {bootstrap_servers}. "
+                "Expected 'host:port' or list of 'host:port' strings."
+            )
+    elif isinstance(bootstrap_servers, list):
+        if not bootstrap_servers:
+            raise ValueError("bootstrap_servers cannot be empty list")
+        for server in bootstrap_servers:
+            if not isinstance(server, str) or ":" not in server:
+                raise ValueError(
+                    f"Invalid bootstrap_servers format: {server}. "
+                    "Expected 'host:port' string."
+                )
+
+    # Disallow specifying both config styles at once to avoid ambiguity.
+    if kafka_auth_config is not None and consumer_config is not None:
+        raise ValueError(
+            "Provide only one of kafka_auth_config (deprecated) or consumer_config, not both."
+        )
+
+
+def _list_topic_partitions(
+    consumer: "Consumer", topics: List[str]
+) -> List[Tuple[str, int]]:
+    """List every partition of ``topics``.
+
+    Args:
+        consumer: Consumer to ask for the cluster's metadata.
+        topics: Topic names.
+
+    Returns:
+        ``(topic, partition)`` pairs, topic by topic.
+
+    Raises:
+        ValueError: If a topic doesn't exist or has no partitions.
+    """
+    metadata = consumer.list_topics(timeout=KAFKA_TOPIC_METADATA_TIMEOUT_S)
+
+    topic_partitions: List[Tuple[str, int]] = []
+    for topic in topics:
+        if topic not in metadata.topics:
+            raise ValueError(f"Topic {topic} has no partitions or doesn't exist")
+        topic_meta = metadata.topics[topic]
+        if not topic_meta.partitions:
+            raise ValueError(f"Topic {topic} has no partitions or doesn't exist")
+        for partition_id in topic_meta.partitions.keys():
+            topic_partitions.append((topic, partition_id))
+    return topic_partitions
+
+
+def _check_offset_partitions_exist(
+    topic_partitions: List[Tuple[str, int]],
+    start_offset: Union[int, datetime, Literal["earliest"], PerPartitionOffsets],
+    end_offset: Union[int, datetime, Literal["latest"], PerPartitionOffsets],
+) -> None:
+    """Raise ``ValueError`` if a per-partition offset names a missing partition."""
+    actual_partition_ids: Dict[str, Set[int]] = {}
+    for topic_name, partition_id in topic_partitions:
+        actual_partition_ids.setdefault(topic_name, set()).add(partition_id)
+
+    for param_name, offset in (
+        ("start_offset", start_offset),
+        ("end_offset", end_offset),
+    ):
+        if isinstance(offset, dict):
+            for topic, partition_map in offset.items():
+                existing_partitions = actual_partition_ids.get(topic, set())
+                for pid in partition_map:
+                    if pid not in existing_partitions:
+                        raise ValueError(
+                            f"{param_name} references partition {pid} in topic "
+                            f"{topic!r}, but that partition does not exist."
+                        )
+
+
+def _partition_offset(
+    offset: Union[int, datetime, str, PerPartitionOffsets],
+    topic: str,
+    partition: int,
+    default: str,
+) -> Any:
+    """The offset ``offset`` gives one partition; ``default`` if a per-partition
+    dict leaves the partition out."""
+    if isinstance(offset, dict):
+        return offset.get(topic, {}).get(partition, default)
+    return offset
+
+
+def _read_partition(
+    consumer: "Consumer",
+    topic_name: str,
+    partition_id: int,
+    resolved_start: int,
+    resolved_end: int,
+    timeout_ms: Optional[int],
+    target_max_block_size: Optional[int],
+) -> Iterable[Block]:
+    """Yield the messages at offsets ``[resolved_start, resolved_end)`` of one
+    partition as blocks.
+
+    With ``timeout_ms`` set, stops after that long and yields what it has read.
+    """
+    from confluent_kafka import KafkaError, KafkaException, TopicPartition
+
+    records = []
+
+    output_buffer = BlockOutputBuffer(
+        OutputBlockSizeOption.of(target_max_block_size=target_max_block_size)
+    )
+
+    if resolved_start < resolved_end:
+        start_time = time.perf_counter()
+        timeout_seconds = timeout_ms / 1000.0 if timeout_ms is not None else None
+
+        tp_with_offset = TopicPartition(topic_name, partition_id, resolved_start)
+        consumer.assign([tp_with_offset])
+
+        next_offset = resolved_start
+
+        partition_done = False
+        while not partition_done:
+            if next_offset >= resolved_end:
+                break
+
+            if timeout_seconds is not None:
+                elapsed_time_s = time.perf_counter() - start_time
+                if elapsed_time_s >= timeout_seconds:
+                    logger.warning(
+                        f"Kafka read task timed out after {timeout_ms}ms while reading partition {partition_id} of topic {topic_name}; "
+                        f"end_offset {resolved_end} was not reached. Returning {len(records)} messages collected in this read task so far."
+                    )
+                    break
+                remaining_timeout_s = timeout_seconds - elapsed_time_s
+                consume_timeout_s = min(
+                    remaining_timeout_s, KAFKA_CONSUME_TIMEOUT_MAX_S
+                )
+            else:
+                consume_timeout_s = KAFKA_CONSUME_TIMEOUT_MAX_S
+
+            remaining = resolved_end - next_offset
+            batch_size = min(
+                remaining,
+                KafkaDatasource.BATCH_SIZE_FOR_YIELD,
+            )
+            msgs = consumer.consume(
+                num_messages=batch_size,
+                timeout=consume_timeout_s,
+            )
+
+            if not msgs:
+                continue
+
+            for msg in msgs:
+                if msg.error():
+                    # In confluent-kafka, errors are delivered
+                    # as messages. Only skip partition EOF
+                    # events, raise others.
+                    err = msg.error()
+                    if err.code() == KafkaError._PARTITION_EOF:
+                        continue
+                    raise KafkaException(err)
+
+                # Stop once we reached the end offset
+                # (exclusive).
+                if msg.offset() >= resolved_end:
+                    partition_done = True
+                    break
+
+                ts_type, ts_ms = msg.timestamp()
+                headers_list = msg.headers() or []
+                headers_dict = dict(headers_list)
+                records.append(
+                    {
+                        "offset": msg.offset(),
+                        "key": msg.key(),
+                        "value": msg.value(),
+                        "topic": msg.topic(),
+                        "partition": msg.partition(),
+                        "timestamp": ts_ms,
+                        "timestamp_type": ts_type,
+                        "headers": headers_dict,
+                    }
+                )
+
+                next_offset = msg.offset() + 1
+
+                if len(records) >= KafkaDatasource.BATCH_SIZE_FOR_YIELD:
+                    table = pa.Table.from_pylist(records)
+                    output_buffer.add_block(table)
+                    yield from output_buffer.iter_ready_blocks()
+                    records = []
+
+    # Yield any remaining records
+    if records:
+        table = pa.Table.from_pylist(records)
+        output_buffer.add_block(table)
+
+    output_buffer.finalize()
+    yield from output_buffer.iter_ready_blocks()
+
+
 class KafkaDatasource(Datasource):
     """Kafka datasource for reading from Kafka topics with bounded reads."""
 
@@ -504,40 +729,15 @@ class KafkaDatasource(Datasource):
             ImportError: If confluent-kafka is not installed.
         """
         _check_import(self, module="confluent_kafka", package="confluent-kafka")
-
-        if not topics:
-            raise ValueError("topics cannot be empty")
-
-        if not bootstrap_servers:
-            raise ValueError("bootstrap_servers cannot be empty")
-
-        if timeout_ms is not None and timeout_ms <= 0:
-            raise ValueError("timeout_ms must be positive")
-
-        _validate_offsets(start_offset, end_offset)
-
-        # Validate bootstrap_servers format
-        if isinstance(bootstrap_servers, str):
-            if not bootstrap_servers or ":" not in bootstrap_servers:
-                raise ValueError(
-                    f"Invalid bootstrap_servers format: {bootstrap_servers}. "
-                    "Expected 'host:port' or list of 'host:port' strings."
-                )
-        elif isinstance(bootstrap_servers, list):
-            if not bootstrap_servers:
-                raise ValueError("bootstrap_servers cannot be empty list")
-            for server in bootstrap_servers:
-                if not isinstance(server, str) or ":" not in server:
-                    raise ValueError(
-                        f"Invalid bootstrap_servers format: {server}. "
-                        "Expected 'host:port' string."
-                    )
-
-        # Disallow specifying both config styles at once to avoid ambiguity.
-        if kafka_auth_config is not None and consumer_config is not None:
-            raise ValueError(
-                "Provide only one of kafka_auth_config (deprecated) or consumer_config, not both."
-            )
+        _validate_read_args(
+            topics,
+            bootstrap_servers,
+            start_offset,
+            end_offset,
+            kafka_auth_config,
+            consumer_config,
+            timeout_ms,
+        )
 
         self._topics = topics if isinstance(topics, list) else [topics]
         self._bootstrap_servers = (
@@ -582,23 +782,7 @@ class KafkaDatasource(Datasource):
         )
         discovery_consumer = Consumer(consumer_config)
         try:
-            metadata = discovery_consumer.list_topics(
-                timeout=KAFKA_TOPIC_METADATA_TIMEOUT_S
-            )
-
-            topic_partitions: List[Tuple[str, int]] = []
-            for topic in self._topics:
-                if topic not in metadata.topics:
-                    raise ValueError(
-                        f"Topic {topic} has no partitions or doesn't exist"
-                    )
-                topic_meta = metadata.topics[topic]
-                if not topic_meta.partitions:
-                    raise ValueError(
-                        f"Topic {topic} has no partitions or doesn't exist"
-                    )
-                for partition_id in topic_meta.partitions.keys():
-                    topic_partitions.append((topic, partition_id))
+            topic_partitions = _list_topic_partitions(discovery_consumer, self._topics)
         finally:
             discovery_consumer.close()
 
@@ -608,25 +792,7 @@ class KafkaDatasource(Datasource):
         timeout_ms = self._timeout_ms
         target_max_block_size = self._target_max_block_size
 
-        # Validate that any partitions referenced in a per-partition dict
-        # actually exist on the broker. Check once per topic before the loop.
-        actual_partition_ids: Dict[str, Set[int]] = {}
-        for topic_name, partition_id in topic_partitions:
-            actual_partition_ids.setdefault(topic_name, set()).add(partition_id)
-
-        for param_name, offset in (
-            ("start_offset", start_offset),
-            ("end_offset", end_offset),
-        ):
-            if isinstance(offset, dict):
-                for topic, partition_map in offset.items():
-                    existing_partitions = actual_partition_ids.get(topic, set())
-                    for pid in partition_map:
-                        if pid not in existing_partitions:
-                            raise ValueError(
-                                f"{param_name} references partition {pid} in topic "
-                                f"{topic!r}, but that partition does not exist."
-                            )
+        _check_offset_partitions_exist(topic_partitions, start_offset, end_offset)
 
         tasks = []
         for topic_name, partition_id in topic_partitions:
@@ -650,12 +816,7 @@ class KafkaDatasource(Datasource):
 
                 def kafka_read_fn() -> Iterable[Block]:
                     """Read function for a single Kafka partition using confluent-kafka."""
-                    from confluent_kafka import (
-                        Consumer,
-                        KafkaError,
-                        KafkaException,
-                        TopicPartition,
-                    )
+                    from confluent_kafka import Consumer, TopicPartition
 
                     built_consumer_config = _build_consumer_config_for_read(
                         bootstrap_servers, kafka_auth_config, user_consumer_config
@@ -667,114 +828,15 @@ class KafkaDatasource(Datasource):
                         resolved_start, resolved_end = _resolve_offsets(
                             consumer, topic_partition, start_offset, end_offset
                         )
-
-                        records = []
-
-                        output_buffer = BlockOutputBuffer(
-                            OutputBlockSizeOption.of(
-                                target_max_block_size=target_max_block_size
-                            )
+                        yield from _read_partition(
+                            consumer,
+                            topic_name,
+                            partition_id,
+                            resolved_start,
+                            resolved_end,
+                            timeout_ms,
+                            target_max_block_size,
                         )
-
-                        if resolved_start < resolved_end:
-                            start_time = time.perf_counter()
-                            timeout_seconds = (
-                                timeout_ms / 1000.0 if timeout_ms is not None else None
-                            )
-
-                            tp_with_offset = TopicPartition(
-                                topic_name, partition_id, resolved_start
-                            )
-                            consumer.assign([tp_with_offset])
-
-                            next_offset = resolved_start
-
-                            partition_done = False
-                            while not partition_done:
-                                if next_offset >= resolved_end:
-                                    break
-
-                                if timeout_seconds is not None:
-                                    elapsed_time_s = time.perf_counter() - start_time
-                                    if elapsed_time_s >= timeout_seconds:
-                                        logger.warning(
-                                            f"Kafka read task timed out after {timeout_ms}ms while reading partition {partition_id} of topic {topic_name}; "
-                                            f"end_offset {resolved_end} was not reached. Returning {len(records)} messages collected in this read task so far."
-                                        )
-                                        break
-                                    remaining_timeout_s = (
-                                        timeout_seconds - elapsed_time_s
-                                    )
-                                    consume_timeout_s = min(
-                                        remaining_timeout_s, KAFKA_CONSUME_TIMEOUT_MAX_S
-                                    )
-                                else:
-                                    consume_timeout_s = KAFKA_CONSUME_TIMEOUT_MAX_S
-
-                                remaining = resolved_end - next_offset
-                                batch_size = min(
-                                    remaining,
-                                    KafkaDatasource.BATCH_SIZE_FOR_YIELD,
-                                )
-                                msgs = consumer.consume(
-                                    num_messages=batch_size,
-                                    timeout=consume_timeout_s,
-                                )
-
-                                if not msgs:
-                                    continue
-
-                                for msg in msgs:
-                                    if msg.error():
-                                        # In confluent-kafka, errors are delivered
-                                        # as messages. Only skip partition EOF
-                                        # events, raise others.
-                                        err = msg.error()
-                                        if err.code() == KafkaError._PARTITION_EOF:
-                                            continue
-                                        raise KafkaException(err)
-
-                                    # Stop once we reached the end offset
-                                    # (exclusive).
-                                    if msg.offset() >= resolved_end:
-                                        partition_done = True
-                                        break
-
-                                    ts_type, ts_ms = msg.timestamp()
-                                    headers_list = msg.headers() or []
-                                    headers_dict = dict(headers_list)
-                                    records.append(
-                                        {
-                                            "offset": msg.offset(),
-                                            "key": msg.key(),
-                                            "value": msg.value(),
-                                            "topic": msg.topic(),
-                                            "partition": msg.partition(),
-                                            "timestamp": ts_ms,
-                                            "timestamp_type": ts_type,
-                                            "headers": headers_dict,
-                                        }
-                                    )
-
-                                    next_offset = msg.offset() + 1
-
-                                    if (
-                                        len(records)
-                                        >= KafkaDatasource.BATCH_SIZE_FOR_YIELD
-                                    ):
-                                        table = pa.Table.from_pylist(records)
-                                        output_buffer.add_block(table)
-                                        yield from output_buffer.iter_ready_blocks()
-                                        records = []
-
-                        # Yield any remaining records
-                        if records:
-                            table = pa.Table.from_pylist(records)
-                            output_buffer.add_block(table)
-
-                        output_buffer.finalize()
-                        yield from output_buffer.iter_ready_blocks()
-
                     finally:
                         consumer.close()
 
@@ -788,21 +850,15 @@ class KafkaDatasource(Datasource):
                 exec_stats=None,
             )
 
-            effective_start = (
-                start_offset.get(topic_name, {}).get(partition_id, "earliest")
-                if isinstance(start_offset, dict)
-                else start_offset
-            )
-            effective_end = (
-                end_offset.get(topic_name, {}).get(partition_id, "latest")
-                if isinstance(end_offset, dict)
-                else end_offset
-            )
             kafka_read_fn = create_kafka_read_fn(
                 topic_name,
                 partition_id,
-                start_offset=effective_start,
-                end_offset=effective_end,
+                start_offset=_partition_offset(
+                    start_offset, topic_name, partition_id, "earliest"
+                ),
+                end_offset=_partition_offset(
+                    end_offset, topic_name, partition_id, "latest"
+                ),
             )
 
             # Create read task
