@@ -124,6 +124,19 @@ class HudiDatasource(Datasource):
             )
 
         file_slices = hudi_table.get_file_slices(read_options)
+        if file_slices:
+            # Each read task loads the timeline again. Without the driver's latest
+            # commit, a task also reads commits that complete after planning.
+            latest_ts = hudi_table.get_timeline().get_latest_commit_timestamp()
+            table_version = int(
+                hudi_table.hudi_options().get("hoodie.table.version", "6")
+            )
+            if self._query_type == HudiQueryType.SNAPSHOT:
+                read_options = read_options.with_as_of_timestamp(latest_ts)
+            elif end_ts is None and table_version < 8:
+                # From version 8 on, the range is by completion time, and a log file
+                # belongs to one commit, so planning already fixes what is read.
+                read_options = read_options.with_end_timestamp(latest_ts)
         file_slices_splits = [
             split for split in np.array_split(file_slices, parallelism) if len(split)
         ]

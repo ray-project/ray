@@ -6,6 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import ray
+from ray.data._internal.datasource.hudi_datasource import HudiDatasource
 from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectArray,
     _contains_pickle_object_type,
@@ -283,6 +284,51 @@ def test_hudi_mor_table_requires_hudi_0_7(
     read_optimized = {"hoodie.read.use.read_optimized.mode": "true"}
     assert ray.data.read_hudi(mor_path, hudi_options=read_optimized).count() == 4
     assert ray.data.read_hudi(cow_path).count() > 0
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "incremental"])
+@pytest.mark.parametrize(
+    "table_name", ["v6_trips_8i3d", "v9_mor_log_files", "v6_trips_8i1u"]
+)
+def test_hudi_ignores_commit_completed_after_planning(
+    local_path, table_name, query_type
+):
+    table_path = _get_hudi_table_path(None, local_path, table_name)
+    timeline_dir = os.path.join(table_path, ".hoodie")
+    if table_name.startswith("v9"):
+        timeline_dir = os.path.join(timeline_dir, "timeline")
+    last_commit = os.path.join(
+        timeline_dir,
+        max(f for f in os.listdir(timeline_dir) if f.endswith("commit")),
+    )
+
+    def read_rows(read_tasks):
+        return sorted(
+            (row["_hoodie_record_key"], row["_hoodie_commit_time"])
+            for read_task in read_tasks
+            for table in read_task()
+            for row in table.to_pylist()
+        )
+
+    # Plan the read while the last commit is still inflight.
+    os.rename(last_commit, os.path.join(local_path, "last_commit"))
+    read_tasks = HudiDatasource(table_path, query_type).get_read_tasks(2)
+    expected = read_rows(read_tasks)
+    assert expected
+
+    os.rename(os.path.join(local_path, "last_commit"), last_commit)
+    assert read_rows(read_tasks) == expected
+
+
+@pytest.mark.parametrize("query_type", ["snapshot", "incremental"])
+def test_hudi_table_without_commits(ray_start_regular_shared, local_path, query_type):
+    table_path = _get_hudi_table_path(None, local_path, "v6_trips_8i3d")
+    timeline_dir = os.path.join(table_path, ".hoodie")
+    for file_name in os.listdir(timeline_dir):
+        if file_name.endswith("commit"):
+            os.remove(os.path.join(timeline_dir, file_name))
+
+    assert ray.data.read_hudi(table_path, query_type=query_type).count() == 0
 
 
 def test_hudi_input_files_mor_table(ray_start_regular_shared, local_path):
