@@ -45,7 +45,9 @@ window later, whether to keep going. An op the policy stepped cools down
 until its window
 describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
-straight back into an upscale.
+straight back into an upscale. An idle downscale also keeps enough actors for
+the op's busiest readings lately, so a short lull does not cut actors it needs
+again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
@@ -498,14 +500,20 @@ class SizingPolicy:
         ``_WASTED_SHARE_MIN`` of its slot time, else no change."""
         snapshot = ctx.bottleneck_snapshot
         shares = snapshot.shares.get(op) if snapshot is not None else None
-        if shares is None or shares.starved < _WASTED_SHARE_MIN:
+        if snapshot is None or shares is None or shares.starved < _WASTED_SHARE_MIN:
             return OpDecision(OpRule.NONE)
         return self._step(
             op=op,
             rule=OpRule.DOWNSCALE_IDLE,
             reason=f"idle (starved {shares.starved:.2f})",
             ctx=ctx,
-            floor=_downscale_floor(op=op, wasted=shares.starved),
+            floor=_downscale_floor(
+                op=op,
+                wasted=shares.starved,
+                # NOTE: Only an idle downscale counts the peak. A blocked op's
+                # peak can be more output than its consumer can take.
+                recent_peak=snapshot.peak_unstarved_actors.get(op, 0.0),
+            ),
         )
 
     # --- requests ---------------------------------------------------------------
@@ -624,7 +632,12 @@ class SizingPolicy:
         self._last_allocation_age_s = age
 
 
-def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -> int:
+def _downscale_floor(
+    *,
+    op: "ExperimentalActorPoolMapOperator",
+    wasted: float,
+    recent_peak: float = 0.0,
+) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
     enough to upscale again.
 
@@ -639,9 +652,14 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
 
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
+
+    ``recent_peak`` is the most useful work, in actors, the op did lately. The
+    floor keeps enough actors for it too. With a peak of 9, the same 10 actors
+    floor at 10, so the op keeps its size.
     """
     size = op.actor_pool.committed_size()
-    return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
+    useful = max(size * (1.0 - wasted), recent_peak)
+    return math.ceil(useful / _UPSCALE_BUSY_SHARE)
 
 
 def _upscale_delta(decision: OpDecision) -> int:
