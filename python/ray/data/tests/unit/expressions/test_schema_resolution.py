@@ -324,9 +324,9 @@ class TestDatetimeTimezone:
         assert expr.get_type(schema) == pa.timestamp("ms", tz="Asia/Tokyo")
 
     @pytest.mark.parametrize("function", ["assume_timezone", "tz_convert"])
-    @pytest.mark.parametrize("timezone", ["", "America/New_Yrok"])
+    @pytest.mark.parametrize("timezone", ["", "America/New_Yrok", "+0530"])
     def test_invalid_timezone_raises(self, function, timezone):
-        with pytest.raises(ValueError, match="Cannot locate or parse timezone"):
+        with pytest.raises(ValueError, match="Unknown timezone"):
             getattr(col("a").dt, function)(timezone)
 
 

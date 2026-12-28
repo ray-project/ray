@@ -99,7 +99,8 @@ class _DatetimeNamespace:
         """Interpret timezone-naive timestamps as local times in the given timezone.
 
         Args:
-            timezone: Timezone of the timestamps, for example ``"America/New_York"``.
+            timezone: Timezone of the timestamps, for example ``"America/New_York"``
+                or ``"+05:30"``.
             ambiguous: What to do with local times that occur twice, when clocks
                 are set back: raise an error, or use the earliest or latest instant.
             nonexistent: What to do with local times that don't exist, when clocks
@@ -124,7 +125,8 @@ class _DatetimeNamespace:
         :meth:`assume_timezone` first if they're timezone-naive.
 
         Args:
-            timezone: Timezone to convert to, for example ``"Europe/London"``.
+            timezone: Timezone to convert to, for example ``"Europe/London"``
+                or ``"+05:30"``.
 
         Returns:
             An expression that evaluates to timestamps in the given timezone.
@@ -151,8 +153,15 @@ class _DatetimeNamespace:
 
     def _timestamp_dtype(self, timezone: str) -> DataType:
         """Check ``timezone`` and return the timestamp type with it, if known."""
-        # A PyArrow cast accepts any name, and an empty one drops the timezone.
-        pc.assume_timezone(pa.scalar(0, pa.timestamp("s")), timezone)
+        # PyArrow's cast accepts any string, and its kernels accept offsets like
+        # "+0530" that ``as_py`` can't read back.
+        try:
+            pc.assume_timezone(pa.scalar(0, pa.timestamp("s")), timezone).as_py()
+        except (pa.ArrowInvalid, LookupError) as e:
+            raise ValueError(
+                f"Unknown timezone {timezone!r}. Use a name like 'America/New_York' "
+                "or an offset like '+05:30'."
+            ) from e
         # Column types aren't known yet, so columns resolve to None here.
         arrow_type = self._expr.get_type(pa.schema([]))
         if arrow_type is None or not pa.types.is_timestamp(arrow_type):
