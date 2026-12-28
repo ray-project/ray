@@ -1130,6 +1130,54 @@ def test_join_predicate_pushdown_splits_conjuncts(
     assert rows_same(filtered_ds.to_pandas(), expected_pd)
 
 
+@pytest.mark.parametrize(
+    "predicate, expected_keys",
+    [
+        pytest.param(
+            col("status").is_not_null() | ((col("z") + col("z")) > 0),
+            [1, 2],
+            id="disjunction",
+        ),
+        pytest.param(
+            col("status").is_null() & ((col("z") + col("z")) > 0),
+            [2],
+            id="conjunction",
+        ),
+    ],
+)
+def test_join_filter_arithmetic_after_promotion(
+    ray_start_regular_shared_2_cpus, predicate, expected_keys
+):
+    # Combining the two right blocks in one partition promotes z to int64.
+    # On the sparse block alone, int8 addition wraps 100 + 100 to -56.
+    def build():
+        left = ray.data.from_arrow(
+            pa.table({"k": [1, 2, 3], "keep": [True, True, False]})
+        )
+        right = ray.data.from_arrow(
+            [
+                pa.table({"k": [1, 3], "status": ["ok", "ok"], "z": [1, 1]}),
+                pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
+            ]
+        )
+        return left.join(right, join_type="inner", on=("k",), num_partitions=1)
+
+    # The independent left filter can still push. Pushing even just
+    # status.is_null() on the right would remove the only int64 block.
+    condition = col("keep") & predicate
+    expected = build().materialize().filter(expr=condition).take_all()
+    filtered = build().filter(expr=condition)
+    plan = _optimized_plan(filtered)
+    _assert_filter_with(plan.dag, predicate)
+    join = plan.dag.input_dependencies[0]
+    _assert_filter_with(join.input_dependencies[0], col("keep"))
+    _assert_num_filters(plan, 2)
+    assert sorted(row["k"] for row in expected) == expected_keys
+    assert sorted(filtered.take_all(), key=lambda row: row["k"]) == sorted(
+        expected, key=lambda row: row["k"]
+    )
+
+
 def test_join_chained_one_sided_filters_both_push(ray_start_regular_shared_2_cpus):
     """Two chained one-sided filters are fused into one two-sided AND, which is
     split again at the join so both halves push (#66832).
