@@ -206,6 +206,92 @@ def test_hudi_incremental_query_v8_table(
     assert [(r["id"], r["_hoodie_commit_time"]) for r in rows] == expected
 
 
+# Commits of the v9_mor_log_files table, as (requested time, completion time).
+V9_MOR_INSERT = ("20261227214625632", "20261227214629601")
+V9_MOR_UPDATE = ("20261227214631321", "20261227214632200")
+V9_MOR_LOG_ONLY_INSERT = ("20261227214634658", "20261227214635525")
+
+
+@pytest.mark.parametrize(
+    "filters,hudi_options,expected",
+    [
+        (
+            None,
+            None,
+            [
+                (1, "Alice", V9_MOR_INSERT[0]),
+                (2, "Bobby", V9_MOR_UPDATE[0]),
+                (5, "Eve", V9_MOR_LOG_ONLY_INSERT[0]),
+            ],
+        ),
+        # The only file slice of this partition has no base file.
+        ([("city", "=", "la")], None, [(5, "Eve", V9_MOR_LOG_ONLY_INSERT[0])]),
+        # A log file deletes every row of this partition.
+        ([("city", "=", "nyc")], None, []),
+        (
+            None,
+            {"hoodie.read.use.read_optimized.mode": "true"},
+            [
+                (1, "Alice", V9_MOR_INSERT[0]),
+                (2, "Bob", V9_MOR_INSERT[0]),
+                (3, "Carol", V9_MOR_INSERT[0]),
+                (4, "Dan", V9_MOR_INSERT[0]),
+            ],
+        ),
+    ],
+)
+def test_hudi_snapshot_query_mor_table(
+    ray_start_regular_shared, local_path, filters, hudi_options, expected
+):
+    table_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
+
+    ds = ray.data.read_hudi(table_path, filters=filters, hudi_options=hudi_options)
+
+    # Count before reading the rows, to catch a wrong row count in the metadata of
+    # the read tasks.
+    assert ds.count() == len(expected)
+    rows = _select_rows(ds, ["id", "name", "_hoodie_commit_time"], sort_key="id")
+    assert [tuple(row.values()) for row in rows] == expected
+
+
+def test_hudi_input_files_mor_table(ray_start_regular_shared, local_path):
+    table_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
+
+    input_files = ray.data.read_hudi(table_path).input_files()
+
+    assert sorted(os.path.relpath(path, table_path) for path in input_files) == sorted(
+        os.path.join(partition, name)
+        for partition in ("city=la", "city=nyc", "city=sf")
+        for name in os.listdir(os.path.join(table_path, partition))
+        if name != ".hoodie_partition_metadata"
+    )
+
+
+@pytest.mark.parametrize(
+    "start_ts,end_ts,expected",
+    [
+        (V9_MOR_INSERT[1], None, [(2, "Bobby"), (5, "Eve")]),
+        (V9_MOR_INSERT[1], V9_MOR_UPDATE[1], [(2, "Bobby")]),
+        ("0", None, [(1, "Alice"), (2, "Bobby"), (5, "Eve")]),
+        (V9_MOR_LOG_ONLY_INSERT[1], None, []),
+    ],
+)
+def test_hudi_incremental_query_mor_table(
+    ray_start_regular_shared, local_path, start_ts, end_ts, expected
+):
+    table_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
+    hudi_options = {"hoodie.read.file_group.start_timestamp": start_ts}
+    if end_ts is not None:
+        hudi_options["hoodie.read.file_group.end_timestamp"] = end_ts
+
+    ds = ray.data.read_hudi(
+        table_path, query_type="incremental", hudi_options=hudi_options
+    )
+
+    rows = _select_rows(ds, ["id", "name"], sort_key="id")
+    assert [tuple(row.values()) for row in rows] == expected
+
+
 def test_hudi_rejects_pickle_object_columns(ray_start_regular_shared, local_path):
     """A tampered base data file must not be able to run its embedded pickle."""
     table_path = _get_hudi_table_path(None, local_path, "v6_trips_8i1u")

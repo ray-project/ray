@@ -53,12 +53,7 @@ class HudiDatasource(Datasource):
 
         table_uri = self._table_uri
         storage_options = self._storage_options
-        hudi_options = {
-            **self._hudi_options,
-            # Restrain reading only on parquet files (read optimized mode) for
-            # now. This won't affect reading COW.
-            "hoodie.read.use.read_optimized.mode": "true",
-        }
+        hudi_options = self._hudi_options
 
         def _build_table():
             from hudi import HudiTableBuilder
@@ -132,10 +127,15 @@ class HudiDatasource(Datasource):
                 # within a physical partition. Records stored in a file slice
                 # are associated with a commit on the Hudi table's timeline.
                 # For more info, see https://hudi.apache.org/docs/file_layouts
-                base_file_path = file_slice.base_file_relative_path()
+                # A slice with only log files has no base file name, and the base
+                # file path reported for it is not a file.
+                base_file_path = (
+                    file_slice.base_file_relative_path()
+                    if file_slice.base_file_name
+                    else ""
+                )
                 log_file_paths = file_slice.log_files_relative_paths()
                 file_slice_paths.append((base_file_path, log_file_paths))
-                # hudi-rs returns an empty base file path for log-only slices.
                 for relative_path in [base_file_path, *log_file_paths]:
                     if relative_path:
                         input_files.append(os.path.join(self._table_uri, relative_path))
