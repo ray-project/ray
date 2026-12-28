@@ -8,7 +8,7 @@ from ray.data._internal.planner.plan_udf_map_op import _make_block_filter
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
 from ray.data.datatype import DataType
-from ray.data.expressions import col, monotonically_increasing_id, random, udf
+from ray.data.expressions import UDFExpr, col, monotonically_increasing_id, random
 
 SCHEMA = pa.schema([("k", pa.int64()), ("score", pa.int64())])
 
@@ -43,7 +43,7 @@ def test_null_rejecting_filter_skips_sparse_block(block, predicate, monkeypatch)
 
     assert type(result) is type(block)
     assert BlockAccessor.for_block(result).num_rows() == 0
-    assert BlockAccessor.for_block(result).column_names() == ["k"]
+    assert BlockAccessor.for_block(result).to_arrow().column_names == ["k"]
     if isinstance(block, pd.DataFrame):
         pd.testing.assert_index_equal(result.index, block.index[:0])
 
@@ -72,7 +72,7 @@ def test_sparse_block_advances_task_counters(predicate, as_pandas):
     dropped, actual = run(sparse, complete)
     _, expected = run(null_filled, complete)
 
-    assert BlockAccessor.for_block(dropped).column_names() == ["k"]
+    assert BlockAccessor.for_block(dropped).to_arrow().column_names == ["k"]
     assert _column(dropped, "k") == []
     assert _column(expected, "k")
     assert _column(actual, "k") == _column(expected, "k")
@@ -84,6 +84,14 @@ def test_sparse_block_advances_task_counters(predicate, as_pandas):
     "predicate, expected",
     [
         pytest.param(col("score").is_null(), [1, 2], id="is_null"),
+        pytest.param(col("score") != 0, [], id="not_equal"),
+        pytest.param(~(col("score") == 0), [], id="negated_equality"),
+        pytest.param((col("score") != 0).is_null(), [1, 2], id="comparison_is_null"),
+        pytest.param((col("score") != 0) | (col("k") == 2), [2], id="nullable_or"),
+        pytest.param(col("score").abs() != 0, [], id="abs"),
+        pytest.param(
+            col("score").cast(DataType.from_arrow(pa.float64())) != 0, [], id="cast"
+        ),
         pytest.param((col("k") == 2) | (col("score") > 0), [2], id="or"),
         pytest.param(col("score").is_null() & (col("k") == 1), [1], id="and"),
         pytest.param((col("score") + 1) > 0, [], id="arithmetic"),
@@ -96,9 +104,9 @@ def test_filter_evaluates_missing_column_as_nulls(
     result = _make_block_filter(predicate, SCHEMA)(block)
 
     # The missing column decides which rows pass but isn't added.
-    assert BlockAccessor.for_block(result).column_names() == ["k"]
+    assert BlockAccessor.for_block(result).to_arrow().column_names == ["k"]
     assert _column(result, "k") == expected
-    assert BlockAccessor.for_block(block).column_names() == ["k"]
+    assert BlockAccessor.for_block(block).to_arrow().column_names == ["k"]
 
 
 @pytest.mark.parametrize("block", SPARSE_BLOCKS)
@@ -114,19 +122,71 @@ def test_filter_missing_column_without_pandas_arrow_dtype(block, data_type):
     schema = pa.schema([("k", pa.int64()), ("payload", data_type)])
     result = _make_block_filter(col("payload").is_null(), schema)(block)
     assert _column(result, "k") == [1, 2]
+    result = _make_block_filter(col("payload") != "inactive", schema)(block)
+    assert _column(result, "k") == []
 
 
-def test_missing_pandas_column_keeps_its_name():
-    names = []
+def test_sparse_pandas_filter_only_converts_referenced_columns():
+    # The mixed object column cannot be converted to a native Arrow array.
+    block = pd.DataFrame(
+        {"k": [1, 2, 3], "extra": ["a", 1, "c"]},
+        index=pd.Index([7, 4, 7], name="row"),
+    )
+    schema = pa.schema([("k", pa.int64()), ("status", pa.string())])
+    predicate = (col("status").str.upper() != "X") | (col("k") == 3)
+    result = _make_block_filter(predicate, schema)(block)
+    pd.testing.assert_frame_equal(result, block.iloc[[2]])
 
-    @udf(return_dtype=DataType.bool())
+
+def test_sparse_pandas_filter_uses_arrow_null_semantics_for_nan():
+    block = pd.DataFrame({"k": [float("nan"), 1.0, 2.0]})
+    schema = pa.schema([("k", pa.float64()), ("score", pa.int64())])
+    predicate = col("score").is_null() & (col("k") != 1.0)
+    result = _make_block_filter(predicate, schema)(block)
+    pd.testing.assert_frame_equal(result, block.iloc[[2]])
+
+
+def test_sparse_pandas_filter_reports_unconvertible_column():
+    block = pd.DataFrame({"k": ["a", 1]})
+    predicate = col("score").is_null() & (col("k") == "a")
+    with pytest.raises(ValueError, match="filter column 'k'"):
+        _make_block_filter(predicate, SCHEMA)(block)
+
+
+def test_sparse_pandas_filter_rejects_duplicate_column():
+    block = pd.DataFrame([[1, 2]], columns=["k", "k"])
+    predicate = (col("score") > 0) & (col("k") > 0)
+    with pytest.raises(KeyError, match="Ambiguous filter column 'k'"):
+        _make_block_filter(predicate, SCHEMA)(block)
+
+
+def _make_score_udf_filter(fn):
+    predicate = UDFExpr(
+        fn=fn, args=[col("score")], kwargs={}, data_type=DataType.from_arrow(pa.bool_())
+    )
+    return _make_block_filter(predicate, SCHEMA)
+
+
+def test_missing_pandas_column_udf_receives_typed_arrow_nulls():
     def is_null(column):
-        names.append(column.name)
+        assert column.type == pa.int64()
+        assert column.null_count == 2
+        return column.is_null()
+
+    block = pd.DataFrame({"k": [1, 2]})
+    result = _make_score_udf_filter(is_null)(block)
+    pd.testing.assert_frame_equal(result, block)
+
+
+def test_complete_pandas_block_preserves_udf_series():
+    block = pd.DataFrame({"k": [1, 2], "score": [None, 1]}, index=[7, 4])
+
+    def is_null(column):
+        pd.testing.assert_series_equal(column, block["score"])
         return column.isna()
 
-    result = _make_block_filter(is_null(col("score")), SCHEMA)(pd.DataFrame({"k": [1]}))
-    assert names == ["score"]
-    assert _column(result, "k") == [1]
+    result = _make_score_udf_filter(is_null)(block)
+    pd.testing.assert_frame_equal(result, block.iloc[[0]])
 
 
 @pytest.mark.parametrize("block", SPARSE_BLOCKS)
@@ -168,6 +228,16 @@ def test_non_boolean_filter_raises_on_sparse_block():
         filter_block(pa.table({"k": [1], "score": [1]}))
     with pytest.raises(pa.ArrowNotImplementedError):
         filter_block(pa.table({"k": [1]}))
+    with pytest.raises(TypeError, match="boolean array"):
+        filter_block(pd.DataFrame({"k": [1]}))
+
+
+def test_sparse_pandas_filter_rejects_wrong_length_mask():
+    def first_only(column):
+        return column.is_null().slice(0, 1)
+
+    with pytest.raises(ValueError, match="one value per row"):
+        _make_score_udf_filter(first_only)(pd.DataFrame({"k": [1, 2]}))
 
 
 if __name__ == "__main__":

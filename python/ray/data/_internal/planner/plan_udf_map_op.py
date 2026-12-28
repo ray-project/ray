@@ -255,6 +255,31 @@ def plan_streaming_repartition_op(
     return operator
 
 
+def _sparse_filter_input(
+    block: Block,
+    predicate_columns: List[str],
+    missing_types: Dict[str, pa.DataType],
+) -> pa.Table:
+    """Project just the predicate inputs, including any typed nulls, into Arrow."""
+    columns = {}
+    for name in predicate_columns:
+        if name in missing_types:
+            columns[name] = pa.nulls(len(block), type=missing_types[name])
+        elif isinstance(block, pa.Table):
+            columns[name] = block[name]
+        else:
+            column = block[name]
+            if isinstance(column, pd.DataFrame):
+                raise KeyError(f"Ambiguous filter column {name!r} in pandas block")
+            try:
+                columns[name] = pa.Array.from_pandas(column)
+            except (pa.ArrowException, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Cannot convert filter column {name!r} to Arrow"
+                ) from exc
+    return pa.table(columns)
+
+
 def _make_block_filter(
     predicate_expr: "Expr", schema: Optional[Schema]
 ) -> Callable[[Block], Block]:
@@ -292,9 +317,10 @@ def _make_block_filter(
         absent = [name for name in predicate_columns if name not in present]
         if not absent:
             return accessor.filter(predicate_expr)
+        # Look up every absent column before skipping so a typo still raises.
+        missing_types = {name: declared_types[name] for name in absent}
         if (
             can_skip
-            and all(name in declared_types for name in absent)
             # Evaluating a duplicated column raises, so don't skip over one.
             and len(present) == len(column_names)
             and predicate_expr._is_null_rejecting(absent)
@@ -307,14 +333,23 @@ def _make_block_filter(
             eval_expr,
         )
 
-        mask = eval_expr(
-            predicate_expr,
-            block,
-            missing_columns={
-                name: declared_types[name] for name in absent if name in declared_types
-            },
-        )
-        return block.filter(mask) if isinstance(block, pa.Table) else block[mask]
+        # Evaluate the whole predicate in Arrow, as the join would. Converting
+        # even an intermediate null to pandas can make NaN != value pass.
+        inputs = _sparse_filter_input(block, predicate_columns, missing_types)
+        mask = eval_expr(predicate_expr, inputs)
+        if isinstance(block, pa.Table):
+            return block.filter(mask)
+
+        # A non-boolean array would select positions instead of filtering rows.
+        if not isinstance(mask, (pa.Array, pa.ChunkedArray)) or not pa.types.is_boolean(
+            mask.type
+        ):
+            raise TypeError("Filter expression must return a boolean array")
+        if len(mask) != len(block):
+            raise ValueError("Filter expression must return one value per row")
+        # Drop nulls only at the final selection. Index by position so duplicate
+        # pandas index labels and the original column dtypes survive.
+        return block.iloc[mask.fill_null(False).to_numpy(zero_copy_only=False)]
 
     return filter_block
 

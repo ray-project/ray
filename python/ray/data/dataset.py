@@ -2194,10 +2194,13 @@ class Dataset:
             A new :class:`Dataset` containing only the rows that satisfy the predicate.
 
         Note:
-            Expression filters treat columns declared by the input schema but
-            missing from an individual block as null, without adding them to the
-            output. References to columns absent from the input schema still
-            raise an error.
+            If an expression references a column declared by the input Arrow
+            schema but missing from a block, the filter treats it as null
+            without adding it to the output. On such blocks the expression
+            uses Arrow null semantics, even for pandas inputs. Referenced
+            pandas columns must be convertible to Arrow, and expression UDFs
+            receive Arrow arrays. Undeclared missing columns still raise an
+            error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)

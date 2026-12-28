@@ -2747,6 +2747,41 @@ def test_join_filter_missing_payload_after_rename(
     assert result.take_all() == expected
 
 
+@pytest.mark.parametrize(
+    "status,predicate",
+    [
+        pytest.param(
+            pa.array(["active", "inactive"]).dictionary_encode(),
+            col("status") != "inactive",
+            id="dictionary",
+        ),
+        pytest.param(
+            pa.array(["active", "inactive"]),
+            col("status").str.upper() != "INACTIVE",
+            id="upper",
+        ),
+    ],
+)
+def test_join_filter_sparse_pandas_matches_materialized(
+    ray_start_regular_shared_2_cpus, restore_data_context, status, predicate
+):
+    restore_data_context.enable_pandas_block = True
+    restore_data_context.enable_arrow_backed_pandas_conversion = True
+
+    def build():
+        left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 5]}))
+        right = ray.data.from_blocks(
+            [pa.table({"k": [1, 2], "status": status}), pd.DataFrame({"k": [3, 5]})]
+        )
+        return left.join(right, join_type="inner", on=("k",), num_partitions=2)
+
+    # Materializing first lets the join restore status before filtering.
+    # Pushing the filter into the right input must reject the same null rows.
+    expected = build().materialize().filter(expr=predicate).take_all()
+    assert expected == [{"k": 1, "status": "active"}]
+    assert build().filter(expr=predicate).take_all() == expected
+
+
 if __name__ == "__main__":
     import sys
 
