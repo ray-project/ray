@@ -5438,8 +5438,8 @@ def read_hudi(
             one of ``"="``, ``"!="``, ``"<"``, ``"<="``, ``">"``, ``">="``.
             Currently, only filters on partition columns will be effective.
         hudi_options: A dictionary of Hudi options to pass to the Hudi reader. Reads
-            of a Merge-on-Read table merge the log files, which needs ``hudi>=0.7.0``
-            for data that is only in log files. To read only the base files, set
+            of a Merge-on-Read table merge the log files, which needs
+            ``hudi>=0.7.0``. To read only the base files, set
             ``hoodie.read.use.read_optimized.mode`` to ``"true"``. Merging fails if
             the table uses a custom merger or payload class that ``hudi`` doesn't
             implement. Read such a table with this option instead, which leaves out

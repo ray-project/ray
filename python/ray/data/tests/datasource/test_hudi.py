@@ -270,6 +270,21 @@ def test_hudi_snapshot_query_v6_mor_table(ray_start_regular_shared, local_path):
     ]
 
 
+def test_hudi_mor_table_requires_hudi_0_7(
+    ray_start_regular_shared, local_path, monkeypatch
+):
+    monkeypatch.setattr("hudi.__version__", "0.6.0")
+    mor_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
+    cow_path = _get_hudi_table_path(None, local_path, "v8_nonpartitioned")
+
+    with pytest.raises(ImportError, match="requires hudi>=0.7.0"):
+        ray.data.read_hudi(mor_path).materialize()
+
+    read_optimized = {"hoodie.read.use.read_optimized.mode": "true"}
+    assert ray.data.read_hudi(mor_path, hudi_options=read_optimized).count() == 4
+    assert ray.data.read_hudi(cow_path).count() > 0
+
+
 def test_hudi_input_files_mor_table(ray_start_regular_shared, local_path):
     table_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
 

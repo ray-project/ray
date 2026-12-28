@@ -3,6 +3,8 @@ import os
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
+from packaging.version import parse as parse_version
+
 from ray.data._internal.util import _check_import
 from ray.data.block import BlockMetadata
 from ray.data.datasource.datasource import Datasource, ReadTask
@@ -47,6 +49,7 @@ class HudiDatasource(Datasource):
         per_task_row_limit: Optional[int] = None,
         data_context: Optional["DataContext"] = None,
     ) -> List["ReadTask"]:
+        import hudi
         import numpy as np
         import pyarrow
         from hudi import HudiQueryType as HudiRsQueryType, HudiReadOptions
@@ -87,6 +90,19 @@ class HudiDatasource(Datasource):
                 yield table
 
         hudi_table = _build_table()
+
+        if (
+            hudi_table.is_mor
+            and hudi_options.get("hoodie.read.use.read_optimized.mode") != "true"
+            and parse_version(hudi.__version__) < parse_version("0.7.0")
+        ):
+            raise ImportError(
+                "Reading a Hudi Merge-on-Read table requires hudi>=0.7.0, but "
+                f"hudi=={hudi.__version__} is installed. Earlier versions can skip "
+                "data that is only in log files. Upgrade hudi, or set "
+                "'hoodie.read.use.read_optimized.mode' to 'true' in `hudi_options` "
+                "to read only the base files."
+            )
 
         logger.info("Collecting file slices for Hudi table at: %s", self._table_uri)
 
