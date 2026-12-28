@@ -188,8 +188,10 @@ class WorkerPoolInterface : public IOWorkerPoolInterface {
 
   virtual ~WorkerPoolInterface() = default;
 
-  virtual void HandleJobStarted(const JobID &job_id,
-                                const rpc::JobConfig &job_config) = 0;
+  /// Returns true if a worker request was blocked on this job config.
+  virtual bool HandleJobStarted(const JobID &job_id,
+                                const rpc::JobConfig &job_config,
+                                bool is_dead = false) = 0;
 
   virtual void HandleJobFinished(const JobID &job_id) = 0;
 
