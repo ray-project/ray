@@ -1821,12 +1821,12 @@ def test_restore_and_restore_many_worker_selector_and_validation(fake, tmp_path)
     assert len(fake.ops("fork")) == before_forks
 
     # Default, explicit override, and {} (explicitly clears backend default).
-    rt.restore(ck)
-    rt.restore(ck, worker_selector={"domain": "dom-1"})
-    rt.restore(ck, worker_selector={})
-    rt.restore_many(ck, count=2)
-    rt.restore_many(ck, count=2, worker_selector={"domain": "dom-2"})
-    rt.restore_many(ck, count=2, worker_selector={})
+    r_def = rt.restore(ck)
+    r_ovr = rt.restore(ck, worker_selector={"domain": "dom-1"})
+    r_clr = rt.restore(ck, worker_selector={})
+    rm_def = rt.restore_many(ck, count=2)
+    rm_ovr = rt.restore_many(ck, count=2, worker_selector={"domain": "dom-2"})
+    rm_clr = rt.restore_many(ck, count=2, worker_selector={})
     selectors = [o["selector"] for o in fake.ops("fork")[before_forks:]]
     assert selectors == [
         {"pool": "default"},
@@ -1836,6 +1836,16 @@ def test_restore_and_restore_many_worker_selector_and_validation(fake, tmp_path)
         {"domain": "dom-2"},
         {},
     ]
+    # Recorded _meta worker_selector matches effective placement and does not alias.
+    assert sb._meta.get(r_def)["worker_selector"] == {"pool": "default"}
+    assert sb._meta.get(r_ovr)["worker_selector"] == {"domain": "dom-1"}
+    assert sb._meta.get(r_clr)["worker_selector"] is None
+    assert sb._meta.get(rm_def[0])["worker_selector"] == {"pool": "default"}
+    ws_0 = sb._meta.get(rm_ovr[0])["worker_selector"]
+    ws_1 = sb._meta.get(rm_ovr[1])["worker_selector"]
+    assert ws_0 == {"domain": "dom-2"} and ws_1 == {"domain": "dom-2"}
+    assert ws_0 is not ws_1
+    assert sb._meta.get(rm_clr[0])["worker_selector"] is None
 
 
 def test_fork_client_refused_errors_skip_delete_eventually(

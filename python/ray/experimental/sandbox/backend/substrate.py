@@ -2106,6 +2106,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         cpu: Optional[float],
         memory: Optional[Union[str, int, float]],
         workdir: Optional[str],
+        worker_selector: Optional[Dict[str, str]],
+        resume_in_place: bool,
         kwargs: Dict[str, Any],
     ) -> None:
         """Assemble and store independent metadata entries for restored sandboxes."""
@@ -2120,6 +2122,16 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             base_config["cpu"] = cpu
         if memory is not None:
             base_config["memory"] = memory
+        if not resume_in_place:
+            src_selector = base_config.get("worker_selector")
+            if worker_selector:
+                base_config["worker_selector"] = dict(worker_selector)
+            elif worker_selector is None and self.settings.worker_selector:
+                base_config["worker_selector"] = dict(self.settings.worker_selector)
+            elif src_selector is not None:
+                base_config["worker_selector"] = dict(src_selector)
+            else:
+                base_config["worker_selector"] = None
         # The checkpoint's atespace, where a copy is made too.
         base_config["atespace"] = record.get("atespace") or self.settings.atespace
         for new_id in instance_ids:
@@ -2303,7 +2315,14 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 worker_selector=validated_selector,
             )
         self._record_restored_meta(
-            [new_id], record, cpu=cpu, memory=memory, workdir=workdir, kwargs=kwargs
+            [new_id],
+            record,
+            cpu=cpu,
+            memory=memory,
+            workdir=workdir,
+            worker_selector=validated_selector,
+            resume_in_place=resume_in_place,
+            kwargs=kwargs,
         )
         return new_id
 
@@ -2366,7 +2385,14 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             worker_selector=validated_selector,
         )
         self._record_restored_meta(
-            copies, record, cpu=cpu, memory=memory, workdir=workdir, kwargs=kwargs
+            copies,
+            record,
+            cpu=cpu,
+            memory=memory,
+            workdir=workdir,
+            worker_selector=validated_selector,
+            resume_in_place=False,
+            kwargs=kwargs,
         )
         return copies
 
