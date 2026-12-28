@@ -281,6 +281,15 @@ Parquet
 
    read_parquet
 
+PDF
+^^^
+
+.. autosummary::
+   :nosignatures:
+   :toctree: doc/
+
+   read_pdfs
+
 Python Objects
 ^^^^^^^^^^^^^^
 
