@@ -163,13 +163,14 @@ class SupportsMinMaxPushdown(ABC):
     Mix this in when your file statistics give exact bounds. Your scanner
     should:
 
-    1. Return ``None`` from :meth:`push_min_max` when a filter or limit was
-       pushed, or when a column's values don't come from the file (folder
-       or synthesized columns) or its statistics may be rounded or truncated.
+    1. Return ``None`` from :meth:`push_min_max` when a limit was pushed, or
+       when a column's values don't come from the file (folder or
+       synthesized columns) or its statistics may be rounded or truncated.
     2. Read only the pushed columns.
     3. Have its reader yield, in place of each part it skips, rows with that
        part's minimum, maximum and nulls, and read the parts whose statistics
-       can't give them.
+       can't give them. Under a filter, skip only parts whose every row
+       passes it.
     """
 
     @abstractmethod

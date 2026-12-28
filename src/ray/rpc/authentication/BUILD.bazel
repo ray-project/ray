@@ -40,7 +40,10 @@ ray_cc_library(
     name = "k8s_util",
     srcs = ["k8s_util.cc"],
     hdrs = ["k8s_util.h"],
-    visibility = ["//src/ray/gcs/leader_election:__pkg__"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/gcs/leader_election:__pkg__",
+    ],
     deps = [
         ":authentication_token",
         ":k8s_constants",
@@ -48,6 +51,9 @@ ray_cc_library(
         "//src/ray/util:logging",
         "@boost//:asio_ssl",
         "@boost//:beast",
+        "@boringssl//:crypto",
+        "@boringssl//:ssl",
+        "@com_google_absl//absl/strings",
         "@nlohmann_json",
     ],
 )
