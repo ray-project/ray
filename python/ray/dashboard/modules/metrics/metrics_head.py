@@ -149,8 +149,8 @@ class MetricsHead(SubprocessModule):
 
         grafana_iframe_host = os.environ.get(
             GRAFANA_IFRAME_HOST_ENV_VAR, self.grafana_host
-        )
-        path = f"{self.grafana_host}/{GRAFANA_HEALTHCHECK_PATH}"
+        ).rstrip("/")
+        path = f"{self.grafana_host.rstrip('/')}/{GRAFANA_HEALTHCHECK_PATH}"
         try:
             async with self.http_session.get(path) as resp:
                 if resp.status != 200:
