@@ -16,6 +16,7 @@ These guides show you how to complete common tasks with Ray Data. If you're new 
 loading-data
 inspecting-data
 transforming-data
+validating-data
 aggregating-data
 iterating-over-data
 joining-data

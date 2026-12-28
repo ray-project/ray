@@ -37,6 +37,16 @@ DatasetSummary
 .. autoclass:: DatasetSummary
     :members:
 
+Exceptions
+----------
+.. currentmodule:: ray.data.exceptions
+
+.. autosummary::
+  :nosignatures:
+  :toctree: doc/
+
+  DataQualityError
+
 Developer API
 -------------
 
