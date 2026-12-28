@@ -969,6 +969,7 @@ class TestCheckpointRestore(unittest.TestCase):
                 mock_prep.call_args.kwargs["_oci_spec_transform_fn"] is sample_transform
             )
 
+    @patch("ray.experimental.sandbox.backend.gvisor._TUN_DEVICE", os.devnull)
     def test_restore_regenerates_bundle_with_overrides(self):
         ckpt_dir = os.path.join(self.temp_dir, "existing_config_checkpoint")
         state_dir = os.path.join(ckpt_dir, "state")

@@ -188,6 +188,7 @@ class Sandbox:
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
+        user: Optional[str] = None,
     ) -> ExecResult:
         """Execute a command inside the sandbox.
 
@@ -198,12 +199,22 @@ class Sandbox:
             env: Environment variables to set for the command.
             shell: Optional shell for string commands, overriding the
                 sandbox's configured shell (default /bin/bash).
+            user: Optional user to run as: a numeric uid, "uid:gid", or a
+                user (optionally ":group") name, resolved against the
+                /etc/passwd and /etc/group inside the running sandbox
+                (default: the image user).
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
         """
         return self.runtime.exec(
-            self.instance_id, command, timeout=timeout, cwd=cwd, env=env, shell=shell
+            self.instance_id,
+            command,
+            timeout=timeout,
+            cwd=cwd,
+            env=env,
+            shell=shell,
+            user=user,
         )
 
     def upload_file(self, local_path: str, remote_path: str) -> None:

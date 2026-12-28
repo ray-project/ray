@@ -1,6 +1,6 @@
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -219,6 +219,17 @@ def test_sandbox_runtime_create_variants():
     # Missing image should raise TypeError
     with pytest.raises(TypeError):
         rt.create(workdir="/workspace", cpu=1.0)
+
+
+def test_sandbox_exec_passes_the_user():
+    """The Sandbox actor class runs a command as the user it is given."""
+    sandbox = object.__new__(Sandbox.__ray_metadata__.modified_class)
+    sandbox.instance_id = "ray-sandbox-fake0001"
+    sandbox.runtime = Mock()
+    sandbox.exec("id -u", user="nobody")
+    assert sandbox.runtime.exec.call_args.kwargs["user"] == "nobody"
+    sandbox.exec("id -u")
+    assert sandbox.runtime.exec.call_args.kwargs["user"] is None
 
 
 if __name__ == "__main__":
