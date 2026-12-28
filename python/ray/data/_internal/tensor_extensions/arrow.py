@@ -204,9 +204,14 @@ class ArrowExtensionSerializeDeserializeCache(abc.ABC):
 
 @DeveloperAPI
 class ArrowConversionError(Exception):
-    """Error raised when there is an issue converting data to Arrow."""
+    """Error raised when there is an issue converting data to Arrow.
+
+    Native conversion errors render the column only when the message is
+    inspected or pickled. Subsequent accesses reuse the formatted message.
+    """
 
     MAX_DATA_STR_LEN = 200
+    _pending = None
 
     def __init__(
         self,
@@ -214,6 +219,15 @@ class ArrowConversionError(Exception):
         column_name: Optional[str] = None,
         pa_type: Optional["pa.DataType"] = None,
     ):
+        super().__init__(self._format_message(data_str, column_name, pa_type))
+
+    @classmethod
+    def _from_column_values(cls, values, column_name, pa_type):
+        error = cls.__new__(cls)
+        error._pending = (values, column_name, pa_type)
+        return error
+
+    def _format_message(self, data_str, column_name, pa_type) -> str:
         if len(data_str) > self.MAX_DATA_STR_LEN:
             data_str = data_str[: self.MAX_DATA_STR_LEN] + "..."
         if column_name is not None:
@@ -224,7 +238,38 @@ class ArrowConversionError(Exception):
             )
         else:
             message = f"Error converting data to Arrow: {data_str}"
-        super().__init__(message)
+        return message
+
+    def _render(self):
+        if self._pending is not None:
+            values, column_name, pa_type = self._pending
+            self.args = (self._format_message(str(values), column_name, pa_type),)
+
+    @property
+    def args(self):
+        self._render()
+        return super().args
+
+    @args.setter
+    def args(self, value):
+        Exception.args.__set__(self, value)
+        self._pending = None
+
+    def __str__(self):
+        self._render()
+        return super().__str__()
+
+    def __repr__(self):
+        self._render()
+        return super().__repr__()
+
+    def __reduce__(self):
+        return type(self)._from_message, self.args
+
+    @classmethod
+    def _from_message(cls, *args):
+        # The message already includes the column prefix and truncation.
+        return cls.__new__(cls, *args)
 
 
 @DeveloperAPI

@@ -1,5 +1,8 @@
 import gc
+import pickle
+import weakref
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 import numpy as np
 import pyarrow as pa
@@ -237,6 +240,40 @@ def test_pa_infer_type_failing_to_infer():
 
     # Arrow (17.0) seems to fallback to assume the dtype of the first element
     assert pa.string().equals(inferred_dtype)
+
+
+@pytest.mark.parametrize("first_read", [str, repr, attrgetter("args"), pickle.dumps])
+def test_arrow_conversion_error_renders_once(first_read):
+    class Values:
+        calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return "x" * 201
+
+    values = Values()
+    ref = weakref.ref(values)
+    error = ArrowConversionError._from_column_values(values, "c", pa.string())
+    assert values.calls == 0
+    result = first_read(error)
+    assert values.calls == 1
+
+    message = (
+        f"Error converting column 'c' (target type: string) to Arrow: {'x' * 200}..."
+    )
+    assert error.args == (message,)
+    assert str(error) == message
+    assert repr(error) == f"ArrowConversionError({message!r})"
+    assert values.calls == 1
+    del values
+    assert ref() is None
+
+    if first_read is pickle.dumps:
+        restored = pickle.loads(result)
+        assert type(restored) is ArrowConversionError
+        assert restored.args == (message,)
+    else:
+        assert result == first_read(error)
 
 
 def test_convert_to_pyarrow_array_object_ext_type_fallback():
