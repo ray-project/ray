@@ -3912,6 +3912,13 @@ static void init_top(mstate m, mchunkptr p, size_t psize) {
   p = (mchunkptr)((char*)p + offset);
   psize -= offset;
 
+#ifdef PLASMA_DLMALLOC_ON_INIT_TOP
+  if (!PLASMA_DLMALLOC_ON_INIT_TOP((void*)p, psize, TOP_FOOT_SIZE,
+                                   sizeof(struct malloc_tree_chunk))) {
+    return;
+  }
+#endif
+
   m->top = p;
   m->topsize = psize;
   p->head = psize | PINUSE_BIT;
@@ -4240,6 +4247,13 @@ static void* sys_alloc(mstate m, size_t nb) {
     }
 
     if (nb < m->topsize) { /* Allocate from new or extended top space */
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+      if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)m->top, m->topsize, nb,
+                                                 sizeof(struct malloc_tree_chunk), 1)) {
+        MALLOC_FAILURE_ACTION;
+        return 0;
+      }
+#endif
       size_t rsize = m->topsize -= nb;
       mchunkptr p = m->top;
       mchunkptr r = m->top = chunk_plus_offset(p, nb);
@@ -4374,6 +4388,8 @@ static int sys_trim(mstate m, size_t pad) {
    of free mainly in that the chunk need not be marked as inuse.
 */
 static void dispose_chunk(mstate m, mchunkptr p, size_t psize) {
+  mchunkptr orig_p = p;
+  size_t orig_psize = psize;
   mchunkptr next = chunk_plus_offset(p, psize);
   if (!pinuse(p)) {
     mchunkptr prev;
@@ -4394,6 +4410,11 @@ static void dispose_chunk(mstate m, mchunkptr p, size_t psize) {
       else if ((next->head & INUSE_BITS) == INUSE_BITS) {
         m->dvsize = psize;
         set_free_with_pinuse(p, psize, next);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+        PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                   is_small(psize) ? sizeof(struct malloc_chunk)
+                                                   : sizeof(struct malloc_tree_chunk));
+#endif
         return;
       }
     }
@@ -4412,12 +4433,21 @@ static void dispose_chunk(mstate m, mchunkptr p, size_t psize) {
           m->dv = 0;
           m->dvsize = 0;
         }
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+        PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, tsize,
+                                   sizeof(struct malloc_tree_chunk));
+#endif
         return;
       }
       else if (next == m->dv) {
         size_t dsize = m->dvsize += psize;
         m->dv = p;
         set_size_and_pinuse_of_free_chunk(p, dsize);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+        PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, dsize,
+                                   is_small(dsize) ? sizeof(struct malloc_chunk)
+                                                   : sizeof(struct malloc_tree_chunk));
+#endif
         return;
       }
       else {
@@ -4427,6 +4457,11 @@ static void dispose_chunk(mstate m, mchunkptr p, size_t psize) {
         set_size_and_pinuse_of_free_chunk(p, psize);
         if (p == m->dv) {
           m->dvsize = psize;
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+          PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                     is_small(psize) ? sizeof(struct malloc_chunk)
+                                                     : sizeof(struct malloc_tree_chunk));
+#endif
           return;
         }
       }
@@ -4435,6 +4470,11 @@ static void dispose_chunk(mstate m, mchunkptr p, size_t psize) {
       set_free_with_pinuse(p, psize, next);
     }
     insert_chunk(m, p, psize);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+    PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                               is_small(psize) ? sizeof(struct malloc_chunk)
+                                               : sizeof(struct malloc_tree_chunk));
+#endif
   }
   else {
     CORRUPTION_ERROR_ACTION(m);
@@ -4498,6 +4538,17 @@ static void* tmalloc_large(mstate m, size_t nb) {
       mchunkptr r = chunk_plus_offset(v, nb);
       assert(chunksize(v) == rsize + nb);
       if (RTCHECK(ok_next(v, r))) {
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+        size_t actual_alloc = (rsize < MIN_CHUNK_SIZE) ? (rsize + nb) : nb;
+        size_t rem_bk = (rsize < MIN_CHUNK_SIZE)
+                            ? 0
+                            : (is_small(rsize) ? sizeof(struct malloc_chunk)
+                                               : sizeof(struct malloc_tree_chunk));
+        if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)v, rsize + nb, actual_alloc,
+                                                   rem_bk, 0)) {
+          return 0;
+        }
+#endif
         unlink_large_chunk(m, v);
         if (rsize < MIN_CHUNK_SIZE)
           set_inuse_and_pinuse(m, v, (rsize + nb));
@@ -4536,6 +4587,17 @@ static void* tmalloc_small(mstate m, size_t nb) {
     mchunkptr r = chunk_plus_offset(v, nb);
     assert(chunksize(v) == rsize + nb);
     if (RTCHECK(ok_next(v, r))) {
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+      size_t actual_alloc = (rsize < MIN_CHUNK_SIZE) ? (rsize + nb) : nb;
+      size_t rem_bk = (rsize < MIN_CHUNK_SIZE)
+                          ? 0
+                          : (is_small(rsize) ? sizeof(struct malloc_chunk)
+                                             : sizeof(struct malloc_tree_chunk));
+      if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)v, rsize + nb, actual_alloc,
+                                                 rem_bk, 0)) {
+        return 0;
+      }
+#endif
       unlink_large_chunk(m, v);
       if (rsize < MIN_CHUNK_SIZE)
         set_inuse_and_pinuse(m, v, (rsize + nb));
@@ -4598,6 +4660,13 @@ void* dlmalloc(size_t bytes) {
         b = smallbin_at(gm, idx);
         p = b->fd;
         assert(chunksize(p) == small_index2size(idx));
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+        if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)p, small_index2size(idx),
+                                                   small_index2size(idx), 0, 0)) {
+          mem = 0;
+          goto postaction;
+        }
+#endif
         unlink_first_small_chunk(gm, b, p, idx);
         set_inuse_and_pinuse(gm, p, small_index2size(idx));
         mem = chunk2mem(p);
@@ -4616,8 +4685,18 @@ void* dlmalloc(size_t bytes) {
           b = smallbin_at(gm, i);
           p = b->fd;
           assert(chunksize(p) == small_index2size(i));
-          unlink_first_small_chunk(gm, b, p, i);
           rsize = small_index2size(i) - nb;
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+          int is_remainderless = (SIZE_T_SIZE != 4 && rsize < MIN_CHUNK_SIZE);
+          size_t actual_alloc = is_remainderless ? small_index2size(i) : nb;
+          size_t rem_bk = is_remainderless ? 0 : sizeof(struct malloc_chunk);
+          if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)p, small_index2size(i),
+                                                     actual_alloc, rem_bk, 0)) {
+            mem = 0;
+            goto postaction;
+          }
+#endif
+          unlink_first_small_chunk(gm, b, p, i);
           /* Fit here cannot be remainderless if 4byte sizes */
           if (SIZE_T_SIZE != 4 && rsize < MIN_CHUNK_SIZE)
             set_inuse_and_pinuse(gm, p, small_index2size(i));
@@ -4632,9 +4711,17 @@ void* dlmalloc(size_t bytes) {
           goto postaction;
         }
 
-        else if (gm->treemap != 0 && (mem = tmalloc_small(gm, nb)) != 0) {
-          check_malloced_chunk(gm, mem, nb);
-          goto postaction;
+        else if (gm->treemap != 0) {
+          mem = tmalloc_small(gm, nb);
+          if (mem != 0) {
+            check_malloced_chunk(gm, mem, nb);
+            goto postaction;
+          }
+#ifdef PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE
+          if (PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE()) {
+            goto postaction;
+          }
+#endif
         }
       }
     }
@@ -4642,15 +4729,35 @@ void* dlmalloc(size_t bytes) {
       nb = MAX_SIZE_T; /* Too big to allocate. Force failure (in sys alloc) */
     else {
       nb = pad_request(bytes);
-      if (gm->treemap != 0 && (mem = tmalloc_large(gm, nb)) != 0) {
-        check_malloced_chunk(gm, mem, nb);
-        goto postaction;
+      if (gm->treemap != 0) {
+        mem = tmalloc_large(gm, nb);
+        if (mem != 0) {
+          check_malloced_chunk(gm, mem, nb);
+          goto postaction;
+        }
+#ifdef PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE
+        if (PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE()) {
+          goto postaction;
+        }
+#endif
       }
     }
 
     if (nb <= gm->dvsize) {
       size_t rsize = gm->dvsize - nb;
       mchunkptr p = gm->dv;
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+      size_t actual_alloc = (rsize >= MIN_CHUNK_SIZE) ? nb : gm->dvsize;
+      size_t rem_bk = (rsize >= MIN_CHUNK_SIZE)
+                          ? (is_small(rsize) ? sizeof(struct malloc_chunk)
+                                             : sizeof(struct malloc_tree_chunk))
+                          : 0;
+      if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)p, gm->dvsize, actual_alloc,
+                                                 rem_bk, 0)) {
+        mem = 0;
+        goto postaction;
+      }
+#endif
       if (rsize >= MIN_CHUNK_SIZE) { /* split dv */
         mchunkptr r = gm->dv = chunk_plus_offset(p, nb);
         gm->dvsize = rsize;
@@ -4669,6 +4776,13 @@ void* dlmalloc(size_t bytes) {
     }
 
     else if (nb < gm->topsize) { /* Split top */
+#ifdef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+      if (!PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE((void*)gm->top, gm->topsize, nb,
+                                                 sizeof(struct malloc_tree_chunk), 1)) {
+        mem = 0;
+        goto postaction;
+      }
+#endif
       size_t rsize = gm->topsize -= nb;
       mchunkptr p = gm->top;
       mchunkptr r = gm->top = chunk_plus_offset(p, nb);
@@ -4713,7 +4827,9 @@ void dlfree(void* mem) {
     if (!PREACTION(fm)) {
       check_inuse_chunk(fm, p);
       if (RTCHECK(ok_address(fm, p) && ok_inuse(p))) {
+        mchunkptr orig_p = p;
         size_t psize = chunksize(p);
+        size_t orig_psize = psize;
         mchunkptr next = chunk_plus_offset(p, psize);
         if (!pinuse(p)) {
           size_t prevsize = p->prev_foot;
@@ -4734,6 +4850,12 @@ void dlfree(void* mem) {
               else if ((next->head & INUSE_BITS) == INUSE_BITS) {
                 fm->dvsize = psize;
                 set_free_with_pinuse(p, psize, next);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+                PLASMA_DLMALLOC_AFTER_FREE(
+                    (void*)orig_p, orig_psize, (void*)p, psize,
+                    is_small(psize) ? sizeof(struct malloc_chunk)
+                                    : sizeof(struct malloc_tree_chunk));
+#endif
                 goto postaction;
               }
             }
@@ -4754,12 +4876,22 @@ void dlfree(void* mem) {
               }
               if (should_trim(fm, tsize))
                 sys_trim(fm, 0);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+              PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)fm->top,
+                                         fm->topsize, sizeof(struct malloc_tree_chunk));
+#endif
               goto postaction;
             }
             else if (next == fm->dv) {
               size_t dsize = fm->dvsize += psize;
               fm->dv = p;
               set_size_and_pinuse_of_free_chunk(p, dsize);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+              PLASMA_DLMALLOC_AFTER_FREE(
+                  (void*)orig_p, orig_psize, (void*)p, dsize,
+                  is_small(dsize) ? sizeof(struct malloc_chunk)
+                                  : sizeof(struct malloc_tree_chunk));
+#endif
               goto postaction;
             }
             else {
@@ -4769,6 +4901,12 @@ void dlfree(void* mem) {
               set_size_and_pinuse_of_free_chunk(p, psize);
               if (p == fm->dv) {
                 fm->dvsize = psize;
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+                PLASMA_DLMALLOC_AFTER_FREE(
+                    (void*)orig_p, orig_psize, (void*)p, psize,
+                    is_small(psize) ? sizeof(struct malloc_chunk)
+                                    : sizeof(struct malloc_tree_chunk));
+#endif
                 goto postaction;
               }
             }
@@ -4776,6 +4914,16 @@ void dlfree(void* mem) {
           else
             set_free_with_pinuse(p, psize, next);
 
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+          if (is_small(psize)) {
+            PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                       sizeof(struct malloc_chunk));
+          }
+          else {
+            PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                       sizeof(struct malloc_tree_chunk));
+          }
+#endif
           if (is_small(psize)) {
             insert_small_chunk(fm, p, psize);
             check_free_chunk(fm, p);
@@ -5641,7 +5789,9 @@ void mspace_free(mspace msp, void* mem) {
     if (!PREACTION(fm)) {
       check_inuse_chunk(fm, p);
       if (RTCHECK(ok_address(fm, p) && ok_inuse(p))) {
+        mchunkptr orig_p = p;
         size_t psize = chunksize(p);
+        size_t orig_psize = psize;
         mchunkptr next = chunk_plus_offset(p, psize);
         if (!pinuse(p)) {
           size_t prevsize = p->prev_foot;
@@ -5662,6 +5812,12 @@ void mspace_free(mspace msp, void* mem) {
               else if ((next->head & INUSE_BITS) == INUSE_BITS) {
                 fm->dvsize = psize;
                 set_free_with_pinuse(p, psize, next);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+                PLASMA_DLMALLOC_AFTER_FREE(
+                    (void*)orig_p, orig_psize, (void*)p, psize,
+                    is_small(psize) ? sizeof(struct malloc_chunk)
+                                    : sizeof(struct malloc_tree_chunk));
+#endif
                 goto postaction;
               }
             }
@@ -5682,12 +5838,22 @@ void mspace_free(mspace msp, void* mem) {
               }
               if (should_trim(fm, tsize))
                 sys_trim(fm, 0);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+              PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)fm->top,
+                                         fm->topsize, sizeof(struct malloc_tree_chunk));
+#endif
               goto postaction;
             }
             else if (next == fm->dv) {
               size_t dsize = fm->dvsize += psize;
               fm->dv = p;
               set_size_and_pinuse_of_free_chunk(p, dsize);
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+              PLASMA_DLMALLOC_AFTER_FREE(
+                  (void*)orig_p, orig_psize, (void*)p, dsize,
+                  is_small(dsize) ? sizeof(struct malloc_chunk)
+                                  : sizeof(struct malloc_tree_chunk));
+#endif
               goto postaction;
             }
             else {
@@ -5697,6 +5863,12 @@ void mspace_free(mspace msp, void* mem) {
               set_size_and_pinuse_of_free_chunk(p, psize);
               if (p == fm->dv) {
                 fm->dvsize = psize;
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+                PLASMA_DLMALLOC_AFTER_FREE(
+                    (void*)orig_p, orig_psize, (void*)p, psize,
+                    is_small(psize) ? sizeof(struct malloc_chunk)
+                                    : sizeof(struct malloc_tree_chunk));
+#endif
                 goto postaction;
               }
             }
@@ -5704,6 +5876,16 @@ void mspace_free(mspace msp, void* mem) {
           else
             set_free_with_pinuse(p, psize, next);
 
+#ifdef PLASMA_DLMALLOC_AFTER_FREE
+          if (is_small(psize)) {
+            PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                       sizeof(struct malloc_chunk));
+          }
+          else {
+            PLASMA_DLMALLOC_AFTER_FREE((void*)orig_p, orig_psize, (void*)p, psize,
+                                       sizeof(struct malloc_tree_chunk));
+          }
+#endif
           if (is_small(psize)) {
             insert_small_chunk(fm, p, psize);
             check_free_chunk(fm, p);

@@ -36,7 +36,9 @@
 #include <unistd.h>
 #endif
 #include <cerrno>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ray/common/ray_config.h"
@@ -46,6 +48,24 @@ namespace plasma {
 
 void *fake_mmap(size_t);
 int fake_munmap(void *, int64_t);
+
+namespace internal {
+bool InvokeOnInitTopHook(void *top_chunk,
+                         size_t top_size,
+                         size_t top_foot_size,
+                         size_t leading_prefix);
+bool InvokeBeforeAllocateWriteHook(void *chunk_begin,
+                                   size_t source_size,
+                                   size_t alloc_size,
+                                   size_t remainder_bookkeeping,
+                                   bool is_top_split);
+bool InvokeHasAdmissionFailureHook();
+void InvokeAfterFreeHook(void *orig_chunk,
+                         size_t orig_size,
+                         void *final_chunk,
+                         size_t final_size,
+                         size_t leading_prefix);
+}  // namespace internal
 
 #define MMAP(s) fake_mmap(s)
 #define MUNMAP(a, s) fake_munmap(a, s)
@@ -60,8 +80,23 @@ int fake_munmap(void *, int64_t);
 // See https://github.com/ray-project/ray/issues/21310 for details.
 #define MALLOC_ALIGNMENT 64
 
+#define PLASMA_DLMALLOC_ON_INIT_TOP(top_p, top_sz, top_foot_sz, lead_k) \
+  ::plasma::internal::InvokeOnInitTopHook((top_p), (top_sz), (top_foot_sz), (lead_k))
+#define PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE(p, src_sz, nb, rem_bk, is_top) \
+  ::plasma::internal::InvokeBeforeAllocateWriteHook(                         \
+      (p), (src_sz), (nb), (rem_bk), (is_top) != 0)
+#define PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE() \
+  ::plasma::internal::InvokeHasAdmissionFailureHook()
+#define PLASMA_DLMALLOC_AFTER_FREE(orig_p, orig_sz, final_p, final_sz, lead_k) \
+  ::plasma::internal::InvokeAfterFreeHook(                                     \
+      (orig_p), (orig_sz), (final_p), (final_sz), (lead_k))
+
 #include "ray/thirdparty/dlmalloc.c"  // NOLINT
 
+#undef PLASMA_DLMALLOC_ON_INIT_TOP
+#undef PLASMA_DLMALLOC_BEFORE_ALLOCATE_WRITE
+#undef PLASMA_DLMALLOC_HAS_ADMISSION_FAILURE
+#undef PLASMA_DLMALLOC_AFTER_FREE
 #undef MMAP
 #undef MUNMAP
 #undef DIRECT_MMAP
@@ -93,6 +128,9 @@ int64_t next_mmap_unique_id = INVALID_UNIQUE_FD_ID + 1;
 // the initial region vs outside.
 char *initial_region_ptr = nullptr;
 size_t initial_region_size = 0;
+MEMFD_TYPE initial_region_fd = {INVALID_FD, INVALID_UNIQUE_FD_ID};
+
+internal::DLMallocPhysicalTrimHooks physical_trim_hooks;
 
 void *pointer_advance(void *p, ptrdiff_t n) { return (unsigned char *)p + n; }
 
@@ -261,6 +299,7 @@ void *fake_mmap(size_t size) {
   if (pointer == MFAIL) {
     return MFAIL;
   }
+  const bool is_initial_region = !allocated_once;
   allocated_once = true;
 
   // Increase dlmalloc's allocation granularity directly.
@@ -269,6 +308,9 @@ void *fake_mmap(size_t size) {
   MmapRecord &record = mmap_records[pointer];
   record.fd = {fd, next_mmap_unique_id++};
   record.size = size;
+  if (is_initial_region) {
+    initial_region_fd = record.fd;
+  }
 
   // We lie to dlmalloc about where mapped memory actually lives.
   pointer = pointer_advance(pointer, kMmapRegionsGap);
@@ -307,6 +349,145 @@ int fake_munmap(void *addr, int64_t size) {
 }
 
 namespace internal {
+bool InvokeOnInitTopHook(void *top_chunk,
+                         size_t top_size,
+                         size_t top_foot_size,
+                         size_t leading_prefix) {
+  if (!physical_trim_hooks.on_init_top || !IsInPrimaryArena(top_chunk)) {
+    return true;
+  }
+  return physical_trim_hooks.on_init_top(
+      top_chunk, top_size, top_foot_size, leading_prefix);
+}
+
+bool InvokeBeforeAllocateWriteHook(void *chunk_begin,
+                                   size_t source_size,
+                                   size_t alloc_size,
+                                   size_t remainder_bookkeeping,
+                                   bool is_top_split) {
+  if (!physical_trim_hooks.before_allocate_write || !IsInPrimaryArena(chunk_begin)) {
+    return true;
+  }
+  return physical_trim_hooks.before_allocate_write(
+      chunk_begin, source_size, alloc_size, remainder_bookkeeping, is_top_split);
+}
+
+bool InvokeHasAdmissionFailureHook() {
+  if (!physical_trim_hooks.has_admission_failure) {
+    return false;
+  }
+  return physical_trim_hooks.has_admission_failure();
+}
+
+void InvokeAfterFreeHook(void *orig_chunk,
+                         size_t orig_size,
+                         void *final_chunk,
+                         size_t final_size,
+                         size_t leading_prefix) {
+  if (!physical_trim_hooks.after_free || !IsInPrimaryArena(final_chunk)) {
+    return;
+  }
+  physical_trim_hooks.after_free(
+      orig_chunk, orig_size, final_chunk, final_size, leading_prefix);
+}
+
+void SetDLMallocPhysicalTrimHooks(DLMallocPhysicalTrimHooks hooks) {
+  physical_trim_hooks = std::move(hooks);
+}
+
+void ClearDLMallocPhysicalTrimHooks() {
+  physical_trim_hooks = DLMallocPhysicalTrimHooks{};
+}
+
+PrimaryArenaInfo GetPrimaryArenaInfo() {
+  PrimaryArenaInfo info;
+  info.base = reinterpret_cast<uint8_t *>(initial_region_ptr);
+  info.size = initial_region_size;
+  info.fd = initial_region_fd.first;
+  info.unique_fd_id = initial_region_fd.second;
+  info.mmap_gap = static_cast<size_t>(kMmapRegionsGap);
+  return info;
+}
+
+bool IsInPrimaryArena(const void *ptr) {
+  if (initial_region_ptr == nullptr || ptr == nullptr) {
+    return false;
+  }
+  const auto p = reinterpret_cast<uintptr_t>(ptr);
+  const auto base = reinterpret_cast<uintptr_t>(initial_region_ptr);
+  return p >= base && p < base + initial_region_size;
+}
+
+void InspectPrimaryArenaChunks(
+    const std::function<void(const PrimaryArenaChunkInfo &)> &visitor) {
+  if (!visitor || initial_region_ptr == nullptr || !is_initialized(gm)) {
+    return;
+  }
+  msegmentptr seg = &gm->seg;
+  while (seg != nullptr && !IsInPrimaryArena(seg->base)) {
+    seg = seg->next;
+  }
+  if (seg == nullptr) {
+    return;
+  }
+
+  mchunkptr q = align_as_chunk(seg->base);
+  while (segment_holds(seg, q) && q->head != FENCEPOST_HEAD) {
+    const size_t sz = chunksize(q);
+    if (sz == 0) {
+      break;
+    }
+    PrimaryArenaChunkInfo info;
+    info.chunk_begin = reinterpret_cast<uint8_t *>(q);
+    info.chunk_size = sz;
+    info.is_top = (q == gm->top);
+    info.is_dv = (q == gm->dv);
+    info.is_inuse = !info.is_top && !info.is_dv && is_inuse(q);
+    if (!info.is_inuse) {
+      if (info.is_top) {
+        info.leading_prefix = sizeof(struct malloc_tree_chunk);
+      } else if (info.is_dv) {
+        info.leading_prefix = is_small(sz) ? sizeof(struct malloc_chunk)
+                                           : sizeof(struct malloc_tree_chunk);
+      } else {
+        info.leading_prefix = is_small(sz) ? sizeof(struct malloc_chunk)
+                                           : sizeof(struct malloc_tree_chunk);
+      }
+    }
+    visitor(info);
+    if (q == gm->top) {
+      break;
+    }
+    q = chunk_plus_offset(q, sz);
+  }
+}
+
+void ResetDLMallocForTesting() {
+  ClearDLMallocPhysicalTrimHooks();
+  for (const auto &[addr, record] : mmap_records) {
+#ifdef _WIN32
+    UnmapViewOfFile(addr);
+    CloseHandle(record.fd.first);
+#else
+    munmap(addr, static_cast<size_t>(record.size));
+    close(record.fd.first);
+#endif
+  }
+  mmap_records.clear();
+  allocated_once = false;
+  initial_region_ptr = nullptr;
+  initial_region_size = 0;
+  initial_region_fd = {INVALID_FD, INVALID_UNIQUE_FD_ID};
+  std::memset(gm, 0, sizeof(struct malloc_state));
+  std::memset(&mparams, 0, sizeof(struct malloc_params));
+}
+
+size_t GetDLMallocSmallChunkBookkeepingSize() { return sizeof(struct malloc_chunk); }
+size_t GetDLMallocTreeChunkBookkeepingSize() { return sizeof(struct malloc_tree_chunk); }
+size_t GetDLMallocTopFootSize() { return TOP_FOOT_SIZE; }
+size_t GetDLMallocMinChunkSize() { return MIN_CHUNK_SIZE; }
+size_t GetDLMallocChunkHeaderOffset() { return TWO_SIZE_T_SIZES; }
+
 void SetMallocGranularity(int value) { change_mparam(M_GRANULARITY, value); }
 
 // Returns whether the given pointer is outside the initially allocated region.

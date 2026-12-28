@@ -242,8 +242,10 @@ ray_cc_library(
     hdrs = [
         "malloc.h",
     ],
+    visibility = [":__subpackages__"],
     deps = [
         ":object_manager_plasma_common",
+        ":physical_backing_system",
         "//src/ray/common:ray_config",
         "//src/ray/thirdparty:dlmalloc",
         "//src/ray/util:compat",
@@ -300,11 +302,15 @@ ray_cc_library(
     hdrs = ["plasma_allocator.h"],
     visibility = [":__subpackages__"],
     deps = [
+        ":page_state_ledger",
+        ":physical_backing_system",
         ":plasma_allocator_interface",
         ":plasma_malloc",
         "//src/ray/common:ray_config",
+        "//src/ray/object_manager:metrics",
         "//src/ray/object_manager:object_manager_common",
         "//src/ray/util:logging",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:optional",
     ],
 )

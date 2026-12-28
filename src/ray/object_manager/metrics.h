@@ -174,4 +174,32 @@ inline ray::stats::Gauge GetPushManagerChunksGaugeMetric() {
       /*tag_keys=*/{"Type"});
 }
 
+
+// Plasma physical page reclamation metrics (low-cardinality labels only).
+
+inline ray::stats::Count GetPlasmaPhysicalTrimAdmissionCallsCountMetric() {
+  return ray::stats::Count(
+      /*name=*/"plasma_physical_trim_admission_calls",
+      /*description=*/
+      "Whole-envelope backing admission fallocate calls by Outcome and Errno.",
+      /*unit=*/"calls",
+      /*tag_keys=*/{"Outcome", "Errno"});
+}
+
+inline ray::stats::Sum GetPlasmaPhysicalTrimAdmissionBytesSumMetric() {
+  return ray::stats::Sum(
+      /*name=*/"plasma_physical_trim_admission_bytes",
+      /*description=*/
+      "Cumulative bytes reserved by whole-envelope backing admission fallocate.",
+      /*unit=*/"bytes");
+}
+
+inline ray::stats::Histogram GetPlasmaPhysicalTrimAdmissionDurationMsHistogramMetric() {
+  return ray::stats::Histogram(
+      /*name=*/"plasma_physical_trim_admission_duration_ms",
+      /*description=*/"Duration distribution of backing admission fallocate calls.",
+      /*unit=*/"ms",
+      /*boundaries=*/{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 100.0});
+}
+
 }  // namespace ray
