@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import heapq
 import math
 from dataclasses import dataclass, field
 from typing import (
@@ -80,6 +81,50 @@ def pack_actors(
         if n > 0:
             free[slot] = free[slot].subtract(per_actor.scale(n))
             placed.extend([slot] * n)
+    return placed
+
+
+def spread_actors(
+    *,
+    free: ExecutionResourcesByNode,
+    node_ids: Iterable[NodeIdStr],
+    contention: ContentionByNode,
+    per_actor: ExecutionResources,
+    count: int,
+) -> List[NodeIdStr]:
+    """Spread up to ``count`` actors over the least contended of ``node_ids``.
+
+    A node takes actors only once no less contended node fits one. Among
+    equally contended nodes, each actor goes to the node that fits the most
+    actors at that point. On a tie, it goes to the node given the fewest actors
+    so far, then to the lowest node id.
+
+    Args:
+        free: Free capacity per node. MUTATED in place: each actor's resources
+            are deducted.
+        node_ids: The nodes to choose from.
+        contention: How contended each node is. A missing node counts as 0.
+        per_actor: Resources one actor takes.
+        count: The most actors to place.
+
+    Returns:
+        One node per placed actor, fewer than ``count`` if no more fit.
+    """
+    # (contention, -actors that still fit, actors placed so far, node id)
+    heap: List[Tuple[float, float, int, NodeIdStr]] = []
+    for node_id in node_ids:
+        fit = max_placeable_actors(free[node_id], per_actor)
+        if fit >= 1:
+            heap.append((contention.get(node_id, 0.0), -fit, 0, node_id))
+    heapq.heapify(heap)
+    placed: List[NodeIdStr] = []
+    while heap and len(placed) < count:
+        node_contention, _, num_placed, node_id = heapq.heappop(heap)
+        placed.append(node_id)
+        free[node_id] = free[node_id].subtract(per_actor)
+        fit = max_placeable_actors(free[node_id], per_actor)
+        if fit >= 1:
+            heapq.heappush(heap, (node_contention, -fit, num_placed + 1, node_id))
     return placed
 
 
