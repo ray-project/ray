@@ -291,6 +291,8 @@ def test_kafka_auth_config_repr_hides_credentials():
     assert "secret" not in repr(auth)
 
 
+# The V1 reader connects to Kafka when the dataset is created.
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_kafka_exported_args_hide_credentials(
     ray_start_regular_shared, datasource_v2
 ):
