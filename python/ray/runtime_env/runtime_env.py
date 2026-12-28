@@ -310,6 +310,8 @@ class RuntimeEnv(dict):
         nsight: Dictionary mapping nsight profile option name to it's value.
         rocprof_sys: Dictionary mapping rocprof-sys profile option name and environment
                    variables to it's value.
+        cnperf: Either "default" or a dictionary mapping cnperf-cli record
+            option names to their values.
         config: config for runtime environment. Either
             a dict or a RuntimeEnvConfig. Field: (1) setup_timeout_seconds, the
             timeout of runtime environment creation,  timeout is in seconds.
@@ -345,6 +347,7 @@ class RuntimeEnv(dict):
         "worker_process_setup_hook",
         "_nsight",
         "_rocprof_sys",
+        "_cnperf",
         "image_uri",
         "preload_modules",
     }
@@ -368,6 +371,7 @@ class RuntimeEnv(dict):
         worker_process_setup_hook: Optional[Union[Callable, str]] = None,
         nsight: Optional[Union[str, Dict[str, str]]] = None,
         rocprof_sys: Optional[Union[str, Dict[str, Dict[str, str]]]] = None,
+        cnperf: Optional[Union[str, Dict[str, str]]] = None,
         config: Optional[Union[Dict, RuntimeEnvConfig]] = None,
         _validate: bool = True,
         image_uri: Optional[str] = None,
@@ -394,6 +398,8 @@ class RuntimeEnv(dict):
             runtime_env["_nsight"] = nsight
         if rocprof_sys is not None:
             runtime_env["_rocprof_sys"] = rocprof_sys
+        if cnperf is not None:
+            runtime_env["_cnperf"] = cnperf
         if container is not None:
             runtime_env["container"] = container
         if env_vars is not None:
@@ -684,6 +690,14 @@ class RuntimeEnv(dict):
             The ``rocprof_sys`` value, or None if it isn't set.
         """
         return self.get("_rocprof_sys", None)
+
+    def cnperf(self) -> Optional[Union[str, Dict[str, str]]]:
+        """Return the CNPerf profiling config set through the ``cnperf`` argument.
+
+        Returns:
+            The ``cnperf`` value, or None if it isn't set.
+        """
+        return self.get("_cnperf", None)
 
     def env_vars(self) -> Dict:
         """Return the value of the ``env_vars`` field.
