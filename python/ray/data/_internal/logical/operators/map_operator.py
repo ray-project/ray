@@ -27,7 +27,7 @@ from ray.data._internal.logical.interfaces import (
 )
 from ray.data._internal.logical.operators.one_to_one_operator import AbstractOneToOne
 from ray.data._internal.random_config import RandomSeedConfig
-from ray.data.block import UserDefinedFunction
+from ray.data.block import BlockMetadata, UserDefinedFunction
 from ray.data.expressions import (
     AliasExpr,
     ColumnExpr,
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AbstractMap",
     "AbstractUDFMap",
+    "Expect",
     "Filter",
     "FlatMap",
     "MapBatches",
@@ -471,6 +472,79 @@ class Filter(
 
             return f"{op_name}({expr_str})"
         return super()._get_operator_name(op_name, fn)
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class Expect(
+    AbstractMap,
+    LogicalOperatorSupportsProjectionPassThrough,
+    LogicalOperatorPreservesSchema,
+):
+    """Logical operator for ``Dataset.expect``.
+
+    Passes every row through unchanged, and fails the execution when
+    ``predicate_expr`` is False or null for a row. It doesn't support predicate
+    pass-through: a filter moved below it would keep the rows that filter drops
+    from being checked.
+    """
+
+    predicate_expr: Expr
+    input_dependencies: list[LogicalOperator] = field(repr=False, kw_only=True)
+    can_modify_num_rows: bool = field(init=False, default=False)
+    min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
+    ray_remote_args: Dict[str, Any] = field(default_factory=dict)
+    ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None
+    compute: Optional[ComputeStrategy] = None
+    per_block_limit: Optional[int] = None
+
+    def __post_init__(self):
+        assert len(self.input_dependencies) == 1, len(self.input_dependencies)
+        if self.compute is None:
+            object.__setattr__(self, "compute", TaskPoolStrategy())
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            _CallableClassUDFCollector,
+            _InlineExprReprVisitor,
+        )
+
+        # A callable-class UDF needs an actor to hold its instance, and this
+        # operator runs in tasks.
+        collector = _CallableClassUDFCollector()
+        collector.visit(self.predicate_expr)
+        if collector.get_callable_class_udfs():
+            raise ValueError(
+                "Dataset.expect() doesn't support callable-class UDFs. Compute "
+                "the value with with_column() first, then pass that column to "
+                "expect()."
+            )
+
+        expr_str = _InlineExprReprVisitor().visit(self.predicate_expr)
+        max_length = 60
+        if len(expr_str) > max_length:
+            expr_str = expr_str[: max_length - 3] + "..."
+        object.__setattr__(self, "_name", f"Expect({expr_str})")
+
+    def infer_metadata(self) -> BlockMetadata:
+        # Leave the row count unknown, so count() runs the check instead of
+        # answering from the input's metadata.
+        input_meta = self.input_dependencies[0].infer_metadata()
+        return BlockMetadata(
+            num_rows=None,
+            size_bytes=input_meta.size_bytes,
+            input_files=input_meta.input_files,
+            exec_stats=None,
+        )
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        if required_output_columns is None:
+            return None
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            get_column_references,
+        )
+
+        predicate_columns = set(get_column_references(self.predicate_expr))
+        return [required_output_columns | predicate_columns]
 
 
 @dataclass(frozen=True, repr=False, eq=False)

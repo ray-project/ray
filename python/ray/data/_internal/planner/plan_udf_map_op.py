@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import ray
 from ray._common.utils import env_integer, get_or_create_event_loop
@@ -44,6 +45,7 @@ from ray.data._internal.execution.operators.map_transformer import (
 from ray.data._internal.execution.util import make_callable_class_single_threaded
 from ray.data._internal.logical.operators import (
     AbstractUDFMap,
+    Expect,
     Filter,
     FlatMap,
     MapBatches,
@@ -63,7 +65,7 @@ from ray.data.block import (
     _is_cudf_dataframe,
 )
 from ray.data.context import DataContext
-from ray.data.exceptions import UserCodeException
+from ray.data.exceptions import DataQualityError, UserCodeException
 from ray.util.rpdb import _is_ray_debugger_post_mortem_enabled
 
 logger = logging.getLogger(__name__)
@@ -327,6 +329,67 @@ def plan_filter_op(
         ray_remote_args=op.ray_remote_args,
         ray_remote_args_fn=op.ray_remote_args_fn,
         # A filter only drops rows, so its input's partitioning still holds.
+        output_partitioning=input_physical_dag.output_partitioning,
+    )
+
+
+def plan_expect_op(
+    op: Expect,
+    physical_children: List[PhysicalOperator],
+    data_context: DataContext,
+) -> MapOperator:
+    assert len(physical_children) == 1
+    input_physical_dag = physical_children[0]
+
+    from ray.data._internal.planner.plan_expression.expression_evaluator import (
+        eval_expr,
+    )
+    from ray.data._internal.planner.plan_expression.expression_visitors import (
+        _InlineExprReprVisitor,
+    )
+
+    predicate_expr = op.predicate_expr
+    expr_str = _InlineExprReprVisitor().visit(predicate_expr)
+
+    def expect_block_fn(blocks: Iterable[Block], ctx: TaskContext) -> Iterable[Block]:
+        for block in blocks:
+            num_rows = BlockAccessor.for_block(block).num_rows()
+            if num_rows == 0:
+                yield block
+                continue
+            mask = eval_expr(predicate_expr, block)
+            # Pandas blocks give a pandas or NumPy column.
+            if isinstance(mask, (pd.Series, np.ndarray)):
+                mask = pa.array(mask, from_pandas=True)
+            if not isinstance(
+                mask, (pa.Array, pa.ChunkedArray)
+            ) or not pa.types.is_boolean(mask.type):
+                raise TypeError(
+                    f"Dataset.expect() needs an expression that evaluates to a "
+                    f"boolean column, but {expr_str} evaluated to "
+                    f"{getattr(mask, 'type', type(mask).__name__)}."
+                )
+            # A null counts as a violation, the same rows filter() would drop.
+            num_failed = num_rows - (pc.sum(mask).as_py() or 0)
+            if num_failed:
+                raise DataQualityError(
+                    f"{num_failed} of {num_rows} rows in a block don't satisfy "
+                    f"Dataset.expect({expr_str}). A row fails when the expression "
+                    f"is False or null for it."
+                )
+            yield block
+
+    return MapOperator.create(
+        MapTransformer(
+            [BlockMapTransformFn(expect_block_fn, disable_block_shaping=True)]
+        ),
+        input_physical_dag,
+        data_context,
+        name=op.name,
+        compute_strategy=get_compute(op.compute),
+        ray_remote_args=op.ray_remote_args,
+        ray_remote_args_fn=op.ray_remote_args_fn,
+        # Rows pass through unchanged, so the input's partitioning still holds.
         output_partitioning=input_physical_dag.output_partitioning,
     )
 
