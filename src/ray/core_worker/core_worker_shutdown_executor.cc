@@ -100,6 +100,9 @@ void CoreWorkerShutdownExecutor::ExecuteGracefulShutdown(
   // (unlike ~CoreWorker). Must run before the io thread is joined.
   core_worker->CancelAllWaitAsync();
   core_worker->io_service_.stop();
+  if (core_worker->local_gc_service_) {
+    core_worker->local_gc_service_->Stop();
+  }
   RAY_LOG(INFO) << "Waiting for joining a core worker io thread. If it hangs here, there "
                    "might be deadlock or a high load in the core worker io service.";
   if (core_worker->io_thread_.joinable()) {

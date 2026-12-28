@@ -151,10 +151,12 @@ class CoreWorkerGrpcService : public GrpcService {
  public:
   CoreWorkerGrpcService(instrumented_io_context &main_service,
                         CoreWorkerServiceHandler &service_handler,
-                        int64_t max_active_rpcs_per_handler)
+                        int64_t max_active_rpcs_per_handler,
+                        instrumented_io_context &local_gc_service)
       : GrpcService(main_service),
         service_handler_(service_handler),
-        max_active_rpcs_per_handler_(max_active_rpcs_per_handler) {}
+        max_active_rpcs_per_handler_(max_active_rpcs_per_handler),
+        local_gc_service_(local_gc_service) {}
 
  protected:
   grpc::Service &GetGrpcService() override { return service_; }
@@ -170,6 +172,7 @@ class CoreWorkerGrpcService : public GrpcService {
   CoreWorkerService::AsyncService service_;
   CoreWorkerServiceHandler &service_handler_;
   int64_t max_active_rpcs_per_handler_;
+  instrumented_io_context &local_gc_service_;
 };
 
 }  // namespace rpc

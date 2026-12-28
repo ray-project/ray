@@ -94,10 +94,26 @@ void CoreWorkerGrpcService::InitServerCallFactories(
                                                           GetCoreWorkerStats,
                                                           max_active_rpcs_per_handler_,
                                                           ClusterIdAuthType::NO_AUTH);
-  RPC_SERVICE_HANDLER_CUSTOM_AUTH_SERVER_METRICS_DISABLED(CoreWorkerService,
-                                                          LocalGC,
-                                                          max_active_rpcs_per_handler_,
-                                                          ClusterIdAuthType::NO_AUTH);
+  // Select the LocalGC loop at registration so the original RPC admission,
+  // handler timing, and reply semantics apply on either loop.
+  using LocalGCFactory = ServerCallFactoryImpl<CoreWorkerService,
+                                               CoreWorkerServiceHandler,
+                                               LocalGCRequest,
+                                               LocalGCReply,
+                                               ClusterIdAuthType::NO_AUTH>;
+  server_call_factories->emplace_back(
+      std::make_unique<LocalGCFactory>(service_,
+                                       &CoreWorkerService::AsyncService::RequestLocalGC,
+                                       service_handler_,
+                                       &CoreWorkerServiceHandler::HandleLocalGC,
+                                       cq,
+                                       local_gc_service_,
+                                       "CoreWorkerService.grpc_server.LocalGC",
+                                       ClusterID::Nil(),
+                                       auth_token,
+                                       max_active_rpcs_per_handler_,
+                                       /*record_metrics=*/false,
+                                       server_metrics));
   RPC_SERVICE_HANDLER_CUSTOM_AUTH_SERVER_METRICS_DISABLED(CoreWorkerService,
                                                           SpillObjects,
                                                           max_active_rpcs_per_handler_,

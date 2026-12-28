@@ -3,6 +3,7 @@ import gc
 import logging
 import sys
 import textwrap
+import threading
 import time
 import weakref
 from unittest.mock import Mock
@@ -105,6 +106,161 @@ def test_local_gc_callback_recovery(gc_mode, error_type):
     run_string_as_driver(script)
 
 
+def test_local_gc_does_not_block_task_completion(shutdown_only, tmp_path, monkeypatch):
+    """A slow Python GC notification must not stall ordinary task replies."""
+    import grpc
+
+    from ray._common.network_utils import build_address
+    from ray._private.test_utils import auth_token_grpc_metadata
+    from ray.core.generated.common_pb2 import Address
+    from ray.core.generated.core_worker_pb2 import LocalGCRequest
+    from ray.core.generated.core_worker_pb2_grpc import CoreWorkerServiceStub
+
+    ray.init(
+        address="local",
+        num_cpus=1,
+        include_dashboard=False,
+        _system_config={"local_gc_interval_s": 3600},
+    )
+    ref = ray.put(1)
+    owner = ray._private.worker.global_worker.core_worker.get_owner_address(ref)
+    address = Address.FromString(owner)
+    started = tmp_path / "started"
+    finish = tmp_path / "finish"
+
+    @ray.remote
+    def work():
+        started.touch()
+        wait_for_condition(finish.exists, timeout=30)
+        return 42
+
+    task = work.remote()
+    wait_for_condition(started.exists, timeout=30)
+
+    # Pause the notification at a known point instead of racing task completion
+    # against a timed GIL hold. Only the task reply should be able to proceed.
+    entered = threading.Event()
+    release = threading.Event()
+    trigger = PythonGCThread.trigger_gc
+
+    def delayed_trigger(thread):
+        entered.set()
+        release.wait(timeout=20)
+        trigger(thread)
+
+    monkeypatch.setattr(PythonGCThread, "trigger_gc", delayed_trigger)
+    with grpc.insecure_channel(
+        build_address(address.ip_address, address.port)
+    ) as channel:
+        stub = CoreWorkerServiceStub(channel)
+        rpc = stub.LocalGC.future(
+            LocalGCRequest(), timeout=30, metadata=auth_token_grpc_metadata()
+        )
+        try:
+            assert entered.wait(timeout=10)
+            finish.touch()
+            assert ray.get(task, timeout=10) == 42
+            assert not rpc.done()
+        finally:
+            release.set()
+        rpc.result(timeout=10)
+
+
+def test_local_gc_notification_does_not_wait_for_logging(
+    ray_start_regular, monkeypatch
+):
+    """A handler lock held by a task callback must not block GC notification."""
+    import grpc
+
+    from ray._common.network_utils import build_address
+    from ray._private.test_utils import auth_token_grpc_metadata
+    from ray.core.generated.common_pb2 import Address
+    from ray.core.generated.core_worker_pb2 import LocalGCRequest
+    from ray.core.generated.core_worker_pb2_grpc import CoreWorkerServiceStub
+
+    ref = ray.put(1)
+    owner = ray._private.worker.global_worker.core_worker.get_owner_address(ref)
+    address = Address.FromString(owner)
+    metadata = auth_token_grpc_metadata()
+    formatted = threading.Event()
+
+    class NotificationError(Exception):
+        def __str__(self):
+            formatted.set()
+            return "injected GC error"
+
+    fail = Mock(side_effect=NotificationError("injected GC error"))
+    log = logging.getLogger("ray._raylet")
+    previous_level = log.level
+    handler = logging.StreamHandler()
+    log.setLevel(logging.DEBUG)
+    log.addHandler(handler)
+    handler.acquire()
+    try:
+        with grpc.insecure_channel(
+            build_address(address.ip_address, address.port)
+        ) as channel:
+            stub = CoreWorkerServiceStub(channel)
+            stub.LocalGC(LocalGCRequest(), timeout=10, metadata=metadata)
+            monkeypatch.setattr(PythonGCThread, "trigger_gc", fail)
+            stub.LocalGC(LocalGCRequest(), timeout=10, metadata=metadata)
+            fail.assert_called_once()
+            assert not formatted.is_set()
+    finally:
+        handler.release()
+        log.removeHandler(handler)
+        log.setLevel(previous_level)
+
+
+def test_local_gc_shutdown_from_notification(ray_start_regular):
+    # A Python callback may call shutdown on the thread serving LocalGC.
+    # Isolate the driver so a self-join or a use-after-free fails this test.
+    cluster_address = ray_start_regular.address_info["address"]
+    script = textwrap.dedent(
+        f"""
+        import threading
+        from unittest.mock import patch
+
+        import grpc
+        import ray
+        from ray._common.network_utils import build_address
+        from ray._private.gc_collect_manager import PythonGCThread
+        from ray._private.test_utils import auth_token_grpc_metadata
+        from ray.core.generated.common_pb2 import Address
+        from ray.core.generated.core_worker_pb2 import LocalGCRequest
+        from ray.core.generated.core_worker_pb2_grpc import CoreWorkerServiceStub
+
+        ray.init(address={cluster_address!r}, log_to_driver=False)
+        ref = ray.put(1)
+        owner = ray._private.worker.global_worker.core_worker.get_owner_address(ref)
+        address = Address.FromString(owner)
+        stopped = threading.Event()
+        trigger = PythonGCThread.trigger_gc
+
+        def shutdown_from_notification(thread):
+            trigger(thread)
+            ray.shutdown()
+            stopped.set()
+
+        with grpc.insecure_channel(build_address(address.ip_address, address.port)) as ch:
+            stub = CoreWorkerServiceStub(ch)
+            with patch.object(PythonGCThread, "trigger_gc", shutdown_from_notification):
+                rpc = stub.LocalGC.future(
+                    LocalGCRequest(), timeout=20, metadata=auth_token_grpc_metadata()
+                )
+                assert stopped.wait(timeout=15)
+                assert not ray.is_initialized()
+                # Shutdown closes the server while this RPC is still in flight.
+                assert rpc.exception(timeout=5) is not None
+
+        ray.init(address={cluster_address!r}, log_to_driver=False)
+        assert ray.get(ray.put(42)) == 42
+        ray.shutdown()
+        """
+    )
+    run_string_as_driver(script)
+
+
 def test_auto_local_gc(shutdown_only):
     ray.init(
         num_cpus=2,
@@ -159,7 +315,9 @@ def test_global_gc(shutdown_only):
         num_cpus=1,
         num_gpus=0,
         _system_config={
-            "local_gc_interval_s": 10,
+            # Periodic GC could collect the cycles during actor startup or
+            # mask a missing global_gc() notification.
+            "local_gc_interval_s": 3600,
             "local_gc_min_interval_s": 5,
             "global_gc_min_interval_s": 10,
         },
