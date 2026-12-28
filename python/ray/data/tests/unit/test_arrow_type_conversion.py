@@ -276,6 +276,16 @@ def test_arrow_conversion_error_renders_once(first_read):
         assert result == first_read(error)
 
 
+def test_object_fallback_skips_column_formatting(restore_data_context):
+    class Column(list):
+        def __str__(self):
+            pytest.fail("Successful fallback should not format the column")
+
+    restore_data_context.enable_fallback_to_arrow_object_ext_type = True
+    values = Column([UserObj(i=1)])
+    assert convert_to_pyarrow_array(values, "objects").to_pylist() == values
+
+
 def test_convert_to_pyarrow_array_object_ext_type_fallback():
     column_values = create_ragged_ndarray(
         [

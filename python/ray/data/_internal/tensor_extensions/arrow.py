@@ -443,8 +443,8 @@ def _convert_to_pyarrow_native_array(
 
         return pa.array(column_values, type=pa_type)
     except Exception as e:
-        raise ArrowConversionError(
-            str(column_values), column_name=column_name, pa_type=pa_type
+        raise ArrowConversionError._from_column_values(
+            column_values, column_name, pa_type
         ) from e
 
 
