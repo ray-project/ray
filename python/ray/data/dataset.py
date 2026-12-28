@@ -2401,7 +2401,9 @@ class Dataset:
                 close to the target, not exact: a block can be up to about 1.5
                 times the target, the last block and the remainders of split
                 blocks can be smaller, and a row larger than the target becomes a
-                block of its own. For the
+                block of its own. Ray Data splits a block at its average row
+                size, so when row sizes vary a lot within a block, its pieces can
+                land further from the target. For the
                 output of this operation, this target replaces
                 ``DataContext.target_max_block_size``; operations after it still
                 cut their output blocks at ``DataContext.target_max_block_size``.
