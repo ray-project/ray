@@ -23,6 +23,8 @@ databricks-sdk
 # Azure clients, not this one.
 azure-storage-blob
 pytest-mock
+# Parses the queries of ray.data.sql, which imports it only when called.
+sqlglot==30.41.0
 # Property-based testing for the Ray Data unit tests
 # (tests/unit/test_transform_pyarrow_properties.py). hypothesis 6.169+ requires
 # Python >=3.11 and the data locks still compile for py3.10, so pin per-Python
