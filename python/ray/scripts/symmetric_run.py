@@ -200,6 +200,7 @@ def symmetric_run(address, min_nodes, ray_args_and_entrypoint):
     is_head = resolved_gcs_host in my_ips
 
     result = None
+    startup_exit_code = None
     # 2. Start Ray and run commands.
     try:
         if is_head:
@@ -253,6 +254,7 @@ def symmetric_run(address, min_nodes, ray_args_and_entrypoint):
 
     except subprocess.CalledProcessError as e:
         click.echo(f"Failed to start Ray: {e}", err=True)
+        startup_exit_code = e.returncode
         if e.stdout:
             click.echo(f"stdout:\n{e.stdout.decode()}", err=True)
         if e.stderr:
@@ -268,6 +270,8 @@ def symmetric_run(address, min_nodes, ray_args_and_entrypoint):
         if result is not None and result.returncode != 0:
             click.echo(f"Command failed with return code {result.returncode}", err=True)
             sys.exit(result.returncode)
+        if startup_exit_code is not None:
+            sys.exit(startup_exit_code)
 
 
 if __name__ == "__main__":
