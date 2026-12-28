@@ -193,6 +193,24 @@ def test_raises_when_a_later_value_does_not_fit_the_first_block(
         _read_all(CsvDatasourceV2([path], arrow_csv_args=small_first_block), [path])
 
 
+@pytest.mark.parametrize(
+    "include_columns, columns", [(["id"], None), ([], ("id",)), ([], ())]
+)
+def test_ignores_later_values_of_a_column_that_is_not_read(
+    tmp_path, small_first_block, include_columns, columns
+):
+    path = _write(tmp_path / "a.csv", "id,x\n" + "1,1\n" * 20 + "2,abc\n" * 60)
+    datasource = CsvDatasourceV2(
+        [path],
+        arrow_csv_args={
+            **small_first_block,
+            "convert_options": pcsv.ConvertOptions(include_columns=include_columns),
+        },
+    )
+
+    assert _read_all(datasource, [path], columns=columns).num_rows == 80
+
+
 def test_column_types_win_over_the_types_of_the_first_block(
     tmp_path, small_first_block
 ):

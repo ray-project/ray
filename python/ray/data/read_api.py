@@ -2727,12 +2727,12 @@ def read_csv(
         Each piece of a split file parses with its own file's header line and
         with the column types of that file's first ``read_options.block_size``
         bytes, about 1 MiB by default, as V1 does. A later value that doesn't
-        fit raises ``ValueError``; to read such a file, pass
-        ``convert_options=pyarrow.csv.ConvertOptions(column_types=...)``. Types
-        can differ between files, so :meth:`Dataset.schema` before execution is
-        a guess from the first about 1 MiB of up to 16 sampled files. By
-        default, a boundary between pieces that falls inside a quoted value
-        raises ``ValueError``. PyArrow handles the final record at EOF.
+        fit raises ``ValueError`` if its column is read; to read such a file,
+        pass ``convert_options=pyarrow.csv.ConvertOptions(column_types=...)``.
+        Types can differ between files, so :meth:`Dataset.schema` before
+        execution is a guess from the first about 1 MiB of up to 16 sampled
+        files. By default, a boundary between pieces that falls inside a quoted
+        value raises ``ValueError``. PyArrow handles the final record at EOF.
         Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
         to read files containing quoted newlines without splitting them.
 

@@ -334,8 +334,16 @@ class CsvFileReader(LineChunkableFileReader):
             # A chunk's own rows can look narrower than their column: text such as
             # ``02139`` or ``NA`` would turn into 2139 or null. The schema holds the
             # caller's ``column_types`` too, since it was inferred with them.
+            # Only the columns this read returns get them: pyarrow converts every column
+            # of a chunk to get its schema, so a value of another column could raise.
+            columns = self._columns
+            if columns is None:
+                columns = self._include_columns or first_block.names
+            to_read = set(columns)
             convert_options = copy.copy(convert_options)
-            convert_options.column_types = first_block
+            convert_options.column_types = {
+                field.name: field.type for field in first_block if field.name in to_read
+            }
         return csv_file_format(
             read_options, self._parse_options, convert_options
         ).make_fragment(pa.py_buffer(lines))
