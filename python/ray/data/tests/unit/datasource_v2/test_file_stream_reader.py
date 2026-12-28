@@ -301,9 +301,9 @@ def test_partition_values_are_typed_by_field_types_without_a_schema(tmp_path):
     reader = LineReader(partitioning=partitioning, partition_predicate=predicate)
     scanner = LineScanner(schema=None, partitioning=partitioning)
 
-    table = pa.concat_tables(list(reader.read(_manifest(first, second))))
+    table = pa.concat_tables(list(reader.read(manifest_of(first, second))))
     listed = scanner.prune_partitions(predicate).prune_input_split(
-        _manifest(first, second)
+        manifest_of(first, second)
     )
 
     assert table.equals(pa.table({"line": ["a"], "year": pa.array([2024])}))
