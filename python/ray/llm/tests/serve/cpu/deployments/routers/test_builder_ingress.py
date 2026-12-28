@@ -326,6 +326,8 @@ class TestBuildOpenaiApp:
         assert deployment.ray_actor_options["num_cpus"] == 4
         assert deployment.ray_actor_options["memory"] == 1024
         assert deployment._deployment_config.max_ongoing_requests == 200
+        env_vars = deployment.ray_actor_options["runtime_env"]["env_vars"]
+        assert env_vars["RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS"] == "0"
 
     def test_default_autoscaling_config_included_without_num_replicas(
         self, llm_config, disable_placement_bundles
