@@ -969,6 +969,107 @@ def test_vllm_engine_shutdown_stops_client_before_accelerator_on_publisher_error
     assert engine_config.accelerator._slice_pg_wrapper is None
 
 
+@pytest.mark.parametrize(
+    ("with_receiver", "with_outer_exc", "fail_accel"),
+    [
+        pytest.param(False, False, False, id="no_receiver-pub_client"),
+        pytest.param(True, False, True, id="receiver_ok-all_three"),
+        pytest.param(False, True, True, id="no_receiver-outer_exc-all_three"),
+        pytest.param(True, True, False, id="receiver_ok-outer_exc-pub_client"),
+    ],
+)
+def test_vllm_engine_shutdown_preserves_exception_context_chain(
+    with_receiver: bool, with_outer_exc: bool, fail_accel: bool
+):
+    """VLLMEngine.shutdown runs every cleanup step in order and preserves the
+    full __context__ chain (including BaseExceptionGroup, CancelledError, and
+    any active outer exception) when _token_receiver is None or succeeds.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+
+    events: list[str] = []
+
+    def _step(name: str, exc: BaseException | None = None):
+        def _fn() -> None:
+            events.append(name)
+            if exc is not None:
+                raise exc
+
+        return _fn
+
+    engine._running = True
+    expected_events = [
+        "lifecycle_publisher.close",
+        "engine_client.shutdown",
+        "accelerator.shutdown",
+    ]
+    if with_receiver:
+        expected_events.insert(0, "token_receiver.close")
+        engine._token_receiver = MagicMock(
+            close=AsyncMock(side_effect=_step("token_receiver.close"))
+        )
+    else:
+        engine._token_receiver = None
+
+    pub_exc = BaseExceptionGroup("pub err", [asyncio.CancelledError("pub cancelled")])
+    client_exc = RuntimeError("engine shutdown err")
+    # TPUAccelerator.shutdown catches Exception; raise CancelledError so a
+    # third fault propagates through VLLMEngine._shutdown_accelerator.
+    accel_exc = asyncio.CancelledError("accel cancelled") if fail_accel else None
+    outer_exc = RuntimeError("outer start err") if with_outer_exc else None
+
+    engine._lifecycle_publisher = MagicMock()
+    engine._lifecycle_publisher.close.side_effect = _step(
+        "lifecycle_publisher.close", pub_exc
+    )
+    engine._engine_client = MagicMock()
+    engine._engine_client.shutdown.side_effect = _step(
+        "engine_client.shutdown", client_exc
+    )
+    fake_wrapper = MagicMock()
+    fake_wrapper.shutdown.side_effect = _step("accelerator.shutdown", accel_exc)
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+
+    expected_chain = [
+        exc for exc in (accel_exc, client_exc, pub_exc, outer_exc) if exc is not None
+    ]
+
+    async def _run_shutdown() -> None:
+        if outer_exc is None:
+            await engine.shutdown()
+            return
+        try:
+            raise outer_exc
+        except BaseException:
+            await engine.shutdown()
+
+    with pytest.raises(type(expected_chain[0])) as exc_info:
+        asyncio.run(_run_shutdown())
+
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc_info.value
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__context__
+
+    assert events == expected_events
+    assert cur is None
+    assert len(chain) == len(expected_chain)
+    assert all(actual is expected for actual, expected in zip(chain, expected_chain))
+    assert engine._engine_client is None
+    assert engine._running is False
+    assert engine_config.accelerator._slice_pg_wrapper is None
+
+
 def test_vllm_engine_start_failure_after_client_creation_stops_client_before_pg():
     """If VLLMEngine.start fails after _start_async_llm_engine returns a client,
     cleanup stops the client before removing the TPU slice PG and a follow-up

@@ -1,5 +1,4 @@
 import argparse
-import contextlib
 import dataclasses
 import inspect
 import json
@@ -555,14 +554,19 @@ class VLLMEngine(LLMEngine):
 
     async def shutdown(self) -> None:
         """Release ZMQ sockets, the vLLM engine client, and accelerator resources."""
-        async with contextlib.AsyncExitStack() as stack:
-            # Unwinds LIFO so the engine client stops before removing any deferred PG.
-            stack.callback(self._shutdown_accelerator)
-            stack.callback(self._shutdown_engine_client)
-            if self._lifecycle_publisher is not None:
-                stack.callback(self._lifecycle_publisher.close)
-            if self._token_receiver is not None:
-                await self._token_receiver.close()
+        try:
+            try:
+                try:
+                    if self._token_receiver is not None:
+                        await self._token_receiver.close()
+                finally:
+                    if self._lifecycle_publisher is not None:
+                        self._lifecycle_publisher.close()
+            finally:
+                # Stop the engine client before removing any deferred PG.
+                self._shutdown_engine_client()
+        finally:
+            self._shutdown_accelerator()
 
     def routing_stats(self) -> Dict[str, Any]:
         """Returns KV event and prompt-token endpoints for KV-aware routing."""
