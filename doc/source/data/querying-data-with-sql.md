@@ -44,11 +44,12 @@ print(ds.take_all())
 
 ## Supported SQL
 
-A query reads one table and can use the following clauses:
+A query reads one table, or several joined tables, and can use the following clauses:
 
 - `SELECT` with columns, `*`, `<table>.*`, expressions, and `AS` aliases. A computed column without an alias takes the expression's SQL text as its name, such as `UPPER(name)`.
 - `SELECT DISTINCT`.
-- `FROM` with one table, optionally aliased as in `FROM users AS u`.
+- `FROM` with a table, optionally aliased as in `FROM users AS u`.
+- `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN` and `FULL [OUTER] JOIN` with an `ON` condition that compares at least one column of each table for equality. An inner join's condition can have other terms too, which Ray Data applies as a filter after the join.
 - `WHERE`.
 - `GROUP BY` with columns, expressions, positions in the `SELECT` list, and `SELECT` aliases that aren't also column names.
 - `HAVING`.
@@ -82,7 +83,24 @@ print(ds.take_all())
 [{'city': 'Paris', 'n': 2, 'mean_age': 39.0}, {'city': 'Oslo', 'n': 1, 'mean_age': 25.0}]
 ```
 
-Anything else, such as joins, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `DISTINCT ON`, `SUM(DISTINCT ...)`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
+To join tables, pass each one in `tables`:
+
+```{testcode}
+cities = ray.data.from_items(
+    [{"city": "Paris", "country": "France"}, {"city": "Oslo", "country": "Norway"}]
+)
+ds = ray.data.sql(
+    "SELECT u.name, c.country FROM users AS u JOIN cities AS c ON u.city = c.city ORDER BY u.name",
+    {"users": users, "cities": cities},
+)
+print(ds.take_all())
+```
+
+```{testoutput}
+[{'name': 'Alice', 'country': 'France'}, {'name': 'Bob', 'country': 'Norway'}, {'name': 'Carol', 'country': 'France'}]
+```
+
+Anything else, such as `CROSS JOIN`, comma joins, `USING`, `NATURAL` and `SEMI` joins, an outer join whose condition has terms other than column equalities, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `DISTINCT ON`, `SUM(DISTINCT ...)`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
 
 ## Differences from DuckDB
 
@@ -95,4 +113,6 @@ Anything else, such as joins, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `
 - `CAST` of a float with a fractional part to an integer type raises an error instead of rounding.
 - A number with a decimal point, such as `1.5`, is a 64-bit float rather than a `DECIMAL`.
 - `WHERE`, `HAVING` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works, and so does a `GROUP BY` key if Ray Data knows the table's columns.
+- A join needs its tables' column names when you call `ray.data.sql`, to keep columns with the same name apart. If Ray Data doesn't know them, it runs part of the input to find them.
+- `SELECT *` over a join raises an error if two tables share a column name. DuckDB returns both columns.
 - To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the input's column names when you call it. If Ray Data doesn't know them, it runs part of the input to find them.
