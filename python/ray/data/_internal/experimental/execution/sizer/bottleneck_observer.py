@@ -113,6 +113,10 @@ class EdgeOBPShareBreakdown:
     # The consumer had an idle slot: the producer's own output budget (blocks
     # still in flight, counted against it until consumed) held it back.
     producer_obp_consumer_idle: float
+    # The part of ``producer_obp_consumer_full`` when the consumer could not
+    # queue another task either. Only a producer downscale uses it: a consumer
+    # with room in its queue still wants the producer's output.
+    producer_obp_consumer_queue_full: float
 
 
 # Each op's nearest actor-pool neighbours on one side (``prev_ops`` or
@@ -182,20 +186,27 @@ def blocked_by_consumer_share(
     edge_shares: Optional[EdgeSharesByEdge[K]],
 ) -> float:
     """Share of ``op``'s slot time a consumer held it back."""
-    consumers = next_ops[op]
-    # 1. If no consumers, then just measure the raw OBP
-    if not consumers:
-        return shares[op].obp
-    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
-    # that OBP = producer_obp_consumer_full + self-limited.
     return max(
-        _get_edge_share_breakdown_or_default(
-            producer=op,
-            consumer=c,
-            shares=shares,
-            edge_shares=edge_shares,
-        ).producer_obp_consumer_full
-        for c in consumers
+        breakdown.producer_obp_consumer_full
+        for breakdown in _breakdown_per_consumer(
+            op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares
+        )
+    )
+
+
+def blocked_by_full_consumer_share(
+    *, op: K, snapshot: Snapshot[K], next_ops: Adjacency[K]
+) -> float:
+    """Return the share of ``op``'s slot time a consumer held it back while
+    that consumer could not queue another task either."""
+    return max(
+        breakdown.producer_obp_consumer_queue_full
+        for breakdown in _breakdown_per_consumer(
+            op=op,
+            shares=snapshot.shares,
+            next_ops=next_ops,
+            edge_shares=snapshot.edge_shares,
+        )
     )
 
 
@@ -282,6 +293,37 @@ def why_should_not_upscale_bottleneck(
 # --- pure analysis: helpers ------------------------------------------------
 
 
+def _breakdown_per_consumer(
+    *,
+    op: K,
+    shares: OpShares[K],
+    next_ops: Adjacency[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]],
+) -> List[EdgeOBPShareBreakdown]:
+    """Return the breakdown of each edge from ``op`` to a consumer. Without
+    consumers, return one that counts all of ``op``'s output backpressure as
+    blocked."""
+    consumers = next_ops[op]
+    if not consumers:
+        return [_all_blocked_breakdown(obp=shares[op].obp)]
+    return [
+        _get_edge_share_breakdown_or_default(
+            producer=op, consumer=c, shares=shares, edge_shares=edge_shares
+        )
+        for c in consumers
+    ]
+
+
+def _all_blocked_breakdown(*, obp: float) -> EdgeOBPShareBreakdown:
+    """Return a breakdown that counts all of ``obp`` as blocked by a full
+    consumer."""
+    return EdgeOBPShareBreakdown(
+        producer_obp_consumer_full=obp,
+        producer_obp_consumer_idle=0.0,
+        producer_obp_consumer_queue_full=obp,
+    )
+
+
 def _get_edge_share_breakdown_or_default(
     *,
     producer: K,
@@ -300,10 +342,7 @@ def _get_edge_share_breakdown_or_default(
     #    it still records op shares (queued input counts as unstaffed slot time)
     #    but has an empty edge share. Therefore, its ``obp`` is 0.
     # 2. The consumer has completed: its edge windows are dropped with it.
-    return EdgeOBPShareBreakdown(
-        producer_obp_consumer_full=shares[producer].obp,
-        producer_obp_consumer_idle=0.0,
-    )
+    return _all_blocked_breakdown(obp=shares[producer].obp)
 
 
 def _build_edges(
@@ -458,6 +497,7 @@ class _EdgeSample(NamedTuple):
     slot_s: float
     blocked_s: float
     self_limited_s: float
+    queue_full_s: float
 
 
 class OpShareWindow:
@@ -543,7 +583,9 @@ class OpShareWindow:
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
     with the parts output-backpressured while the consumer was saturated
-    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``)."""
+    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``),
+    and the saturated part while its queue was full too
+    (``producer_obp_consumer_queue_full``)."""
 
     def __init__(self, window_s: float):
         assert window_s > 0
@@ -552,7 +594,13 @@ class EdgeShareWindow:
         self._span_s = 0.0
 
     def record(
-        self, *, dt: float, slot_s: float, blocked_s: float, self_limited_s: float
+        self,
+        *,
+        dt: float,
+        slot_s: float,
+        blocked_s: float,
+        self_limited_s: float,
+        queue_full_s: float,
     ) -> None:
         """Record one interval.
 
@@ -570,6 +618,8 @@ class EdgeShareWindow:
             self_limited_s: Output-backpressured slot-seconds while the
                 consumer had an idle slot, so the producer's own output budget
                 held it back.
+            queue_full_s: The part of ``blocked_s`` while the consumer could
+                not queue another task either.
         """
         if dt <= 0:
             return
@@ -579,6 +629,7 @@ class EdgeShareWindow:
                 slot_s=slot_s,
                 blocked_s=blocked_s,
                 self_limited_s=self_limited_s,
+                queue_full_s=queue_full_s,
             )
         )
         self._span_s += dt
@@ -598,6 +649,10 @@ class EdgeShareWindow:
             / slot_s,
             producer_obp_consumer_idle=sum(
                 sample.self_limited_s for sample in self._samples
+            )
+            / slot_s,
+            producer_obp_consumer_queue_full=sum(
+                sample.queue_full_s for sample in self._samples
             )
             / slot_s,
         )
@@ -662,9 +717,15 @@ class BottleneckObserver:
         # 3. Joint per-edge shares: at this moment, is the consumer saturated
         # (no idle slot, or input queued with no actor)? The producer's
         # output-backpressured slots count as blocked by it if so, otherwise
-        # the producer is held back by the their own budget.
+        # the producer is held back by its own budget. Separately, record
+        # whether the consumer's queue was full too. ``bottleneck_observer.md``
+        # says which decision uses which.
         saturated = {
             op: usage.idle_slots <= 0 if usage.slots > 0 else queued[op] > 0
+            for op, usage in usages.items()
+        }
+        queue_full = {
+            op: saturated[op] and usage.free_queue_positions <= 0
             for op, usage in usages.items()
         }
         for producer, usage in usages.items():
@@ -683,6 +744,7 @@ class BottleneckObserver:
                     slot_s=slot_s[producer],
                     blocked_s=blocked_s,
                     self_limited_s=obp_s - blocked_s,
+                    queue_full_s=obp_s if queue_full[consumer] else 0.0,
                 )
 
     def _record_op(
@@ -799,6 +861,7 @@ def format_snapshot(
     edges = ", ".join(
         f"{name(e.producer)}->{name(e.consumer)} "
         f"blocked={e.shares.producer_obp_consumer_full:.2f}"
+        f"/qfull={e.shares.producer_obp_consumer_queue_full:.2f}"
         f"/self={e.shares.producer_obp_consumer_idle:.2f}"
         f"/starved={snapshot.shares[e.consumer].starved:.2f} [{e.arrow.value}]"
         for e in snapshot.edges
