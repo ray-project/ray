@@ -4654,6 +4654,174 @@ def read_binary_files(
     )
 
 
+_PDF_FILE_EXTENSIONS = ["pdf"]
+
+
+@PublicAPI(stability="alpha")
+def read_pdfs(
+    paths: Union[str, List[str]],
+    *,
+    granularity: Literal["page", "document"] = "page",
+    filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    arrow_open_stream_args: Optional[Dict[str, Any]] = None,
+    partition_filter: Optional[PathPartitionFilter] = None,
+    partitioning: Optional[Partitioning] = None,
+    include_paths: bool = False,
+    ignore_missing_paths: bool = False,
+    file_extensions: Optional[List[str]] = _PDF_FILE_EXTENSIONS,
+    shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+    concurrency: Optional[int] = None,
+    override_num_blocks: Optional[int] = None,
+    num_cpus: Optional[float] = None,
+    num_gpus: Optional[float] = None,
+    memory: Optional[float] = None,
+    # Advanced Ray remote parameters
+    label_selector: Optional[Dict[str, str]] = None,
+    fallback_strategy: Optional[List[Dict[str, Any]]] = None,
+    max_calls: Optional[int] = None,
+    resources: Optional[Dict[str, float]] = None,
+    accelerator_type: Optional[str] = None,
+    runtime_env: Optional[Dict[str, Any]] = None,
+) -> Dataset:
+    """Creates a :class:`~ray.data.Dataset` from the text of PDF files.
+
+    By default, each row is one page, with the columns ``text`` and
+    ``page_number``, which starts at 1. With ``granularity="document"``, each
+    row is one file, with the columns ``text``, the text of its pages separated
+    by blank lines, and ``num_pages``.
+
+    Ray Data extracts the text with `pypdf <https://pypdf.readthedocs.io>`_,
+    which you install with ``pip install pypdf``. A page with no text layer,
+    such as a scanned page, has the text ``""``. A file that pypdf can't parse,
+    or that needs a password, fails the read with an error that names the file.
+    To skip such files, set ``max_errored_blocks`` on the
+    :class:`~ray.data.context.DataContext`. Ray Data then drops the rest of the
+    failed read task, which can include other files.
+
+    Note:
+        This function always uses the DataSourceV2 reader, whatever the
+        ``use_datasource_v2`` setting of :class:`~ray.data.context.DataContext`.
+
+    Note:
+        A malformed PDF can make pypdf run for a long time or use a lot of
+        memory. If you read PDFs from sources you don't trust, keep pypdf up
+        to date.
+
+    Examples:
+        Read a PDF file, one row per page.
+
+        >>> import ray
+        >>> ds = ray.data.read_pdfs("s3://anonymous@ray-example-data/pdf-sample_0.pdf")
+        >>> ds.schema()
+        Column       Type
+        ------       ----
+        text         string
+        page_number  int64
+        >>> ds.take(1)
+        [{'text': 'Dummy PDF file', 'page_number': 1}]
+
+        Read a directory of PDF files, one row per file.
+
+        >>> ds = ray.data.read_pdfs(
+        ...     "s3://anonymous@ray-example-data/documents/", granularity="document"
+        ... )
+        >>> ds.schema()
+        Column     Type
+        ------     ----
+        text       string
+        num_pages  int64
+        >>> ds.count()
+        3
+
+    Args:
+        paths: A single file or directory, or a list of file or directory paths.
+            A list of paths can contain both files and directories.
+        granularity: ``"page"`` for one row per page, or ``"document"`` for one
+            row per file.
+        filesystem: The PyArrow filesystem
+            implementation to read from. These filesystems are specified in the
+            `PyArrow docs <https://arrow.apache.org/docs/python/api/\
+            filesystems.html#filesystem-implementations>`_. Specify this parameter if
+            you need to provide specific configurations to the filesystem. By default,
+            the filesystem is automatically selected based on the scheme of the paths.
+            For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        arrow_open_stream_args: kwargs passed to
+            `pyarrow.fs.FileSystem.open_input_stream <https://arrow.apache.org/docs/\
+                python/generated/pyarrow.fs.FileSystem.html\
+                    #pyarrow.fs.FileSystem.open_input_stream>`_
+            when opening input files to read.
+        partition_filter: A
+            :class:`~ray.data.datasource.partitioning.PathPartitionFilter`. Use
+            with a custom callback to read only selected partitions of a dataset.
+        partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
+            that describes how paths are organized. Defaults to ``None``.
+        include_paths: If ``True``, include the path to each PDF file. File paths are
+            stored in the ``'path'`` column.
+        ignore_missing_paths: If ``True``, ignores any file or directory paths in
+            ``paths`` that are not found. Defaults to ``False``.
+        file_extensions: A list of file extensions to filter files by. Defaults to
+            ``["pdf"]``.
+        shuffle: If setting to ``"files"``, randomly shuffle input files order
+            before read. If setting to :class:`~ray.data.FileShuffleConfig`, you can
+            pass a seed to shuffle the input files. Defaults to not shuffle with
+            ``None``.
+        concurrency: The maximum number of Ray tasks to run concurrently. Set this
+            to control number of tasks to run concurrently. This doesn't change the
+            total number of tasks run or the total number of output blocks. By default,
+            concurrency is dynamically decided based on the available resources.
+        override_num_blocks: Override the number of output blocks from all read tasks.
+            By default, the number of output blocks is dynamically decided based on
+            input data size and available resources. You shouldn't manually set this
+            value in most cases.
+        num_cpus: The number of CPUs to reserve for each parallel read worker.
+        num_gpus: The number of GPUs to reserve for each parallel read worker. For
+            example, specify `num_gpus=1` to request 1 GPU for each parallel read
+            worker.
+        memory: The heap memory in bytes to reserve for each parallel read worker.
+        label_selector: Labels required on the node where each read task runs.
+        fallback_strategy: Alternative label requirements that Ray tries in order if
+            ``label_selector`` can't be satisfied.
+        max_calls: The maximum number of read tasks a worker runs before exiting.
+        resources: Custom resources to reserve for each read task, expressed as a
+            mapping from resource name to quantity.
+        accelerator_type: The accelerator type required for each read task.
+        runtime_env: The runtime environment to use for each read task.
+
+    Returns:
+        A :class:`~ray.data.Dataset` with the text of the PDF files.
+    """  # noqa: E501
+    from ray.data._internal.datasource_v2.formats.pdf.pdf_datasource_v2 import (
+        PDFDatasourceV2,
+    )
+
+    datasource = PDFDatasourceV2(
+        _normalize_paths_to_strings(paths),
+        granularity=granularity,
+        filesystem=filesystem,
+        open_stream_args=arrow_open_stream_args,
+        partitioning=partitioning,
+        file_extensions=file_extensions,
+        ignore_missing_paths=ignore_missing_paths,
+        include_paths=include_paths,
+        shuffle=shuffle,
+    )
+    return _read_datasource_v2(
+        datasource,
+        parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+        num_cpus=num_cpus,
+        num_gpus=num_gpus,
+        memory=memory,
+        label_selector=label_selector,
+        fallback_strategy=fallback_strategy,
+        max_calls=max_calls,
+        resources=resources,
+        accelerator_type=accelerator_type,
+        runtime_env=runtime_env,
+        concurrency=concurrency,
+        partition_filter=partition_filter,
+    )
+
+
 @PublicAPI(stability="alpha")
 def read_hive(
     table: Optional[str] = None,
