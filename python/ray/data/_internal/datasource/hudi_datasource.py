@@ -127,8 +127,8 @@ class HudiDatasource(Datasource):
                 # within a physical partition. Records stored in a file slice
                 # are associated with a commit on the Hudi table's timeline.
                 # For more info, see https://hudi.apache.org/docs/file_layouts
-                # A slice with only log files has no base file name, and the base
-                # file path reported for it is not a file.
+                # A slice with only log files has no base file name, and hudi 0.7.0
+                # reports a base file path for it that is not a file.
                 base_file_path = (
                     file_slice.base_file_relative_path()
                     if file_slice.base_file_name
