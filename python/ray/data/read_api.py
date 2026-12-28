@@ -6043,11 +6043,11 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     returns the resulting Dataset. Like those operations, it's lazy: nothing
     runs until you consume the result.
 
-    The query reads a single table, and can use ``WHERE``, ``ORDER BY``,
-    ``LIMIT`` and scalar expressions. It's parsed as DuckDB SQL. SQL that
-    Ray Data can't translate raises ``NotImplementedError``. See
-    :ref:`querying-data-with-sql` for what's supported and where the results
-    differ from DuckDB's.
+    The query reads one table, and can use ``WHERE``, ``GROUP BY``, ``HAVING``,
+    ``DISTINCT``, ``ORDER BY``, ``LIMIT``, aggregate functions and scalar
+    expressions. It's parsed as DuckDB SQL. SQL that Ray Data can't translate
+    raises ``NotImplementedError``. See :ref:`querying-data-with-sql` for what's
+    supported and where the results differ from DuckDB's.
 
     This function requires `sqlglot <https://github.com/tobymao/sqlglot>`_.
 

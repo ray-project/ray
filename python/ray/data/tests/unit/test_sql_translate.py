@@ -183,13 +183,16 @@ def test_unsupported_expression(sql):
         ),
         pytest.param("SELECT 1", NotImplementedError, "without FROM", id="no_from"),
         pytest.param(
-            "SELECT a FROM t GROUP BY a", NotImplementedError, "GROUP BY", id="group"
+            "SELECT a FROM t WINDOW w AS (ORDER BY a)",
+            NotImplementedError,
+            "WINDOW",
+            id="window",
         ),
         pytest.param(
-            "SELECT DISTINCT a FROM t",
+            "SELECT a FROM t QUALIFY a > 1",
             NotImplementedError,
-            "SELECT DISTINCT",
-            id="distinct",
+            "QUALIFY",
+            id="qualify",
         ),
         pytest.param(
             "SELECT a FROM t JOIN u ON t.a = u.a",

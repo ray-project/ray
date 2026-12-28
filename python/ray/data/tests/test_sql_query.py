@@ -1,5 +1,6 @@
 """Tests for ``ray.data.sql``."""
 
+import statistics
 import sys
 
 import pandas as pd
@@ -162,6 +163,134 @@ def test_limit(people, limit):
 
 
 @pytest.mark.parametrize(
+    "query, expected",
+    [
+        # Like SQL, a GROUP BY puts the nulls of a key in one group.
+        pytest.param(
+            "SELECT city, COUNT(*) AS n FROM people GROUP BY city",
+            {"city": ["Oslo", "Paris", None], "n": [1, 2, 1]},
+            id="group_by",
+        ),
+        pytest.param(
+            "SELECT COUNT(*) AS n, COUNT(age) AS ages, SUM(age) AS total, "
+            "AVG(age) AS mean, MIN(age) AS lo, MAX(age) AS hi FROM people",
+            {
+                "n": [4],
+                "ages": [3],
+                "total": [98],
+                "mean": [98 / 3],
+                "lo": [25],
+                "hi": [42],
+            },
+            id="aggregates_skip_nulls",
+        ),
+        pytest.param(
+            "SELECT STDDEV(age) AS sample, STDDEV_POP(age) AS population FROM people",
+            {
+                "sample": [statistics.stdev([31, 25, 42])],
+                "population": [statistics.pstdev([31, 25, 42])],
+            },
+            id="stddev",
+        ),
+        pytest.param(
+            "SELECT COUNT(DISTINCT city) AS cities FROM people",
+            {"cities": [2]},
+            id="count_distinct",
+        ),
+        pytest.param(
+            "SELECT city, SUM(age) AS total FROM people WHERE name = 'Carol' "
+            "GROUP BY city",
+            {"city": ["Paris"], "total": [None]},
+            id="sum_of_nulls",
+        ),
+        pytest.param(
+            "SELECT SUM(age * 2) AS doubled FROM people",
+            {"doubled": [196]},
+            id="aggregate_expression",
+        ),
+        pytest.param(
+            "SELECT city, MAX(age) - MIN(age) AS spread FROM people GROUP BY city",
+            {"city": ["Oslo", "Paris", None], "spread": [0, 0, 0]},
+            id="expression_of_aggregates",
+        ),
+        pytest.param(
+            "SELECT upper(city) AS c, COUNT(*) AS n FROM people GROUP BY upper(city)",
+            {"c": ["OSLO", "PARIS", None], "n": [1, 2, 1]},
+            id="group_by_expression",
+        ),
+        pytest.param(
+            "SELECT city AS c, COUNT(*) AS n FROM people GROUP BY c",
+            {"c": ["Oslo", "Paris", None], "n": [1, 2, 1]},
+            id="group_by_alias",
+        ),
+        pytest.param(
+            "SELECT p.city, COUNT(*) AS n FROM people AS p GROUP BY 1",
+            {"city": ["Oslo", "Paris", None], "n": [1, 2, 1]},
+            id="group_by_position",
+        ),
+        pytest.param(
+            "SELECT city FROM people GROUP BY city",
+            {"city": ["Oslo", "Paris", None]},
+            id="group_by_without_aggregates",
+        ),
+        pytest.param(
+            "SELECT city, COUNT(*) AS n FROM people GROUP BY city HAVING COUNT(*) > 1",
+            {"city": ["Paris"], "n": [2]},
+            id="having",
+        ),
+        pytest.param(
+            "SELECT DISTINCT city FROM people",
+            {"city": ["Oslo", "Paris", None]},
+            id="distinct",
+        ),
+        pytest.param(
+            "SELECT DISTINCT * FROM people",
+            PEOPLE.to_pandas(),
+            id="distinct_star",
+        ),
+    ],
+)
+def test_aggregate_query(people, query, expected):
+    actual = ray.data.sql(query, {"people": people}).to_pandas()
+    assert rows_same(actual, pd.DataFrame(expected))
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        pytest.param(
+            "SELECT city, COUNT(*) AS n FROM people GROUP BY city ORDER BY n DESC, city",
+            [
+                {"city": "Paris", "n": 2},
+                {"city": "Oslo", "n": 1},
+                {"city": None, "n": 1},
+            ],
+            id="order_by_aggregate_alias",
+        ),
+        pytest.param(
+            "SELECT city FROM people GROUP BY city ORDER BY COUNT(*) DESC LIMIT 1",
+            [{"city": "Paris"}],
+            id="order_by_aggregate",
+        ),
+        pytest.param(
+            "SELECT DISTINCT city FROM people ORDER BY city DESC",
+            [{"city": "Paris"}, {"city": "Oslo"}, {"city": None}],
+            id="distinct",
+        ),
+    ],
+)
+def test_ordered_aggregate_query(people, query, expected):
+    assert ray.data.sql(query, {"people": people}).take_all() == expected
+
+
+def test_aggregate_of_empty_input(people):
+    # SQL returns one row here, with a count of 0. Ray Data's aggregations
+    # return no rows for empty input.
+    query = "SELECT COUNT(*) AS n FROM people WHERE age > 100"
+    assert ray.data.sql(query, {"people": people}).take_all() == []
+
+
+@pytest.mark.parametrize(
     "query, error, match",
     [
         pytest.param(
@@ -211,6 +340,66 @@ def test_limit(people, limit):
             NotImplementedError,
             "doesn't support",
             id="negative_limit",
+        ),
+        pytest.param(
+            "SELECT name, COUNT(*) FROM people GROUP BY city",
+            ValueError,
+            "`name` must be in GROUP BY",
+            id="ungrouped_column",
+        ),
+        pytest.param(
+            "SELECT * FROM people GROUP BY city",
+            ValueError,
+            "can't be used with GROUP BY",
+            id="star_with_group_by",
+        ),
+        pytest.param(
+            "SELECT city FROM people GROUP BY 2",
+            ValueError,
+            "GROUP BY position 2 is out of range",
+            id="group_by_position",
+        ),
+        pytest.param(
+            "SELECT DISTINCT city FROM people ORDER BY age",
+            NotImplementedError,
+            "SELECT DISTINCT",
+            id="distinct_order_by_other_column",
+        ),
+        pytest.param(
+            "SELECT MEDIAN(age) FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="median",
+        ),
+        pytest.param(
+            "SELECT SUM(DISTINCT age) FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="sum_distinct",
+        ),
+        pytest.param(
+            "SELECT SUM(COUNT(age)) FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="nested_aggregate",
+        ),
+        pytest.param(
+            "SELECT COUNT(*) FILTER (WHERE age > 30) FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="aggregate_filter",
+        ),
+        pytest.param(
+            "SELECT city, COUNT(*) FROM people GROUP BY ROLLUP (city)",
+            NotImplementedError,
+            "doesn't support",
+            id="rollup",
+        ),
+        pytest.param(
+            "SELECT DISTINCT ON (city) name FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="distinct_on",
         ),
     ],
 )
