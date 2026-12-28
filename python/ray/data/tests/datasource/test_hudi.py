@@ -254,6 +254,22 @@ def test_hudi_snapshot_query_mor_table(
     assert [tuple(row.values()) for row in rows] == expected
 
 
+def test_hudi_snapshot_query_v6_mor_table(ray_start_regular_shared, local_path):
+    table_path = _get_hudi_table_path(None, local_path, "v6_trips_8i3d")
+
+    ds = ray.data.read_hudi(table_path)
+
+    # Log files delete the rows of rider-A, rider-C and rider-D.
+    rows = _select_rows(ds, ["rider", "city"], sort_key="rider")
+    assert [(row["rider"], row["city"]) for row in rows] == [
+        ("rider-E", "san_francisco"),
+        ("rider-F", "sao_paulo"),
+        ("rider-G", "sao_paulo"),
+        ("rider-I", "chennai"),
+        ("rider-J", "chennai"),
+    ]
+
+
 def test_hudi_input_files_mor_table(ray_start_regular_shared, local_path):
     table_path = _get_hudi_table_path(None, local_path, "v9_mor_log_files")
 
