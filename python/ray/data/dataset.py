@@ -2349,8 +2349,9 @@ class Dataset:
         Time complexity: O(dataset size / parallelism)
 
         Args:
-            expr: A boolean expression from :mod:`ray.data.expressions` that every
-                row must satisfy, such as ``col("amount") >= 0``.
+            expr: A boolean expression built with the
+                :ref:`expressions API <expressions-api>` that every row must
+                satisfy, such as ``col("amount") >= 0``.
 
         Returns:
             A :class:`Dataset` with the same rows, checked against ``expr`` as it
