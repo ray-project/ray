@@ -308,7 +308,7 @@ def test_aggregate_of_empty_input(people):
         pytest.param(
             "SELECT people.name FROM people AS p",
             ValueError,
-            "doesn't refer to the table `p`",
+            "doesn't refer to a table",
             id="aliased_table_name",
         ),
         pytest.param(
@@ -417,6 +417,181 @@ def test_query_is_lazy(ray_start_regular_shared):
     result = ray.data.sql(query, {"t": ds})
     with pytest.raises(UserCodeException, match="the input ran"):
         result.take_all()
+
+
+CITIES = pa.table(
+    {"city": ["Paris", "Oslo", "Rome"], "country": ["France", "Norway", "Italy"]}
+)
+COUNTRIES = pa.table({"country": ["France", "Norway"], "currency": ["EUR", "NOK"]})
+
+
+@pytest.fixture(scope="module")
+def tables(people):
+    return {
+        "people": people,
+        "cities": ray.data.from_arrow(CITIES),
+        "countries": ray.data.from_arrow(COUNTRIES),
+    }
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        pytest.param(
+            "SELECT p.name, c.country FROM people AS p JOIN cities AS c "
+            "ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol"],
+                "country": ["France", "Norway", "France"],
+            },
+            id="inner",
+        ),
+        # Dan's city is null, and a null key matches nothing.
+        pytest.param(
+            "SELECT p.name, c.country FROM people p LEFT JOIN cities c ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol", "Dan"],
+                "country": ["France", "Norway", "France", None],
+            },
+            id="left",
+        ),
+        pytest.param(
+            "SELECT p.name, c.country FROM people p RIGHT JOIN cities c "
+            "ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol", None],
+                "country": ["France", "Norway", "France", "Italy"],
+            },
+            id="right",
+        ),
+        # Each table keeps its own key column, null where it has no match.
+        pytest.param(
+            "SELECT p.city AS person_city, c.city AS city FROM people p "
+            "FULL OUTER JOIN cities c ON p.city = c.city",
+            {
+                "person_city": ["Paris", "Paris", "Oslo", None, None],
+                "city": ["Paris", "Paris", "Oslo", None, "Rome"],
+            },
+            id="full",
+        ),
+        pytest.param(
+            "SELECT name, country FROM people JOIN cities "
+            "ON people.city = cities.city WHERE country = 'Norway'",
+            {"name": ["Bob"], "country": ["Norway"]},
+            id="unqualified_columns",
+        ),
+        pytest.param(
+            "SELECT p.*, c.country FROM people p JOIN cities c ON p.city = c.city "
+            "WHERE p.name = 'Bob'",
+            {"name": ["Bob"], "age": [25], "city": ["Oslo"], "country": ["Norway"]},
+            id="table_star",
+        ),
+        pytest.param(
+            "SELECT a.name AS first, b.name AS second FROM people a JOIN people b "
+            "ON a.city = b.city WHERE a.name < b.name",
+            {"first": ["Alice"], "second": ["Carol"]},
+            id="self_join",
+        ),
+        pytest.param(
+            "SELECT a.name FROM people a JOIN people b "
+            "ON a.name = b.name AND a.city = b.city",
+            {"name": ["Alice", "Bob", "Carol"]},
+            id="two_keys",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p JOIN cities c ON p.city = c.city AND p.age > 30",
+            {"name": ["Alice"]},
+            id="inner_join_other_condition",
+        ),
+        pytest.param(
+            "SELECT p.name, k.currency FROM people p JOIN cities c ON p.city = c.city "
+            "JOIN countries k ON c.country = k.country",
+            {"name": ["Alice", "Bob", "Carol"], "currency": ["EUR", "NOK", "EUR"]},
+            id="three_tables",
+        ),
+        pytest.param(
+            "SELECT c.country, COUNT(*) AS n FROM people p JOIN cities c "
+            "ON p.city = c.city GROUP BY c.country",
+            {"country": ["France", "Norway"], "n": [2, 1]},
+            id="group_by",
+        ),
+    ],
+)
+def test_join_query(tables, query, expected):
+    actual = ray.data.sql(query, tables).to_pandas()
+    assert rows_same(actual, pd.DataFrame(expected))
+
+
+def test_ordered_join_query(tables):
+    query = (
+        "SELECT p.name, c.country FROM people p LEFT JOIN cities c "
+        "ON p.city = c.city ORDER BY c.country NULLS FIRST, p.name"
+    )
+    assert ray.data.sql(query, tables).take_all() == [
+        {"name": "Dan", "country": None},
+        {"name": "Alice", "country": "France"},
+        {"name": "Carol", "country": "France"},
+        {"name": "Bob", "country": "Norway"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "query, error, match",
+    [
+        pytest.param(
+            "SELECT city FROM people p JOIN cities c ON p.city = c.city",
+            ValueError,
+            "Column `city` is in more than one table",
+            id="ambiguous_column",
+        ),
+        pytest.param(
+            "SELECT * FROM people p JOIN cities c ON p.city = c.city",
+            ValueError,
+            "more than one column named `city`",
+            id="star_with_shared_column",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p JOIN people p ON p.city = p.city",
+            ValueError,
+            "more than one table named `p`",
+            id="same_alias",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p CROSS JOIN cities c",
+            NotImplementedError,
+            "doesn't support",
+            id="cross_join",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p, cities c",
+            NotImplementedError,
+            "doesn't support",
+            id="comma_join",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p JOIN cities c USING (city)",
+            NotImplementedError,
+            "doesn't support",
+            id="using",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p JOIN cities c ON p.age > 1",
+            NotImplementedError,
+            "compares a column of each table",
+            id="no_equality",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p LEFT JOIN cities c "
+            "ON p.city = c.city AND c.country = 'France'",
+            NotImplementedError,
+            "outer joins",
+            id="outer_join_other_condition",
+        ),
+    ],
+)
+def test_invalid_join_query(tables, query, error, match):
+    with pytest.raises(error, match=match):
+        ray.data.sql(query, tables)
 
 
 if __name__ == "__main__":

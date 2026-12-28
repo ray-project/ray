@@ -195,12 +195,6 @@ def test_unsupported_expression(sql):
             id="qualify",
         ),
         pytest.param(
-            "SELECT a FROM t JOIN u ON t.a = u.a",
-            NotImplementedError,
-            "JOIN",
-            id="join",
-        ),
-        pytest.param(
             "SELECT a FROM t LIMIT 1 OFFSET 1",
             NotImplementedError,
             "OFFSET",
