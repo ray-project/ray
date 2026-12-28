@@ -553,9 +553,8 @@ my_trainer = TorchTrainer(
     datasets={"train": dataset},
 )
 result = my_trainer.fit()
-
-# Get the fitted preprocessor back from the checkpoint.
-with result.checkpoint.as_directory() as checkpoint_dir:
+# Get the fitted preprocessor back from the latest checkpoint.
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
     with open(os.path.join(checkpoint_dir, "preprocessor.bin"), "rb") as f:
         print(StandardScaler.deserialize(f.read()))
 ```

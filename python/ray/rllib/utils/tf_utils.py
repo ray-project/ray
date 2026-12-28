@@ -4,10 +4,9 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Type, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Discrete, MultiDiscrete
 
-from ray.rllib.utils import force_list
+from ray.rllib.utils import force_list, tree
 from ray.rllib.utils.annotations import DeveloperAPI, PublicAPI
 from ray.rllib.utils.framework import try_import_tf
 from ray.rllib.utils.numpy import SMALL_NUMBER

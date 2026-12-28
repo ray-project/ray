@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/time/time.h"
+#include "boost/asio/ip/host_name.hpp"
 #include "ray/asio/asio_util.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/ray_config.h"
@@ -32,6 +33,7 @@
 #include "ray/gcs/gcs_resource_manager.h"
 #include "ray/gcs/gcs_worker_manager.h"
 #include "ray/gcs/grpc_services.h"
+#include "ray/gcs/leader_election/leader_election_client_factory.h"
 #include "ray/gcs/store_client/in_memory_store_client.h"
 #include "ray/gcs/store_client/observable_store_client.h"
 #include "ray/gcs/store_client/redis_store_client.h"
@@ -59,6 +61,34 @@ RedisMetrics MakeRedisMetrics(const GcsServerMetrics &metrics) {
   return RedisMetrics{metrics.redis_request_payload_bytes_sum,
                       metrics.redis_response_payload_bytes_sum,
                       metrics.redis_command_count_counter};
+}
+
+LeaderElectionConfig MakeLeaderElectionConfig(
+    const GcsServerConfig &config,
+    std::function<void(int64_t)> on_started_leading,
+    std::function<void()> on_stopped_leading) {
+  RAY_CHECK(!config.node_id.empty()) << "GCS leader election requires a node ID.";
+  auto &ray_config = RayConfig::instance();
+  LeaderElectionConfig election_config;
+  election_config.lease_client =
+      config.lease_client != nullptr
+          ? config.lease_client
+          : LeaderLeaseClientFactory::Create(
+                ray_config.gcs_leader_election_lease_namespace(),
+                ray_config.gcs_leader_election_lease_name());
+  // Unique per GCS process, so a restarted pod never mistakes the old lease for its own.
+  election_config.holder_id = boost::asio::ip::host_name() + "_" + config.node_id;
+  election_config.lease_duration_seconds =
+      ray_config.gcs_leader_election_lease_duration_s();
+  election_config.renew_deadline_seconds =
+      ray_config.gcs_leader_election_renew_deadline_s();
+  election_config.retry_period_seconds = ray_config.gcs_leader_election_retry_period_s();
+  election_config.on_started_leading = std::move(on_started_leading);
+  election_config.on_stopped_leading = std::move(on_stopped_leading);
+  election_config.on_new_leader = [](const std::string &leader) {
+    RAY_LOG(INFO) << "Observed GCS leader: " << leader;
+  };
+  return election_config;
 }
 
 }  // namespace
@@ -188,7 +218,7 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
       is_started_(false),
       is_stopped_(false),
       // Leader election disabled => always the leader (legacy single-GCS behavior).
-      // Enabled => start passive; promotion to leader is wired up in a later PR.
+      // Enabled => start passive until the leader elector promotes this GCS.
       is_leader_(!config.enable_gcs_leader_election) {
   // Init GCS table storage. Note this is on the default io context, not the one with
   // GcsInternalKVManager, to avoid congestion on the latter.
@@ -292,6 +322,35 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
 
   observability_publisher_ = std::make_unique<pubsub::ObservabilityPublisher>(
       std::move(observability_inner_publisher));
+
+  if (config_.enable_gcs_leader_election) {
+    RAY_CHECK(storage_type_ == StorageType::REDIS_PERSIST)
+        << "GCS leader election requires Redis storage "
+           "(StorageType::REDIS_PERSIST).";
+    // RedisStoreClient::EnableFencing() checks this too, but only on promotion.
+    // Checking here makes a misconfigured standby fail when it starts, not in the
+    // middle of a failover.
+    RAY_CHECK_LE(RayConfig::instance().maximum_gcs_storage_operation_batch_size(),
+                 static_cast<uint32_t>(RedisAsyncContext::kMaxFencedWriteArguments))
+        << "With GCS leader election enabled, "
+           "maximum_gcs_storage_operation_batch_size must not exceed "
+        << RedisAsyncContext::kMaxFencedWriteArguments << ".";
+    // Runs on the elector's thread, but promotion must run on the default io context.
+    auto on_started_leading = [this](int64_t epoch) {
+      io_context_provider_.GetDefaultIOContext().post(
+          [this, epoch]() { PromoteToLeader(epoch); }, "GcsServer.PromoteToLeader");
+    };
+    // Another head may already be writing as the leader, so serving even one more request
+    // risks split-brain writes to storage. Close the leader gate before the exit, which
+    // takes time to flush the log.
+    auto on_stopped_leading = [this]() {
+      lease_lost_ = true;
+      is_leader_ = false;
+      RAY_LOG(FATAL) << "GCS lost the leader lease. Exiting to avoid split-brain.";
+    };
+    leader_elector_ = std::make_unique<LeaderElector>(MakeLeaderElectionConfig(
+        config_, std::move(on_started_leading), std::move(on_stopped_leading)));
+  }
 }
 
 GcsServer::~GcsServer() { Stop(); }
@@ -324,6 +383,9 @@ void GcsServer::Start() {
   RAY_LOG(INFO) << "GCS leader election is enabled. Starting in passive mode.";
   GetOrGenerateClusterId(
       {[this](ClusterID cluster_id) {
+         if (is_stopped_ || lease_lost_) {
+           return;
+         }
          rpc_server_.SetClusterId(cluster_id);
          if (!IsLeader()) {
            GcsInitData empty_init_data(*gcs_table_storage_);
@@ -336,18 +398,29 @@ void GcsServer::Start() {
          RAY_LOG(INFO) << "GCS was promoted during startup. Starting as the leader.";
          auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
          gcs_init_data->AsyncLoad({[this, gcs_init_data] {
-                                     DoStart(*gcs_init_data);
-                                     // Init skipped these: leader election was enabled,
-                                     // so this GCS was still passive when they ran.
+                                     // The lease may have been lost during the load.
+                                     if (lease_lost_ || is_stopped_) {
+                                       return;
+                                     }
+                                     // Init skips these while passive. Written before
+                                     // DoStart() opens the port the head waits on.
                                      WriteActiveOnlyKeys();
+                                     DoStart(*gcs_init_data);
                                    },
                                    io_context_provider_.GetDefaultIOContext()});
        },
        io_context_provider_.GetDefaultIOContext()});
+  RAY_CHECK(leader_elector_ != nullptr)
+      << "Leader election is enabled but no leader elector was created.";
+  leader_elector_->Run();
 }
 
 void GcsServer::GetOrGenerateClusterId(
     Postable<void(ClusterID cluster_id)> continuation) {
+  // Also covers the retry timer and the compare-and-set retry, which re-enter here.
+  if (is_stopped_ || lease_lost_) {
+    return;
+  }
   instrumented_io_context &io_context = continuation.io_context();
   static std::string const kClusterIdNamespace = "cluster";
   kv_manager_->GetInstance().Get(
@@ -355,6 +428,9 @@ void GcsServer::GetOrGenerateClusterId(
       kClusterIdKey,
       {[this, continuation = std::move(continuation)](
            std::optional<std::string> provided_cluster_id) mutable {
+         if (is_stopped_ || lease_lost_) {
+           return;
+         }
          // 1. Existing cluster ID found in storage: use it.
          if (provided_cluster_id.has_value()) {
            ClusterID cluster_id = ClusterID::FromBinary(provided_cluster_id.value());
@@ -387,6 +463,11 @@ void GcsServer::GetOrGenerateClusterId(
          instrumented_io_context &io_ctx = continuation.io_context();
          ClusterID cluster_id = ClusterID::FromRandom();
          RAY_LOG(INFO).WithField(cluster_id) << "Generated new cluster ID.";
+         // A standby's head reads the v2 flag once it sees the cluster ID. Internal KV
+         // writes share one connection, so writing the flag first keeps that order.
+         if (config_.enable_gcs_leader_election) {
+           WriteActiveOnlyKeys();
+         }
          kv_manager_->GetInstance().Put(
              kClusterIdNamespace,
              kClusterIdKey,
@@ -394,6 +475,9 @@ void GcsServer::GetOrGenerateClusterId(
              false,
              {[this, cluster_id, continuation = std::move(continuation)](
                   bool added_entry) mutable {
+                if (is_stopped_ || lease_lost_) {
+                  return;
+                }
                 // overwrite=false makes this a compare-and-set, so losing it means
                 // another head persisted an ID between our Get and this Put. Any ID
                 // will do as long as the cluster agrees on one, so adopt the winner's
@@ -474,6 +558,10 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
 }
 
 void GcsServer::WriteActiveOnlyKeys() {
+  if (active_only_keys_written_) {
+    return;
+  }
+  active_only_keys_written_ = true;
   WriteAutoscalerV2Flag();
   WriteGcsPid();
 }
@@ -511,27 +599,58 @@ void GcsServer::HydrateManagers(const GcsInitData &gcs_init_data) {
   gcs_autoscaler_state_manager_->Initialize(gcs_init_data);
 }
 
-void GcsServer::PromoteToLeader() {
+void GcsServer::PromoteToLeader(int64_t epoch) {
   // The leader election callbacks fire on the elector's own threads, so the caller must
   // post to default io context.
   RAY_CHECK(
       io_context_provider_.GetDefaultIOContext().get_executor().running_in_this_thread())
       << "PromoteToLeader() must run on the default io context.";
 
+  // The lease is released in Stop(), so promoting afterwards could overlap the next
+  // leader.
+  if (is_stopped_ || lease_lost_) {
+    RAY_LOG(INFO) << "Ignoring GCS promotion because the server is stopped or has lost "
+                     "the leader lease.";
+    return;
+  }
+
   // Both conditions are needed. IsLeader() alone leaves a window: it only becomes true
-  // once the table load below completes, so a second call arriving in that window would
-  // start a second load. promotion_started_ alone misses the GCS that is already active
-  // without having run this path -- leader election disabled, or promoted before startup
-  // finished. Either way a second load hydrates twice, and hydration is not idempotent
+  // once the epoch claim and the table load below complete, so a second call arriving
+  // in that window would start a second load. promotion_started_ alone misses the GCS
+  // that is already active without having run this path -- leader election disabled.
+  // Either way a second load hydrates twice, and hydration is not idempotent
   // everywhere: GcsJobManager bumps a per-job function reference count that would then
   // never drop back to zero.
   if (IsLeader() || promotion_started_) {
     return;
   }
-  // A passive GCS writes nothing to Redis, the watermark included, and it shares
-  // the watermark's fields with the leader; it takes them over from here.
-  EnableRedisWriteWatermarks();
+  promotion_started_ = true;
+
+  // Fence the previous leader out before reading or writing anything. It may still
+  // believe it holds the lease (a long pause, a partition from the lease store) and
+  // keep writing; were it to write while the tables load below, this GCS would start
+  // from state that Redis no longer has. Once Redis has recorded this epoch it rejects
+  // every write of another GCS with the same or a lower one, and should it already
+  // hold a higher one, or the same one for another GCS, this GCS is the stale one and
+  // exits instead of becoming the leader.
+  RAY_LOG(INFO) << "GCS promoting to leader with epoch " << epoch
+                << ". Claiming the epoch in Redis.";
+  EnableRedisFencing(epoch);
+  redis_tables_client_->AsyncClaimFencingEpoch(
+      {[this] { ContinuePromotion(); }, io_context_provider_.GetDefaultIOContext()});
+}
+
+void GcsServer::ContinuePromotion() {
+  // The lease may have been lost while claiming the epoch.
+  if (is_stopped_ || lease_lost_) {
+    RAY_LOG(WARNING) << "GCS was stopped or lost the leader lease while claiming the "
+                        "leader epoch. Not promoting.";
+    return;
+  }
   if (!is_started_) {
+    // A passive GCS writes nothing to Redis, the watermark included, and it shares
+    // the watermark's fields with the leader; it takes them over from here.
+    EnableRedisWriteWatermarks();
     // Start() is still resolving the cluster ID. Becoming the leader here also
     // releases that wait (a leader generates the cluster ID instead of waiting for
     // one), and its continuation then boots active with the tables loaded.
@@ -540,10 +659,16 @@ void GcsServer::PromoteToLeader() {
     return;
   }
 
-  promotion_started_ = true;
   RAY_LOG(INFO) << "GCS promoting to leader. Loading GCS tables.";
   auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
   gcs_init_data->AsyncLoad({[this, gcs_init_data] {
+                              // The lease may have been lost during the table load.
+                              if (lease_lost_ || is_stopped_) {
+                                RAY_LOG(WARNING) << "GCS lost the leader lease while "
+                                                    "loading tables. Not promoting.";
+                                return;
+                              }
+                              EnableRedisWriteWatermarks();
                               // Hydrate before opening the gate, so no mutating RPC is
                               // served against half-loaded state, and before promoting
                               // the node manager, so the head node registration retires
@@ -648,6 +773,8 @@ void GcsServer::RegisterRpcServices() {
 void GcsServer::Stop() {
   if (!is_stopped_) {
     RAY_LOG(INFO) << "Stopping GCS server.";
+    is_stopped_ = true;
+    is_leader_ = false;
 
     // Stop the io_context monitor before tearing down the io_contexts it probes.
     if (io_context_monitor_thread_) {
@@ -669,14 +796,28 @@ void GcsServer::Stop() {
       ray_event_recorder_->StopExportingEvents();
     }
 
+    // Shutdown() destroys the gRPC server, so handlers on the other dedicated contexts
+    // must stop first. The RaySyncer one keeps running so open streams can finish.
+    constexpr int syncer_idx =
+        GcsServerIOContextPolicy::GetDedicatedIOContextIndex<syncer::RaySyncer>();
+    const auto &dedicated_contexts = io_context_provider_.GetAllDedicatedIOContexts();
+    for (size_t i = 0; i < dedicated_contexts.size(); ++i) {
+      if (static_cast<int>(i) != syncer_idx) {
+        dedicated_contexts[i]->Stop();
+      }
+    }
+    rpc_server_.Shutdown();
     io_context_provider_.StopAllDedicatedIOContexts();
     ray_syncer_.reset();
     observability_pubsub_handler_.reset();
     pubsub_handler_.reset();
-    rpc_server_.Shutdown();
     kv_manager_.reset();
 
-    is_stopped_ = true;
+    // Released only after this GCS stops serving, so the next leader never overlaps it.
+    if (leader_elector_) {
+      leader_elector_->Stop();
+    }
+
     RAY_LOG(INFO) << "GCS server stopped.";
   }
 }
@@ -888,6 +1029,10 @@ void GcsServer::InitGcsActorManager(
       *function_manager_,
       [this](const ActorID &actor_id) {
         gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenActorDead(actor_id);
+      },
+      [this](const PlacementGroupID &placement_group_id) {
+        return gcs_placement_group_manager_->IsPlacementGroupRegistered(
+            placement_group_id);
       },
       raylet_client_pool_,
       worker_client_pool_,
@@ -1316,6 +1461,12 @@ void GcsServer::InstallEventListeners() {
     gcs_task_manager_->OnJobFinished(job_id, job_data.end_time());
     gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   });
+
+  // Install placement group event listeners.
+  gcs_placement_group_manager_->AddPlacementGroupRemovedListener(
+      [this](const PlacementGroupID &placement_group_id) {
+        gcs_actor_manager_->OnPlacementGroupRemoved(placement_group_id);
+      });
 }
 
 void GcsServer::RecordMetrics() const {
@@ -1368,6 +1519,35 @@ void GcsServer::EnableRedisWriteWatermarks() {
   if (redis_kv_client_ != nullptr) {
     redis_kv_client_->EnableWriteWatermark("gcs_internal_kv");
   }
+}
+
+void GcsServer::EnableRedisFencing(int64_t epoch) {
+  // Leader election requires Redis storage; see the constructor.
+  RAY_CHECK(redis_tables_client_ != nullptr && redis_kv_client_ != nullptr);
+  RAY_CHECK(leader_elector_ != nullptr);
+  // The epoch belongs to whoever holds the lease, so the lease holder ID is the owner
+  // Redis records with it: the same for both clients, and different for every other
+  // GCS, whose epoch can be the same after the lease was deleted and created again.
+  const std::string &owner = leader_elector_->HolderId();
+  // Runs on the io context of the client whose write was rejected. As with a lost
+  // lease, close the leader gate before the exit, which takes time to flush the log.
+  auto on_fenced = [this, epoch, owner](const std::string &error) {
+    lease_lost_ = true;
+    is_leader_ = false;
+    RAY_LOG(FATAL)
+        << "GCS Redis write fenced: this GCS writes with leader epoch " << epoch
+        << " as lease holder " << owner
+        << ", and Redis records a leader with a higher epoch, or with the same epoch "
+           "and another lease holder, so this GCS is not the leader. Exiting to "
+           "avoid split-brain. A new leader lease takes the current time as its "
+           "epoch, so if the lease was deleted and created again and this keeps "
+           "happening, check that the clocks of the head nodes agree. To recover by "
+           "hand once the last leader has stopped, delete the epoch key named below, "
+           "or clean up the storage namespace. Redis replied: "
+        << error;
+  };
+  redis_tables_client_->EnableFencing(epoch, owner, on_fenced);
+  redis_kv_client_->EnableFencing(epoch, owner, on_fenced);
 }
 
 void GcsServer::InitMetricsExporter(int metrics_agent_port) {

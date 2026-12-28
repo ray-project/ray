@@ -58,6 +58,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -743,6 +744,41 @@ def test_exec_replaces_output_that_is_not_utf8():
         # Like the bytes, line endings come back as printed.
         assert result.stdout == "ok ��\r\n"
         assert result.stderr == "�"
+    finally:
+        runtime.delete(instance_id)
+
+
+def test_output_and_file_reads_over_their_caps_are_cut():
+    """64 MiB of output with a 1 MiB cap comes back as 1 MiB plus the byte
+    that shows it was cut, and a 64 MiB file read with a 1 MiB cap is
+    refused, with its `cat` gone afterwards."""
+    mib = 1024 * 1024
+    runtime = SandboxRuntime()
+    instance_id = runtime.create(image="busybox:latest", shell="/bin/sh")
+    try:
+        result = runtime.exec(
+            instance_id,
+            f"head -c {64 * mib} /dev/zero",
+            timeout=60,
+            max_output_bytes=mib,
+        )
+        assert result.exit_code == 0, result.stderr
+        assert len(result.stdout) == mib + 1
+        assert set(result.stdout) == {"\0"}
+
+        write = runtime.exec(instance_id, f"head -c {64 * mib} /dev/zero > /big")
+        assert write.exit_code == 0, write.stderr
+        with pytest.raises(SandboxFileTooLargeError):
+            runtime.read_file(instance_id, "/big", max_bytes=mib)
+        content = runtime.read_file(instance_id, "/big", max_bytes=64 * mib)
+        assert len(content) == 64 * mib
+        # The refused read closed its `cat`'s pipe, so the `cat` died at its
+        # next write. A killed process left as a zombie has an empty cmdline.
+        cmdlines = r"cat /proc/[0-9]*/cmdline | tr '\0' ' '"
+        deadline = time.monotonic() + 10
+        while "/big" in runtime.exec(instance_id, cmdlines).stdout:
+            assert time.monotonic() < deadline, "cat outlived the refused read"
+            time.sleep(0.2)
     finally:
         runtime.delete(instance_id)
 
@@ -3381,8 +3417,9 @@ def test_resolve_exec_user(monkeypatch):
     }
     reads = []
 
-    def fake_read_file(sandbox_id, path):
+    def fake_read_file(sandbox_id, path, max_bytes=None):
         assert sandbox_id == "sb-1"
+        assert max_bytes == gvisor._ACCOUNT_FILE_MAX_BYTES
         reads.append(path)
         return files[path]
 
@@ -3404,7 +3441,7 @@ def test_resolve_exec_user(monkeypatch):
         backend._resolve_exec_user("sb-1", "postfix:nosuch")
 
     # An account file the sandbox cannot serve is an exec error, not a crash.
-    def unreadable(sandbox_id, path):
+    def unreadable(sandbox_id, path, max_bytes=None):
         raise SandboxError("cat: not found")
 
     monkeypatch.setattr(backend, "read_file", unreadable)
@@ -3493,17 +3530,13 @@ def test_commands_in_a_limited_sandbox_skip_the_cgroup_join(
         "status": SandboxStatus.RUNNING,
     }
     launched = []
+    popen = subprocess.Popen
 
-    class _Done:
-        returncode = 0
+    def launch(args, **kwargs):
+        launched.append(args)
+        return popen(["true"], **kwargs)
 
-        def __init__(self, args, **kwargs):
-            launched.append(args)
-
-        def communicate(self, input=None, timeout=None):
-            return b"", b""
-
-    monkeypatch.setattr(gvisor.subprocess, "Popen", _Done)
+    monkeypatch.setattr(gvisor.subprocess, "Popen", launch)
     backend.exec_command("sb-1", ["true"])
     backend.write_file("sb-1", "/tmp/x", b"x")
     backend.read_file("sb-1", "/tmp/x")

@@ -48,8 +48,11 @@ from ray.data.tests.util import column_udf, extract_values, named_values
 from ray.tests.conftest import *  # noqa
 
 
-def test_random_shuffle_operator(ray_start_regular_shared_2_cpus):
+def test_random_shuffle_operator(ray_start_regular_shared_2_cpus, restore_data_context):
     ctx = DataContext.get_current()
+    # The legacy all-to-all random shuffle only runs with the disk-based
+    # shuffle (the default) turned off.
+    ctx.use_disk_based_hash_shuffle = False
 
     planner = create_planner()
     read_op = get_parquet_read_logical_op()
@@ -246,9 +249,10 @@ def test_sort_operator(
         assert op.name == "Sort"
         return physical_plan.dag
 
-    # Default (shuffle v2): reduce <- map <- read. The single-file read yields
+    # Object-store shuffle v2: reduce <- map <- read. The single-file read yields
     # one partition, so no sampling op is planned.
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
     physical_op = plan_sort()
     assert isinstance(physical_op, ShuffleReduceOp)
     assert len(physical_op.input_dependencies) == 1

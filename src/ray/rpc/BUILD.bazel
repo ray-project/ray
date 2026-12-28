@@ -152,8 +152,6 @@ ray_cc_library(
         "//src/ray/util:network_util",
         "//src/ray/util:thread_utils",
         "@com_github_grpc_grpc//:grpc++",
-        "@com_github_grpc_grpc//:grpc++_reflection",
-        "@com_github_grpc_grpc//:grpcpp_admin",
     ],
 )
 

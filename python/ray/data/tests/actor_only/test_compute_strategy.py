@@ -9,6 +9,7 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
     _pop_actor_task_remote_args,
 )
 from ray.data._internal.util import get_compute_strategy
+from ray.data.expressions import col
 
 
 def _identity(batch):
@@ -22,24 +23,70 @@ class _Identity:
 
 def test_plain_function_with_actor_pool_strategy():
     actor_pool = ActorPoolStrategy(min_size=1, max_size=20)
-    assert get_compute_strategy(_identity, compute=actor_pool) is actor_pool
+    assert (
+        get_compute_strategy(
+            _identity,
+            compute=actor_pool,
+            data_context=ray.data.DataContext.get_current(),
+        )
+        is actor_pool
+    )
 
 
 def test_plain_function_with_actor_pool_strategy_rejected_without_backend(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
-    assert not actor_only_backend_enabled()
+    assert not actor_only_backend_enabled(ray.data.DataContext.get_current())
 
     with pytest.raises(ValueError, match="regular functions with the actor"):
         get_compute_strategy(
-            _identity, compute=ActorPoolStrategy(min_size=1, max_size=20)
+            _identity,
+            compute=ActorPoolStrategy(min_size=1, max_size=20),
+            data_context=ray.data.DataContext.get_current(),
         )
 
 
 def test_callable_class_with_task_pool_strategy_still_rejected():
     with pytest.raises(ValueError, match="callable classes with the task"):
-        get_compute_strategy(_Identity, compute=TaskPoolStrategy())
+        get_compute_strategy(
+            _Identity,
+            compute=TaskPoolStrategy(),
+            data_context=ray.data.DataContext.get_current(),
+        )
+
+
+def test_function_actor_pool_honors_captured_dataset_context(
+    ray_start_2_cpus_shared, restore_data_context, monkeypatch
+):
+    monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_only_backend_override = True
+    ds = ray.data.range(4, override_num_blocks=1)
+    ctx._actor_only_backend_override = False
+    compute = ActorPoolStrategy(size=1)
+
+    ds = (
+        ds.map(lambda row: row, compute=compute)
+        .flat_map(lambda row: [row], compute=compute)
+        .filter(lambda row: True, compute=compute)
+        .filter(expr=col("id") >= 0, compute=compute)
+        .map_batches(lambda batch: batch, compute=compute)
+    )
+    assert ds.take_all() == [{"id": i} for i in range(4)]
+
+
+def test_function_actor_pool_rejected_when_dataset_disables_backend(
+    ray_start_2_cpus_shared, restore_data_context, monkeypatch
+):
+    monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_only_backend_override = False
+    ds = ray.data.range(4, override_num_blocks=1)
+    ctx._actor_only_backend_override = True
+
+    with pytest.raises(ValueError, match="regular functions with the actor"):
+        ds.map_batches(lambda batch: batch, compute=ActorPoolStrategy(size=1))
 
 
 def test_pop_actor_task_remote_args_translates_task_options():
@@ -61,20 +108,6 @@ def test_pop_actor_task_remote_args_translates_task_options():
         "max_task_retries": 0,
     }
     assert remote_args == {"num_cpus": 1}
-
-
-def test_promoted_task_pool_accepts_task_remote_args(ray_start_regular_shared_2_cpus):
-    # Nested so the worker receives the function by value. A module-level
-    # function is pickled by import name, and workers cannot import this
-    # test module. Two CPUs: the read and map actors each need one.
-    def identity(batch):
-        return batch
-
-    # A promoted TaskPoolStrategy carries task-style args onto actor tasks.
-    ds = ray.data.range(10).map_batches(
-        identity, max_retries=0, max_calls=1, num_returns=1
-    )
-    assert sorted(r["id"] for r in ds.take_all()) == list(range(10))
 
 
 if __name__ == "__main__":

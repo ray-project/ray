@@ -1,0 +1,5 @@
+# Layered on the ray-torch images for the RDT NIXL tests; those images don't
+# ship NIXL. Keep in sync with python/requirements/llm/llm-requirements.txt.
+# The nixl package pulls in both the CUDA 12 and the CUDA 13 build and picks
+# one at import time from the CUDA version torch was built for.
+nixl==1.5.2

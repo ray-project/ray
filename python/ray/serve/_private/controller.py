@@ -76,6 +76,7 @@ from ray.serve._private.http_util import (
 from ray.serve._private.logging_utils import (
     configure_component_logger,
     configure_component_memory_profiler,
+    get_component_logger_absolute_file_path,
     get_component_logger_file_path,
 )
 from ray.serve._private.long_poll import KeyType, LongPollHost, LongPollNamespace
@@ -95,8 +96,8 @@ from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     call_function_from_import_path,
     decompress_metric_report,
-    get_all_live_placement_group_names,
     get_head_node_id,
+    get_live_placement_group_names_by_id,
     is_grpc_enabled,
 )
 from ray.serve.config import HTTPOptions, ProxyLocation, gRPCOptions
@@ -311,7 +312,7 @@ class ServeController:
             self.kv_store,
             self.long_poll_host,
             all_serve_actor_names,
-            get_all_live_placement_group_names(),
+            get_live_placement_group_names_by_id(),
             self.cluster_node_info_cache,
             self.autoscaling_state_manager,
         )
@@ -1299,6 +1300,12 @@ class ServeController:
                         "ingress_request_router": args.ingress_request_router,
                         "uses_multiplexing": args.uses_multiplexing,
                         "router_application": args.router_application,
+                        "router_application_target": args.router_application_target,
+                        "router_route_timeout_s": (
+                            args.router_route_timeout_s
+                            if args.HasField("router_route_timeout_s")
+                            else None
+                        ),
                         "route_prefix": (
                             args.route_prefix if args.HasField("route_prefix") else None
                         ),
@@ -1772,6 +1779,12 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        is_router_application_target = (
+            self.application_state_manager.is_router_application_target(app_name)
+        )
+        router_route_timeout_s = (
+            self.application_state_manager.get_router_route_timeout_s(app_name)
+        )
 
         # Get running replicas for the ingress deployment
         replica_details = self._get_running_replica_details_for_ingress_deployment(
@@ -1810,6 +1823,8 @@ class ServeController:
                     ingress_router_fallback=ingress_router_fallback,
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    is_router_application_target=is_router_application_target,
+                    router_route_timeout_s=router_route_timeout_s,
                 )
             )
 
@@ -1848,6 +1863,12 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        is_router_application_target = (
+            self.application_state_manager.is_router_application_target(app_name)
+        )
+        router_route_timeout_s = (
+            self.application_state_manager.get_router_route_timeout_s(app_name)
+        )
 
         if self._ha_proxy_enabled:
             http_targets = []
@@ -1871,6 +1892,8 @@ class ServeController:
                     ingress_request_router_targets=[],
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    is_router_application_target=is_router_application_target,
+                    router_route_timeout_s=router_route_timeout_s,
                 )
             )
         if include_grpc:
@@ -2113,13 +2136,7 @@ class ServeController:
 
     def _get_logging_config(self) -> Tuple:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler):
-                # Serve's MemoryHandler always wraps a file handler.
-                assert isinstance(handler.target, logging.FileHandler)
-                log_file_path = handler.target.baseFilename
-        return self.global_logging_config, log_file_path
+        return self.global_logging_config, get_component_logger_absolute_file_path()
 
     def _get_target_capacity_direction(self) -> Optional[TargetCapacityDirection]:
         """Gets the controller's scale direction (for testing purposes)."""

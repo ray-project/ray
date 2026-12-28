@@ -153,14 +153,26 @@ def test_read_text_preserve_order_keeps_files_in_order(
     assert _to_lines(ds.take_all()) == [f"{i}{s}" for i in range(5) for s in "ab"]
 
 
-def test_read_text_compressed(ray_start_regular_shared, tmp_path, text_reader_version):
+@pytest.mark.parametrize(
+    "filename, open_stream_args",
+    [("data.txt.gz", None), ("data.txt", {"compression": "gzip"})],
+    ids=["extension", "open_stream_args"],
+)
+def test_read_text_compressed(
+    ray_start_regular_shared,
+    tmp_path,
+    text_reader_version,
+    filename,
+    open_stream_args,
+):
     import gzip
 
-    with gzip.open(os.path.join(tmp_path, "data.txt.gz"), "wt") as f:
+    with gzip.open(os.path.join(tmp_path, filename), "wt") as f:
         f.write("hello\nworld\n")
 
-    ds = ray.data.read_text(str(tmp_path))
+    ds = ray.data.read_text(str(tmp_path), arrow_open_stream_args=open_stream_args)
 
+    assert isinstance(ds._logical_plan.dag, ReadFiles) == text_reader_version
     assert sorted(_to_lines(ds.take_all())) == ["hello", "world"]
 
 

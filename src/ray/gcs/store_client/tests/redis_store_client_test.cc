@@ -17,6 +17,7 @@
 #include <atomic>
 #include <boost/optional/optional_io.hpp>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -29,7 +30,9 @@
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 #include "hiredis/hiredis.h"
@@ -192,6 +195,54 @@ TEST_F(RedisStoreClientTest, BasicSimple) {
                              *io_service_pool_->Get()});
   }
   ASSERT_TRUE(WaitForCondition([cnt]() { return *cnt == 0; }, 5000));
+}
+
+TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateKeysCompletes) {
+  // A key listed twice in one request must not stall that request or the later
+  // requests on the same key. The put is issued first, so the request usually
+  // takes the queued path.
+  std::atomic<int> callbacks{0};
+  store_client_->AsyncPut("T",
+                          "dup",
+                          "v",
+                          true,
+                          {[&callbacks](auto r) {
+                             ASSERT_TRUE(r);
+                             callbacks++;
+                           },
+                           *io_service_pool_->Get()});
+  store_client_->AsyncMultiGet(
+      "T",
+      {"dup", "dup"},
+      {[&callbacks](absl::flat_hash_map<std::string, std::string> m) {
+         ASSERT_EQ(m.size(), 1);
+         ASSERT_EQ(m["dup"], "v");
+         callbacks++;
+       },
+       *io_service_pool_->Get()});
+  store_client_->AsyncGet("T",
+                          "dup",
+                          {[&callbacks](auto s, auto r) {
+                             ASSERT_TRUE(r.has_value());
+                             ASSERT_EQ(*r, "v");
+                             callbacks++;
+                           },
+                           *io_service_pool_->Get()});
+  ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 3; }, 5000));
+}
+
+TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateIdleKeysCompletes) {
+  // No request is in flight for the key, so this covers the immediate-send path.
+  std::atomic<int> callbacks{0};
+  store_client_->AsyncMultiGet(
+      "T",
+      {"idle", "idle"},
+      {[&callbacks](absl::flat_hash_map<std::string, std::string> m) {
+         ASSERT_TRUE(m.empty());
+         callbacks++;
+       },
+       *io_service_pool_->Get()});
+  ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 1; }, 5000));
 }
 
 TEST_F(RedisStoreClientTest, Complicated) {
@@ -960,6 +1011,455 @@ TEST_F(RedisStoreClientMetricsDisabledTest, KillSwitchStopsRecording) {
   EXPECT_TRUE(request_bytes_.GetTagToValue().empty());
   EXPECT_TRUE(response_bytes_.GetTagToValue().empty());
   EXPECT_TRUE(command_count_.GetTagToValue().empty());
+}
+
+// Fencing of a store client's writes by leader epoch, as a GCS enables it on
+// promotion when leader election is on. Each client here stands for the Redis
+// store client of one GCS; `on_fenced` replaces the process exit.
+class RedisStoreClientFencingTest : public ::testing::Test {
+ public:
+  static void SetUpTestCase() { TestSetupUtil::StartUpRedisServers(std::vector<int>()); }
+
+  static void TearDownTestCase() { TestSetupUtil::ShutDownRedisServers(); }
+
+  void SetUp() override {
+    if (std::getenv("REDIS_CHAOS") != nullptr) {
+      GTEST_SKIP() << "Exact command counts are incompatible with REPLICAOF flapping.";
+    }
+    port_ = TEST_REDIS_SERVER_PORTS.front();
+    TestSetupUtil::FlushRedisServer(port_);
+    io_service_ = std::make_unique<instrumented_io_context>(
+        /*enable_lag_probe=*/false, /*running_on_single_thread=*/true);
+    thread_ = std::make_unique<std::thread>([this]() {
+      boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work(
+          io_service_->get_executor());
+      io_service_->run();
+    });
+  }
+
+  void TearDown() override {
+    if (io_service_ != nullptr) {
+      io_service_->stop();
+      thread_->join();
+      clients_.clear();
+      io_service_.reset();
+    }
+  }
+
+ protected:
+  // A store client and what its fencing handler saw.
+  struct Client {
+    std::unique_ptr<RedisStoreClient> store;
+    std::promise<std::string> fenced_promise;
+    std::future<std::string> fenced = fenced_promise.get_future();
+    std::atomic<int> times_fenced = 0;
+
+    bool WaitUntilFenced(std::chrono::milliseconds timeout = 10s) {
+      return fenced.wait_for(timeout) == std::future_status::ready;
+    }
+  };
+
+  // A client without fencing, as when leader election is off.
+  Client &MakeClient() {
+    auto client = std::make_unique<Client>();
+    RedisClientOptions options{"127.0.0.1", port_};
+    client->store = std::make_unique<RedisStoreClient>(
+        *io_service_,
+        options,
+        clock_,
+        RedisMetrics{request_bytes_, response_bytes_, command_count_});
+    clients_.push_back(std::move(client));
+    return *clients_.back();
+  }
+
+  // The client of a GCS that leads with `epoch`. `owner` stands for the GCS: its
+  // lease holder ID.
+  Client &MakeLeader(int64_t epoch, const std::string &owner = "head") {
+    Client &client = MakeClient();
+    client.store->EnableFencing(epoch, owner, [&client](const std::string &error) {
+      if (client.times_fenced++ == 0) {
+        client.fenced_promise.set_value(error);
+      }
+    });
+    return client;
+  }
+
+  // Whether `on_claimed` ran within `timeout`.
+  bool Claim(Client &client, std::chrono::milliseconds timeout = 10s) {
+    auto claimed = std::make_shared<std::promise<void>>();
+    auto future = claimed->get_future();
+    client.store->AsyncClaimFencingEpoch(
+        {[claimed] { claimed->set_value(); }, *io_service_});
+    return future.wait_for(timeout) == std::future_status::ready;
+  }
+
+  // The result of a put, or nullopt if its callback did not run within `timeout`.
+  std::optional<bool> Put(Client &client,
+                          const std::string &key,
+                          const std::string &value,
+                          bool overwrite,
+                          std::chrono::milliseconds timeout = 10s) {
+    auto added = std::make_shared<std::promise<bool>>();
+    auto future = added->get_future();
+    client.store->AsyncPut(kTable,
+                           key,
+                           value,
+                           overwrite,
+                           {[added](bool a) { added->set_value(a); }, *io_service_});
+    if (future.wait_for(timeout) != std::future_status::ready) {
+      return std::nullopt;
+    }
+    return future.get();
+  }
+
+  std::optional<std::string> Get(Client &client, const std::string &key) {
+    std::promise<std::optional<std::string>> promise;
+    client.store->AsyncGet(
+        kTable,
+        key,
+        {[&promise](const Status &status, std::optional<std::string> r) {
+           RAY_CHECK_OK(status);
+           promise.set_value(std::move(r));
+         },
+         *io_service_});
+    return promise.get_future().get();
+  }
+
+  std::optional<int> NextJobId(Client &client, std::chrono::milliseconds timeout = 10s) {
+    auto id = std::make_shared<std::promise<int>>();
+    auto future = id->get_future();
+    client.store->AsyncGetNextJobID({[id](int i) { id->set_value(i); }, *io_service_});
+    if (future.wait_for(timeout) != std::future_status::ready) {
+      return std::nullopt;
+    }
+    return future.get();
+  }
+
+  // Run a command on a connection of its own and return the reply's text, its
+  // integer as text, or "(nil)".
+  std::string Redis(const std::vector<std::string> &args) {
+    std::unique_ptr<redisContext, RedisContextDeleter> context(
+        redisConnect("127.0.0.1", port_), RedisContextDeleter());
+    RAY_CHECK(context != nullptr && context->err == 0);
+    std::vector<const char *> argv;
+    std::vector<size_t> argvlen;
+    for (const auto &arg : args) {
+      argv.push_back(arg.data());
+      argvlen.push_back(arg.size());
+    }
+    std::unique_ptr<redisReply, decltype(&freeReplyObject)> reply(
+        reinterpret_cast<redisReply *>(
+            redisCommandArgv(context.get(), argv.size(), argv.data(), argvlen.data())),
+        freeReplyObject);
+    RAY_CHECK(reply != nullptr);
+    if (reply->type == REDIS_REPLY_INTEGER) {
+      return std::to_string(reply->integer);
+    }
+    if (reply->type == REDIS_REPLY_NIL) {
+      return "(nil)";
+    }
+    return std::string(reply->str, reply->len);
+  }
+
+  static std::string RedisKeyFor(const std::string &table) {
+    return RedisKey{RayConfig::instance().external_storage_namespace(), table}.ToString();
+  }
+
+  std::string StoredEpoch() { return Redis({"GET", RedisKeyFor("GCS_LEADER_EPOCH")}); }
+
+  std::string StoredValue(const std::string &key) {
+    return Redis({"HGET", RedisKeyFor(kTable), key});
+  }
+
+  int64_t EvalCalls() { return RedisCommandStat(port_, "eval", "calls"); }
+
+  static constexpr char kTable[] = "ACTOR";
+
+  int port_ = 0;
+  ray::Clock clock_;
+  std::unique_ptr<instrumented_io_context> io_service_;
+  std::unique_ptr<std::thread> thread_;
+  std::vector<std::unique_ptr<Client>> clients_;
+  observability::FakeCounter request_bytes_;
+  observability::FakeCounter response_bytes_;
+  observability::FakeCounter command_count_;
+};
+
+// Leader election off: commands go out as they always did, and nothing about
+// leader epochs reaches Redis.
+TEST_F(RedisStoreClientFencingTest, DisabledByDefault) {
+  Client &client = MakeClient();
+  client.store->EnableWriteWatermark("gcs_tables");
+  const int64_t evals_before = EvalCalls();
+
+  EXPECT_EQ(Put(client, "k", "v", /*overwrite=*/true), std::optional<bool>(true));
+  EXPECT_EQ(Put(client, "k2", "v", /*overwrite=*/false), std::optional<bool>(true));
+  EXPECT_EQ(NextJobId(client), std::optional<int>(1));
+  std::promise<int64_t> deleted;
+  client.store->AsyncBatchDelete(
+      kTable,
+      {"k", "k2"},
+      {[&deleted](int64_t n) { deleted.set_value(n); }, *io_service_});
+  EXPECT_EQ(deleted.get_future().get(), 2);
+
+  EXPECT_EQ(EvalCalls(), evals_before);
+  EXPECT_EQ(StoredEpoch(), "(nil)");
+  EXPECT_EQ(Redis({"EXISTS", RedisKeyFor("WriteWatermark")}), "1");
+}
+
+// A leader's writes do what they did without fencing, record its epoch under the
+// storage namespace, and are still reported under their own command.
+TEST_F(RedisStoreClientFencingTest, LeaderWritesRunAndRecordTheEpoch) {
+  Client &leader = MakeLeader(3);
+  const int64_t evals_before = EvalCalls();
+  EXPECT_EQ(StoredEpoch(), "(nil)");
+
+  const std::string value(4096, 'v');
+  EXPECT_EQ(Put(leader, "k", value, /*overwrite=*/true), std::optional<bool>(true));
+  EXPECT_EQ(StoredEpoch(), "3:head");
+  EXPECT_EQ(Put(leader, "k", "v2", /*overwrite=*/true), std::optional<bool>(false));
+  EXPECT_EQ(Put(leader, "k", "v3", /*overwrite=*/false), std::optional<bool>(false));
+  EXPECT_EQ(Put(leader, "k2", "v", /*overwrite=*/false), std::optional<bool>(true));
+  EXPECT_EQ(Get(leader, "k"), std::optional<std::string>("v2"));
+  EXPECT_EQ(NextJobId(leader), std::optional<int>(1));
+  EXPECT_EQ(NextJobId(leader), std::optional<int>(2));
+  {
+    std::promise<bool> deleted;
+    leader.store->AsyncDelete(
+        kTable, "k2", {[&deleted](bool d) { deleted.set_value(d); }, *io_service_});
+    EXPECT_TRUE(deleted.get_future().get());
+  }
+  {
+    std::promise<int64_t> deleted;
+    leader.store->AsyncBatchDelete(
+        kTable,
+        {"k", "missing"},
+        {[&deleted](int64_t n) { deleted.set_value(n); }, *io_service_});
+    EXPECT_EQ(deleted.get_future().get(), 1);
+  }
+  EXPECT_EQ(Redis({"HLEN", RedisKeyFor(kTable)}), "0");
+  // Eight writes, each one script; the read went out as it is.
+  EXPECT_EQ(EvalCalls() - evals_before, 8);
+  EXPECT_EQ(StoredEpoch(), "3:head");
+  EXPECT_EQ(leader.times_fenced, 0);
+
+  // The metrics describe the command GCS issued, not the script around it.
+  absl::flat_hash_set<std::string> commands;
+  for (const auto &[tags, _] : command_count_.GetTagToValue()) {
+    commands.insert(tags.at("Command"));
+  }
+  EXPECT_EQ(
+      commands,
+      (absl::flat_hash_set<std::string>{"HSET", "HSETNX", "HGET", "HDEL", "INCRBY"}));
+  const absl::flat_hash_map<std::string, std::string> hset{{"Command", "HSET"},
+                                                           {"TableName", kTable}};
+  EXPECT_EQ(request_bytes_.GetTagToValue().at(hset),
+            2 * (std::string("HSET").size() + RedisKeyFor(kTable).size() + 1) +
+                value.size() + 2);
+  EXPECT_EQ(command_count_.GetTagToValue().at(hset), 2);
+}
+
+// Claiming records the epoch and its owner without writing anything else, and a
+// second GCS with a lower epoch finds itself fenced when it claims.
+TEST_F(RedisStoreClientFencingTest, ClaimRecordsTheEpochAndRejectsALowerOne) {
+  Client &leader = MakeLeader(5);
+  ASSERT_TRUE(Claim(leader));
+  EXPECT_EQ(StoredEpoch(), "5:head");
+  EXPECT_EQ(Redis({"DBSIZE"}), "1");
+  // Claiming again, or as the other client of the same GCS, is fine.
+  ASSERT_TRUE(Claim(leader));
+  ASSERT_TRUE(Claim(MakeLeader(5)));
+  EXPECT_EQ(StoredEpoch(), "5:head");
+
+  // A holder with a lower epoch than the one Redis remembers must not become the
+  // leader. That is a head that won the lease before the recorded leader did, or
+  // a lease created again after a deletion by a head whose clock is far behind.
+  Client &stale = MakeLeader(1);
+  EXPECT_FALSE(Claim(stale, 1s));
+  ASSERT_TRUE(stale.WaitUntilFenced());
+  const std::string error = stale.fenced.get();
+  EXPECT_TRUE(absl::StartsWith(error, kFencedErrorPrefix)) << error;
+  EXPECT_TRUE(absl::StrContains(error, RedisKeyFor("GCS_LEADER_EPOCH"))) << error;
+  EXPECT_TRUE(absl::StrContains(error, "epoch 1")) << error;
+  EXPECT_TRUE(absl::StrContains(error, "5:head")) << error;
+  EXPECT_EQ(StoredEpoch(), "5:head");
+  EXPECT_EQ(Redis({"DBSIZE"}), "1");
+  EXPECT_EQ(leader.times_fenced, 0);
+}
+
+// The split-brain case: a GCS that lost the lease without noticing keeps writing
+// after its successor claimed a higher epoch. Redis refuses each kind of write
+// without changing anything; the write is not retried and its callback never
+// runs.
+TEST_F(RedisStoreClientFencingTest, StaleLeaderWritesAreRejectedWithoutMutation) {
+  Client &old_leader = MakeLeader(1);
+  ASSERT_TRUE(Claim(old_leader));
+  ASSERT_EQ(Put(old_leader, "k", "old", /*overwrite=*/true), std::optional<bool>(true));
+  ASSERT_EQ(NextJobId(old_leader), std::optional<int>(1));
+
+  Client &new_leader = MakeLeader(2);
+  ASSERT_TRUE(Claim(new_leader));
+  ASSERT_EQ(Put(new_leader, "k", "new", /*overwrite=*/true), std::optional<bool>(false));
+
+  // Reads are not fenced.
+  EXPECT_EQ(Get(old_leader, "k"), std::optional<std::string>("new"));
+
+  const std::vector<std::pair<std::string, std::function<bool(Client &)>>> writes = {
+      {"overwriting put (HSET)",
+       [&](Client &c) { return Put(c, "k", "stale", true, 1s).has_value(); }},
+      {"put of a new key (HSET)",
+       [&](Client &c) { return Put(c, "added", "stale", true, 1s).has_value(); }},
+      {"put if absent (HSETNX)",
+       [&](Client &c) { return Put(c, "added", "stale", false, 1s).has_value(); }},
+      {"delete (HDEL)",
+       [&](Client &c) {
+         auto done = std::make_shared<std::promise<bool>>();
+         auto future = done->get_future();
+         c.store->AsyncDelete(
+             kTable, "k", {[done](bool d) { done->set_value(d); }, *io_service_});
+         return future.wait_for(1s) == std::future_status::ready;
+       }},
+      {"batch delete (HDEL)",
+       [&](Client &c) {
+         auto done = std::make_shared<std::promise<int64_t>>();
+         auto future = done->get_future();
+         c.store->AsyncBatchDelete(
+             kTable,
+             {"k", "other"},
+             {[done](int64_t n) { done->set_value(n); }, *io_service_});
+         return future.wait_for(1s) == std::future_status::ready;
+       }},
+      {"next job id (INCRBY)", [&](Client &c) { return NextJobId(c, 1s).has_value(); }},
+  };
+  for (const auto &[name, write] : writes) {
+    SCOPED_TRACE(name);
+    // The first write uses the client that was the leader; the others stand for
+    // the same GCS, as a fenced client sends nothing more.
+    Client &stale = &writes.front().second == &write ? old_leader : MakeLeader(1);
+    const int64_t evals_before = EvalCalls();
+    EXPECT_FALSE(write(stale)) << "the callback of a fenced write ran";
+    ASSERT_TRUE(stale.WaitUntilFenced());
+    EXPECT_TRUE(absl::StartsWith(stale.fenced.get(), kFencedErrorPrefix));
+    // The wait above spans several retry intervals: the write reached Redis once.
+    EXPECT_EQ(EvalCalls() - evals_before, 1);
+    EXPECT_EQ(stale.times_fenced, 1);
+
+    EXPECT_EQ(StoredValue("k"), "new");
+    EXPECT_EQ(Redis({"HLEN", RedisKeyFor(kTable)}), "1");
+    EXPECT_EQ(Redis({"GET", RedisKeyFor("JobCounter")}), "1");
+    EXPECT_EQ(StoredEpoch(), "2:head");
+  }
+
+  // The successor keeps working.
+  EXPECT_EQ(Put(new_leader, "k", "newer", /*overwrite=*/true),
+            std::optional<bool>(false));
+  EXPECT_EQ(NextJobId(new_leader), std::optional<int>(2));
+  EXPECT_EQ(new_leader.times_fenced, 0);
+}
+
+// Two GCS can hold the same epoch: a lease that is deleted and created again takes
+// the current time as its epoch, which can equal the epoch the deleted one had
+// reached, and the first leader may still be running. Redis
+// records the owner with the epoch, so the second one is fenced when it claims, and
+// so is its write should it not claim, without changing anything. Both clients of
+// the first GCS, which share its owner, keep working.
+TEST_F(RedisStoreClientFencingTest, SameEpochUnderAnotherOwnerIsRejected) {
+  Client &leader_tables = MakeLeader(1, "head-a");
+  Client &leader_kv = MakeLeader(1, "head-a");
+  ASSERT_TRUE(Claim(leader_tables));
+  ASSERT_EQ(Put(leader_tables, "k", "v", /*overwrite=*/true), std::optional<bool>(true));
+  ASSERT_EQ(Put(leader_kv, "k2", "v", /*overwrite=*/true), std::optional<bool>(true));
+  ASSERT_EQ(NextJobId(leader_kv), std::optional<int>(1));
+  EXPECT_EQ(StoredEpoch(), "1:head-a");
+
+  Client &claiming = MakeLeader(1, "head-b");
+  EXPECT_FALSE(Claim(claiming, 1s));
+  ASSERT_TRUE(claiming.WaitUntilFenced());
+  const std::string error = claiming.fenced.get();
+  EXPECT_TRUE(absl::StartsWith(error, kFencedErrorPrefix)) << error;
+  EXPECT_TRUE(absl::StrContains(error, "1:head-a")) << error;
+  EXPECT_TRUE(absl::StrContains(error, "head-b")) << error;
+
+  const std::vector<std::pair<std::string, std::function<bool(Client &)>>> writes = {
+      {"put (HSET)",
+       [&](Client &c) { return Put(c, "k", "other", true, 1s).has_value(); }},
+      {"put if absent (HSETNX)",
+       [&](Client &c) { return Put(c, "added", "other", false, 1s).has_value(); }},
+      {"delete (HDEL)",
+       [&](Client &c) {
+         auto done = std::make_shared<std::promise<bool>>();
+         auto future = done->get_future();
+         c.store->AsyncDelete(
+             kTable, "k", {[done](bool d) { done->set_value(d); }, *io_service_});
+         return future.wait_for(1s) == std::future_status::ready;
+       }},
+      {"next job id (INCRBY)", [&](Client &c) { return NextJobId(c, 1s).has_value(); }},
+  };
+  for (const auto &[name, write] : writes) {
+    SCOPED_TRACE(name);
+    Client &other = MakeLeader(1, "head-b");
+    const int64_t evals_before = EvalCalls();
+    EXPECT_FALSE(write(other)) << "the callback of a fenced write ran";
+    ASSERT_TRUE(other.WaitUntilFenced());
+    EXPECT_EQ(EvalCalls() - evals_before, 1);
+    EXPECT_EQ(StoredValue("k"), "v");
+    EXPECT_EQ(Redis({"HLEN", RedisKeyFor(kTable)}), "2");
+    EXPECT_EQ(Redis({"GET", RedisKeyFor("JobCounter")}), "1");
+    EXPECT_EQ(StoredEpoch(), "1:head-a");
+  }
+
+  // The first GCS is unaffected, on both of its clients.
+  EXPECT_EQ(Put(leader_tables, "k", "v2", /*overwrite=*/true),
+            std::optional<bool>(false));
+  EXPECT_EQ(NextJobId(leader_kv), std::optional<int>(2));
+  ASSERT_TRUE(Claim(leader_kv));
+  EXPECT_EQ(leader_tables.times_fenced, 0);
+  EXPECT_EQ(leader_kv.times_fenced, 0);
+  EXPECT_EQ(StoredEpoch(), "1:head-a");
+}
+
+// A write with a higher epoch fences the previous leader out even if nobody
+// claimed that epoch first.
+TEST_F(RedisStoreClientFencingTest, AHigherEpochWriteFencesWithoutAClaim) {
+  Client &old_leader = MakeLeader(7);
+  ASSERT_EQ(Put(old_leader, "k", "old", /*overwrite=*/true), std::optional<bool>(true));
+  Client &new_leader = MakeLeader(8);
+  ASSERT_EQ(Put(new_leader, "k2", "new", /*overwrite=*/true), std::optional<bool>(true));
+  EXPECT_EQ(StoredEpoch(), "8:head");
+
+  EXPECT_FALSE(Put(old_leader, "k", "stale", /*overwrite=*/true, 1s).has_value());
+  EXPECT_TRUE(old_leader.WaitUntilFenced());
+  EXPECT_EQ(StoredValue("k"), "old");
+}
+
+// The write watermark of a store client is fenced with its other writes: the
+// stale leader cannot take the marker field away from its successor.
+TEST_F(RedisStoreClientFencingTest, StaleLeaderCannotOverwriteTheWriteWatermark) {
+  const std::string watermark_key = RedisKeyFor("WriteWatermark");
+  Client &old_leader = MakeLeader(1);
+  old_leader.store->EnableWriteWatermark("gcs_tables");
+  ASSERT_EQ(Put(old_leader, "k", "old", /*overwrite=*/true), std::optional<bool>(true));
+
+  Client &new_leader = MakeLeader(2);
+  ASSERT_TRUE(Claim(new_leader));
+  new_leader.store->EnableWriteWatermark("gcs_tables");
+  ASSERT_EQ(Put(new_leader, "k", "new", /*overwrite=*/true), std::optional<bool>(false));
+  // The marker of a write lands before the reply to a command sent after it.
+  ASSERT_TRUE(Get(new_leader, "k").has_value());
+  const std::string marker = Redis({"HGET", watermark_key, "gcs_tables"});
+  ASSERT_NE(marker, "(nil)");
+
+  // A write and the marker behind it.
+  EXPECT_FALSE(Put(old_leader, "k", "stale", /*overwrite=*/true, 1s).has_value());
+  EXPECT_TRUE(old_leader.WaitUntilFenced());
+  EXPECT_EQ(Redis({"HGET", watermark_key, "gcs_tables"}), marker);
+
+  // The first marker of a GCS that was promoted with a stale epoch.
+  Client &late = MakeLeader(1);
+  late.store->EnableWriteWatermark("gcs_tables");
+  EXPECT_TRUE(late.WaitUntilFenced());
+  EXPECT_EQ(Redis({"HGET", watermark_key, "gcs_tables"}), marker);
+  EXPECT_EQ(StoredValue("k"), "new");
 }
 
 // Tests for RedisDelKeyPrefixSync (namespace cleanup). These assert exact

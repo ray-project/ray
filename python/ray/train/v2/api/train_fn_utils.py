@@ -55,9 +55,11 @@ def report(
     Ray Train attaches the ``metrics`` to the checkpoint, uses them to decide
     which checkpoints to keep, and returns them in :class:`~ray.train.Result`.
     See :class:`~ray.train.CheckpointConfig`. Ray Train doesn't persist metrics
-    reported without a checkpoint. To track metrics over the course of training,
-    log them from the workers to an experiment tracking tool instead. See
-    :ref:`train-experiment-tracking-native`.
+    reported without a checkpoint, so they don't appear in
+    :class:`~ray.train.Result`. ``Result.latest_checkpoint_metrics`` holds the
+    metrics of the latest checkpoint, not the metrics of the last call. To track metrics
+    over the course of training, log them from the workers to an experiment
+    tracking tool instead. See :ref:`train-experiment-tracking-native`.
 
     If this is called in multiple distributed training workers:
 

@@ -44,7 +44,12 @@ from ray._common.network_utils import (
     parse_address,
 )
 from ray._common.utils import load_class
+from ray._private.authentication.http_token_authentication import (
+    format_authentication_http_error,
+    get_auth_headers_if_auth_enabled,
+)
 from ray.autoscaler._private.spark.node_provider import HEAD_NODE_ID, HEAD_NODE_TYPE
+from ray.exceptions import AuthenticationError
 from ray.util.annotations import DeveloperAPI, PublicAPI
 
 _logger = logging.getLogger("ray.util.spark")
@@ -198,6 +203,7 @@ class RayClusterOnSpark:
                                 job_server_port,
                             ) = self.spark_job_server.server_address[:2]
                             response = requests.post(
+                                headers=get_auth_headers_if_auth_enabled({}),
                                 url=(
                                     f"http://{build_address(job_server_host, job_server_port)}"
                                     "/query_last_worker_err"
@@ -1645,6 +1651,7 @@ def _start_ray_worker_nodes(
             is_task_reschedule_failure = False
             # Check node id availability
             response = requests.post(
+                headers=get_auth_headers_if_auth_enabled({}),
                 url=(
                     f"http://{build_address(ray_head_ip, spark_job_server_port)}"
                     "/check_node_id_availability"
@@ -1654,6 +1661,11 @@ def _start_ray_worker_nodes(
                     "spark_job_group_id": spark_job_group_id,
                 },
             )
+            auth_error = format_authentication_http_error(
+                response.status_code, response.reason
+            )
+            if auth_error:
+                raise AuthenticationError(auth_error)
             if not response.json()["available"]:
                 # The case happens when a Ray node is down unexpected
                 # caused by spark worker node down and spark tries to
@@ -1672,6 +1684,7 @@ def _start_ray_worker_nodes(
 
             # Notify job server the task has been launched.
             requests.post(
+                headers=get_auth_headers_if_auth_enabled({}),
                 url=(
                     f"http://{build_address(ray_head_ip, spark_job_server_port)}"
                     "/notify_task_launched"

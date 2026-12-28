@@ -1095,14 +1095,21 @@ RAY_CONFIG(std::string, TLS_SERVER_CERT, "")
 RAY_CONFIG(std::string, TLS_SERVER_KEY, "")
 RAY_CONFIG(std::string, TLS_CA_CERT, "")
 
-/// Location of Redis TLS credentials
-/// https://github.com/redis/hiredis/blob/c78d0926bf169670d15cfc1214e4f5d21673396b/README.md#hiredis-openssl-wrappers
+/// Location of Redis TLS credentials. The server certificate must chain to
+/// REDIS_CA_CERT or a CA in REDIS_CA_PATH, or to the system CAs when neither is set.
 RAY_CONFIG(std::string, REDIS_CA_CERT, "")
 RAY_CONFIG(std::string, REDIS_CA_PATH, "")
 
 RAY_CONFIG(std::string, REDIS_CLIENT_CERT, "")
 RAY_CONFIG(std::string, REDIS_CLIENT_KEY, "")
+/// The name, or IP address, that every Redis server's certificate must be
+/// valid for, also sent as SNI. When empty, it's the host being connected to.
+/// For an IP address that a Sentinel or a MOVED reply gives, it's the host in
+/// the Redis address, if that is a name.
 RAY_CONFIG(std::string, REDIS_SERVER_NAME, "")
+/// Whether to check each Redis server's certificate against the name above.
+/// The certificate must chain to a trusted CA either way.
+RAY_CONFIG(bool, REDIS_VERIFY_SERVER_NAME, true)
 
 /// grpc delay testing flags
 ///  To use this,
@@ -1258,6 +1265,20 @@ RAY_CONFIG(bool, enable_core_worker_task_event_to_gcs, true)
 // views of leader election in sync.
 RAY_CONFIG(bool, ENABLE_GCS_LEADER_ELECTION, false)
 
+// GCS leader election lease timings, in seconds. Must satisfy
+// lease_duration > renew_deadline > retry_period.
+RAY_CONFIG(int, gcs_leader_election_lease_duration_s, 15)
+RAY_CONFIG(int, gcs_leader_election_renew_deadline_s, 10)
+RAY_CONFIG(int, gcs_leader_election_retry_period_s, 2)
+
+// Name of the Kubernetes Lease object the GCS heads of one cluster compete for.
+// Required when leader election is enabled.
+RAY_CONFIG(std::string, gcs_leader_election_lease_name, "")
+
+// Namespace of the Lease. Empty falls back to $RAY_CLUSTER_NAMESPACE, which KubeRay
+// sets on every Ray pod, then the pod's service account namespace file.
+RAY_CONFIG(std::string, gcs_leader_election_lease_namespace, "")
+
 // Whether to enable the ray event to send to the event aggregator.
 // Currently, only task events are supported.
 // TODO(myan): #54515 Remove this flag after the task events are fully migrated to the
@@ -1336,4 +1357,9 @@ RAY_CONFIG(bool, enable_worker_fork_server, false)
 
 /// Timeout in milliseconds for a fork server socket request before falling back to
 /// starting a fresh worker process.
-RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 500)
+RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 100)
+
+/// Maximum number of active fork server processes (including the default server) that
+/// RuntimeEnvAgent keeps running on a single node before new environments fall back to
+/// spawning workers via execvpe.
+RAY_CONFIG(int64_t, max_active_fork_servers, 32)

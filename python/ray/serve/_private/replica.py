@@ -149,6 +149,7 @@ from ray.serve._private.logging_utils import (
     format_client_address,
     format_grpc_peer_address,
     get_component_logger_file_path,
+    restore_component_logger,
 )
 from ray.serve._private.metrics_utils import InMemoryMetricsStore, MetricsPusher
 from ray.serve._private.proxy_request_response import ResponseStatus, gRPCStreamingType
@@ -1929,6 +1930,8 @@ class Replica:
             await self.check_health()
         except Exception:
             raise RuntimeError(traceback.format_exc()) from None
+        finally:
+            restore_component_logger()
 
     async def reconfigure(
         self,
