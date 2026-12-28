@@ -165,7 +165,7 @@ def _num_prompts(request: RequestType) -> int:
         if prompts is None:
             return 0
         if isinstance(prompts, (str, bytes)) or (
-            len(prompts) > 0 and all(isinstance(token, int) for token in prompts)
+            len(prompts) > 0 and isinstance(prompts[0], int)
         ):
             return 1
         return len(prompts)
