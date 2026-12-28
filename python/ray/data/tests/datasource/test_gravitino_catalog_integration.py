@@ -103,7 +103,11 @@ def gravitino_catalog():
     return _make_catalog()
 
 
-def test_iceberg_multitask_read(ray_start_regular_shared, gravitino_catalog):
+def test_iceberg_multitask_read(
+    ray_start_regular_shared, gravitino_catalog, restore_data_context
+):
+    # Only the legacy reader honors ``override_num_blocks``.
+    restore_data_context.use_datasource_v2 = False
     identifier = _required_env("ICEBERG_READ_TABLE")
     table = _independent_table(identifier)
     assert len(list(table.scan().plan_files())) >= 4

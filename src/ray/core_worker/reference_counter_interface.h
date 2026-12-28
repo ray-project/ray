@@ -230,6 +230,9 @@ class ReferenceCounterInterface {
    * @param[in] tensor_transport The transport used for the object.
    * @param[in] move_state The initial move state. MOVABLE for the returns of an actor
    * task submitted with `consume_once=True`, NOT_MOVABLE otherwise.
+   * @param[in] yields_consume_once Whether the objects a streaming generator yields are
+   * created MOVABLE. Only set on the generator object of a streaming generator task
+   * submitted with `consume_once=True`.
    */
   virtual void AddOwnedObject(
       const ObjectID &object_id,
@@ -241,7 +244,8 @@ class ReferenceCounterInterface {
       bool add_local_ref,
       const std::optional<NodeID> &pinned_at_node_id = std::optional<NodeID>(),
       const std::optional<std::string> &tensor_transport = std::nullopt,
-      MoveState move_state = MoveState::NOT_MOVABLE) = 0;
+      MoveState move_state = MoveState::NOT_MOVABLE,
+      bool yields_consume_once = false) = 0;
 
   /**
    * @brief Add an owned object that was dynamically created.
@@ -558,12 +562,12 @@ class ReferenceCounterInterface {
    * @brief Record that a moved object's primary copy is now pinned at another
    * node, and pick the previous primary's copy for the caller to free.
    *
-   * Nothing changes when the new node is already dead: the previous primary
-   * was never freed and stays the primary. No copy is picked when there is no
-   * previous primary (recovery is in flight) or when the previous primary is
-   * the new node (a repeated update). A picked copy is
-   * left out of GetObjectLocationsForRecovery until that node reports it
-   * removed or dies, or the object goes out of scope.
+   * Nothing changes when the new node is already dead, or when its copy is being
+   * freed: the previous primary was never freed and stays the primary. No copy is picked
+   * when there is no previous primary (recovery is in flight) or when the previous
+   * primary is the new node (a repeated update). A picked copy is left out of
+   * GetObjectLocationsForRecovery until that node reports it removed or dies, or the
+   * object goes out of scope.
    *
    * @param[in] object_id The moved object.
    * @param[in] node_id The node that now pins the primary copy.
@@ -571,6 +575,23 @@ class ReferenceCounterInterface {
    */
   virtual std::optional<NodeID> UpdateObjectPrimaryMoved(const ObjectID &object_id,
                                                          const NodeID &node_id) = 0;
+
+  /**
+   * @brief Check whether a reported copy of a moved object is an extra copy, and if
+   * so, record that the caller frees it.
+   *
+   * A retry of a streaming generator yields a moved object again, and creates a new
+   * copy on its node when the move already freed the copy there. The copy is extra
+   * when the object's primary copy is on another live node, and then the primary
+   * stays where it is. The node is left out of GetObjectLocationsForRecovery until
+   * it reports the copy removed or dies, or the object goes out of scope.
+   *
+   * @param[in] object_id The reported object.
+   * @param[in] node_id The node that holds the reported copy.
+   * @return Whether the copy is extra and the caller must free it.
+   */
+  virtual bool MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                          const NodeID &node_id) = 0;
 
   /**
    * @brief Check whether the object is pinned at a remote plasma store node or

@@ -1,7 +1,7 @@
 import argparse
 from typing import Optional
 
-from benchmark import Benchmark
+from benchmark import Benchmark, benchmark_job_config
 import ray
 
 
@@ -39,7 +39,7 @@ def main(args):
     )
 
     num_rows = ds.count()
-    if args.early_stop is not None:
+    if args.early_stop:
         max_rows_to_read_per_worker = num_rows // 2 // args.num_workers
     else:
         max_rows_to_read_per_worker = None
@@ -85,5 +85,7 @@ class ConsumingActor:
 
 
 if __name__ == "__main__":
+    # Start Ray explicitly so the job config applies (see benchmark_job_config).
+    ray.init(job_config=benchmark_job_config())
     args = parse_args()
     main(args)

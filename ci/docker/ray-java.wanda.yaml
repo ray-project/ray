@@ -16,7 +16,7 @@ srcs:
   - java/
   - gen_ray_pkg.py
   - release/BUILD.bazel
-  - release/requirements_py310.txt
+  - release/requirements_py311.txt
   - ci/build/container_resource_utils.py
 build_args:
   - ARCH_SUFFIX

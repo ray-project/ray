@@ -37,6 +37,8 @@ def clamp_request_to_single_token(request: "RequestType") -> None:
     request.max_tokens = 1
     if hasattr(request, "max_completion_tokens"):
         request.max_completion_tokens = 1
+    # The engine rejects a request whose min_tokens exceeds its max_tokens.
+    request.min_tokens = 0
     request.stream = False
     if hasattr(request, "stream_options"):
         request.stream_options = None

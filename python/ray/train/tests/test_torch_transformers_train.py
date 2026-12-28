@@ -296,6 +296,61 @@ def test_tune(ray_start_8_cpus):
     assert not tune_results.errors
 
 
+def test_ray_train_report_callback_uses_current_step_checkpoint(tmp_path, monkeypatch):
+    """on_save should upload checkpoint-{global_step}, not a higher stale checkpoint."""
+    from types import SimpleNamespace
+
+    stale_dir = tmp_path / "checkpoint-8"
+    stale_dir.mkdir()
+    (stale_dir / "marker.txt").write_text("step-8")
+
+    current_dir = tmp_path / "checkpoint-2"
+    current_dir.mkdir()
+    (current_dir / "marker.txt").write_text("step-2")
+
+    reported = []
+
+    def fake_report(metrics, checkpoint):
+        marker = None
+        if checkpoint is not None:
+            with checkpoint.as_directory() as ckpt_dir:
+                from pathlib import Path
+
+                marker = (Path(ckpt_dir) / "checkpoint" / "marker.txt").read_text()
+        reported.append((metrics, marker))
+
+    monkeypatch.setattr("ray.train.report", fake_report)
+
+    callback = RayTrainReportCallback()
+    callback.on_save(
+        args=SimpleNamespace(output_dir=str(tmp_path)),
+        state=SimpleNamespace(global_step=2, log_history=[{"loss": 0.5}]),
+        control=None,
+    )
+
+    assert reported == [({"loss": 0.5}, "step-2")]
+
+
+def test_ray_train_report_callback_missing_output_dir(tmp_path, monkeypatch):
+    """on_save should report checkpoint=None when output_dir does not exist."""
+    from types import SimpleNamespace
+
+    reported = []
+    monkeypatch.setattr(
+        "ray.train.report",
+        lambda metrics, checkpoint: reported.append((metrics, checkpoint)),
+    )
+
+    callback = RayTrainReportCallback()
+    callback.on_save(
+        args=SimpleNamespace(output_dir=str(tmp_path / "missing_output_dir")),
+        state=SimpleNamespace(global_step=2, log_history=[]),
+        control=None,
+    )
+
+    assert reported == [({}, None)]
+
+
 if __name__ == "__main__":
     import sys
 

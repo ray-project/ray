@@ -48,9 +48,9 @@ python/_raylet.pyx: ml tune train data serve core_python dashboard linux_wheels 
 # === Raydepsets lock files and configs ===
 # macos_depset lock is consumed by the mac smoke test (macos_wheels) AND
 # also needs to run the raydepsets --check verification (python_dependencies).
-python/deplocks/ci/macos_depset_py3.10.lock: macos_wheels python_dependencies
+python/deplocks/ci/macos_depset_py3.11.lock: macos_wheels python_dependencies
 # Other deplock updates should NOT trigger the mac smoke test (no macos_wheels).
-python/deplocks/base_deps/ray_base_deps_py3.10.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
+python/deplocks/base_deps/ray_base_deps_py3.11.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
 python/deplocks/ci/data-base-ci_depset_py3.11.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
 # LLM deplocks hit the dedicated llm-lock rule block and also emit
 # python_dependencies so lock updates run the raydepsets --check verification.
@@ -312,7 +312,7 @@ release/benchmarks/config.yaml: tools
 # === Release ===
 
 release/requirements.txt: release_tests
-release/requirements_py310.txt: tools
+release/requirements_py311.txt: tools
 release/release_tests.yaml: tools
 
 # === CI Scripts ===
@@ -328,6 +328,10 @@ ci/ci.sh: tools
 # Windows CI driver scripts trigger the Windows test steps, not just tools.
 ci/ray_ci/windows/build_base.sh: windows tools
 ci/ray_ci/windows/install_tools.sh: windows tools
+ci/ray_ci/windows_container.py: windows tools
+ci/ray_ci/windows_builder_container.py: windows tools
+ci/ray_ci/windows_tester_container.py: windows tools
+ci/ray_ci/test_windows_container.py: tools
 # The API-consistency checker's own source emits doc_api (re-run the API checks
 # it implements) on top of tools (its six ci_unit py_test targets run in the
 # tools-selected job). Other ci/ray_ci/ files still emit tools alone (tester.py

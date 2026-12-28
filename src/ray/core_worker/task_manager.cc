@@ -352,14 +352,13 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
     const std::string &call_site,
     int max_retries,
     bool consume_once) {
-  // If consume_once is true, the task must be an actor task without a streaming
-  // generator or dynamic returns.
-  // TODO(karticam): Allow streaming generators in a follow-up PR. Dynamic returns stay
-  //  unsupported.
-  RAY_CHECK(!consume_once || (spec.IsActorTask() && !spec.IsStreamingGenerator() &&
-                              !spec.ReturnsDynamic()))
+  // If consume_once is true, the task must be an actor task without dynamic returns.
+  // A streaming generator also sets ReturnsDynamic, so it is checked separately.
+  RAY_CHECK(!consume_once || (spec.IsActorTask() &&
+                              (spec.IsStreamingGenerator() || !spec.ReturnsDynamic())))
       << absl::StrFormat(
-             "consume_once is only supported on non-generator actor tasks, got task %s",
+             "consume_once is only supported on actor tasks without dynamic returns, got "
+             "task %s",
              spec.TaskId().Hex());
   int32_t max_oom_retries =
       (max_retries != 0) ? RayConfig::instance().task_oom_retries() : 0;
@@ -393,7 +392,11 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
   std::vector<ObjectID> return_ids;
   return_ids.reserve(num_returns);
   auto tensor_transport = spec.TensorTransport();
-  const MoveState move_state = consume_once ? MoveState::MOVABLE : MoveState::NOT_MOVABLE;
+  // The only return of a streaming generator task is the generator object. It stays
+  // NOT_MOVABLE, and the objects the generator yields are created MOVABLE instead.
+  const bool yields_consume_once = consume_once && spec.IsStreamingGenerator();
+  const MoveState move_state =
+      consume_once && !yields_consume_once ? MoveState::MOVABLE : MoveState::NOT_MOVABLE;
   for (size_t i = 0; i < num_returns; i++) {
     auto return_id = spec.ReturnId(i);
     if (!spec.IsActorCreationTask()) {
@@ -421,7 +424,8 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
                                         /*add_local_ref=*/true,
                                         /*pinned_at_node_id=*/std::optional<NodeID>(),
                                         tensor_transport,
-                                        move_state);
+                                        move_state,
+                                        yields_consume_once);
     }
 
     return_ids.push_back(return_id);
@@ -1192,10 +1196,25 @@ bool TaskManager::HandleReportGeneratorItemReturns(
       }
       // When an object is reported, the object is ready to be fetched.
       reference_counter_.UpdateObjectPendingCreation(object_id, false);
+      const NodeID worker_node_id = NodeID::FromBinary(request.worker_addr().node_id());
+      if (returned_object.in_plasma() &&
+          reference_counter_.MarkExtraCopyOfMovedObject(object_id, worker_node_id)) {
+        // A retry of the generator recreated an object that was already moved. Keep the
+        // primary on the consumer's node and free the retry's copy.
+        RAY_LOG(DEBUG) << absl::StrFormat(
+            "Freeing the extra copy of moved object %s on node %s",
+            object_id.Hex(),
+            worker_node_id.Hex());
+        // TODO(CORE-5014): a report that arrives after the node's copy is gone leaves the
+        // node in locations_being_freed, and a pin that arrives after the free keeps the
+        // copy.
+        free_stale_unconsumed_generator_objects_async_(object_id, {worker_node_id});
+        continue;
+      }
       StatusOr<bool> put_res =
           HandleTaskReturn(object_id,
                            returned_object,
-                           NodeID::FromBinary(request.worker_addr().node_id()),
+                           worker_node_id,
                            /*store_in_plasma=*/store_in_plasma_ids.contains(object_id));
       if (!put_res.ok()) {
         RAY_LOG(WARNING).WithField(object_id)

@@ -10,8 +10,11 @@ from ci.ray_ci.automation.image_tags_lib import (
     get_python_suffixes,
     get_variation_suffix,
 )
-from ci.ray_ci.configs import DEFAULT_PYTHON_TAG_VERSION
-from ci.ray_ci.docker_container import GPU_PLATFORM
+from ci.ray_ci.configs import (
+    DEFAULT_PYTHON_TAG_VERSION,
+    DEFAULT_TPU_PYTHON_TAG_VERSION,
+)
+from ci.ray_ci.docker_container import GPU_PLATFORM, TPU_PLATFORM
 
 
 class TestFormatPlatformTag:
@@ -19,7 +22,8 @@ class TestFormatPlatformTag:
         ("platform", "expected"),
         [
             ("cpu", "-cpu"),
-            ("tpu", "-tpu"),
+            ("tpu-jax", "-tpu-jax"),
+            ("tpu-torch", "-tpu-torch"),
             ("cu11.7.1-cudnn8", "-cu117"),
             ("cu11.8.0-cudnn8", "-cu118"),
             ("cu12.1.1-cudnn8", "-cu121"),
@@ -33,6 +37,8 @@ class TestFormatPlatformTag:
     def test_invalid_platform_raises_error(self):
         with pytest.raises(ImageTagsError):
             format_platform_tag("invalid")
+        with pytest.raises(ImageTagsError):
+            format_platform_tag("tpu-")
 
 
 class TestFormatPythonTag:
@@ -60,6 +66,14 @@ class TestGetPythonSuffixes:
         """Non-default python versions only get explicit suffix."""
         assert get_python_suffixes("3.10") == ["-py310"]
         assert get_python_suffixes("3.12") == ["-py312"]
+
+    def test_tpu_default_python_version_includes_empty(self):
+        """TPU uses DEFAULT_TPU_PYTHON_TAG_VERSION (3.12) for the empty suffix."""
+        assert DEFAULT_TPU_PYTHON_TAG_VERSION == "3.12"
+        for tpu_platform in ("tpu-jax", "tpu-torch"):
+            assert get_python_suffixes("3.11", tpu_platform) == ["-py311"]
+            assert get_python_suffixes("3.12", tpu_platform) == ["-py312", ""]
+        assert get_python_suffixes("3.12", "cpu") == ["-py312"]
 
 
 class TestGetPlatformSuffixes:
@@ -100,10 +114,13 @@ class TestGetPlatformSuffixes:
         assert "-gpu" in suffixes
         assert "" in suffixes
 
-    def test_tpu_no_aliases(self):
-        """TPU gets no aliases."""
-        assert get_platform_suffixes("tpu", "ray") == ["-tpu"]
-        assert get_platform_suffixes("tpu", "ray-extra") == ["-tpu"]
+    def test_tpu_platform_aliases(self):
+        """Default TPU platform gets -tpu alias; non-default TPU platforms get no alias."""
+        assert TPU_PLATFORM == "tpu-jax"
+        assert get_platform_suffixes("tpu-jax", "ray") == ["-tpu-jax", "-tpu"]
+        assert get_platform_suffixes("tpu-jax", "ray-extra") == ["-tpu-jax", "-tpu"]
+        assert get_platform_suffixes("tpu-torch", "ray") == ["-tpu-torch"]
+        assert get_platform_suffixes("tpu-torch", "ray-extra") == ["-tpu-torch"]
 
     def test_non_gpu_platform_cuda_no_aliases(self):
         """Non-GPU_PLATFORM CUDA versions get no aliases."""

@@ -38,7 +38,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _counts_to_array,
     _decode_records,
     _encode_shard,
-    _fetch_from_file_server,
+    _fetch_members,
     _group_by_server,
     _is_disk_exhausted,
     _NodeTable,
@@ -48,6 +48,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _PwriteSink,
     _record_ends,
     _RunTable,
+    _write_run_index,
     disk_shuffle_dirs,
     handle_to_block,
 )
@@ -298,14 +299,14 @@ def _write_disk_sort_run(
 ) -> ShuffleHandle:
     """Sort ``blocks`` by ``sort_key`` and write the sorted run to its own
     file in ``out_dir`` as consecutive chunk records, returning the
-    ``ShuffleHandle`` the regroup cuts into per-partition ranges.
+    ``ShuffleHandle`` the regroup computes the range boundaries from.
 
     Unlike ``_write_disk_shuffle_file`` the run is not partitioned: the range
-    boundaries are not known when the task runs. The handle instead carries a
-    chunk index with each chunk's first key, from which the regroup later
-    picks the chunks overlapping each partition's key range
-    (``_run_chunk_ranges``), and a key sample (``sample_rows`` keys of the
-    run at random positions) from which it computes the boundaries. Chunks
+    boundaries are not known when the task runs. Instead a chunk index with
+    each chunk's first key is written next to the run (``_write_run_index``),
+    from which the node's file server later picks the chunks that can hold a
+    reducer's key range, and the handle carries a key sample (``sample_rows``
+    keys of the run at random positions) for the boundaries. Chunks
     are records (``_append_record``) so reducers decode them like any
     shuffle file; the file is this attempt's own, so a retried task never
     appends to a dead attempt's file.
@@ -388,10 +389,13 @@ def _write_disk_sort_run(
             num_rows, min(max(1, sample_rows), num_rows), replace=False
         )
         key_sample = transform_pyarrow.take_table(keys, np.sort(positions))
-        chunk_first_keys = transform_pyarrow.take_table(keys, np.asarray(chunk_starts))
+        _write_run_index(
+            path,
+            np.asarray(chunk_index, dtype=np.int64).reshape(-1, 2),
+            transform_pyarrow.take_table(keys, np.asarray(chunk_starts)),
+        )
     else:
         key_sample = keys
-        chunk_first_keys = keys
     return {
         "path": path,
         "shuffle_id": shuffle_id,
@@ -399,9 +403,6 @@ def _write_disk_sort_run(
         "map_id": map_id,
         "attempt_token": attempt_token,
         "schema": output_schema,
-        # [C, 2] (offset, length) of the run's chunk records, in key order.
-        "chunk_index": np.asarray(chunk_index, dtype=np.int64).reshape(-1, 2),
-        "chunk_first_keys": chunk_first_keys,
         "key_sample": key_sample,
         "run_num_rows": num_rows,
         "run_decoded_bytes": run.nbytes if run is not None else 0,
@@ -474,14 +475,15 @@ def _disk_shuffle_reduce_task(
     data_context: Optional["DataContext"],
     emit_empty_partition: bool = True,
 ) -> Generator[Union[Block, bytes], None, None]:
-    """Reduce stage: fetch this partition's shards from every mapper over Arrow
-    Flight, run ``reduce_fn`` on the accumulated tables, and yield ``(block,
-    pickled metadata)`` pairs. Shuffle bytes stay out of the Ray object store:
-    Flight streams into a per-partition local staging file, then this task
-    decodes from that file.
+    """Reduce stage: fetch this partition's shards from every mapper node (over
+    Arrow Flight, or straight from disk for this task's own node), run
+    ``reduce_fn`` on the accumulated tables, and yield ``(block, pickled
+    metadata)`` pairs. Shuffle bytes stay out of the Ray object store: they
+    land in a per-partition local staging file, then this task decodes from
+    that file.
 
-    Fetch + decode are pipelined: one thread per ShuffleFileServer pwrites
-    response frames into this partition's ``reduce_p{partition_id}.bin`` at
+    Fetch + decode are pipelined: one thread per mapper node pwrites its
+    records into this partition's ``reduce_p{partition_id}.bin`` at
     pre-assigned offsets, and this generator ``pread``-decodes each region as
     its future completes.
 
@@ -680,14 +682,16 @@ def _disk_shuffle_reduce_task(
                     if work:
                         random.Random(partition_id).shuffle(work)
 
+                    local_node_id = ray.get_runtime_context().get_node_id()
                     with ThreadPoolExecutor(max_workers=n_threads) as ex:
                         futs = {
                             ex.submit(
-                                _fetch_from_file_server,
+                                _fetch_members,
                                 _PwriteSink(fd, base),
                                 group.shuffle_id,
                                 group.node_id,
                                 group.members,
+                                local_node_id,
                             ): (base, size, group_idx)
                             for group_idx, base, size, group in work
                         }
@@ -702,6 +706,14 @@ def _disk_shuffle_reduce_task(
                                     committed_token_by_map_id_by_group[group_idx],
                                     _compression,
                                 )
+
+                    # Decoded: unlink now so the kernel drops its dirty pages.
+                    decoded_fd, fd = fd, -1
+                    os.close(decoded_fd)
+                    try:
+                        os.unlink(prefetch_file)
+                    except OSError:
+                        pass
 
                     accum_tables_by_input: List[List[pa.Table]] = []
                     start = 0
@@ -729,7 +741,8 @@ def _disk_shuffle_reduce_task(
                         output_buffer.finalize()
                         yield from output_buffer.iter_ready_blocks()
                 finally:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
 
             yield from _emit_blocks(_reduce_output_blocks())
         finally:

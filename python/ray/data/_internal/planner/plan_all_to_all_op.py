@@ -288,8 +288,10 @@ def _plan_disk_shuffle_writer(
             name,
             input_logical_ops[-1] if input_logical_ops else None,
             ray_remote_args=remote_args,
+            shuffle_id=shuffle_id,
         )
     )
+
     return map_op
 
 
