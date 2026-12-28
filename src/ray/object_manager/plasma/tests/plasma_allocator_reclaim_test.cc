@@ -35,6 +35,7 @@
 #include "ray/common/id.h"
 #include "ray/common/ray_config.h"
 #include "ray/object_manager/plasma/malloc.h"
+#include "ray/object_manager/plasma/physical_page_trimmer.h"
 #include "ray/object_manager/plasma/plasma_allocator.h"
 
 namespace plasma {
@@ -703,26 +704,17 @@ TEST_F(PlasmaAllocatorReclaimTest, LinuxRealTmpfsReclaimsAndPreservesLiveChecksu
     EXPECT_EQ(backing_after_free.bytes, backing_while_live.bytes);
     VerifyReferenceOracle(alloc);
 
-    // 2) Claiming certified CANDIDATE ranges via PageStateLedger and calling
-    // MADV_REMOVE lowers real tmpfs backing.
-    PageStateLedger *ledger = alloc.GetPageStateLedger();
-    ASSERT_NE(ledger, nullptr);
-    size_t advised_bytes = 0;
-    for (int guard = 0; guard < 64 && ledger->reclaimable_count() > 0; ++guard) {
-      auto scan = ledger->ScanAndClaimNextRange(/*max_scan_pages=*/4096,
-                                                /*max_claim_pages=*/1024);
-      if (!scan.claim.has_value()) {
-        break;
-      }
-      auto res = os_backing->MadviseRemove(scan.claim->address, scan.claim->byte_length);
-      ASSERT_TRUE(res.ok()) << "MADV_REMOVE failed with errno " << res.err;
-      advised_bytes += scan.claim->byte_length;
-      ledger->FinalizeClaim(*scan.claim, RemoveOutcome::kSucceeded);
+    // 2) Running PhysicalPageTrimmer lowers real tmpfs backing.
+    PhysicalPageTrimmer trimmer(alloc, []() { return false; });
+    trimmer.OnTimerCallback();
+    int guard = 0;
+    while (trimmer.state() == PhysicalTrimmerState::kTrimming && guard++ < 64) {
+      trimmer.OnTimerCallback();
     }
     const auto backing_after_trim = os_backing->GetBackingBytes(arena.fd);
     ASSERT_TRUE(backing_after_trim.ok());
-    EXPECT_GT(advised_bytes, 4U * kMB);
     EXPECT_LT(backing_after_trim.bytes, backing_after_free.bytes - 4 * kMB);
+    EXPECT_GT(trimmer.GetTelemetry().observed_reclaimed_bytes_total, 4U * kMB);
 
     // 3) Checksums of neighboring live objects survive intact.
     verify_pattern(*live1, 0x11);

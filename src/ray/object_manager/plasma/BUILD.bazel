@@ -189,6 +189,24 @@ ray_cc_library(
 )
 
 ray_cc_library(
+    name = "physical_page_trimmer",
+    srcs = ["physical_page_trimmer.cc"],
+    hdrs = ["physical_page_trimmer.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/object_manager/tests:__pkg__",
+    ],
+    deps = [
+        ":page_state_ledger",
+        ":physical_backing_system",
+        ":plasma_allocator_interface",
+        "//src/ray/object_manager:metrics",
+        "//src/ray/util:logging",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+ray_cc_library(
     name = "plasma_get_request_queue",
     srcs = ["get_request_queue.cc"],
     hdrs = ["get_request_queue.h"],

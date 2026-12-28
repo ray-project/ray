@@ -70,6 +70,19 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "physical_page_trimmer_test",
+    size = "small",
+    srcs = ["physical_page_trimmer_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/object_manager/plasma:page_state_ledger",
+        "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:physical_page_trimmer",
+        "//src/ray/object_manager/plasma:plasma_allocator_interface",
+    ],
+)
+
+ray_cc_test(
     name = "plasma_allocator_reclaim_test",
     size = "small",
     srcs = ["plasma_allocator_reclaim_test.cc"],
@@ -82,6 +95,7 @@ ray_cc_test(
         "//src/ray/common:ray_config",
         "//src/ray/object_manager/plasma:page_state_ledger",
         "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:physical_page_trimmer",
         "//src/ray/object_manager/plasma:plasma_allocator",
         "//src/ray/object_manager/plasma:plasma_malloc",
     ],
