@@ -3,10 +3,11 @@
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple, Type
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from sqlglot import exp
 
 from ray.data.datatype import DataType
-from ray.data.expressions import Expr, LiteralExpr, lit
+from ray.data.expressions import Expr, LiteralExpr, UDFExpr, lit
 
 DIALECT = "duckdb"
 
@@ -135,18 +136,36 @@ def _extract(node: exp.Extract, t: Callable[[exp.Expression], Expr]) -> Expr:
     return getattr(t(node.expression).dt, part)()
 
 
+def _cast_to(value: Expr, arrow_type: pa.DataType) -> Expr:
+    if isinstance(value, LiteralExpr):
+        # Cast a constant, such as the string in `DATE '2024-01-01'`, now.
+        try:
+            return lit(pc.cast(pa.scalar(value.value), arrow_type).as_py())
+        except pa.ArrowException as e:
+            raise ValueError(f"Can't cast {value.value!r} to {arrow_type}: {e}")
+    return value.cast(DataType.from_arrow(arrow_type))
+
+
 def _cast(node: exp.Cast, t: Callable[[exp.Expression], Expr]) -> Expr:
     to = node.args["to"]
     arrow_type = _CAST_TYPES.get(to.this)
     if arrow_type is None or to.expressions:
         raise unsupported(node)
-    return t(node.this).cast(DataType.from_arrow(arrow_type))
+    return _cast_to(t(node.this), arrow_type)
 
 
 def _concat(node: exp.DPipe, t: Callable[[exp.Expression], Expr]) -> Expr:
     # DuckDB's `||` converts its operands to strings first.
-    string = DataType.from_arrow(pa.string())
-    return t(node.this).cast(string) + t(node.expression).cast(string)
+    return _cast_to(t(node.this), pa.string()) + _cast_to(
+        t(node.expression), pa.string()
+    )
+
+
+def _power(node: exp.Pow, t: Callable[[exp.Expression], Expr]) -> Expr:
+    exponent = literal_value(node.expression)
+    if not isinstance(exponent, (int, float)):
+        raise unsupported(node)
+    return t(node.this).power(exponent)
 
 
 _Translation = Tuple[
@@ -180,7 +199,7 @@ _TRANSLATIONS: Dict[Type[exp.Expression], _Translation] = {
     exp.Div: _binary(lambda a, b: a / b),
     exp.IntDiv: _binary(lambda a, b: a // b),
     exp.Mod: _binary(lambda a, b: a % b),
-    exp.Pow: _binary(lambda a, b: a.power(b)),
+    exp.Pow: (("this", "expression"), _power),
     exp.EQ: _binary(lambda a, b: a == b),
     exp.NEQ: _binary(lambda a, b: a != b),
     exp.GT: _binary(lambda a, b: a > b),
@@ -248,4 +267,9 @@ def to_expr(node: exp.Expression, resolve: Resolver) -> Expr:
     allowed, translate = translation
     check_args(node, allowed)
     expr = translate(node, lambda child: to_expr(child, resolve))
+    if isinstance(expr, UDFExpr) and all(
+        isinstance(arg, LiteralExpr) for arg in expr.args
+    ):
+        # Ray Data applies functions to columns, not to constants alone.
+        raise unsupported(node)
     return ~expr if node.args.get("negate") else expr

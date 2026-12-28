@@ -64,7 +64,7 @@ Expressions can use the following operators and functions:
 | Dates and times | `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `EXTRACT` of those parts |
 | Types | `CAST` to `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `VARCHAR`, `DATE` or `TIMESTAMP`, and `DATE '...'` or `TIMESTAMP '...'` literals |
 
-Anything else, such as `GROUP BY`, joins, subqueries, `WITH`, `UNION`, `DISTINCT`, `OFFSET`, window functions, `CASE` and `COALESCE`, raises `NotImplementedError` that names the unsupported part of the query.
+Anything else, such as `GROUP BY`, joins, subqueries, `WITH`, `UNION`, `DISTINCT`, `OFFSET`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
 
 ## Differences from DuckDB
 

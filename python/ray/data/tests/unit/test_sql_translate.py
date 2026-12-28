@@ -78,7 +78,7 @@ def _evaluate(sql: str) -> list:
         pytest.param("s LIKE 'A%'", [True, False, None], id="like"),
         pytest.param("s NOT LIKE 'A%'", [False, True, None], id="not_like"),
         pytest.param("s ILIKE '%BOB%'", [False, True, None], id="ilike"),
-        pytest.param("s || '!'", ["Alice!", " bob !", None], id="concat"),
+        pytest.param("'<' || s || '>'", ["<Alice>", "< bob >", None], id="concat"),
         pytest.param("a || 'x'", ["7x", "-7x", None], id="concat_number"),
         pytest.param("upper(s)", ["ALICE", " BOB ", None], id="upper"),
         pytest.param("lower(s)", ["alice", " bob ", None], id="lower"),
@@ -91,6 +91,7 @@ def _evaluate(sql: str) -> list:
         pytest.param("substring(s, 3)", ["ice", "ob ", None], id="substring_rest"),
         pytest.param("replace(s, 'b', 'B')", ["Alice", " BoB ", None], id="replace"),
         pytest.param("CAST(a AS DOUBLE)", [7.0, -7.0, None], id="cast_double"),
+        pytest.param("CAST('7' AS BIGINT) + a", [14, 0, None], id="cast_constant"),
         pytest.param("CAST(a AS VARCHAR)", ["7", "-7", None], id="cast_varchar"),
         pytest.param(
             "CAST(t AS DATE)",
@@ -117,6 +118,11 @@ def test_ln_of_two():
     assert all(math.isclose(v, math.log(2)) for v in _evaluate("ln(b)"))
 
 
+def test_cast_constant_that_cant_be_cast():
+    with pytest.raises(ValueError, match="Can't cast 'x'"):
+        _evaluate("CAST('x' AS BIGINT) + a")
+
+
 def test_cast_float_with_fraction_to_int_raises():
     # DuckDB rounds 1.5 to 2; Ray Data's cast refuses to drop the fraction.
     with pytest.raises(pa.ArrowInvalid):
@@ -129,6 +135,8 @@ def test_cast_float_with_fraction_to_int_raises():
         pytest.param("coalesce(a, 1)", id="coalesce"),
         pytest.param("CASE WHEN a > 0 THEN 1 END", id="case"),
         pytest.param("round(x)", id="round"),
+        pytest.param("upper('x')", id="function_of_constant"),
+        pytest.param("2 ^ a", id="power_of_constant"),
         pytest.param("concat(s, s)", id="concat_function"),
         pytest.param("a BETWEEN SYMMETRIC 1 AND 2", id="between_symmetric"),
         pytest.param("CAST(a AS DECIMAL(10, 2))", id="cast_decimal"),
@@ -153,7 +161,7 @@ def test_unsupported_expression(sql):
 @pytest.mark.parametrize(
     "query, error, match",
     [
-        pytest.param("SELECT", ValueError, "Couldn't parse", id="parse_error"),
+        pytest.param("SELECT a FROM", ValueError, "Couldn't parse", id="parse_error"),
         pytest.param("", ValueError, "one SQL statement, got 0", id="empty"),
         pytest.param(
             "SELECT a FROM t; SELECT a FROM t",
