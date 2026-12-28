@@ -29,7 +29,11 @@ import pyarrow as pa
 import ray
 from ray._common.utils import env_integer, get_or_create_event_loop
 from ray.data._internal.compute import ActorPoolStrategy, ComputeStrategy, get_compute
-from ray.data._internal.execution.bundle_queue import ExactMultipleSize, RebundleQueue
+from ray.data._internal.execution.bundle_queue import (
+    EstimateBytes,
+    ExactMultipleSize,
+    RebundleQueue,
+)
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -224,18 +228,26 @@ def plan_streaming_repartition_op(
     assert len(physical_children) == 1
     input_physical_dag = physical_children[0]
     compute = get_compute(op.compute)
+    if op.target_num_bytes_per_block is not None:
+        # Bundle inputs until they reach the byte target, then cut the task's
+        # output at it, as `DataContext.target_max_block_size` cuts map outputs.
+        output_block_size_option = OutputBlockSizeOption.of(
+            target_max_block_size=op.target_num_bytes_per_block
+        )
+        ref_bundler = RebundleQueue(EstimateBytes(op.target_num_bytes_per_block))
+    else:
+        output_block_size_option = OutputBlockSizeOption.of(
+            target_num_rows_per_block=op.target_num_rows_per_block,  # To split n*target_max_block_size row into n blocks
+        )
+        if op.strict:
+            ref_bundler = RebundleQueue(ExactMultipleSize(op.target_num_rows_per_block))
+        else:
+            ref_bundler = None
     transform_fn = BlockMapTransformFn(
         lambda blocks, ctx: blocks,
-        output_block_size_option=OutputBlockSizeOption.of(
-            target_num_rows_per_block=op.target_num_rows_per_block,  # To split n*target_max_block_size row into n blocks
-        ),
+        output_block_size_option=output_block_size_option,
     )
     map_transformer = MapTransformer([transform_fn])
-
-    if op.strict:
-        ref_bundler = RebundleQueue(ExactMultipleSize(op.target_num_rows_per_block))
-    else:
-        ref_bundler = None
 
     operator = MapOperator.create(
         map_transformer,

@@ -72,9 +72,14 @@ class CombineShuffles(Rule):
         elif isinstance(input_op, StreamingRepartition) and isinstance(
             op, StreamingRepartition
         ):
-            strict = input_op.strict or op.strict
+            # The later target shapes the output. `strict` only applies to a
+            # row target.
+            strict = op.target_num_rows_per_block is not None and (
+                input_op.strict or op.strict
+            )
             return StreamingRepartition(
                 target_num_rows_per_block=op.target_num_rows_per_block,
+                target_num_bytes_per_block=op.target_num_bytes_per_block,
                 input_dependencies=[input_op.input_dependencies[0]],
                 strict=strict,
             )
