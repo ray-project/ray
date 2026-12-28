@@ -2263,6 +2263,8 @@ sqlalchemy==2.0.49
     #   mlflow
     #   optuna
     #   pyiceberg
+sqlglot==30.41.0
+    # via -r python/requirements/ml/data-test-requirements.txt
 sqlparse==0.6.1
     # via
     #   -r python/requirements/security-requirements.txt
