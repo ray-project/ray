@@ -714,6 +714,11 @@ def _copy_offsets_buffer_if_needed(
     offsets = pa.Array.from_buffers(offset_type, length + 1, [None, buf])
     child_offset = offsets[0].as_py()
     child_length = offsets[-1].as_py() - child_offset
+    # The buffer is already trimmed. Full arrays and slices starting at a
+    # zero child offset need neither subtraction nor a new offsets buffer.
+    if child_offset == 0:
+        return buf, child_offset, child_length
+
     # Create new offsets aligned to 0 for the copied data buffer slice.
     offsets = pac.subtract(offsets, child_offset)
     if pa.types.is_int32(offset_type):
