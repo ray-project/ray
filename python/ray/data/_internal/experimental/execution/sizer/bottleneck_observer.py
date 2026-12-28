@@ -38,10 +38,11 @@ snapshot.
 from __future__ import annotations
 
 import enum
+import heapq
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -158,6 +159,9 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
+    # How many actors' worth of slot time each op spent not starved in its
+    # busiest readings lately. An idle downscale keeps enough actors for it.
+    peak_unstarved_actors: Dict[K, float] = field(default_factory=dict)
 
 
 # --- pure analysis ---------------------------------------------------------
@@ -591,6 +595,16 @@ class OpShareWindow:
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
+    def unstarved_slots(self) -> Optional[float]:
+        """Return the average number of slots not starved over the window, or
+        None until a full window has been seen."""
+        if self._span_s < self.window_s:
+            return None
+        return (
+            sum(sample.slot_s - sample.starved_s for sample in self._samples)
+            / self._span_s
+        )
+
 
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
@@ -683,11 +697,17 @@ class BottleneckObserver:
         min_severity: float = SIZER_BOTTLENECK_MIN_SEVERITY,
     ):
         self.window_s = window_s
+        # Seconds to look back for ``Snapshot.peak_unstarved_actors``: a lull can
+        # outlast ``window_s``.
+        self._long_window_s = 6 * window_s
         self._profiles = profiles
         self._clock = clock
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
+        # Each op's (tick time, actors not starved) over the last
+        # ``_long_window_s``.
+        self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
         # Last read of each op's cumulative (busy-slot, slot) seconds.
         self._last_integrals: Dict["EAPMO", Tuple[float, float]] = {}
         self._last_t: Optional[float] = None
@@ -700,6 +720,7 @@ class BottleneckObserver:
         warmup)."""
         self._windows.clear()
         self._edge_windows.clear()
+        self._unstarved_actors.clear()
 
     def observe(self, topology: "Topology") -> None:
         now = self._clock()
@@ -712,7 +733,11 @@ class BottleneckObserver:
         dispatchable: Dict["EAPMO", bool] = {}
         for op in self._profiles.actor_pool_ops:
             if op.has_completed():
-                for per_op in (self._windows, self._last_integrals):
+                for per_op in (
+                    self._windows,
+                    self._last_integrals,
+                    self._unstarved_actors,
+                ):
                     per_op.pop(op, None)
                 for edge in [e for e in self._edge_windows if op in e]:
                     del self._edge_windows[edge]
@@ -806,6 +831,20 @@ class BottleneckObserver:
         )
         return slot_s
 
+    def _record_unstarved_actors(self) -> None:
+        """Record how many actors' worth of slot time each op spent not
+        starved over its window, and drop the records older than
+        ``_long_window_s``."""
+        now = self._clock()
+        for op, window in self._windows.items():
+            unstarved_slots = window.unstarved_slots()
+            if unstarved_slots is None:
+                continue
+            history = self._unstarved_actors.setdefault(op, deque())
+            history.append((now, unstarved_slots / op.actor_pool.slots_per_actor()))
+            while history[0][0] < now - self._long_window_s:
+                history.popleft()
+
     def snapshot(self) -> Snapshot["EAPMO"]:
         shares: OpShares["EAPMO"] = {}
         for op, window in self._windows.items():
@@ -817,7 +856,7 @@ class BottleneckObserver:
             joint = window.shares()
             if joint is not None:
                 edge_shares[edge] = joint
-        return analyze(
+        snapshot = analyze(
             shares=shares,
             prev_ops=self._profiles.prev_ops,
             next_ops=self._profiles.next_ops,
@@ -826,9 +865,17 @@ class BottleneckObserver:
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
+        return replace(
+            snapshot,
+            peak_unstarved_actors={
+                op: _average_of_highest([actors for _, actors in history])
+                for op, history in self._unstarved_actors.items()
+            },
+        )
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
+        self._record_unstarved_actors()
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",
@@ -841,6 +888,22 @@ class BottleneckObserver:
             ),
         )
         return snapshot
+
+
+def _average_of_highest(readings: Sequence[float], *, fraction: float = 0.1) -> float:
+    """Return the average of the highest ``fraction`` of ``readings``, and of at
+    least one reading.
+
+    Args:
+        readings: At least one value, in any order.
+        fraction: The part of ``readings`` to average, so that a single high
+            reading does not set the result alone.
+
+    Returns:
+        The average. With few readings, this is the highest one.
+    """
+    num_highest = max(1, round(len(readings) * fraction))
+    return sum(heapq.nlargest(num_highest, readings)) / num_highest
 
 
 def _display_names(
