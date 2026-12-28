@@ -2782,6 +2782,34 @@ def test_join_filter_sparse_pandas_matches_materialized(
     assert build().filter(expr=predicate).take_all() == expected
 
 
+def test_join_filter_sparse_pandas_images(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    from ray.data.extensions import ArrowVariableShapedTensorArray
+
+    restore_data_context.enable_pandas_block = True
+    images = [np.ones((2, 2), dtype=np.uint8), np.ones((3, 2), dtype=np.uint8)]
+    dense = pa.table(
+        {
+            "k": [1, 2],
+            "img": ArrowVariableShapedTensorArray.from_numpy(images),
+            "status": ["active", "inactive"],
+        }
+    )
+    sparse = pd.DataFrame({"k": [3, 4], "img": images})
+
+    def build():
+        left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4]}))
+        right = ray.data.from_blocks([dense, sparse])
+        return left.join(right, join_type="inner", on=("k",), num_partitions=2)
+
+    def keys(ds):
+        predicate = col("img").is_not_null() & col("status").is_null()
+        return sorted(row["k"] for row in ds.filter(expr=predicate).take_all())
+
+    assert keys(build().materialize()) == keys(build()) == [3, 4]
+
+
 if __name__ == "__main__":
     import sys
 

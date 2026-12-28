@@ -5,10 +5,12 @@ import pytest
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.planner.plan_expression import expression_evaluator
 from ray.data._internal.planner.plan_udf_map_op import _make_block_filter
+from ray.data._internal.tensor_extensions.arrow import ArrowConversionError
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
 from ray.data.datatype import DataType
 from ray.data.expressions import UDFExpr, col, monotonically_increasing_id, random
+from ray.data.extensions import ArrowPythonObjectType
 
 SCHEMA = pa.schema([("k", pa.int64()), ("score", pa.int64())])
 
@@ -126,8 +128,9 @@ def test_filter_missing_column_without_pandas_arrow_dtype(block, data_type):
     assert _column(result, "k") == []
 
 
-def test_sparse_pandas_filter_only_converts_referenced_columns():
+def test_sparse_pandas_filter_only_converts_referenced_columns(restore_data_context):
     # The mixed object column cannot be converted to a native Arrow array.
+    restore_data_context.enable_fallback_to_arrow_object_ext_type = False
     block = pd.DataFrame(
         {"k": [1, 2, 3], "extra": ["a", 1, "c"]},
         index=pd.Index([7, 4, 7], name="row"),
@@ -146,11 +149,25 @@ def test_sparse_pandas_filter_uses_arrow_null_semantics_for_nan():
     pd.testing.assert_frame_equal(result, block.iloc[[2]])
 
 
-def test_sparse_pandas_filter_reports_unconvertible_column():
-    block = pd.DataFrame({"k": ["a", 1]})
-    predicate = col("score").is_null() & (col("k") == "a")
-    with pytest.raises(ValueError, match="filter column 'k'"):
-        _make_block_filter(predicate, SCHEMA)(block)
+@pytest.mark.parametrize("allow_fallback", [True, False])
+def test_sparse_pandas_filter_mixed_objects(allow_fallback, restore_data_context):
+    restore_data_context.enable_fallback_to_arrow_object_ext_type = allow_fallback
+    block = pd.DataFrame({"payload": ["a", 1]})
+    schema = pa.schema([("payload", ArrowPythonObjectType()), ("score", pa.int64())])
+    predicate = col("score").is_null() & col("payload").is_not_null()
+    filter_block = _make_block_filter(predicate, schema)
+    if allow_fallback:
+        pd.testing.assert_frame_equal(filter_block(block), block)
+    else:
+        with pytest.raises(ArrowConversionError, match="column 'payload'"):
+            filter_block(block)
+
+
+def test_sparse_pandas_filter_preserves_all_null_string_type():
+    block = pd.DataFrame({"text": pd.Series([None, None], dtype="string")})
+    schema = pa.schema([("text", pa.string()), ("score", pa.int64())])
+    predicate = col("score").is_null() & col("text").str.upper().is_null()
+    pd.testing.assert_frame_equal(_make_block_filter(predicate, schema)(block), block)
 
 
 def test_sparse_pandas_filter_rejects_duplicate_column():

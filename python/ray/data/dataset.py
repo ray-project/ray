@@ -2194,13 +2194,14 @@ class Dataset:
             A new :class:`Dataset` containing only the rows that satisfy the predicate.
 
         Note:
-            If an expression references a column declared by the input Arrow
-            schema but missing from a block, the filter treats it as null
-            without adding it to the output. On such blocks the expression
-            uses Arrow null semantics, even for pandas inputs. Referenced
-            pandas columns must be convertible to Arrow, and expression UDFs
-            receive Arrow arrays. Undeclared missing columns still raise an
-            error.
+            When Ray can infer an input Arrow schema, an expression can
+            reference a declared column missing from a block. The filter
+            treats that column as null without adding it to the output.
+            On such blocks the expression uses Arrow null semantics, even
+            for pandas inputs. Referenced pandas columns must be convertible
+            to Arrow, and expression UDFs receive Arrow arrays. If the schema
+            is unknown or doesn't declare the missing column, filtering
+            still raises an error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)
@@ -8166,7 +8167,7 @@ class Dataset:
         logical_plan = LogicalPlan(
             InputData(
                 input_data=ref_bundles,
-                schema=copy._logical_plan.dag.infer_schema()
+                schema=copy._logical_plan.dag.try_infer_schema()
                 if not ref_bundles
                 else None,
             ),

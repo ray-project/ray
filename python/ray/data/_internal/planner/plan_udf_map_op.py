@@ -258,25 +258,26 @@ def plan_streaming_repartition_op(
 def _sparse_filter_input(
     block: Block,
     predicate_columns: List[str],
-    missing_types: Dict[str, pa.DataType],
+    declared_types: Dict[str, pa.DataType],
 ) -> pa.Table:
     """Project just the predicate inputs, including any typed nulls, into Arrow."""
+    num_rows = len(block)
+    if isinstance(block, pd.DataFrame):
+        # Use the same tensor and Python object conversion as the join.
+        projected = block[[name for name in predicate_columns if name in block]]
+        if not projected.columns.is_unique:
+            name = projected.columns[projected.columns.duplicated()][0]
+            raise KeyError(f"Ambiguous filter column {name!r} in pandas block")
+        block = BlockAccessor.for_block(projected).to_arrow()
+
+    present = set(block.column_names)
     columns = {}
     for name in predicate_columns:
-        if name in missing_types:
-            columns[name] = pa.nulls(len(block), type=missing_types[name])
-        elif isinstance(block, pa.Table):
-            columns[name] = block[name]
-        else:
-            column = block[name]
-            if isinstance(column, pd.DataFrame):
-                raise KeyError(f"Ambiguous filter column {name!r} in pandas block")
-            try:
-                columns[name] = pa.Array.from_pandas(column)
-            except (pa.ArrowException, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Cannot convert filter column {name!r} to Arrow"
-                ) from exc
+        column = block[name] if name in present else None
+        # PandasBlockAccessor.to_arrow() also erases the type of all-null columns.
+        if column is None or (pa.types.is_null(column.type) and name in declared_types):
+            column = pa.nulls(num_rows, type=declared_types[name])
+        columns[name] = column
     return pa.table(columns)
 
 
@@ -318,7 +319,9 @@ def _make_block_filter(
         if not absent:
             return accessor.filter(predicate_expr)
         # Look up every absent column before skipping so a typo still raises.
-        missing_types = {name: declared_types[name] for name in absent}
+        for name in absent:
+            if name not in declared_types:
+                raise KeyError(name)
         if (
             can_skip
             # Evaluating a duplicated column raises, so don't skip over one.
@@ -335,7 +338,7 @@ def _make_block_filter(
 
         # Evaluate the whole predicate in Arrow, as the join would. Converting
         # even an intermediate null to pandas can make NaN != value pass.
-        inputs = _sparse_filter_input(block, predicate_columns, missing_types)
+        inputs = _sparse_filter_input(block, predicate_columns, declared_types)
         mask = eval_expr(predicate_expr, inputs)
         if isinstance(block, pa.Table):
             return block.filter(mask)
@@ -372,7 +375,7 @@ def plan_filter_op(
         # Resolve against the final input, after all column substitutions. This
         # avoids carrying stale schemas through logical filter rewrites.
         filter_block = _make_block_filter(
-            predicate_expr, op.input_dependencies[0].infer_schema()
+            predicate_expr, op.input_dependencies[0].try_infer_schema()
         )
 
         def filter_block_fn(

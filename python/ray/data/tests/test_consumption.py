@@ -300,6 +300,11 @@ def test_empty_dataset(ray_start_regular_shared):
     assert ds.count() == 0
 
 
+def test_materialize_zero_blocks_with_incompatible_schemas(ray_start_regular_shared):
+    ds = ray.data.from_arrow([pa.table({"a": [1]}), pa.table({"a": ["s"]})])
+    assert ds.limit(0).materialize().take_all() == []
+
+
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_pruned_scan_keeps_materialized_schema(
     ray_start_regular_shared, tmp_path, datasource_v2
