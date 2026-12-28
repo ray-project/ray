@@ -55,7 +55,7 @@ To use autoscaling, you need to define the minimum and maximum number of resourc
 
 * **[`min_replicas`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default=1]**: This is the minimum number of replicas for the deployment. If you want to ensure your system can deal with a certain level of traffic at all times, set `min_replicas` to a positive number. On the other hand, if you anticipate periods of no traffic and want to scale to zero to save cost, set `min_replicas = 0`. Note that setting `min_replicas = 0` causes higher tail latencies; when you start sending traffic, the deployment scales up, and there will be a cold start time as Serve waits for replicas to be started to serve the request.
 
-* **[`max_replicas`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default=1]**: This is the maximum number of replicas for the deployment. This should be greater than `min_replicas`. Ray Serve Autoscaling relies on the Ray Autoscaler to scale up more nodes when the currently available cluster resources (CPUs, GPUs, etc.) are not enough to support more replicas.
+* **[`max_replicas`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default=1]**: This is the maximum number of replicas for the deployment. It must be at least `min_replicas`. Equal bounds keep the replica target fixed. Ray Serve Autoscaling relies on the Ray Autoscaler to scale up more nodes when the currently available cluster resources (CPUs, GPUs, etc.) are not enough to support more replicas.
 
 * **[`initial_replicas`](../api/doc/ray.serve.config.AutoscalingConfig.rst)**: This is the number of replicas that are started initially for the deployment. This defaults to the value for `min_replicas`.
 
@@ -80,15 +80,19 @@ Ray Serve allows you to use different delays for different downscaling scenarios
 
 * **[`downscaling_factor`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value=1.0]**: The multiplicative factor to amplify or moderate each downscaling decision. For example, if you want your application to be less sensitive to drops in traffic and scale down more conservatively, you can decrease `downscaling_factor` to slow down the pace of downscaling.
 
-* **[`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value=10]**: In future this deployment level config will be removed in favor of cross-application level global config.
+* **[`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value=10] (DEPRECATED)** controls the periodic push interval.
   
-This controls how often each replica and handle sends reports on current ongoing requests to the autoscaler. ::{note} If metrics are reported infrequently, Ray Serve can take longer to notice a change in autoscaling metrics, so scaling can start later even if your delays are short. For example, if you set `upscale_delay_s = 3` but metrics are pushed every 10 seconds, Ray Serve might not see a change until the next push, so scaling up can be limited to about once every 10 seconds. ::
+The interval controls how often replicas and handles report ongoing requests to the autoscaler.
+
+:::{note}
+If `upscale_delay_s = 3` and reports arrive every 10 seconds, the controller may still need to wait for the next report to observe a new burst.
+:::
 
 :::{warning}
 Setting `metrics_interval_s` to a very low value (for example, `0.1`) causes replicas and handles to push metrics to the controller at high frequency. This can overload the head node controller and cause instability. Use the default value of `10` unless you have a specific, well-tested reason to lower it.
 :::
 
-* **[`look_back_period_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value=30]**: This is the window over which the average number of ongoing requests per replica is calculated.
+* **[`look_back_period_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value=30]**: This sets the time window for aggregating ongoing requests across the deployment.
 
 * **[`aggregation_function`](../api/doc/ray.serve.config.AutoscalingConfig.rst) [default_value="mean"]**: This controls how metrics are aggregated over the `look_back_period_s` time window. The aggregation function determines how Ray Serve combines multiple metric measurements into a single value for autoscaling decisions. Supported values:
   - `"mean"` (default): Uses time-weighted average of metrics. This provides smooth scaling behavior that responds to sustained traffic patterns.
@@ -110,7 +114,7 @@ Understanding how metrics flow through the autoscaling system helps you configur
 │  ┌──────────┐             ┌──────────┐           ┌──────────┐            │
 │  │ Record   │   Push      │ Receive  │  Decide   │ Policy   │            │
 │  │ Metrics  │────────────>│ Metrics  │──────────>│ Runs     │            │
-│  │ (10s)    │   (10s)     │          │  (0.1s)   │          │            │
+│  │ (6s)     │   (10s)     │          │  (0.1s)   │          │            │
 │  └──────────┘             │ Aggregate│           └──────────┘            │
 │                           │ (30s)    │                                   │
 │                           └──────────┘                                   │
@@ -122,20 +126,20 @@ Understanding how metrics flow through the autoscaling system helps you configur
 
 Replicas and deployment handles continuously record autoscaling metrics:
 - **What**: Number of ongoing requests (queued + running)
-- **Frequency**: Every 10s (configurable via [`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst))
+- **Frequency**: The recording interval is `min(look_back_period_s * RAY_SERVE_AUTOSCALING_METRIC_RECORD_INTERVAL_FACTOR, metrics_interval_s)`. The default factor is `0.2`, so the default interval is 6 seconds.
 - **Storage**: Metrics are stored locally as a timeseries
 
 #### Stage 2: Metric pushing
 
 Periodically, replicas and handles push their metrics to the controller:
-- **Frequency**: Every 10s (configurable via `RAY_SERVE_REPLICA_AUTOSCALING_METRIC_PUSH_INTERVAL_S` and `RAY_SERVE_HANDLE_AUTOSCALING_METRIC_PUSH_INTERVAL_S`)
+- **Frequency**: The periodic push uses `metrics_interval_s`, which defaults to 10 seconds.
 - **Data sent**: Raw timeseries data. Data points are clipped to the [`look_back_period_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) window before sending (only recent measurements within the window are sent)
 
 #### Stage 3: Metric aggregation
 
 The controller aggregates the raw timeseries to compute total ongoing requests across all replicas:
 - **Input**: Raw timeseries data from replicas/handles (already clipped to [`look_back_period_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst))
-- **Method**: Time-weighted aggregation using the [`aggregation_function`](../api/doc/ray.serve.config.AutoscalingConfig.rst) (mean, max, or min). Uses an instantaneous merge approach that treats metrics as right-continuous step functions.
+- **Method**: Merge the reports into a right-continuous step function for the deployment total. [`aggregation_function`](../api/doc/ray.serve.config.AutoscalingConfig.rst) selects a time-weighted mean or an extremum (`max` or `min`).
 - **Output**: Single value representing total ongoing requests
 
 :::{note}
@@ -158,9 +162,9 @@ The timing parameters interact in important ways:
 
 **Recording vs pushing intervals:**
 - Push interval ≥ Recording interval
-- Recording interval (10s) determines granularity of data
+- The recording interval (6s by default) determines the sampling granularity.
 - Push interval (10s) determines how fresh the controller's data is
-- With default values: Each push contains 1 data points (10s ÷ 10s)
+- With the defaults, multiple samples can fall between successive pushes.
 
 **Push interval vs look-back period:**
 - [`look_back_period_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) (30s) should be > push interval (10s)
@@ -170,7 +174,7 @@ The timing parameters interact in important ways:
 **Push interval vs control loop:**
 - Control loop (0.1s) runs much faster than metrics arrive (10s)
 - Most control loop iterations reuse existing metrics
-- New scaling decisions only happen when fresh metrics arrive
+- A pending change can take effect between pushes if the policy continues to request the same direction and the configured delay elapses.
 
 **Push interval vs upscale/downscale delays:**
 - Delays control when Ray Serve applies a scale up or scale down.
@@ -190,7 +194,7 @@ Several environment variables control autoscaling behavior at a lower level. The
 
 * **`RAY_SERVE_RECORD_AUTOSCALING_STATS_TIMEOUT_S`** (default: 10.0s): Maximum time allowed for the `record_autoscaling_stats()` method to complete in custom metrics collection. If this timeout is exceeded, the metrics collection fails and a warning is logged.
 
-* **`RAY_SERVE_MIN_HANDLE_METRICS_TIMEOUT_S`** (default: 10.0s): Minimum timeout for handle metrics collection. The system uses the maximum of this value and `2 * `[`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) to determine when to drop stale handle metrics.
+* **`RAY_SERVE_MIN_HANDLE_METRICS_TIMEOUT_S`** (default: 10.0s) sets a lower bound for dropping stale handle reports. The controller measures elapsed time since it last received a report using its monotonic clock. The timeout is `max(RAY_SERVE_MIN_HANDLE_METRICS_TIMEOUT_S, 2 * metrics_interval_s)`. Reports from a dead proxy or replica actor can be removed immediately.
 
 
 ## Model composition example
@@ -391,11 +395,11 @@ If the number of replicas in your deployment keeps oscillating even though the t
 
 If you expect your application to receive bursty traffic, and at the same time want the deployments to scale down in periods of inactivity, you are likely concerned about how quickly the deployment can scale up and respond to bursts of traffic. While an increase in latency initially during a burst in traffic may be unavoidable, you can try the following to improve latency during bursts of traffic.
 
-* Set a lower `upscale_delay_s`. The autoscaler always waits `upscale_delay_s` seconds before making a decision to upscale, so lowering this delay allows the autoscaler to react more quickly to changes, especially bursts, of traffic.
+* Lower `upscale_delay_s` to react sooner to sustained demand while replicas are running. With zero running replicas and pending requests, the default policy can request replicas immediately. Allow for startup time.
 
 * Set a larger `upscaling_factor`. If `upscaling_factor > 1`, then the autoscaler scales up more aggressively than normal. This setting can allow your deployment to be more sensitive to bursts of traffic.
 
-* Lower the [`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst). Always set [`metrics_interval_s`](../api/doc/ray.serve.config.AutoscalingConfig.rst) to be less than or equal to `upscale_delay_s`, otherwise upscaling is delayed because the autoscaler doesn't receive fresh information often enough. Avoid setting it to an extremely low value (for example, `0.1`), as this can overload the head node controller and cause instability.
+* Consider how long the controller may wait for a new report. Even with `upscale_delay_s = 0`, periodic reports use a positive interval. Keep the default `metrics_interval_s` unless measurements justify changing it. Very frequent reports can overload the controller.
 
 * Set a lower `max_ongoing_requests`. If `max_ongoing_requests` is too high relative to `target_ongoing_requests`, then when traffic increases, Serve might assign most or all of the requests to the existing replicas before the new replicas are started. This setting can lead to very high latencies during upscale.
 

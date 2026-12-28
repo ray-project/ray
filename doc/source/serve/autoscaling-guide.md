@@ -46,7 +46,7 @@ Setting `num_replicas="auto"` is equivalent to the following deployment configur
     max_replicas: 100
 ```
 :::{note}
-When you set `num_replicas="auto"`, Ray Serve applies the defaults shown above, including `max_replicas: 100`. However, if you configure autoscaling manually without using `num_replicas="auto"`, the base default for `max_replicas` is 1, which means autoscaling won't occur unless you explicitly set a higher value. You can override any of these defaults by specifying `autoscaling_config` even when using `num_replicas="auto"`.
+With `num_replicas="auto"`, Ray Serve applies the defaults above, including `max_replicas: 100`. A manually specified `autoscaling_config` without `num_replicas="auto"` defaults to a minimum and maximum of 1. Set `min_replicas: 0` to allow scaling between zero and one, or raise `max_replicas` to allow more replicas. You can also override the automatic defaults with `autoscaling_config`.
 :::
 
 Let's dive into what each of these parameters do.
