@@ -9,7 +9,17 @@ import warnings
 from abc import abstractmethod
 from datetime import datetime
 from enum import Enum
-from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    Collection,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -211,9 +221,13 @@ class ArrowConversionError(Exception):
     """
 
     MAX_DATA_STR_LEN = 200
-    _pending: Optional[
-        Tuple[Union[List[Any], np.ndarray], str, Optional[pa.DataType]]
-    ] = None
+
+    class _PendingMessage(NamedTuple):
+        values: Union[List[Any], np.ndarray]
+        column_name: str
+        pa_type: Optional[pa.DataType]
+
+    _pending: Optional[_PendingMessage] = None
 
     def __init__(
         self,
@@ -232,7 +246,7 @@ class ArrowConversionError(Exception):
     ) -> "ArrowConversionError":
         # Skip __init__ so a successful fallback can avoid formatting the column.
         error = cls.__new__(cls)
-        error._pending = (values, column_name, pa_type)
+        error._pending = cls._PendingMessage(values, column_name, pa_type)
         return error
 
     def _format_message(
@@ -247,15 +261,28 @@ class ArrowConversionError(Exception):
             f"Error converting column '{column_name}'{type_info} to Arrow: {data_str}"
         )
 
-    def _render(self) -> None:
-        if self._pending is not None:
-            values, column_name, pa_type = self._pending
-            # The args setter caches the message and releases the column.
-            self.args = (self._format_message(str(values), column_name, pa_type),)
+    def _ensure_rendered(self) -> None:
+        pending = self._pending
+        if pending is None:
+            return
+
+        message = self._format_message(
+            str(pending.values), pending.column_name, pending.pa_type
+        )
+        super().__init__(message)
+        self._pending = None
+
+    def __str__(self) -> str:
+        self._ensure_rendered()
+        return super().__str__()
+
+    def __repr__(self) -> str:
+        self._ensure_rendered()
+        return super().__repr__()
 
     @property
     def args(self):
-        self._render()
+        self._ensure_rendered()
         return super().args
 
     @args.setter
@@ -263,17 +290,9 @@ class ArrowConversionError(Exception):
         Exception.args.__set__(self, value)
         self._pending = None
 
-    def __str__(self) -> str:
-        self._render()
-        return super().__str__()
-
-    def __repr__(self) -> str:
-        self._render()
-        return super().__repr__()
-
     def __reduce__(self):
-        # Reading args releases the column before pickle saves state such as __notes__.
-        return type(self)._from_message, self.args, self.__dict__
+        self._ensure_rendered()
+        return type(self)._from_message, super().args, self.__dict__
 
     @classmethod
     def _from_message(cls, *args):
