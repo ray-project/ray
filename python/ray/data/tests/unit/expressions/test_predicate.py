@@ -203,8 +203,8 @@ class TestFillNull:
     @pytest.mark.parametrize(
         "input_type,fill_value,expected_type",
         [
-            (DataType.int32(), 0, DataType.int32()),
-            (DataType.int64(), 0.5, DataType.float64()),
+            (DataType.from_arrow(pa.int32()), 0, DataType.from_arrow(pa.int32())),
+            (DataType.from_arrow(pa.int64()), 0.5, DataType.from_arrow(pa.float64())),
         ],
         ids=["keeps_type", "promotes_type"],
     )
