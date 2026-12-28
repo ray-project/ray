@@ -74,7 +74,8 @@ def test_distinct_empty(ray_start_regular_shared, keys):
 
 
 def test_distinct_no_columns(ray_start_regular_shared):
-    ds = ray.data.from_arrow(pa.table({"a": [1, 2, 3]}).select([]))
+    # Three rows with no columns are all equal.
+    ds = ray.data.range(3).select_columns([])
     assert ds.distinct().count() == 1
 
 
