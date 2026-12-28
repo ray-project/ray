@@ -12,13 +12,14 @@ from ray.tests.conftest import *  # noqa
 # whichever test ran next.
 
 
-def _hang(row):
-    time.sleep(10**6)
-    return row
-
-
 def test_execution_timeout_fails_a_long_execution(ray_start_regular):
-    ds = ray.data.range(1).map(_hang)
+    # Defined in the test so Ray pickles it by value. A module-level function
+    # is pickled by reference, and the worker can't import this test module.
+    def hang(row):
+        time.sleep(10**6)
+        return row
+
+    ds = ray.data.range(1).map(hang)
     ds.context.execution_timeout_s = 2
     start = time.perf_counter()
     with pytest.raises(ExecutionTimeoutError, match="execution_timeout_s"):
