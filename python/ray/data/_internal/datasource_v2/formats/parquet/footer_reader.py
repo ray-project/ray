@@ -24,7 +24,6 @@ from pyarrow.parquet import ColumnSchema, FileMetaData, ParquetSchema, RowGroupM
 import ray
 from ray._common.utils import env_float, env_integer
 from ray.data._internal.datasource_v2.common.column_statistics import (
-    ColumnStatistics,
     count_matching_rows,
 )
 from ray.data._internal.datasource_v2.common.file_pruners import (
@@ -65,7 +64,8 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_statistics im
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
-    _bounds_convert_exactly,
+    _column_leaves,
+    _row_group_column_statistics,
     _row_group_uncompressed_size,
     read_format_kwargs,
 )
@@ -96,25 +96,6 @@ class ChunkedFile:
 
     file: FileInfo  # path and on-disk size, from the file listing
     row_groups: Tuple[FileChunk, ...]
-
-
-def _column_leaves(
-    columns: list[ColumnSchema], names: Iterable[str]
-) -> dict[str, list[int]]:
-    """Each of ``names`` the file has, in that order, as its leaf indices."""
-    leaves: dict[str, list[int]] = {name: [] for name in names}
-    for leaf_idx, column in enumerate(columns):
-        # A leaf belongs to the longest of its path's dotted prefixes in ``names``,
-        # once: a flat ``user.id`` beside a ``user`` column is ``user.id``'s alone.
-        # A flat column's name may itself hold dots (``sepal.length``), so the
-        # whole path is tried first.
-        parts = column.path.split(".")
-        for end in range(len(parts), 0, -1):
-            indices = leaves.get(".".join(parts[:end]))
-            if indices is not None:
-                indices.append(leaf_idx)
-                break
-    return {name: indices for name, indices in leaves.items() if indices}
 
 
 def _names_in_file(
@@ -310,50 +291,6 @@ def _columns_changed_by_cast(
             )
         )
     }
-
-
-def _row_group_column_statistics(
-    metadata: FileMetaData,
-    physical_schema: pa.Schema,
-    names: Iterable[str],
-    row_group_ids: list[int],
-) -> dict[str, ColumnStatistics]:
-    """The footer statistics of each flat column of ``names`` in these row groups.
-
-    A column of several leaves, or a nested one, has none, and a type whose footer
-    bounds don't convert exactly (``_bounds_convert_exactly``) has no bounds. Dates
-    and times take the integers the file stores, since Python's ``date`` stops at
-    year 9999 and ``time`` at microseconds.
-    """
-    schema = metadata.schema
-    leaves = _column_leaves(
-        columns=[schema.column(j) for j in range(len(schema))], names=names
-    )
-    statistics = {}
-    for name, indices in leaves.items():
-        try:
-            arrow_type = physical_schema.field(name).type
-            if len(indices) != 1 or pa.types.is_nested(arrow_type):
-                continue
-            raw = pa.types.is_temporal(arrow_type) and schema.column(
-                indices[0]
-            ).physical_type in ("INT32", "INT64")
-            exact = raw or _bounds_convert_exactly(arrow_type)
-            lows, highs, null_counts = [], [], []
-            for rg_id in row_group_ids:
-                stats = metadata.row_group(rg_id).column(indices[0]).statistics
-                counted = stats is not None and stats.has_null_count
-                null_counts.append(stats.null_count if counted else None)
-                bounded = exact and stats is not None and stats.has_min_max
-                lows.append((stats.min_raw if raw else stats.min) if bounded else None)
-                highs.append((stats.max_raw if raw else stats.max) if bounded else None)
-            statistics[name] = ColumnStatistics(
-                arrow_type=arrow_type, lows=lows, highs=highs, null_counts=null_counts
-            )
-        except Exception:
-            # Statistics PyArrow can't convert leave the column undecided.
-            pass
-    return statistics
 
 
 def _bind_partition_values(
@@ -924,8 +861,8 @@ class FooterReader:
                             names=get_column_references(physical_filter),
                             row_group_ids=rg_indices,
                         ),
-                        num_rows=[counts[i] for i in rg_indices],
-                    ),
+                        num_rows=pa.array([counts[i] for i in rg_indices], pa.int64()),
+                    ).to_pylist(),
                 )
             )
             rg_indices = [i for i in rg_indices if counts[i] != 0]

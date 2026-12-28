@@ -7,7 +7,7 @@ these drive it directly against local Parquet fixtures. No Ray cluster needed.
 import operator
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, time as time_of_day
 from pathlib import Path
 from unittest.mock import Mock, PropertyMock
 
@@ -330,6 +330,22 @@ class TestReadAndChunk:
         )._read_and_chunk(FileInfo(path, size))
 
         assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+
+    @pytest.mark.parametrize("unit, per_second", [("us", 10**6), ("ns", 10**9)])
+    def test_a_time_filter_is_counted_from_the_footer(self, tmp_path, unit, per_second):
+        seconds = [0, 1, None, 2] + [3, 4, None, 5] + [6, 7, None, 8]
+        times = [None if s is None else s * per_second for s in seconds]
+        table = pa.table({"t": pa.array(times, pa.time64(unit))})
+        path, size = _write(tmp_path / "times.parquet", table, row_group_size=4)
+
+        chunks = _reader(
+            filter_expr=col("t") >= time_of_day(0, 0, 4),
+            footer_answer_columns=frozenset(),
+        )._read_and_chunk(FileInfo(path, size))
+
+        # Row group 0 is skipped and 1 is read; the footer counts 2's non-null rows.
+        counts = {rg.unit_ids[0]: rg.matched_rows for rg in chunks.row_groups}
+        assert counts == {1: None, 2: 3}
 
     def test_fully_matched_marks_only_wholly_surviving_groups(self, four_row_groups):
         path, size = four_row_groups
