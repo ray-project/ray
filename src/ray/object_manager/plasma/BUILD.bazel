@@ -160,6 +160,35 @@ ray_cc_library(
 )
 
 ray_cc_library(
+    name = "physical_backing_system",
+    srcs = ["physical_backing_system.cc"],
+    hdrs = ["physical_backing_system.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/object_manager/tests:__pkg__",
+    ],
+    deps = [
+        "//src/ray/common:ray_config",
+        "//src/ray/util:compat",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+ray_cc_library(
+    name = "page_state_ledger",
+    srcs = ["page_state_ledger.cc"],
+    hdrs = ["page_state_ledger.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/object_manager/tests:__pkg__",
+    ],
+    deps = [
+        "//src/ray/util:logging",
+        "@com_google_absl//absl/numeric:bits",
+    ],
+)
+
+ray_cc_library(
     name = "plasma_get_request_queue",
     srcs = ["get_request_queue.cc"],
     hdrs = ["get_request_queue.h"],
@@ -250,8 +279,13 @@ ray_cc_library(
 ray_cc_library(
     name = "plasma_allocator_interface",
     hdrs = ["allocator.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/object_manager/tests:__pkg__",
+    ],
     deps = [
         ":object_manager_plasma_common",
+        ":physical_backing_system",
         ":plasma_generated",
         "//src/ray/common:status",
         "//src/ray/object_manager:object_manager_common",

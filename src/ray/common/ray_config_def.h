@@ -1363,3 +1363,41 @@ RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 100)
 /// RuntimeEnvAgent keeps running on a single node before new environments fall back to
 /// spawning workers via execvpe.
 RAY_CONFIG(int64_t, max_active_fork_servers, 32)
+
+/// Experimental Linux tmpfs physical page reclamation for the primary Plasma arena.
+/// Disabled by default. Requires Linux with 4 KiB pages, MAP_SHARED tmpfs primary
+/// arena, hugepage_enabled=false, preallocate_plasma_memory=false, and kernel support
+/// for MADV_REMOVE and fallocate(FALLOC_FL_KEEP_SIZE).
+RAY_CONFIG(bool, plasma_physical_trim_enabled, false)
+
+/// Become eligible to start physical page trimming when L/P is strictly below this
+/// ratio continuously for plasma_physical_trim_low_ratio_grace_ms.
+RAY_CONFIG(double, plasma_physical_trim_start_ratio, 0.50)
+
+/// Stop physical page trimming once L/P reaches or exceeds this ratio.
+RAY_CONFIG(double, plasma_physical_trim_stop_ratio, 0.60)
+
+/// Continuous duration in milliseconds that L/P must remain below
+/// plasma_physical_trim_start_ratio before entering TRIMMING.
+RAY_CONFIG(int64_t, plasma_physical_trim_low_ratio_grace_ms, 30000)
+
+/// Interval in milliseconds for IDLE/NO_PROGRESS controller checks, transient EAGAIN
+/// retry backoff, and the wait before the first usage sample after OOM pressure clears.
+RAY_CONFIG(int64_t, plasma_physical_trim_check_interval_ms, 1000)
+
+/// Maximum ledger address-space bytes inspected per Store trim quantum.
+RAY_CONFIG(int64_t, plasma_physical_trim_quantum_bytes, 128 * 1024 * 1024)
+
+/// Maximum contiguous byte range per MADV_REMOVE syscall.
+RAY_CONFIG(int64_t, plasma_physical_trim_syscall_bytes, 4 * 1024 * 1024)
+
+/// Soft wall-clock budget in milliseconds per Store trim quantum.
+RAY_CONFIG(int64_t, plasma_physical_trim_quantum_time_ms, 10)
+
+/// Minimum yield delay in milliseconds before scheduling an ordinary trim continuation.
+RAY_CONFIG(int64_t, plasma_physical_trim_min_yield_ms, 0)
+
+/// Fixed delay in milliseconds from the first foreground Create/Get/Seal request during
+/// TRIMMING to an eligibility check; later requests do not extend it. Zero disables
+/// foreground deferral.
+RAY_CONFIG(int64_t, plasma_physical_trim_foreground_max_defer_ms, 1000)
