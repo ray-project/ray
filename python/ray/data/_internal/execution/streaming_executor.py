@@ -83,6 +83,7 @@ from ray.data._internal.progress import get_progress_manager
 from ray.data._internal.stats import DatasetStats, Timer, _StatsManager
 from ray.data._internal.stats_summary_actor import report_stats_summary
 from ray.data.context import OK_PREFIX, WARN_PREFIX, DataContext
+from ray.data.exceptions import ExecutionTimeoutError
 from ray.exceptions import UserCodeException
 from ray.util.debug import log_once
 from ray.util.metrics import Gauge
@@ -501,6 +502,12 @@ class StreamingExecutor(Executor, threading.Thread):
             self._topology,
             self._data_context.execution_no_progress_timeout_s,
         )
+        self._execution_timeout_s = self._data_context.execution_timeout_s
+        if self._execution_timeout_s == 0:
+            raise ValueError(
+                "execution_timeout_s must be positive, or -1 to disable the "
+                "timeout. Zero would fail every execution as soon as it started."
+            )
 
         self._has_op_completed = dict.fromkeys(self._topology, False)
 
@@ -955,12 +962,26 @@ class StreamingExecutor(Executor, threading.Thread):
         # Check until all oprators have completed.
         should_continue = not all(op.has_completed() for op in topology)
         self._no_progress_guard.check()
+        self._check_execution_timeout()
 
         if should_continue and self._made_no_progress(
             topology, completed, num_dispatched
         ):
             self._scheduler_wakeup.wait(WAIT_FOR_TASK_COMPLETION_TIMEOUT_S)
         return should_continue
+
+    def _check_execution_timeout(self) -> None:
+        """Raise ``ExecutionTimeoutError`` once the execution has run longer than
+        ``DataContext.execution_timeout_s``."""
+        elapsed_s = time.perf_counter() - self._start_time
+        if 0 < self._execution_timeout_s <= elapsed_s:
+            raise ExecutionTimeoutError(
+                f"Dataset {self._dataset_id} ran for {elapsed_s:.0f}s, longer "
+                f"than its time limit of {self._execution_timeout_s:.0f}s "
+                "(DataContext.execution_timeout_s). To raise the limit for this "
+                "Dataset, set `ds.context.execution_timeout_s = <seconds>`, or set "
+                "it to -1 to disable it."
+            )
 
     def _get_operator_progress_extra(self, op_state: OpState) -> str:
         return ""
