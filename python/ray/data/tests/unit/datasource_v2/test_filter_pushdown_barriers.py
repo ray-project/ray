@@ -6,29 +6,20 @@ from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
     ParquetScanner,
 )
-from ray.data._internal.logical.interfaces import LogicalOperator
-from ray.data._internal.logical.operators import ReadFiles
+from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
+from ray.data._internal.logical.operators import Filter, ReadFiles
+from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
 
 @pytest.mark.parametrize("scanner_cls", [ParquetScanner, OrcScanner])
-@pytest.mark.parametrize(
-    "options",
-    [
-        pytest.param({"limit": 1}, id="existing_limit"),
-        pytest.param({"synthesized_columns": (RowHashColumn(),)}, id="row_hash"),
-        pytest.param(
-            {"synthesized_columns": (RowHashColumn(),), "columns": ("x", "row_hash")},
-            id="row_hash_projected",
-        ),
-    ],
-)
-def test_data_filters_preserve_read_boundaries(scanner_cls, options):
+def test_data_filters_stay_above_existing_limit(scanner_cls):
     original = col("x") < 10
     predicate = col("x") > 0
     scanner = scanner_cls(
-        schema=pa.schema([("x", pa.int64())]), predicate=original, **options
+        schema=pa.schema([("x", pa.int64())]), predicate=original, limit=1
     )
     pushed, residual = scanner.push_filters(predicate)
     assert pushed is scanner
@@ -36,19 +27,38 @@ def test_data_filters_preserve_read_boundaries(scanner_cls, options):
 
 
 @pytest.mark.parametrize("scanner_cls", [ParquetScanner, OrcScanner])
-@pytest.mark.parametrize("columns", [("x",), ()], ids=["row_hash_pruned", "empty"])
-def test_filters_push_when_row_hash_is_projected_away(scanner_cls, columns):
-    # The reader doesn't compute a synthesized column that projection removed,
-    # so pushing the filter can't change any output value.
+def test_data_filters_push_before_row_hash_synthesis(scanner_cls):
+    # Row hashes use the reader's post-filter output positions.
     scanner = scanner_cls(
         schema=pa.schema([("x", pa.int64())]),
         synthesized_columns=(RowHashColumn(),),
-        columns=columns,
     )
     predicate = col("x") > 0
     pushed, residual = scanner.push_filters(predicate)
     assert residual is None
     assert pushed.predicate.structurally_equals(predicate)
+
+
+def test_declined_predicate_preserves_filter_options():
+    scanner = ParquetScanner(
+        schema=pa.schema([("x", pa.int64())]),
+        synthesized_columns=(RowHashColumn(),),
+    )
+    read = ReadFiles(
+        datasource_name="test",
+        scanner=scanner,
+        schema=scanner.read_schema(),
+        parallelism=-1,
+        input_dependencies=[LogicalOperator()],
+    )
+    # The scanner cannot filter a column it synthesizes after reading.
+    op = Filter(
+        predicate_expr=col("row_hash") > 0,
+        input_dependencies=[read],
+        ray_remote_args={"num_cpus": 2},
+    )
+    plan = LogicalPlan(op, DataContext.get_current())
+    assert PredicatePushdown().apply(plan).dag is op
 
 
 @pytest.mark.parametrize("predicate", [col("x") > 0, col("part") > 0])

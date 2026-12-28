@@ -132,8 +132,9 @@ class LogicalOperator(Operator, ABC):
 
         try:
             return self.infer_schema()
-        except (pa.ArrowTypeError, pa.ArrowInvalid):
-            # Even an unrelated column can prevent unifying the block schemas.
+        except (pa.ArrowTypeError, ValueError, KeyError):
+            # Unification can fail on incompatible types (including ArrowInvalid
+            # and object/tensor conflicts) or an unrelated duplicate field.
             return None
 
     def infer_metadata(self) -> "BlockMetadata":

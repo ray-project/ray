@@ -2197,11 +2197,12 @@ class Dataset:
             When Ray can infer an input Arrow schema, an expression can
             reference a declared column missing from a block. The filter
             treats that column as null without adding it to the output.
-            On such blocks the expression uses Arrow null semantics, even
+            On those blocks, the expression uses Arrow null semantics even
             for pandas inputs. Referenced pandas columns must be convertible
-            to Arrow, and expression UDFs receive Arrow arrays. If the schema
-            is unknown or doesn't declare the missing column, filtering
-            still raises an error.
+            to Arrow, and expression UDFs receive Arrow arrays. A column
+            containing only nulls still counts as present. If the schema is
+            unknown or doesn't declare a missing column, filtering still
+            raises an error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)
@@ -8112,7 +8113,9 @@ class Dataset:
         This can be used to read all blocks into memory. By default, Dataset
         doesn't read blocks from the datasource until the first transform.
 
-        An empty result retains its statically inferred schema when one is known.
+        If execution produces no blocks, for example when a scan skips all
+        files, the result retains the logical schema when Ray can infer it.
+        If execution produces blocks with zero rows, their schemas take precedence.
 
         Note that this does not mutate the original Dataset. Only the blocks of the
         returned MaterializedDataset class are pinned in memory.

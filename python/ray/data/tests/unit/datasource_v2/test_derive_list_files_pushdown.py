@@ -391,21 +391,26 @@ def test_optimizer_keeps_list_files_in_sync_with_the_scanner(tmp_path):
     assert _list_files_of(optimized).predicate is scanner_predicate
 
 
-def test_listing_partition_pruner_retains_full_schema_after_optimization(tmp_path):
-    from ray.data._internal.logical.operators import Filter
-
-    read_files = _mk_read_files(tmp_path)
-    scanner = (
-        replace(
-            _scanner_of(read_files),
-            schema=pa.schema([("a", pa.int64()), ("year", pa.int32())]),
-            partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
-        )
-        .prune_columns(["a"])
-        .push_limit(1)
+@pytest.fixture
+def year_partitioned_read(tmp_path):
+    read = _mk_read_files(tmp_path)
+    schema = read.schema.append(pa.field("year", pa.int32()))
+    scanner = replace(
+        _scanner_of(read),
+        schema=schema,
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
     )
-    read_files = replace(read_files, scanner=scanner)
-    dag = Filter(predicate_expr=col("year") == 2024, input_dependencies=[read_files])
+    return replace(read, scanner=scanner, schema=schema)
+
+
+def test_listing_partition_pruner_retains_full_schema_after_optimization(
+    year_partitioned_read,
+):
+    filtered = Filter(
+        predicate_expr=col("year") == 2024, input_dependencies=[year_partitioned_read]
+    )
+    projected = Project(exprs=[col("a")], input_dependencies=[filtered])
+    dag = Limit(limit=1, input_dependencies=[projected])
 
     optimized = LogicalOptimizer().optimize(
         LogicalPlan(dag=dag, context=DataContext.get_current())
@@ -418,6 +423,23 @@ def test_listing_partition_pruner_retains_full_schema_after_optimization(tmp_pat
     assert not pruner.should_include("/root/year=2023/b.parquet")
     assert list_files.projected_columns == ["a"]
     assert list_files.limit == 1
+
+
+def test_listing_does_not_prune_partitions_after_pushed_limit(year_partitioned_read):
+    scanner = _scanner_of(year_partitioned_read).push_limit(1)
+    read = replace(year_partitioned_read, scanner=scanner)
+    predicate = col("year") == 2024
+    dag = Filter(predicate_expr=predicate, input_dependencies=[read])
+
+    optimized = LogicalOptimizer().optimize(
+        LogicalPlan(dag=dag, context=DataContext.get_current())
+    )
+    assert isinstance(optimized.dag, Filter)
+    assert optimized.dag.predicate_expr is not None
+    assert optimized.dag.predicate_expr.structurally_equals(predicate)
+    listing = _list_files_of(optimized)
+    assert listing.partition_pruner is None
+    assert listing.limit == 1
 
 
 @pytest.mark.parametrize("columns", [["b"], []])

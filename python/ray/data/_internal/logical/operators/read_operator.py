@@ -452,6 +452,9 @@ class ReadFiles(
                 # ``self`` keeps the ``Filter`` above us.
                 return self
             new_scanner, residual_unpushed = self.scanner.push_filters(predicate_expr)
+            if new_scanner is self.scanner:
+                # Keep the original Filter and its execution options.
+                return self
             new_op = replace(self, scanner=new_scanner)
             if residual_unpushed is None:
                 return new_op

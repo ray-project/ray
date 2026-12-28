@@ -28,6 +28,23 @@ def _column(block, name):
     return BlockAccessor.for_block(block).to_arrow()[name].to_pylist()
 
 
+@pytest.mark.parametrize(
+    "predicate, expected",
+    [
+        pytest.param(col("score") > 0, [], id="skip"),
+        pytest.param(col("score").is_null(), [1, 2], id="mask"),
+    ],
+)
+def test_sparse_arrow_ipc_filter(predicate, expected):
+    table = pa.table({"k": [1, 2]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+
+    result = _make_block_filter(predicate, SCHEMA)(sink.getvalue().to_pybytes())
+    assert result.to_pydict() == {"k": expected}
+
+
 @pytest.mark.parametrize("block", SPARSE_BLOCKS)
 @pytest.mark.parametrize(
     "predicate",

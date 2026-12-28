@@ -311,6 +311,8 @@ def _make_block_filter(
 
     def filter_block(block: Block) -> Block:
         accessor = BlockAccessor.for_block(block)
+        # from_arrow also accepts IPC bytes, decoded by the accessor.
+        block = accessor.to_block()
         if accessor.num_rows() == 0:
             return block
         column_names = accessor.column_names()
