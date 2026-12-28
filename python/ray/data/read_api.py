@@ -7337,7 +7337,8 @@ def read_kafka(
     topics: Union[str, List[str]],
     *,
     bootstrap_servers: Union[str, List[str]],
-    trigger: Literal["once"] = "once",
+    trigger: Literal["once", "continuous"] = "once",
+    poll_interval_s: Optional[float] = None,
     start_offset: Union[
         int, datetime, Literal["earliest"], PerPartitionOffsets
     ] = "earliest",
@@ -7360,10 +7361,20 @@ def read_kafka(
 ) -> Dataset:
     """Read data from Kafka topics.
 
-    This function supports bounded reads from Kafka topics, reading messages
-    between a start and end offset. Only the "once" trigger is
-    supported for now, which performs a single bounded read. Currently we only
-    have one read task for each partition.
+    With ``trigger="once"``, the default, this function reads the messages
+    between a start and an end offset, with one read task for each partition.
+
+    With ``trigger="continuous"``, the read doesn't end. Every
+    ``poll_interval_s`` seconds, Ray Data lists the messages that arrived since
+    the last poll and reads them, from ``start_offset`` on. The read stops at a
+    :meth:`~ray.data.Dataset.limit`, when you stop iterating, or when the job
+    stops. It supports only operations that handle each block on its own, plus
+    writes to files or Kafka. Offsets live in the driver's memory: each new
+    iteration, and each restart after a driver failure, starts again at
+    ``start_offset``. Continuous reads need ``DataContext.use_datasource_v2``,
+    which is the default. To get each block as soon as it's read, iterate with
+    ``iter_batches(batch_size=None, prefetch_batches=0)``: a prefetching
+    iterator holds the newest block back until the next one arrives.
 
     Examples:
         >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -7397,13 +7408,24 @@ def read_kafka(
         ...     end_offset="latest",
         ... )
 
+        >>> # Read new messages as they arrive, and stop after 10,000
+        >>> ds = ray.data.read_kafka(
+        ...     topics="my-topic",
+        ...     bootstrap_servers="localhost:9092",
+        ...     trigger="continuous",
+        ... )
+        >>> for batch in ds.limit(10_000).iter_batches():
+        ...     print(len(batch["value"]))
+
     Args:
         topics: Kafka topic name(s) to read from. Can be a single topic name
             or a list of topic names.
         bootstrap_servers: Kafka broker addresses. Can be a single string or
             a list of strings.
-        trigger: Trigger mode for reading. Only "once" is supported, which
-            performs a single bounded read.
+        trigger: ``"once"`` reads up to ``end_offset`` and ends.
+            ``"continuous"`` keeps reading new messages and never ends on its own.
+        poll_interval_s: How often a continuous read checks for new messages,
+            in seconds. Defaults to 1. Only for ``trigger="continuous"``.
         start_offset: Starting position for reading. Can be:
 
             - int: Offset number
@@ -7467,8 +7489,26 @@ def read_kafka(
         ValueError: If invalid parameters are provided.
         ImportError: If confluent-kafka is not installed.
     """  # noqa: E501
-    if trigger != "once":
-        raise ValueError(f"Only trigger='once' is supported. Got trigger={trigger!r}")
+    if trigger not in ("once", "continuous"):
+        raise ValueError(
+            f"trigger must be 'once' or 'continuous'. Got trigger={trigger!r}"
+        )
+    if trigger == "once" and poll_interval_s is not None:
+        raise ValueError("poll_interval_s applies only to trigger='continuous'.")
+    if trigger == "continuous":
+        if poll_interval_s is None:
+            poll_interval_s = 1.0
+        if poll_interval_s <= 0:
+            raise ValueError(f"poll_interval_s must be positive. Got {poll_interval_s}")
+        if end_offset != "latest":
+            raise ValueError(
+                "A continuous read has no end_offset; leave it at 'latest'. "
+                f"Got end_offset={end_offset!r}"
+            )
+        if not DataContext.get_current().use_datasource_v2:
+            raise ValueError(
+                "trigger='continuous' needs DataContext.use_datasource_v2 to be True."
+            )
 
     if DataContext.get_current().use_datasource_v2:
         from ray.data._internal.datasource_v2.formats.kafka.kafka_datasource_v2 import (
@@ -7491,6 +7531,7 @@ def read_kafka(
                 consumer_config=consumer_config,
                 timeout_ms=timeout_ms,
             ),
+            poll_interval_s=poll_interval_s,
             num_cpus=num_cpus,
             num_gpus=num_gpus,
             memory=memory,

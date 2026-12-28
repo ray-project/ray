@@ -5,10 +5,16 @@ The ``ListFiles`` task lists the topics' partitions and resolves each one's
 non-empty range is one manifest row and one read task, which reads the range
 with confluent-kafka.
 
+A continuous read (``read_kafka(trigger="continuous")``) calls
+``KafkaIndexer.list_new`` in a task every poll interval instead. It lists each
+partition from the offset the previous poll ended at to the current high
+watermark, so a backlog stays in Kafka until the read catches up.
+
 Pushdowns: none. ``KafkaScanner`` implements no column pruning, filter,
 partition or limit pushdown, so Ray applies them after the read.
 """
 
+import logging
 from datetime import datetime
 from typing import (
     TYPE_CHECKING,
@@ -28,6 +34,7 @@ import pyarrow as pa
 
 from ray.data._internal.datasource.kafka_datasource import (
     KAFKA_MSG_SCHEMA,
+    KAFKA_QUERY_OFFSET_TIMEOUT_S,
     KafkaAuthConfig,
     PerPartitionOffsets,
     _build_consumer_config_for_read,
@@ -37,6 +44,9 @@ from ray.data._internal.datasource.kafka_datasource import (
     _read_partition,
     _resolve_offsets,
     _validate_read_args,
+)
+from ray.data._internal.datasource_v2.interfaces.continuous_listing import (
+    SupportsContinuousListing,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
@@ -55,6 +65,8 @@ from ray.data.context import DataContext
 if TYPE_CHECKING:
     from confluent_kafka import Consumer
 
+logger = logging.getLogger(__name__)
+
 # Manifest columns that carry one partition's offset range to its read task.
 _TOPIC_COLUMN = "__kafka_topic"
 _PARTITION_COLUMN = "__kafka_partition"
@@ -71,6 +83,8 @@ _OFFSET_RANGE_SCHEMA = pa.schema(
 
 # ``(topic, partition, start, end)``: offsets ``[start, end)`` of one partition.
 OffsetRange = Tuple[str, int, int, int]
+# Each partition's next offset to read, as a continuous read polls.
+Positions = Dict[Tuple[str, int], int]
 
 
 def partition_path(topic: str, partition: int) -> str:
@@ -171,10 +185,55 @@ def resolve_offset_ranges(
     return offset_ranges
 
 
-class KafkaIndexer(FileIndexer):
+def new_offset_ranges(
+    consumer: "Consumer", topics: List[str], positions: Positions
+) -> List[OffsetRange]:
+    """List each partition from its position to its high watermark.
+
+    A partition without a position appeared after the read started and is read
+    from its earliest offset.
+
+    Args:
+        consumer: Consumer to ask for partitions and watermarks.
+        topics: Topic names.
+        positions: Each partition's next offset to read.
+
+    Returns:
+        One offset range per partition, in listing order, empty ones included.
+
+    Raises:
+        ValueError: If a partition's high watermark is below its position,
+            which happens when a topic is deleted and created again.
+    """
+    from confluent_kafka import TopicPartition
+
+    offset_ranges = []
+    for topic, partition in _list_topic_partitions(consumer, topics):
+        low, high = consumer.get_watermark_offsets(
+            TopicPartition(topic, partition), timeout=KAFKA_QUERY_OFFSET_TIMEOUT_S
+        )
+        start = positions.get((topic, partition), low)
+        if start > high:
+            raise ValueError(
+                f"Partition {partition} of topic {topic} ends at offset {high}, "
+                f"but this read already reached offset {start}. Was the topic "
+                "deleted and created again?"
+            )
+        if start < low:
+            logger.warning(
+                f"Offsets {start} to {low - 1} of partition {partition} in topic "
+                f"{topic} were deleted, probably by Kafka retention, before this "
+                f"read got to them. Reading from offset {low}."
+            )
+            start = low
+        offset_ranges.append((topic, partition, start, high))
+    return offset_ranges
+
+
+class KafkaIndexer(FileIndexer, SupportsContinuousListing):
     """Emit one manifest per partition with messages to read.
 
-    Runs in the ``ListFiles`` task, so the driver never connects to Kafka.
+    Runs in tasks, so the driver never connects to Kafka.
     """
 
     def __init__(
@@ -216,6 +275,30 @@ class KafkaIndexer(FileIndexer):
             topic, partition, start, end = offset_range
             if start < end and partition_path(topic, partition) not in excluded:
                 yield offset_range_manifest(offset_range)
+
+    def list_new(
+        self, positions: Optional[Positions]
+    ) -> Tuple[List[FileManifest], Positions]:
+        consumer = self._connection.consumer()
+        try:
+            if positions is None:
+                offset_ranges = resolve_offset_ranges(
+                    consumer, self._topics, self._start_offset, "latest"
+                )
+            else:
+                offset_ranges = new_offset_ranges(consumer, self._topics, positions)
+        finally:
+            consumer.close()
+
+        manifests = [
+            offset_range_manifest(offset_range)
+            for offset_range in offset_ranges
+            if offset_range[2] < offset_range[3]
+        ]
+        new_positions = {
+            (topic, partition): end for topic, partition, _, end in offset_ranges
+        }
+        return manifests, new_positions
 
     def list_file_infos(
         self, paths, *, filesystem=None, pruners=None, preserve_order=False
