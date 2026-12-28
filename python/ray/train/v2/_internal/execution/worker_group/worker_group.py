@@ -183,6 +183,8 @@ class WorkerGroup(ExecutionGroup):
         self._world_rank_to_ongoing_poll: Dict[int, PollTask] = {}
         # Tracks when consecutive ActorUnavailableError poll failures started by world rank.
         self._world_rank_to_unavailable_start_time: Dict[int, float] = {}
+        # Tracks the latest training report sequence number acknowledged per world rank.
+        self._world_rank_to_acked_report_seq: Dict[int, int] = {}
         self._latest_poll_status: Optional[WorkerGroupPollStatus] = None
         # The on-demand probes that poll_probes_async() polls: their names, the
         # time their results are due, whether the workers were asked once more
@@ -714,6 +716,7 @@ class WorkerGroup(ExecutionGroup):
         self._worker_rank_to_replica_group_rank = None
         self._world_rank_to_ongoing_poll.clear()
         self._world_rank_to_unavailable_start_time.clear()
+        self._world_rank_to_acked_report_seq.clear()
         self._world_rank_to_on_demand_poll.clear()
 
     def abort(self):
@@ -858,6 +861,13 @@ class WorkerGroup(ExecutionGroup):
             try:
                 poll_result: WorkerStatus = ray.get(done_poll)
                 self._world_rank_to_unavailable_start_time.pop(done_rank, None)
+                if (
+                    poll_result.training_report is not None
+                    and poll_result.training_report_seq is not None
+                ):
+                    self._world_rank_to_acked_report_seq[done_rank] = (
+                        poll_result.training_report_seq
+                    )
             except ActorUnavailableError as e:
                 unavailable_start_time = (
                     self._world_rank_to_unavailable_start_time.setdefault(
@@ -951,7 +961,11 @@ class WorkerGroup(ExecutionGroup):
             if ongoing_poll is not None:
                 poll_tasks.append(ongoing_poll.task)
             else:
-                poll_tasks.append(worker.actor.poll_status.remote())
+                poll_tasks.append(
+                    worker.actor.poll_status.remote(
+                        ack_report_seq=self._world_rank_to_acked_report_seq.get(i, 0)
+                    )
+                )
         return poll_tasks
 
     def poll_probes_async(
@@ -1100,6 +1114,7 @@ class WorkerGroup(ExecutionGroup):
                 world_rank = w.distributed_context.world_rank
                 self._world_rank_to_ongoing_poll.pop(world_rank, None)
                 self._world_rank_to_unavailable_start_time.pop(world_rank, None)
+                self._world_rank_to_acked_report_seq.pop(world_rank, None)
 
         # Clear result queues on surviving workers to avoid mixed-generation
         # results (some workers with old report, others with new report).

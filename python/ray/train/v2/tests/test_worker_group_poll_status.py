@@ -1,3 +1,5 @@
+import queue
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,10 +11,12 @@ from ray.train.v2._internal.exceptions import (
     WorkerHealthCheckTimeoutError,
 )
 from ray.train.v2._internal.execution.preemption import PreemptionInfo
+from ray.train.v2._internal.execution.training_report import _TrainingReport
 from ray.train.v2._internal.execution.worker_group import (
     WorkerGroup,
     WorkerGroupContext,
 )
+from ray.train.v2._internal.execution.worker_group import worker as worker_mod
 from ray.train.v2._internal.execution.worker_group import worker_group as wg_mod
 from ray.train.v2._internal.execution.worker_group.poll import (
     ERR_CHAR_LIMIT,
@@ -20,6 +24,7 @@ from ray.train.v2._internal.execution.worker_group.poll import (
     WorkerStatus,
     _normalize_error_string,
 )
+from ray.train.v2._internal.execution.worker_group.worker import RayTrainWorker
 from ray.train.v2.tests.util import DummyObjectRefWrapper, create_dummy_run_context
 
 
@@ -302,6 +307,152 @@ def test_poll_status_preserves_timer_across_hang_and_unavailable(monkeypatch):
     )
     status = wg.poll_status(timeout=1.0)
     assert isinstance(status.errors[0], WorkerHealthCheckTimeoutError)
+
+
+def _make_fake_train_context(is_running: bool = True, return_value=None):
+    ctx = MagicMock()
+    ctx.execution_context.result_queue = queue.Queue(maxsize=1)
+    ctx.execution_context.training_thread_runner.get_error.return_value = None
+    ctx.execution_context.training_thread_runner.is_running.return_value = is_running
+    ctx.execution_context.training_thread_runner.get_return_value.return_value = (
+        return_value
+    )
+    ctx.preemption_context.preemption_info = None
+    ctx.health_lock = threading.Lock()
+    ctx.probe_results = {}
+    ctx.health_report = None
+    return ctx
+
+
+def test_worker_poll_status_retains_unacked_report(monkeypatch):
+    ctx = _make_fake_train_context(is_running=True, return_value="done")
+    monkeypatch.setattr(worker_mod, "get_train_context", lambda: ctx)
+    worker = RayTrainWorker()
+
+    r1 = _TrainingReport(checkpoint=None, metrics={"step": 0}, validation=False)
+    r2 = _TrainingReport(checkpoint=None, metrics={"step": 1}, validation=False)
+    ctx.execution_context.result_queue.put(r1)
+
+    first = worker.poll_status(ack_report_seq=0)
+    assert first.training_report is r1
+    assert first.training_report_seq == 1
+    assert first.running is True
+
+    # Training thread can enqueue the next report while r1 awaits ack.
+    ctx.execution_context.result_queue.put(r2)
+
+    # Retrying with the same ack_report_seq re-delivers r1 without popping r2.
+    retry = worker.poll_status(ack_report_seq=0)
+    assert retry.training_report is r1
+    assert retry.training_report_seq == 1
+
+    # Acking seq 1 advances to r2.
+    ctx.execution_context.training_thread_runner.is_running.return_value = False
+    second = worker.poll_status(ack_report_seq=1)
+    assert second.training_report is r2
+    assert second.training_report_seq == 2
+    assert second.running is True
+    assert second.return_value is None
+
+    # Losing the reply for the final report keeps running=True until acked.
+    retry_final = worker.poll_status(ack_report_seq=1)
+    assert retry_final.training_report is r2
+    assert retry_final.training_report_seq == 2
+    assert retry_final.running is True
+    assert retry_final.return_value is None
+
+    # Acking seq 2 finishes draining and returns the training return value.
+    finished = worker.poll_status(ack_report_seq=2)
+    assert finished.training_report is None
+    assert finished.training_report_seq is None
+    assert finished.running is False
+    assert finished.return_value == "done"
+
+
+def test_worker_clear_result_queue_clears_pending_report(monkeypatch):
+    ctx = _make_fake_train_context(is_running=True)
+    monkeypatch.setattr(worker_mod, "get_train_context", lambda: ctx)
+    worker = RayTrainWorker()
+
+    r1 = _TrainingReport(checkpoint=None, metrics={"step": 0}, validation=False)
+    ctx.execution_context.result_queue.put(r1)
+
+    polled = worker.poll_status(ack_report_seq=0)
+    assert polled.training_report is r1
+    assert ctx.execution_context.result_queue.empty()
+
+    assert worker.clear_result_queue() is True
+    after_clear = worker.poll_status(ack_report_seq=0)
+    assert after_clear.training_report is None
+    assert after_clear.training_report_seq is None
+
+
+def test_poll_status_preserves_report_when_reply_is_lost(monkeypatch):
+    ctx = _make_fake_train_context(is_running=True)
+    monkeypatch.setattr(worker_mod, "get_train_context", lambda: ctx)
+    real_worker = RayTrainWorker()
+
+    wg, workers = _make_mock_worker_group(monkeypatch, num_workers=1, timeout_s=10.0)
+    reports = [
+        _TrainingReport(checkpoint=None, metrics={"step": step}, validation=False)
+        for step in range(3)
+    ]
+    remaining = list(reports)
+
+    def enqueue_if_space():
+        if remaining and not ctx.execution_context.result_queue.full():
+            ctx.execution_context.result_queue.put(remaining.pop(0))
+
+    enqueue_if_space()
+
+    # Execute real_worker.poll_status on every remote call, but inject
+    # ActorUnavailableError on the first reply to simulate a TCP reset eating it.
+    ref_results = {}
+    call_index = [0]
+
+    def fake_remote(ack_report_seq=None):
+        enqueue_if_space()
+        status = real_worker.poll_status(ack_report_seq=ack_report_seq)
+        ref = object()
+        call_index[0] += 1
+        if call_index[0] == 1:
+            ref_results[ref] = ActorUnavailableError(
+                "connection reset after reply", actor_id=None
+            )
+        else:
+            ref_results[ref] = status
+        return ref
+
+    workers[0].actor.poll_status.remote.side_effect = fake_remote
+
+    def fake_get(ref):
+        val = ref_results[ref]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr(
+        wg_mod.ray, "wait", lambda refs, num_returns=None, timeout=None: (refs, [])
+    )
+    monkeypatch.setattr(wg_mod.ray, "get", fake_get)
+    monkeypatch.setattr(wg_mod, "time_monotonic", lambda: 0.0)
+
+    received_steps = []
+    # Poll 1: worker popped step 0, but reply is lost to ActorUnavailableError.
+    first = wg.poll_status(timeout=1.0)
+    assert not first.errors
+    assert first.worker_statuses[0].training_report is None
+
+    # Polls 2..4: step 0 is re-delivered, followed by steps 1 and 2.
+    for _ in range(3):
+        poll = wg.poll_status(timeout=1.0)
+        assert not poll.errors
+        report = poll.worker_statuses[0].training_report
+        assert report is not None
+        received_steps.append(report.metrics["step"])
+
+    assert received_steps == [0, 1, 2]
+    assert wg._world_rank_to_acked_report_seq == {0: 3}
 
 
 if __name__ == "__main__":
