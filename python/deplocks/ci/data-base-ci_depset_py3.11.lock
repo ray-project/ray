@@ -4393,6 +4393,12 @@ pyparsing==3.3.2 \
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   pyiceberg
     #   torch-geometric
+pypdf==7.4.2 \
+    --hash=sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7 \
+    --hash=sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
+    #   -r python/requirements/ml/data-test-requirements.txt
 pyroaring==1.0.4 ; python_full_version < '3.14' \
     --hash=sha256:01f990499a4f34a666702da16080b6a94b990c5dc5cd7f2b1f6f92a7184b94ed \
     --hash=sha256:0333b18734475c531977e7a9027fc5753d7cac836f2475198f630ecefbbfd764 \
