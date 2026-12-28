@@ -95,12 +95,12 @@ applications:
         - model_loading_config:
             model_id: qwen-0.5b
             model_source: Qwen/Qwen2.5-0.5B-Instruct
-        accelerator_type: A10G
-        deployment_config:
-            autoscaling_config:
-                min_replicas: 1
-                max_replicas: 2
-        log_engine_metrics: false  # Disable engine metrics
+          accelerator_type: A10G
+          deployment_config:
+              autoscaling_config:
+                  min_replicas: 1
+                  max_replicas: 2
+          log_engine_metrics: false  # Disable engine metrics
   import_path: ray.serve.llm:build_openai_app
   name: llm_app
   route_prefix: "/"
