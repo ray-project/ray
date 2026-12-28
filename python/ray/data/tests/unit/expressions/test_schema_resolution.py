@@ -312,6 +312,24 @@ class TestExpandStarExprs:
         )
 
 
+class TestDatetimeTimezone:
+    @pytest.mark.parametrize(
+        "function, input_tz", [("assume_timezone", None), ("tz_convert", "UTC")]
+    )
+    def test_type_has_timezone_when_input_type_is_known(
+        self, schema, function, input_tz
+    ):
+        input_type = DataType.from_arrow(pa.timestamp("ms", tz=input_tz))
+        expr = getattr(col("a").cast(input_type).dt, function)("Asia/Tokyo")
+        assert expr.get_type(schema) == pa.timestamp("ms", tz="Asia/Tokyo")
+
+    @pytest.mark.parametrize("function", ["assume_timezone", "tz_convert"])
+    def test_type_unknown_for_column(self, schema, function):
+        # ``None`` makes ``Dataset.schema()`` infer the type at runtime.
+        expr = getattr(col("a").dt, function)("Asia/Tokyo")
+        assert expr.get_type(schema) is None
+
+
 if __name__ == "__main__":
     import sys
 
