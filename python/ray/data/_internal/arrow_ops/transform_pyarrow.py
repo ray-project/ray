@@ -464,6 +464,29 @@ def take_table(
     return table
 
 
+def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
+    """Keep the first row of each distinct combination of ``keys`` values.
+
+    Arrow's group-by decides which values are equal: nulls match nulls and NaN
+    matches NaN. Rows keep their input order.
+
+    Args:
+        table: The rows to deduplicate.
+        keys: The columns to compare. They must be types Arrow can group by.
+
+    Returns:
+        The rows of ``table`` that are the first with their ``keys`` values.
+    """
+    # Positional names keep the row index from colliding with a key column.
+    names = [f"key_{i}" for i in range(len(keys))]
+    indexed = pyarrow.Table.from_arrays(
+        [table[key] for key in keys] + [pyarrow.array(np.arange(table.num_rows))],
+        names=names + ["row"],
+    )
+    first_rows = indexed.group_by(names, use_threads=False).aggregate([("row", "min")])
+    return take_table(table, first_rows["row_min"])
+
+
 def _reconcile_diverging_fields(
     unique_schemas: List["pyarrow.Schema"],
     promote_types: bool,
