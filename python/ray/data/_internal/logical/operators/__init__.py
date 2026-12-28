@@ -47,6 +47,7 @@ from ray.data._internal.logical.operators.one_to_one_operator import (
 )
 from ray.data._internal.logical.operators.read_operator import (
     ListFiles,
+    PollFiles,
     Read,
     ReadFiles,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "Mix",
     "MixStoppingCondition",
     "NAry",
+    "PollFiles",
     "Project",
     "RandomShuffle",
     "RandomizeBlocks",

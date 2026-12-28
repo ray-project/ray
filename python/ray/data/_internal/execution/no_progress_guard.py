@@ -9,6 +9,9 @@ from ray.data._internal.execution.operators.base_physical_operator import (
 from ray.data._internal.execution.operators.hash_shuffle import (
     HashShufflingOperatorBase,
 )
+from ray.data._internal.execution.operators.poll_files_operator import (
+    PollFilesOperator,
+)
 from ray.data._internal.execution.streaming_executor_state import (
     Topology,
 )
@@ -74,6 +77,10 @@ class NoProgressGuard:
             isinstance(op, (AllToAllOperator, HashShufflingOperatorBase))
             for op in self._topology
         ):
+            return False
+        # A continuous read waits for new data for as long as the source is
+        # quiet, which isn't a hang.
+        if any(isinstance(op, PollFilesOperator) for op in self._topology):
             return False
 
         return self._timeout_s > 0

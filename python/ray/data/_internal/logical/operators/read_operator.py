@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     import pyarrow as pa
     from pyarrow.fs import FileSystem
 
+    from ray.data._internal.datasource_v2.interfaces.continuous_listing import (
+        SupportsContinuousListing,
+    )
     from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
     from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
         FilePartitioner,
@@ -48,6 +51,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ListFiles",
+    "PollFiles",
     "Read",
     "ReadFiles",
 ]
@@ -591,3 +595,26 @@ class ListFiles(LogicalOperator, SourceOperator):
                 pa.field(FILE_SIZE_COLUMN_NAME, pa.int64()),
             ]
         )
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class PollFiles(LogicalOperator, SourceOperator):
+    """Logical source op of a continuous read: lists new data, again and again.
+
+    Takes the place of :class:`ListFiles` under ``ReadFiles``. Its physical op
+    calls ``file_indexer.list_new`` in a task every ``poll_interval_s`` and
+    never finishes on its own: a ``Limit`` downstream or the consumer ends it.
+    """
+
+    file_indexer: "SupportsContinuousListing"
+    poll_interval_s: float
+    _name: str = field(init=False, repr=False)
+    _input_dependencies: List[LogicalOperator] = field(
+        init=False, repr=False, default_factory=list
+    )
+
+    def __post_init__(self):
+        object.__setattr__(self, "_name", self.__class__.__name__)
+
+    def output_data(self) -> Optional[list]:
+        return None

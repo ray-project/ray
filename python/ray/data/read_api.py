@@ -80,7 +80,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
 )
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
-from ray.data._internal.logical.interfaces import LogicalPlan
+from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
     FromBlocks,
@@ -88,6 +88,7 @@ from ray.data._internal.logical.operators import (
     FromNumpy,
     FromPandas,
     ListFiles,
+    PollFiles,
     Read,
     ReadFiles,
 )
@@ -521,6 +522,7 @@ def _read_datasource_v2(
     block_udf: Optional[Callable[[Any], Any]] = None,
     block_udf_modified_columns: Optional[Set[str]] = None,
     sample_all_files_for_schema: bool = False,
+    poll_interval_s: Optional[float] = None,
     # Advanced Ray remote parameters
     label_selector: Optional[Dict[str, str]] = None,
     fallback_strategy: Optional[List[Dict[str, Any]]] = None,
@@ -544,6 +546,10 @@ def _read_datasource_v2(
 
     Schema inference samples up to 16 files by default. The opt-in full-schema
     path retains the discovered file infos so ``ListFiles`` reads that same set.
+
+    With ``poll_interval_s`` set, the read is continuous: a :class:`PollFiles`
+    op takes the place of ``ListFiles`` and lists new data with the indexer's
+    ``list_new`` every ``poll_interval_s`` seconds, without end.
 
     This function is the whole framework <-> datasource contract: every
     attribute it reads is declared on ``DataSourceV2`` or, behind the one
@@ -760,17 +766,27 @@ def _read_datasource_v2(
             else shuffle
         )
 
-    list_files_op = ListFiles(
-        paths=list(datasource.paths),
-        file_indexer=indexer,
-        filesystem=filesystem,
-        source_paths=list(source_paths),
-        prelisted_file_infos=prelisted_file_infos,
-        file_partitioner=partitioner,
-        file_extensions=file_extensions,
-        partition_filter=partition_filter,
-        shuffle_config_factory=_shuffle_config_factory,
-    )
+    source_op: LogicalOperator
+    if poll_interval_s is not None:
+        from ray.data._internal.datasource_v2.interfaces.continuous_listing import (
+            SupportsContinuousListing,
+        )
+
+        if not isinstance(indexer, SupportsContinuousListing):
+            raise ValueError(f"{datasource.name} doesn't support continuous reads.")
+        source_op = PollFiles(file_indexer=indexer, poll_interval_s=poll_interval_s)
+    else:
+        source_op = ListFiles(
+            paths=list(datasource.paths),
+            file_indexer=indexer,
+            filesystem=filesystem,
+            source_paths=list(source_paths),
+            prelisted_file_infos=prelisted_file_infos,
+            file_partitioner=partitioner,
+            file_extensions=file_extensions,
+            partition_filter=partition_filter,
+            shuffle_config_factory=_shuffle_config_factory,
+        )
 
     compute_strategy = get_compute_strategy_for_read_api(compute, concurrency)
 
@@ -784,7 +800,7 @@ def _read_datasource_v2(
         compute=compute_strategy,
         block_udf=block_udf,
         block_udf_modified_columns=block_udf_modified_columns,
-        input_dependencies=[list_files_op],
+        input_dependencies=[source_op],
     )
 
     stats = DatasetStats(metadata={"ReadFiles": []}, parent=None)
