@@ -57,10 +57,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
-from ray.data._internal.datasource_v2.interfaces.read_units import (
-    FinishedReadUnit,
-    ReadUnit,
-)
+from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
@@ -122,11 +119,9 @@ class IcebergFileReader(Reader[FileManifest]):
         # Only a global ``min()`` or ``max()`` reads the columns, so files whose
         # bounds give them are answered with stand-in rows; see ``read``.
         self._min_max_from_bounds = min_max_from_bounds
-        # Appended to every batch. Their values depend on a row's place in its
-        # file, so with any of them each file is read on its own.
+        # Appended to every batch instead of read.
         self._synthesized_columns = synthesized_columns
-        # See ``finished_read_units``.
-        self._finished_read_units: List[FinishedReadUnit] = []
+        self._finished_read_units: Dict[ReadUnit, int] = {}
 
     def _scan(self, limit: Optional[int]) -> "ArrowScan":
         from pyiceberg.io.pyarrow import ArrowScan
@@ -141,6 +136,43 @@ class IcebergFileReader(Reader[FileManifest]):
         )
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        if not self._synthesized_columns:
+            yield from self._read_stored_columns(input_split)
+            return
+        # Their values depend on a row's place in its file, so read file by file.
+        block = input_split.as_block()
+        assert isinstance(block, pa.Table)
+        rows_yielded = 0
+        for i, (path, chunk) in enumerate(
+            zip(input_split.paths, input_split.file_chunk_metadatas)
+        ):
+            unit = _whole_file_unit(
+                path=path, num_rows=FileChunk.from_metadata(chunk).num_rows
+            )
+            # Rows already yielded from this file, counted after every filter.
+            rows_before = 0
+            for table in self._read_stored_columns(FileManifest(block.slice(i, 1))):
+                if self._limit is not None:
+                    table = table.slice(0, self._limit - rows_yielded)
+                position = ReadUnitPosition(unit=unit, rows_before=rows_before)
+                for column in self._synthesized_columns:
+                    table = table.append_column(
+                        column.name,
+                        column.compute(position=position, num_rows=table.num_rows),
+                    )
+                rows_before += table.num_rows
+                rows_yielded += table.num_rows
+                yield table
+                if rows_yielded == self._limit:
+                    return
+            # A limit can stop a file's scan early, so its count isn't the file's.
+            if self._limit is None:
+                self._finished_read_units[unit] = rows_before
+
+    def finished_read_units(self) -> Dict[ReadUnit, int]:
+        return self._finished_read_units
+
+    def _read_stored_columns(self, input_split: FileManifest) -> Iterator[pa.Table]:
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
         # Files can disagree on ``string`` vs ``large_string``, so every batch is
@@ -185,43 +217,20 @@ class IcebergFileReader(Reader[FileManifest]):
             if self._limit is None or self._after_read_filter is not None
             else self._limit - rows_yielded
         )
-        for task, record_batches in self._record_batches_by_file(
-            input_split, limit=limit
-        ):
-            unit = None
-            if task is not None and self._synthesized_columns:
-                unit = _whole_file_unit(task)
-            # Rows already yielded from this file, counted after every filter.
-            rows_before = 0
-            for record_batch in record_batches:
-                if self._limit is not None and rows_yielded >= self._limit:
-                    return
-                table = pa.Table.from_batches([record_batch])
-                # Before the cast, which fails opaquely on a pickled column.
-                raise_on_pickle_object_columns(table)
-                table = table.cast(target_schema)
-                table = self._apply_after_read_filter(table)
-                if self._limit is not None:
-                    table = table.slice(0, self._limit - rows_yielded)
-                rows_yielded += table.num_rows
-                if self._drop_all_columns:
-                    table = _null_rows(table.num_rows)
-                if unit is not None:
-                    position = ReadUnitPosition(unit=unit, rows_before=rows_before)
-                    for column in self._synthesized_columns:
-                        table = table.append_column(
-                            column.name, column.compute(position, table.num_rows)
-                        )
-                    rows_before += table.num_rows
-                yield table
-            # A limit can stop a file's scan early, so its count isn't the file's.
-            if unit is not None and self._limit is None:
-                self._finished_read_units.append(
-                    FinishedReadUnit(unit=unit, num_rows_produced=rows_before)
-                )
-
-    def finished_read_units(self) -> List[FinishedReadUnit]:
-        return list(self._finished_read_units)
+        for record_batch in self._record_batches(input_split, limit=limit):
+            if self._limit is not None and rows_yielded >= self._limit:
+                return
+            table = pa.Table.from_batches([record_batch])
+            # Before the cast, which fails opaquely on a pickled column.
+            raise_on_pickle_object_columns(table)
+            table = table.cast(target_schema)
+            table = self._apply_after_read_filter(table)
+            if self._limit is not None:
+                table = table.slice(0, self._limit - rows_yielded)
+            rows_yielded += table.num_rows
+            if self._drop_all_columns:
+                table = _null_rows(table.num_rows)
+            yield table
 
     def _apply_after_read_filter(self, table: pa.Table) -> pa.Table:
         if self._after_read_filter is not None:
@@ -230,15 +239,9 @@ class IcebergFileReader(Reader[FileManifest]):
             table = table.select(self._output_columns)
         return table
 
-    def _record_batches_by_file(
+    def _record_batches(
         self, input_split: FileManifest, *, limit: Optional[int]
-    ) -> Iterator[Tuple[Optional["FileScanTask"], Iterator[pa.RecordBatch]]]:
-        """Yield each file's scan task with its record batches.
-
-        With ``read_file_tasks_sequentially`` off, one call reads every file and
-        the task is ``None``; a synthesized column needs the file of each batch,
-        so it turns that off.
-        """
+    ) -> Iterator[pa.RecordBatch]:
         from ray.data.context import DataContext
 
         if limit is not None and limit <= 0:
@@ -246,51 +249,32 @@ class IcebergFileReader(Reader[FileManifest]):
         tasks = list(scan_tasks_from_manifest(manifest=input_split))
         if not tasks:
             return
-        sequential = (
-            DataContext.get_current().iceberg_config.read_file_tasks_sequentially
-        )
-        if not sequential and not self._synthesized_columns:
+        if not DataContext.get_current().iceberg_config.read_file_tasks_sequentially:
             # One call reads a delete file shared by several files once, but
             # holds every file's batches. A list, since PyIceberg iterates twice.
-            yield None, self._scan(limit=limit).to_record_batches(tasks)
+            yield from self._scan(limit=limit).to_record_batches(tasks)
             return
         rows_read = 0
-
-        def count_rows(
-            record_batches: Iterator[pa.RecordBatch],
-        ) -> Iterator[pa.RecordBatch]:
-            nonlocal rows_read
-            for record_batch in record_batches:
-                rows_read += record_batch.num_rows
-                yield record_batch
-
         for task in tasks:
             remaining = None if limit is None else limit - rows_read
             if remaining is not None and remaining <= 0:
                 return
-            yield task, count_rows(
-                self._scan(limit=remaining).to_record_batches([task])
-            )
+            for record_batch in self._scan(limit=remaining).to_record_batches([task]):
+                rows_read += record_batch.num_rows
+                yield record_batch
 
 
-def _whole_file_unit(task: "FileScanTask") -> ReadUnit:
-    """The read unit of a data file, which is always read whole.
-
-    It is the file's only piece, so it takes the id a Parquet file's first row
-    group has: the id a checkpoint keys a partly done piece's row mask on.
-    """
-    path = task.file.file_path
-    if task.file.record_count < 0:
+def _whole_file_unit(path: str, num_rows: int) -> ReadUnit:
+    """The read unit of a data file, which is always read whole."""
+    if num_rows < 0:
         raise ValueError(
             f"The Iceberg data file {path!r} doesn't record its row count, which "
             "a generated ID column needs."
         )
+    # Not the path as the id: ``GeneratedIdColumn`` takes that for a file whose
+    # row groups were read together.
     return ReadUnit(
-        id=_row_group_unit_id(path, 0),
-        source=path,
-        index=0,
-        count=1,
-        num_rows=task.file.record_count,
+        id=_row_group_unit_id(path, 0), source=path, index=0, count=1, num_rows=num_rows
     )
 
 

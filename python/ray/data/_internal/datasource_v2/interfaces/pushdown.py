@@ -8,8 +8,13 @@ from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
     from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
+    from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+        SynthesizedColumn,
+    )
 
 
 @DeveloperAPI
@@ -107,6 +112,35 @@ class SupportsColumnPruning(ABC):
             applied, listing on-disk / reader column names in read order.
         """
         return self.columns
+
+
+@DeveloperAPI
+@dataclass(frozen=True)
+class SupportsGeneratedIds(SupportsColumnPruning):
+    """Mixin for scanners whose reader can add checkpoint row IDs.
+
+    ``CheckpointConfig(generated_id_column=...)`` works on any read whose
+    scanner mixes this in. Your scanner should:
+
+    1. Have a ``schema`` field: the read's schema before column pruning.
+    2. Hand its reader :attr:`synthesized_columns`, and split each file into
+       the same read units on every run, so a row gets the same ID again.
+    """
+
+    # Columns the reader appends to every batch instead of reading them.
+    synthesized_columns: Tuple["SynthesizedColumn", ...] = field(
+        default=(), kw_only=True
+    )
+
+    if TYPE_CHECKING:
+        # Each scanner declares its own.
+        schema: pa.Schema
+
+    def check_generated_id_resume(self) -> None:
+        """Warn or raise if a resumed job could give this read's rows other IDs.
+
+        The default does nothing: plain files don't change between runs.
+        """
 
 
 @DeveloperAPI

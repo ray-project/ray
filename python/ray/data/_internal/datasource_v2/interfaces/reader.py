@@ -1,10 +1,10 @@
 from abc import ABC, abstractmethod
-from typing import Generic, Iterator, List
+from typing import Dict, Generic, Iterator
 
 import pyarrow as pa
 
 from ray.data._internal.datasource_v2 import InputSplit
-from ray.data._internal.datasource_v2.interfaces.read_units import FinishedReadUnit
+from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.util.annotations import DeveloperAPI
 
 
@@ -47,11 +47,10 @@ class Reader(ABC, Generic[InputSplit]):
         """
         ...
 
-    def finished_read_units(self) -> List[FinishedReadUnit]:
-        """Read units this reader has read to the end, with the rows each produced.
+    def finished_read_units(self) -> Dict[ReadUnit, int]:
+        """The rows produced from each read unit this reader read to the end.
 
-        A generated-ID checkpoint uses the counts to tell a finished unit that
-        a filter left short from one still in flight. A unit a limit cut short
-        must not be reported. The default reports none.
+        Leave out a unit that a limit cut short: a checkpoint takes the count
+        as all the rows the unit will ever produce.
         """
-        return []
+        return {}

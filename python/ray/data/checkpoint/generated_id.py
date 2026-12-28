@@ -19,7 +19,7 @@ such a unit could never be told apart from one still in flight.
 
 import posixpath
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Union
+from typing import Dict, List, Mapping, Union
 
 import numpy as np
 import pyarrow as pa
@@ -28,7 +28,7 @@ import pyarrow.compute as pc
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
-from ray.data._internal.datasource_v2.interfaces.read_units import FinishedReadUnit
+from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
@@ -110,39 +110,27 @@ def _build_generated_ids(
     return pa.StructArray.from_arrays(arrays, fields=list(GENERATED_ID_COLUMN_TYPE))
 
 
-def _count_records(finished: Iterable[FinishedReadUnit]) -> pa.StructArray:
-    """Build the count records of the read units a reader finished.
+def _count_records(finished: Mapping[ReadUnit, int]) -> pa.ChunkedArray:
+    """A count record for each finished unit that produced fewer rows than it stores.
 
-    Args:
-        finished: Read units read to the end.
-
-    Returns:
-        One record per unit that produced fewer rows than it stores. A unit
-        that produced them all needs none: its committed IDs already say so.
+    A unit that produced them all needs none: its committed IDs already say so.
     """
-    # A unit without its unit count or row count can't have generated IDs.
-    short = [
-        f
-        for f in finished
-        if f.unit.count is not None
-        and f.unit.num_rows is not None
-        and f.num_rows_produced != f.unit.num_rows
+    records = [
+        _build_generated_ids(
+            path=unit.source,
+            row_group_index=unit.index,
+            num_row_groups=unit.count,
+            row_group_num_rows=unit.num_rows,
+            rows_before=-(num_rows + 1),
+            num_rows=1,
+        )
+        for unit, num_rows in finished.items()
+        # A unit without these counts can't have generated IDs.
+        if unit.count is not None
+        and unit.num_rows is not None
+        and num_rows != unit.num_rows
     ]
-    values = {
-        PATH_PREFIX_FIELD: [posixpath.dirname(f.unit.source) for f in short],
-        FILE_NAME_FIELD: [posixpath.basename(f.unit.source) for f in short],
-        FRAGMENT_FIELD: [f.unit.index for f in short],
-        NUM_FRAGMENTS_FIELD: [f.unit.count for f in short],
-        NUM_ROWS_FIELD: [f.unit.num_rows for f in short],
-        ROW_ID_FIELD: [-(f.num_rows_produced + 1) for f in short],
-    }
-    return pa.StructArray.from_arrays(
-        [
-            pa.array(values[name], type=value_type)
-            for name, value_type in GENERATED_ID_COLUMN_FIELDS.items()
-        ],
-        fields=list(GENERATED_ID_COLUMN_TYPE),
-    )
+    return pa.chunked_array(records, type=GENERATED_ID_COLUMN_TYPE)
 
 
 @DeveloperAPI
@@ -280,9 +268,9 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         group_row_ids = row_ids[start:end]
         # A count record is trusted only when every record of the row group
         # agrees and no committed row lies past the count.
-        counts = np.unique(-group_row_ids[group_row_ids < 0] - 1)
-        if len(counts) == 1 and not (group_row_ids >= counts[0]).any():
-            size = min(size, int(counts[0]))
+        counts = np.unique(-1 - group_row_ids[group_row_ids < 0])
+        if len(counts) == 1 and group_row_ids.max() < counts[0]:
+            size = int(counts[0])
         # Only IDs inside the row group count; anything else must never mark
         # rows done.
         valid_ids = group_row_ids[(group_row_ids >= 0) & (group_row_ids < size)]
@@ -290,7 +278,7 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         mask[valid_ids] = True
         if len(valid_ids) >= size and mask.all():
             done_row_groups.append(row_group)
-        elif len(valid_ids) > 0 or len(counts) == 0:
+        elif len(valid_ids) > 0:
             partial_row_groups.append(row_group)
             partial_masks.append(mask)
 

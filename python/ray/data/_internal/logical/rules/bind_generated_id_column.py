@@ -10,9 +10,7 @@ from dataclasses import replace
 
 import pyarrow as pa
 
-from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
-    SupportsGeneratedIds,
-)
+from ray.data._internal.datasource_v2.interfaces.pushdown import SupportsGeneratedIds
 from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan, Rule
 from ray.data._internal.logical.operators.map_operator import Project
 from ray.data._internal.logical.operators.read_operator import ReadFiles
@@ -27,9 +25,7 @@ class BindGeneratedIdColumn(Rule):
     """Add the configured generated ID column to every V2 read that supports it.
 
     The column is a :class:`~ray.data.checkpoint.generated_id.GeneratedIdColumn`
-    appended to a scanner that mixes in
-    :class:`~ray.data._internal.datasource_v2.interfaces.synthesized_columns.SupportsGeneratedIds`.
-    ``Project``\\s expand ``*``
+    appended to the read's scanner. ``Project``\\s expand ``*``
     against the schema they see when they're built, which doesn't have the
     column yet, so the rule also adds it to each ``Project`` that lists its
     columns explicitly.

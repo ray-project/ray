@@ -24,11 +24,8 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
-    SupportsMinMaxPushdown,
-)
-from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SupportsGeneratedIds,
-    SynthesizedColumn,
+    SupportsMinMaxPushdown,
 )
 from ray.data.expressions import Expr, Operation
 from ray.data.util.expression_utils import (
@@ -68,10 +65,6 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown, SupportsGenerated
     """
 
     target_block_size: Optional[int] = None
-    # Columns the reader appends to every batch instead of reading them
-    # (``PathColumn`` for ``include_paths``, ``RowHashColumn`` for
-    # ``include_row_hash``).
-    synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
     # Extra kwargs forwarded to ``pds.ParquetFileFormat(**kwargs)`` inside
     # the per-task ``ParquetFileReader`` (e.g. ``coerce_int96_timestamp_unit``,
     # ``pre_buffer``, ``dictionary_columns``). Carries the deprecated

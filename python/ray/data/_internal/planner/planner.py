@@ -548,31 +548,26 @@ class Planner:
     def _validate_generated_id_plan(
         logical_plan: LogicalPlan, generated_id_column: str
     ) -> None:
-        """Require every source of a generated-ID plan to be a V2 read that
-        produces the generated ID column.
+        """Require every source of a generated-ID plan to be a V2 file read
+        that produces the generated ID column.
 
-        Generated row IDs name a row's place in its file, so only ``ReadFiles``
-        over a scanner that mixes in ``SupportsGeneratedIds`` can produce them.
-        ``BindGeneratedIdColumn`` adds the column to those reads while the plan
-        is optimized. Only plans that already support checkpointing (ending in
-        a write or a streaming split) get here, so ``schema()`` or ``count()``
-        on such a dataset never trips this.
+        Generated row IDs name a place in a file, so only ``ReadFiles``
+        over ``SupportsGeneratedIds`` can produce them. ``BindGeneratedIdColumn``
+        adds the column to those reads while the plan is optimized. Only
+        plans that already support checkpointing (ending in a write or a
+        streaming split) get here, so ``schema()`` or ``count()`` on such a
+        dataset never trips this.
         """
-        from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+        from ray.data._internal.datasource_v2.interfaces.pushdown import (
             SupportsGeneratedIds,
         )
         from ray.data.checkpoint.generated_id import GeneratedIdColumn
         from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 
         def _validate(op: LogicalOperator) -> None:
-            if isinstance(op, ReadFiles):
-                if not isinstance(op.scanner, SupportsGeneratedIds):
-                    raise InvalidCheckpointingConfig(
-                        "`generated_id_column` supports only Parquet, Delta and "
-                        f"Iceberg inputs, but this dataset reads "
-                        f"{op.datasource_name!r} data. Use "
-                        "`id_column` with a unique ID column instead."
-                    )
+            if isinstance(op, ReadFiles) and isinstance(
+                op.scanner, SupportsGeneratedIds
+            ):
                 if (
                     GeneratedIdColumn(generated_id_column)
                     not in op.scanner.synthesized_columns
@@ -585,22 +580,21 @@ class Planner:
                         "columns."
                     )
                 return
-            if isinstance(op, Read):
+            source = None
+            if isinstance(op, ReadFiles):
+                source = op.datasource_name
+            elif isinstance(op, Read):
+                source = op.datasource.get_name()
+            elif not op.input_dependencies:
+                # In-memory data, e.g. from ``from_items``.
+                source = op.name
+            if source is not None:
                 raise InvalidCheckpointingConfig(
-                    "`generated_id_column` supports only Parquet reads on the "
-                    "V2 datasource path (`ray.data.read_parquet` or "
-                    "`ray.data.read_delta` with `DataContext.use_datasource_v2` "
-                    "enabled), but this dataset "
-                    f"reads from {op.datasource.get_name()!r}. Use `id_column` "
-                    "with a unique ID column instead."
-                )
-            if not op.input_dependencies:
-                # Any other source, e.g. in-memory data from ``from_items``,
-                # has no Parquet row groups to build IDs from.
-                raise InvalidCheckpointingConfig(
-                    "`generated_id_column` supports only Parquet inputs, but "
-                    f"this dataset reads from {op.name!r}. Use `id_column` with a "
-                    "unique ID column instead."
+                    "`generated_id_column` supports only Parquet, Delta and Iceberg "
+                    "reads on the V2 datasource path "
+                    "(`DataContext.use_datasource_v2`), but this dataset reads "
+                    f"{source!r} data. Use `id_column` with a unique ID column "
+                    "instead."
                 )
             for input_dependency in op.input_dependencies:
                 _validate(input_dependency)

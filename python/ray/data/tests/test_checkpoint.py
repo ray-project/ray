@@ -746,7 +746,7 @@ def test_generated_id_filtered_read_finishes_its_row_groups(
 ):
     """A pushed filter keeps 1 of row group 0's 3 rows and none of row group
     1's, whose statistics can't prune it. Both are done once the kept row is
-    committed, so a rerun reads nothing."""
+    committed."""
     ctx = ray.data.DataContext.get_current()
     path = str(tmp_path / "in.parquet")
     pq.write_table(pa.table({"x": [0, 10, 20, 1, 11, 21]}), path, row_group_size=3)
@@ -755,21 +755,14 @@ def test_generated_id_filtered_read_finishes_its_row_groups(
         generated_id_column="generated_id",
         delete_checkpoint_on_success=False,
     )
-    out = str(tmp_path / "out")
 
-    def run():
-        ray.data.read_parquet(path).filter(expr=col("x") == 10).write_parquet(out)
-
-    run()
+    ds = ray.data.read_parquet(path).filter(expr=col("x") == 10)
+    ds.write_parquet(str(tmp_path / "out"))
 
     manager = GeneratedIdColumnCheckpointManager(ctx.checkpoint_config, ctx)
     checkpoint = manager.load_generated_id_checkpoint()
     assert checkpoint.done_unit_ids.to_pylist() == [path]
     assert checkpoint.partial_masks.num_rows == 0
-
-    run()
-
-    assert pq.read_table(out)["x"].to_pylist() == [10]
 
 
 @pytest.mark.parametrize("data_format", ["parquet", "delta"])

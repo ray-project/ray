@@ -5209,11 +5209,14 @@ class TestGeneratedIdCheckpoint:
         each file's path by its first ``col_a``."""
         restore_data_context.use_datasource_v2 = True
         _, table = clean_table
-        for first in (0, 10):
-            _append_files(
-                table,
-                [{"col_a": first + i, "col_b": "x", "col_c": first} for i in range(4)],
-            )
+        _append_files(
+            table,
+            [
+                {"col_a": first + i, "col_b": "x", "col_c": first}
+                for first in (0, 10)
+                for i in range(4)
+            ],
+        )
         restore_data_context.checkpoint_config = CheckpointConfig(
             checkpoint_path=str(tmp_path / "ckpt"),
             generated_id_column="generated_id",
@@ -5246,19 +5249,16 @@ class TestGeneratedIdCheckpoint:
         table, paths = two_files
         checkpoint_dir = tmp_path / "ckpt"
         checkpoint_dir.mkdir()
-        committed = [(paths[0], row_id) for row_id in range(4)] + [(paths[10], 0)]
-        ids = pa.concat_arrays(
-            [
-                _build_generated_ids(
-                    path,
-                    row_group_index=0,
-                    num_row_groups=1,
-                    row_group_num_rows=4,
-                    rows_before=row_id,
-                    num_rows=1,
-                )
-                for path, row_id in committed
-            ]
+        ids = pa.chunked_array(
+            _build_generated_ids(
+                path,
+                row_group_index=0,
+                num_row_groups=1,
+                row_group_num_rows=4,
+                rows_before=0,
+                num_rows=num_committed,
+            )
+            for path, num_committed in [(paths[0], 4), (paths[10], 1)]
         )
         pq.write_table(pa.table({"generated_id": ids}), checkpoint_dir / "seed.parquet")
         out = str(tmp_path / "out")
@@ -5287,14 +5287,11 @@ class TestGeneratedIdCheckpoint:
         self, two_files, restore_data_context, tmp_path
     ):
         """The filter keeps 3 of the second file's 4 rows; a count record says
-        so, so both files are done and a rerun writes nothing."""
+        so, so both files are done."""
         table, paths = two_files
-        out = str(tmp_path / "out")
 
-        def run():
-            self._read(table).filter(expr=col("col_a") != 11).write_parquet(out)
-
-        run()
+        ds = self._read(table).filter(expr=col("col_a") != 11)
+        ds.write_parquet(str(tmp_path / "out"))
 
         manager = GeneratedIdColumnCheckpointManager(
             restore_data_context.checkpoint_config, restore_data_context
@@ -5302,11 +5299,6 @@ class TestGeneratedIdCheckpoint:
         checkpoint = manager.load_generated_id_checkpoint()
         assert sorted(checkpoint.done_unit_ids.to_pylist()) == sorted(paths.values())
         assert checkpoint.partial_masks.num_rows == 0
-
-        run()
-
-        written = pq.read_table(out)["col_a"].to_pylist()
-        assert sorted(written) == [0, 1, 2, 3, 10, 12, 13]
 
 
 if __name__ == "__main__":

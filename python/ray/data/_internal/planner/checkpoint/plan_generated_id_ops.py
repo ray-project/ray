@@ -14,19 +14,16 @@ uses:
 Both read the checkpoint loaded once, when execution starts, through
 ``load_checkpoint``; it is passed as a task kwarg lazily because it isn't
 loaded yet at planning time.
-
-A read task also writes a count record for each read unit a filter left short
-of its stored rows, so the next resume can tell that unit is done.
 """
 
 from functools import partial
-from typing import Callable, Iterable, List
+from typing import Callable, Dict, Iterable, List
 
 import pyarrow as pa
 
 from ray.data._internal.datasource_v2.interfaces.read_units import (
     EXCLUDED_READ_UNIT_IDS_KWARG_NAME,
-    FinishedReadUnit,
+    ReadUnit,
 )
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
@@ -47,7 +44,6 @@ from ray.data.checkpoint.generated_id import (
     _drop_committed_rows,
     _partial_mask_lookup,
 )
-from ray.data.checkpoint.interfaces import CheckpointConfig
 from ray.data.context import DataContext
 
 # ``TaskContext.kwargs`` key for the masks of partly done row groups.
@@ -91,16 +87,13 @@ def _drop_committed_rows_in_blocks(
 
 
 def _write_count_records(
-    finished: List[FinishedReadUnit], *, checkpoint_config: CheckpointConfig
+    finished: Dict[ReadUnit, int], *, writer: CheckpointWriter
 ) -> None:
-    """Write one checkpoint file with the count records of a read task's units."""
-    records = _count_records(finished)
-    if len(records) == 0:
-        return
+    """Write the count records of a read task's units to the checkpoint."""
     # A record is true whether or not the unit's rows are committed yet, so it
     # needs no pending file.
-    CheckpointWriter.create(checkpoint_config).write_block_checkpoint(
-        BlockAccessor.for_block(pa.table({checkpoint_config.id_column: records}))
+    writer.write_block_checkpoint(
+        BlockAccessor.for_block(pa.table({writer.id_col: _count_records(finished)}))
     )
 
 
@@ -126,7 +119,7 @@ def plan_read_files_op_with_done_rows(
         physical_children,
         data_context,
         on_read_units_finished=partial(
-            _write_count_records, checkpoint_config=checkpoint_config
+            _write_count_records, writer=CheckpointWriter.create(checkpoint_config)
         ),
     )
     id_column = checkpoint_config.id_column

@@ -244,6 +244,5 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             case_sensitive=self._case_sensitive,
             limit=self._limit,
             snapshot_row_count=self._snapshot_row_count(),
-            snapshot_id=self.snapshot_id,
             snapshot_pinned_by_caller=self._time_travel,
         )
