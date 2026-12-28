@@ -192,6 +192,46 @@ async def test_router_transfer_params_header(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "prompt, prompt_embeds, prefilled",
+    [
+        ("hello", None, True),
+        (["hello"], None, True),
+        ([4, 5], None, True),
+        ([[4, 5]], None, True),
+        (["hello", "world"], None, False),
+        ([[4, 5], [6, 7]], None, False),
+        ("hello", b"embeds", False),
+    ],
+)
+async def test_completions_with_several_prompts_skip_prefill(
+    prompt, prompt_embeds, prefilled
+):
+    """vLLM returns the kv_transfer_params of the first prompt only, so a
+    completions request with several prompts runs on the decode engine alone."""
+    server = _decode_server()
+    decoded = []
+
+    async def _fake_super_completions(self, req, raw_info):
+        decoded.append(req)
+        return _aiter(["decode-chunk"])
+
+    request = CompletionRequest(
+        model="test-model", prompt=prompt, prompt_embeds=prompt_embeds
+    )
+    with patch.object(LLMServer, "completions", _fake_super_completions):
+        chunks = [c async for c in server._pd_handle_request(request, None)]
+
+    assert chunks == ["decode-chunk"]
+    assert len(server._prefill_handle.calls) == (1 if prefilled else 0)
+    (decode_request,) = decoded
+    assert decode_request.prompt == prompt
+    assert decode_request.kv_transfer_params == (
+        {"remote_engine_id": "prefill-1"} if prefilled else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "pd_router_target, header, decode_params",
     [
         # The router ran prefill: decode with its params, keeping the prompt
