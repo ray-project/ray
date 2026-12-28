@@ -264,7 +264,8 @@ class ArrowConversionError(Exception):
         return super().__repr__()
 
     def __reduce__(self):
-        return type(self)._from_message, self.args
+        # Reading args releases the column before pickle saves state such as __notes__.
+        return type(self)._from_message, self.args, self.__dict__
 
     @classmethod
     def _from_message(cls, *args):

@@ -24,6 +24,7 @@ from ray.data._internal.memory_tracing import (
 )
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data._internal.remote_fn import _make_hashable, cached_remote_fn
+from ray.data._internal.tensor_extensions.arrow import ArrowConversionError
 from ray.data._internal.usage.util import (
     _recorded_operators,
     _recorded_operators_lock,
@@ -483,6 +484,7 @@ def test_iterate_with_retry_annotates_s3_permissions(monkeypatch, retryable):
     "make_exc",
     [
         lambda: ValueError("boom"),
+        pytest.param(lambda: ArrowConversionError("boom"), id="arrow_conversion"),
         # The third positional arg of an OSError is the filename.
         lambda: OSError(2, "No such file or directory"),
         # The constructor only accepts an ActorDiedErrorContext.
