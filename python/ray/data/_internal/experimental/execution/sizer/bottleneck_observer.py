@@ -101,7 +101,19 @@ class Arrow(enum.Enum):
 class EdgeOBPShareBreakdown:
     """One edge's joint shares over the window, as fractions of the
     producer's slot time: its output-backpressured time, split by what the
-    consumer was doing at that moment.
+    consumer was doing at that moment::
+
+        producer  | not blocked| output-backpressured                          |
+        consumer               | has idle slot  | no idle slot                 |
+        its queue                               | has room      | full         |
+
+                               |<---- idle ---->|<----------- full ----------->|
+                                                                |< queue_full >|
+                  |<---------------- the producer's slot time ---------------->|
+
+    ``idle``, ``full`` and ``queue_full`` stand for the fields
+    ``producer_obp_consumer_idle``, ``producer_obp_consumer_full`` and
+    ``producer_obp_consumer_queue_full``.
 
     The producer need not be output-backpressured for the whole window. The
     rest of its slot time, ``1 - producer_obp_consumer_full -
