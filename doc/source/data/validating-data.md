@@ -14,7 +14,7 @@ Use {meth}`Dataset.expect() <ray.data.Dataset.expect>` to stop a pipeline when r
 
 ## Check rows against a rule
 
-Pass {meth}`~ray.data.Dataset.expect` a boolean expression built with the {ref}`expressions API <expressions-api>`. It returns a dataset with the same rows. Ray Data checks each block against the rule while the dataset executes, in the same task as the operators around it, so the check doesn't read the data a second time.
+Pass {meth}`~ray.data.Dataset.expect` a boolean expression built with the {ref}`expressions API <expressions-api>`. It returns a dataset with the same rows. Ray Data checks each block against the rule as the dataset executes, so the check doesn't read the data a second time.
 
 ```{testcode}
 import ray
