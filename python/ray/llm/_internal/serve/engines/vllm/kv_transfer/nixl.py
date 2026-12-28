@@ -1,6 +1,7 @@
 import os
 
 import ray
+from ray import serve
 from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
     BaseConnectorBackend,
     DefaultPDProtocolMixin,
@@ -8,6 +9,15 @@ from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
 
 
 class NixlConnectorBackend(DefaultPDProtocolMixin, BaseConnectorBackend):
+    def _compute_port_offset(self) -> int:
+        dp_rank = self.llm_config.engine_kwargs.get("data_parallel_rank")
+        if isinstance(dp_rank, int) and dp_rank >= 0:
+            # vLLM adds data_parallel_rank to the side channel port, and every DP
+            # group starts at rank 0. Subtract it so the port is base + local_rank,
+            # unique among DP groups colocated on a node.
+            return serve.get_replica_context().rank.local_rank - dp_rank
+        return super()._compute_port_offset()
+
     def _set_side_channel_port(self):
         from vllm import envs as vllm_envs
 
