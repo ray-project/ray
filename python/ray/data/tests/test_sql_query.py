@@ -594,5 +594,125 @@ def test_invalid_join_query(tables, query, error, match):
         ray.data.sql(query, tables)
 
 
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        pytest.param(
+            "SELECT name FROM people WHERE age > 30 "
+            "UNION ALL SELECT name FROM people WHERE city = 'Paris'",
+            {"name": ["Alice", "Dan", "Alice", "Carol"]},
+            id="union_all",
+        ),
+        pytest.param(
+            "SELECT name FROM people WHERE age > 30 "
+            "UNION SELECT name FROM people WHERE city = 'Paris'",
+            {"name": ["Alice", "Dan", "Carol"]},
+            id="union",
+        ),
+        # Like SQL, UNION matches columns by position and takes the first
+        # query's names.
+        pytest.param(
+            "SELECT name AS x, city AS y FROM people WHERE name = 'Bob' "
+            "UNION ALL SELECT city, name FROM people WHERE name = 'Alice'",
+            {"x": ["Bob", "Paris"], "y": ["Oslo", "Alice"]},
+            id="union_by_position",
+        ),
+        pytest.param(
+            "WITH adults AS (SELECT * FROM people WHERE age >= 30) "
+            "SELECT name FROM adults",
+            {"name": ["Alice", "Dan"]},
+            id="with",
+        ),
+        pytest.param(
+            "WITH a AS (SELECT name, age FROM people), "
+            "b AS (SELECT name FROM a WHERE age > 30) SELECT name FROM b",
+            {"name": ["Alice", "Dan"]},
+            id="with_using_earlier_query",
+        ),
+        # Inside its own definition, `people` is still the table.
+        pytest.param(
+            "WITH people AS (SELECT name FROM people WHERE age > 40) "
+            "SELECT name FROM people",
+            {"name": ["Dan"]},
+            id="with_shadowing_table",
+        ),
+        pytest.param(
+            "SELECT n FROM (SELECT name AS n, age FROM people WHERE age > 30) AS s "
+            "WHERE s.age < 40",
+            {"n": ["Alice"]},
+            id="subquery",
+        ),
+        pytest.param(
+            "SELECT MAX(n) AS most FROM "
+            "(SELECT city, COUNT(*) AS n FROM people GROUP BY city) AS counts",
+            {"most": [2]},
+            id="aggregate_of_subquery",
+        ),
+        pytest.param(
+            "SELECT p.name, s.n FROM people p JOIN "
+            "(SELECT city, COUNT(*) AS n FROM people GROUP BY city) AS s "
+            "ON p.city = s.city",
+            {"name": ["Alice", "Bob", "Carol"], "n": [2, 1, 2]},
+            id="join_subquery",
+        ),
+    ],
+)
+def test_composite_query(tables, query, expected):
+    actual = ray.data.sql(query, tables).to_pandas()
+    assert rows_same(actual, pd.DataFrame(expected))
+
+
+def test_ordered_union(tables):
+    query = (
+        "SELECT name FROM people UNION ALL SELECT city FROM cities "
+        "ORDER BY 1 LIMIT 3"
+    )
+    assert ray.data.sql(query, tables).take_all() == [
+        {"name": "Alice"},
+        {"name": "Bob"},
+        {"name": "Carol"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "query, error, match",
+    [
+        pytest.param(
+            "SELECT name FROM people UNION SELECT name, age FROM people",
+            ValueError,
+            "different numbers of columns",
+            id="union_column_count",
+        ),
+        pytest.param(
+            "SELECT name FROM people INTERSECT SELECT name FROM people",
+            NotImplementedError,
+            "only SELECT and UNION",
+            id="intersect",
+        ),
+        pytest.param(
+            "SELECT name FROM people UNION BY NAME SELECT name FROM people",
+            NotImplementedError,
+            "doesn't support",
+            id="union_by_name",
+        ),
+        pytest.param(
+            "WITH RECURSIVE r AS (SELECT name FROM people) SELECT name FROM r",
+            NotImplementedError,
+            "doesn't support",
+            id="recursive",
+        ),
+        pytest.param(
+            "WITH c(x) AS (SELECT name FROM people) SELECT x FROM c",
+            NotImplementedError,
+            "doesn't support",
+            id="with_column_names",
+        ),
+    ],
+)
+def test_invalid_composite_query(tables, query, error, match):
+    with pytest.raises(error, match=match):
+        ray.data.sql(query, tables)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

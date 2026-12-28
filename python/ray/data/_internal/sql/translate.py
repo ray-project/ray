@@ -31,7 +31,6 @@ _CLAUSES = {
     "offset": "OFFSET",
     "qualify": "QUALIFY",
     "windows": "WINDOW",
-    "with_": "WITH",
 }
 
 # Ray Data's join type for each `(side, kind)` of a SQL join.
@@ -61,7 +60,7 @@ def translate(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     """Translate a SQL query into operations on the given Datasets.
 
     Args:
-        query: A single SQL ``SELECT`` statement.
+        query: A single SQL query.
         tables: The Datasets the query can read, keyed by table name.
 
     Returns:
@@ -79,13 +78,71 @@ def translate(query: str, tables: Mapping[str, Dataset]) -> Dataset:
         raise ValueError(f"Couldn't parse the SQL query: {e}") from e
     if len(statements) != 1:
         raise ValueError(f"Expected one SQL statement, got {len(statements)}.")
-    statement = statements[0]
-    if not isinstance(statement, exp.Select):
-        raise NotImplementedError(
-            "Ray Data SQL supports only SELECT statements, not "
-            f"`{statement.sql(dialect=DIALECT)}`."
+    return _query(statements[0], tables)
+
+
+def _query(node: exp.Expression, tables: Mapping[str, Dataset]) -> Dataset:
+    """Translate a SELECT or UNION query, with its WITH clause."""
+    with_ = node.args.get("with_")
+    if with_ is not None:
+        tables = _with(with_, tables)
+    if isinstance(node, exp.Subquery):
+        check_args(node, ("this",))
+        return _query(node.this, tables)
+    if isinstance(node, exp.Select):
+        return _select(node, tables)
+    if isinstance(node, exp.Union):
+        return _union(node, tables)
+    raise NotImplementedError(
+        "Ray Data SQL supports only SELECT and UNION queries, not "
+        f"`{node.sql(dialect=DIALECT)}`."
+    )
+
+
+def _with(with_: exp.With, tables: Mapping[str, Dataset]) -> Dict[str, Dataset]:
+    """Return ``tables`` with the WITH clause's queries added."""
+    # `WITH RECURSIVE`.
+    check_args(with_, ("expressions",))
+    tables = dict(tables)
+    for cte in with_.expressions:
+        # `MATERIALIZED`, and column names as in `WITH c(a, b) AS (...)`.
+        check_args(cte, ("this", "alias"))
+        check_args(cte.args["alias"], ("this",))
+        # A query can use the tables and the queries before it.
+        tables[cte.alias] = _query(cte.this, tables)
+    return tables
+
+
+def _union(union: exp.Union, tables: Mapping[str, Dataset]) -> Dataset:
+    """Apply UNION or UNION ALL, and the ORDER BY and LIMIT that follow it."""
+    check_args(union, ("this", "expression", "distinct", "with_", "order", "limit"))
+    left = _query(union.this, tables)
+    right = _query(union.expression, tables)
+    # Like SQL, UNION matches columns by position and takes the left query's
+    # names. That needs both queries' columns, which can run part of the input
+    # when they aren't known up front.
+    columns, right_columns = left.columns(), right.columns()
+    if columns is None or right_columns is None:
+        raise ValueError("Couldn't get the columns of the queries in the UNION.")
+    if len(columns) != len(right_columns):
+        raise ValueError(
+            f"The queries in a UNION return different numbers of columns: "
+            f"{columns} and {right_columns}."
         )
-    return _select(statement, tables)
+    if right_columns != columns:
+        right = right.rename_columns(dict(zip(right_columns, columns)))
+    ds = left.union(right)
+    if union.args.get("distinct"):
+        ds = _distinct(ds, columns)
+    # Apply ORDER BY and LIMIT as `SELECT <columns> FROM (<union>) ...`.
+    scope = _Scope()
+    scope.tables.append(_Table("", columns, ""))
+    select = exp.Select(
+        expressions=[exp.column(c, quoted=True) for c in columns],
+        order=union.args.get("order"),
+        limit=union.args.get("limit"),
+    )
+    return _project(ds, select, scope, scope.resolve)
 
 
 class _Table:
@@ -198,6 +255,7 @@ def _select(select: exp.Select, tables: Mapping[str, Dataset]) -> Dataset:
             "from_",
             "joins",
             "where",
+            "with_",
             "group",
             "having",
             "order",
@@ -228,12 +286,14 @@ def _select(select: exp.Select, tables: Mapping[str, Dataset]) -> Dataset:
 
 def _table(node: exp.Expression, tables: Mapping[str, Dataset]) -> Tuple[Dataset, str]:
     """Return a FROM clause table's Dataset and its alias or name."""
-    if not isinstance(node, exp.Table):
+    if not isinstance(node, (exp.Table, exp.Subquery)):
         raise unsupported(node)
     check_args(node, ("this", "alias"))
     alias = node.args.get("alias")
     if alias is not None:
         check_args(alias, ("this",))
+    if isinstance(node, exp.Subquery):
+        return _query(node.this, tables), node.alias_or_name
     if node.name not in tables:
         raise ValueError(
             f"Table `{node.name}` isn't in `tables`, which has {sorted(tables)}."

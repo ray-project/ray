@@ -6043,15 +6043,15 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     returns the resulting Dataset. Like those operations, it's lazy: nothing
     runs until you consume the result.
 
-    The query reads one table, or tables joined on equal columns, and can use
-    ``WHERE``, ``GROUP BY``, ``HAVING``, ``DISTINCT``, ``ORDER BY``, ``LIMIT``,
-    aggregate functions and scalar expressions. It's parsed as DuckDB SQL. SQL
-    that Ray Data can't translate raises ``NotImplementedError``. See
-    :ref:`querying-data-with-sql` for what's supported and where the results
-    differ from DuckDB's.
+    The query reads tables, subqueries and joins on equal columns, and can use
+    ``WITH``, ``WHERE``, ``GROUP BY``, ``HAVING``, ``DISTINCT``, ``ORDER BY``,
+    ``LIMIT``, ``UNION``, aggregate functions and scalar expressions. It's parsed
+    as DuckDB SQL. SQL that Ray Data can't translate raises
+    ``NotImplementedError``. See :ref:`querying-data-with-sql` for what's
+    supported and where the results differ from DuckDB's.
 
-    A join needs its tables' column names. If Ray Data doesn't know them,
-    ``sql`` runs part of the input to find them.
+    A join or ``UNION`` needs the column names of its inputs. If Ray Data
+    doesn't know them, ``sql`` runs part of the input to find them.
 
     This function requires `sqlglot <https://github.com/tobymao/sqlglot>`_.
 
@@ -6068,7 +6068,7 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
         [{'name': 'Alice', 'next_age': 32}]
 
     Args:
-        query: A single SQL ``SELECT`` statement.
+        query: A single SQL query.
         tables: The Datasets the query can read, keyed by table name.
 
     Returns:

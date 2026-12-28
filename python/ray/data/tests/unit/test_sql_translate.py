@@ -175,13 +175,19 @@ def test_unsupported_expression(sql):
             "only SELECT",
             id="insert",
         ),
-        pytest.param(
-            "SELECT a FROM t UNION ALL SELECT a FROM t",
-            NotImplementedError,
-            "only SELECT",
-            id="union",
-        ),
         pytest.param("SELECT 1", NotImplementedError, "without FROM", id="no_from"),
+        pytest.param(
+            "SELECT a FROM t INTERSECT SELECT a FROM t",
+            NotImplementedError,
+            "only SELECT and UNION",
+            id="intersect",
+        ),
+        pytest.param(
+            "WITH RECURSIVE r AS (SELECT a FROM t) SELECT a FROM r",
+            NotImplementedError,
+            "doesn't support",
+            id="recursive_with",
+        ),
         pytest.param(
             "SELECT a FROM t WINDOW w AS (ORDER BY a)",
             NotImplementedError,
@@ -199,18 +205,6 @@ def test_unsupported_expression(sql):
             NotImplementedError,
             "OFFSET",
             id="offset",
-        ),
-        pytest.param(
-            "WITH c AS (SELECT a FROM t) SELECT a FROM c",
-            NotImplementedError,
-            "WITH",
-            id="with",
-        ),
-        pytest.param(
-            "SELECT a FROM (SELECT a FROM t)",
-            NotImplementedError,
-            "doesn't support",
-            id="subquery",
         ),
         pytest.param(
             "SELECT a FROM db.t", NotImplementedError, "doesn't support", id="schema"
