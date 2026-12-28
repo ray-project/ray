@@ -48,13 +48,15 @@ A query reads one table, or several joined tables, and can use the following cla
 
 - `SELECT` with columns, `*`, `<table>.*`, expressions, and `AS` aliases. A computed column without an alias takes the expression's SQL text as its name, such as `UPPER(name)`.
 - `SELECT DISTINCT`.
-- `FROM` with a table, optionally aliased as in `FROM users AS u`.
+- `FROM` with a table, optionally aliased as in `FROM users AS u`, or a subquery, as in `FROM (SELECT ...) AS s`. A joined table can be a subquery too.
 - `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN` and `FULL [OUTER] JOIN` with an `ON` condition that compares at least one column of each table for equality. An inner join's condition can have other terms too, which Ray Data applies as a filter after the join.
 - `WHERE`.
 - `GROUP BY` with columns, expressions, positions in the `SELECT` list, and `SELECT` aliases that aren't also column names.
 - `HAVING`.
 - `ORDER BY` with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`. A key can be an output column name, a position in the `SELECT` list, or an expression over the table's columns. After `SELECT DISTINCT`, a key must be an output column.
 - `LIMIT` with an integer.
+- `WITH`, whose queries the main query and later `WITH` queries can read like tables.
+- `UNION` and `UNION ALL`, optionally followed by `ORDER BY` and `LIMIT` over the combined result.
 
 Expressions can use the following operators and functions:
 
@@ -100,7 +102,7 @@ print(ds.take_all())
 [{'name': 'Alice', 'country': 'France'}, {'name': 'Bob', 'country': 'Norway'}, {'name': 'Carol', 'country': 'France'}]
 ```
 
-Anything else, such as `CROSS JOIN`, comma joins, `USING`, `NATURAL` and `SEMI` joins, an outer join whose condition has terms other than column equalities, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `DISTINCT ON`, `SUM(DISTINCT ...)`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
+Anything else, such as `CROSS JOIN`, comma joins, `USING`, `NATURAL` and `SEMI` joins, an outer join whose condition has terms other than column equalities, subqueries outside `FROM` and `JOIN`, `WITH RECURSIVE`, `INTERSECT`, `EXCEPT`, `OFFSET`, `ROLLUP`, `DISTINCT ON`, `SUM(DISTINCT ...)`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
 
 ## Differences from DuckDB
 
@@ -115,4 +117,6 @@ Anything else, such as `CROSS JOIN`, comma joins, `USING`, `NATURAL` and `SEMI` 
 - `WHERE`, `HAVING` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works, and so does a `GROUP BY` key if Ray Data knows the table's columns.
 - A join needs its tables' column names when you call `ray.data.sql`, to keep columns with the same name apart. If Ray Data doesn't know them, it runs part of the input to find them.
 - `SELECT *` over a join raises an error if two tables share a column name. DuckDB returns both columns.
+- `UNION` matches columns by position and takes its column names from the first query, as SQL does, but it doesn't convert types: both queries must return the same types. It needs both queries' column names when you call `ray.data.sql`, and runs part of the input to find them if Ray Data doesn't know them.
+- A `WITH` query runs once for each place that reads it.
 - To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the input's column names when you call it. If Ray Data doesn't know them, it runs part of the input to find them.
