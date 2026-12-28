@@ -5440,7 +5440,10 @@ def read_hudi(
         hudi_options: A dictionary of Hudi options to pass to the Hudi reader. Reads
             of a Merge-on-Read table merge the log files, which needs ``hudi>=0.7.0``
             for data that is only in log files. To read only the base files, set
-            ``hoodie.read.use.read_optimized.mode`` to ``"true"``.
+            ``hoodie.read.use.read_optimized.mode`` to ``"true"``. Merging fails if
+            the table uses a custom merger or payload class that ``hudi`` doesn't
+            implement. Read such a table with this option instead, which leaves out
+            the changes in its log files.
         storage_options: Extra options that make sense for a particular storage
             connection. This is used to store connection parameters like credentials,
             endpoint, etc. See more explanation
