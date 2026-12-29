@@ -228,10 +228,10 @@ def test_rerun_of_completed_task_keeps_output_room(
         lambda: cast(int, ray.get(signal.cur_num_waiters.remote())) >= 1,
         timeout=TIMEOUT_S,
     )
-    # The consumer runs one task and queues another. Wait until the producer has
-    # filled its room again after those tasks took its first blocks.
+    # The sizer gives the consumer one task during warmup. Wait until the producer
+    # has filled its room again after that task took the first block.
     wait_for_condition(
-        lambda: len(ray.get(recorder.num_produced.remote())) >= 4, timeout=TIMEOUT_S
+        lambda: len(ray.get(recorder.num_produced.remote())) >= 3, timeout=TIMEOUT_S
     )
     lost_node_id = ray.get(recorder.consumer_node_id.remote())
     (lost_node,) = [n for n in consumer_nodes if n.node_id == lost_node_id]
