@@ -334,6 +334,17 @@ def _average_fps(
     return 1 / period
 
 
+def sampled_frame_indices(decoder: "VideoDecoder", *, fps: Optional[int]) -> range:
+    """The indices of the frames ``iter_frames`` keeps without a time window:
+    every ``frame_stride``-th frame, counted from the first.
+
+    Exact seek mode counts the frames when the decoder opens, so this decodes
+    nothing.
+    """
+    stride = frame_stride(_average_fps(decoder.metadata, _frame_period(decoder)), fps)
+    return range(0, len(decoder), stride)
+
+
 def iter_frames(
     decoder: "VideoDecoder",
     *,
@@ -364,11 +375,11 @@ def iter_frames(
 
     metadata = decoder.metadata
     if frames_per_batch is None:
-        frames_per_batch = _default_frames_per_batch(metadata)
+        frames_per_batch = default_frames_per_batch(metadata)
     begin, period = metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
-    stride = frame_stride(_average_fps(metadata, period), fps)
+    indices = sampled_frame_indices(decoder, fps=fps)
+    stride = indices.step
     if start_seconds is None and end_seconds is None:
-        indices = range(0, len(decoder), stride)
         for i in range(0, len(indices), frames_per_batch):
             chunk = list(indices[i : i + frames_per_batch])
             # Sampled frames are reached by seeking; consecutive ones aren't.
@@ -703,7 +714,8 @@ def _resize(frames: "torch.Tensor", size: Tuple[int, int]) -> "torch.Tensor":
     return out
 
 
-def _default_frames_per_batch(metadata: "VideoStreamMetadata") -> int:
+def default_frames_per_batch(metadata: "VideoStreamMetadata") -> int:
+    """How many full-resolution frames fit ``DataContext``'s target block size."""
     from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
 
     target = DataContext.get_current().target_max_block_size
