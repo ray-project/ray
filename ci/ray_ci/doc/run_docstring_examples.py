@@ -105,6 +105,10 @@ OMITTED_LIBRARIES = {
     # 138 MB installed on Linux aarch64, for one docstring, and Ray Data's own
     # doctest image installs pylance through data-test-requirements.txt.
     "lance": (),
+    # Dataset.map_sql needs it. It's about 50 MB installed, for one docstring,
+    # and Ray Data's own doctest image installs it through
+    # data-test-requirements.txt.
+    "duckdb": (),
     # The LightGBM and XGBoost integrations in Ray Train and Ray Tune import
     # these at module level. Tune's examples are render-only (+SKIP_EXAMPLE).
     # Train's runnable ones skip here as a missing library and run in
