@@ -513,19 +513,23 @@ class TestCacheSaltRouting:
         req.args[0].cache_salt = "tenant-a"
         prefix = router._prefix_tree_key_prefix(req)
         assert prefix and "tenant-a" not in prefix
-        req.args.insert(0, SimpleNamespace(cache_salt="unrelated"))
-        assert router._prefix_tree_key_prefix(req) == prefix
+
+        with_unrelated = fake_pending_request(prompt="hello")
+        with_unrelated.args[0].cache_salt = "tenant-a"
+        with_unrelated.args.insert(0, SimpleNamespace(cache_salt="unrelated"))
+        assert router._prefix_tree_key_prefix(with_unrelated) == prefix
 
     @pytest.mark.asyncio
     async def test_partial_salt_match_at_zero_threshold(self):
         router = make_router(tree_actor=Mock())
-        req = fake_pending_request(prompt="hello", multiplexed_model_id="m1")
-        req.args[0].cache_salt = "tenant-a"
-        prefix = router._prefix_tree_key_prefix(req)
+        stored = fake_pending_request(prompt="hello", multiplexed_model_id="m1")
+        stored.args[0].cache_salt = "tenant-a"
+        prefix = router._prefix_tree_key_prefix(stored)
         tree = PrefixTree()
         tree.add_tenants(["r1", "r2"], 0)
         tree.insert(prefix + "hello", "r1", 1)
 
+        req = fake_pending_request(prompt="hello", multiplexed_model_id="m1")
         req.args[0].cache_salt = "tenant-b"
         assert tree.prefix_match_or_smallest_tenants(
             "hello",
