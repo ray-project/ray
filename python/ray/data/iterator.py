@@ -211,7 +211,8 @@ class DataIterator(abc.ABC):
             batch_format: Specify ``"default"`` to use the default block format
                 (NumPy), ``"pandas"`` to select ``pandas.DataFrame``, ``"pyarrow"`` to
                 select ``pyarrow.Table``, ``"cudf"`` [Experimental] to select
-                ``cudf.DataFrame``, or ``"numpy"`` to select
+                ``cudf.DataFrame``, ``"polars"`` [Experimental] to select
+                ``polars.DataFrame``, or ``"numpy"`` to select
                 ``Dict[str, numpy.ndarray]``, or None to return the underlying block
                 exactly as is with no additional formatting.
             drop_last: Whether to drop the last batch if it's incomplete.
