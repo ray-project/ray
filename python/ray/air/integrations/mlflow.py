@@ -1,9 +1,8 @@
 import logging
+import os
 import posixpath
 from types import ModuleType
 from typing import Dict, Optional, Union
-
-import pyarrow.fs
 
 import ray
 from ray.air._internal import usage as air_usage
@@ -238,7 +237,9 @@ class MLflowLoggerCallback(LoggerCallback):
             ``CheckpointConfig(num_to_keep=...)``, and its latest checkpoint.
             With the default ``num_to_keep=None``, that's every checkpoint the
             trial reported. The driver downloads checkpoints in remote
-            storage, such as S3, before saving them.
+            storage, such as S3, before saving them. Files that the trial
+            writes to its working directory aren't included, even with
+            ``SyncConfig(sync_artifacts=True)``.
         log_params_on_trial_end: If set to True, log parameters to MLflow
             at the end of the trial instead of at the beginning
 
@@ -380,12 +381,11 @@ class MLflowLoggerCallback(LoggerCallback):
 
         for name, checkpoint in sorted(checkpoints.items()):
             try:
-                # Tune can still list a checkpoint that's no longer in storage,
-                # for example after restoring an experiment whose driver crashed.
-                file_info = checkpoint.filesystem.get_file_info(checkpoint.path)
-                if file_info.type == pyarrow.fs.FileType.NotFound:
-                    continue
                 with checkpoint.as_directory() as checkpoint_dir:
+                    # For local storage, neither `as_directory()` nor MLflow fails
+                    # if the checkpoint is gone.
+                    if not os.path.isdir(checkpoint_dir):
+                        raise FileNotFoundError(checkpoint_dir)
                     self.mlflow_util.save_artifacts(
                         run_id=run_id, dir=checkpoint_dir, artifact_path=name
                     )
