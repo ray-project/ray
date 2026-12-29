@@ -1,6 +1,16 @@
 """Translate a SQL query into Ray Data Dataset operations."""
 
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import (
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+)
 
 import sqlglot
 from sqlglot import exp
@@ -46,7 +56,7 @@ _JOIN_TYPES = {
 }
 
 # SQL aggregate functions. Like SQL's, Ray Data's aggregations skip nulls.
-_AGGREGATES = {
+_AGGREGATES: Dict[Type[exp.Expr], Callable[..., AggregateFn]] = {
     exp.Sum: Sum,
     exp.Avg: Mean,
     exp.Min: Min,
@@ -209,7 +219,7 @@ class _Scope:
             f"clause, which has {[t.name for t in self.tables]}."
         )
 
-    def resolve(self, node: exp.Expression) -> Optional[Expr]:
+    def resolve(self, node: exp.Expr) -> Optional[Expr]:
         if not isinstance(node, exp.Column):
             return None
         check_args(node, ("this", "table"))
@@ -346,7 +356,7 @@ def _join(
     if join_type is None or on is None:
         raise unsupported(join)
     keys: List[Tuple[str, str]] = []
-    others: List[exp.Expression] = []
+    others: List[exp.Expr] = []
     for condition in on.flatten() if isinstance(on, exp.And) else [on]:
         pair = _key_pair(condition, scope, left_columns)
         if pair is None:
@@ -381,7 +391,7 @@ def _join(
 
 
 def _key_pair(
-    condition: exp.Expression, scope: _Scope, left_columns: Set[str]
+    condition: exp.Expr, scope: _Scope, left_columns: Set[str]
 ) -> Optional[Tuple[str, str]]:
     """Return the left and right key columns that a join condition compares.
 
@@ -401,7 +411,7 @@ def _key_pair(
     return None
 
 
-def _aggregate_calls(select: exp.Select) -> List[exp.AggFunc]:
+def _aggregate_calls(select: exp.Select) -> List[exp.Expr]:
     """Return the aggregate calls in the SELECT list, HAVING and ORDER BY."""
     trees = list(select.expressions)
     for key in ("having", "order"):
@@ -410,14 +420,14 @@ def _aggregate_calls(select: exp.Select) -> List[exp.AggFunc]:
     return [call for tree in trees for call in tree.find_all(exp.AggFunc)]
 
 
-def _canonical(node: exp.Expression, resolve: Resolver) -> str:
+def _canonical(node: exp.Expr, resolve: Resolver) -> str:
     """Return SQL text for ``node`` that's the same for equal expressions.
 
     Column references become the names they resolve to, so ``age`` and
     ``people.age`` match.
     """
 
-    def column(n: exp.Expression) -> exp.Expression:
+    def column(n: exp.Expr) -> exp.Expr:
         resolved = resolve(n) if isinstance(n, exp.Column) else None
         if isinstance(resolved, ColumnExpr):
             return exp.column(resolved.name, quoted=True)
@@ -477,7 +487,7 @@ def _aggregate(
         ds = ds.with_columns(computed)
     ds = ds.groupby(list(keys.values()) or None).aggregate(*aggregates.values())
 
-    def resolve(node: exp.Expression) -> Optional[Expr]:
+    def resolve(node: exp.Expr) -> Optional[Expr]:
         if isinstance(node, exp.AggFunc):
             return col(aggregates[_canonical(node, scope.resolve)].name)
         canonical = _canonical(node, scope.resolve)
@@ -522,7 +532,7 @@ def _group_key(
 
 
 def _aggregate_fn(
-    call: exp.AggFunc, name: str, column_for: Callable[[exp.Expression, str], str]
+    call: exp.Expr, name: str, column_for: Callable[[exp.Expression, str], str]
 ) -> AggregateFn:
     """Return the Ray Data aggregation for a SQL aggregate call."""
     if isinstance(call, exp.Count):
