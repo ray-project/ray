@@ -6040,14 +6040,13 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     ``sql`` translates the query into Dataset operations, such as
     :meth:`~ray.data.Dataset.filter`, :meth:`~ray.data.Dataset.with_columns`,
     :meth:`~ray.data.Dataset.sort` and :meth:`~ray.data.Dataset.limit`, and
-    returns the resulting Dataset. Like those operations, it's lazy: nothing
-    runs until you consume the result.
+    returns the resulting Dataset. Like those operations, it's lazy: the query
+    runs when you consume the result.
 
-    The query reads one table, and can use ``WHERE``, ``GROUP BY``, ``HAVING``,
-    ``DISTINCT``, ``ORDER BY``, ``LIMIT``, aggregate functions and scalar
-    expressions. It's parsed as DuckDB SQL. SQL that Ray Data can't translate
-    raises ``NotImplementedError``. See :ref:`querying-data-with-sql` for what's
-    supported and where the results differ from DuckDB's.
+    It parses the query as DuckDB SQL and supports a subset of it. SQL that Ray
+    Data can't translate raises ``NotImplementedError``. See
+    :ref:`querying-data-with-sql` for what's supported, when ``sql`` runs part of
+    an input to learn its columns, and where the results differ from DuckDB's.
 
     This function requires `sqlglot <https://github.com/tobymao/sqlglot>`_.
 
@@ -6064,7 +6063,7 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
         [{'name': 'Alice', 'next_age': 32}]
 
     Args:
-        query: A single SQL ``SELECT`` statement.
+        query: A single SQL query.
         tables: The Datasets the query can read, keyed by table name.
 
     Returns:
@@ -6072,6 +6071,7 @@ def sql(query: str, tables: Mapping[str, Dataset]) -> Dataset:
 
     Raises:
         ImportError: If sqlglot isn't installed.
+        TypeError: If a value in ``tables`` isn't a Dataset.
         ValueError: If the query can't be parsed, or names a table or column that
             doesn't exist.
         NotImplementedError: If the query uses SQL that Ray Data can't

@@ -42,6 +42,8 @@ print(ds.take_all())
 
 `ray.data.sql` parses the query as DuckDB SQL. It checks table and column names when you call it, if Ray Data knows the input's schema without running it. Otherwise, a misspelled column fails when the query runs.
 
+To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the table's column names when you call it. If Ray Data doesn't know them without running the table, `ray.data.sql` runs it until its first row to find them.
+
 ## Supported SQL
 
 A query reads one table and can use the following clauses:
@@ -95,4 +97,3 @@ Anything else, such as joins, subqueries, `WITH`, `UNION`, `OFFSET`, `ROLLUP`, `
 - `CAST` of a float with a fractional part to an integer type raises an error instead of rounding.
 - A number with a decimal point, such as `1.5`, is a 64-bit float rather than a `DECIMAL`.
 - `WHERE`, `HAVING` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works, and so does a `GROUP BY` key if Ray Data knows the table's columns.
-- To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the input's column names when you call it. If Ray Data doesn't know them, it runs part of the input to find them.
