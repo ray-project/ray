@@ -177,11 +177,13 @@ python/ray/data/dataset/expressions.py
 python/ray/data/dataset/filter.py
 python/ray/data/dataset/map.py
 python/ray/data/dataset/metadata.py
+python/ray/data/dataset/schema.py
 python/ray/data/dataset/shuffle.py
 python/ray/data/dataset/split.py
 python/ray/data/dataset/write.py
 python/ray/data/dataset/write_databases.py
 python/ray/data/dataset/write_files.py
+python/ray/data/dataset/write_ml_files.py
 python/ray/data/dataset/write_tables.py
 python/ray/data/datasource/datasink.py
 python/ray/data/datasource/datasource.py
