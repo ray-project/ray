@@ -140,6 +140,8 @@ class ActorPoolStrategy(ComputeStrategy):
                 concurrently on each actor worker.
             max_num_output_bytes_per_actor: Per-actor cap on outstanding output
                 bytes, used by the actor-only backend's output backpressure.
+                When the actor-only backend moves an operator's inputs, it also
+                counts the input bytes the actor's tasks hold.
             max_num_outputs_per_actor: Per-actor cap on outstanding output
                 blocks, used by the actor-only backend's output backpressure.
                 It is raised to one above the streaming generator's buffer

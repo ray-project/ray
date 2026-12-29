@@ -300,16 +300,16 @@ def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOpe
     return cast(PhysicalOperator, op)
 
 
-def test_output_consumed_listener_hears_the_producer_at_drain():
-    """A listener learns which actor's output was consumed, when
-    ``drain_consumed_blocks`` applies it: that is when the actor's output
-    budget frees, not when the consumption is queued."""
+def test_object_consumed_listener_hears_the_producer_at_drain():
+    """A listener learns which actor's object was consumed, when
+    ``drain_consumed_blocks`` applies it: that is when the actor's object
+    store budget frees, not when the consumption is queued."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_uncapped_op(outputs_per_finished_task=None)
     bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
     heard: List[str] = []
-    bank.add_output_consumed_listener(heard.append)
+    bank.add_object_consumed_listener(heard.append)
     ref = _new_output(bank, op, "out-0", task_id=TASK)
 
     bank.on_block_consumed(input_ref=cast(ObjectRef[Block], ref))
@@ -402,7 +402,7 @@ def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
 
 def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
     """A block size measured on one node must not stand in for another node's,
-    whose actors have a different output budget."""
+    whose actors have a different object store budget."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_op(
         prebuffered_outputs=2,
@@ -543,6 +543,36 @@ def test_local_input_transfers_primary_copy_without_double_count_after_drain():
 
     bank.on_task_completed(op=actor_op, task_id=TASK)
     _assert_empty(bank.live_object_store())
+
+
+def test_block_is_moved_only_if_its_task_moves_outputs():
+    """Two tasks of one actor can differ: a producer copies until its consumer
+    can take moved blocks. Each block keeps its own task's answer, also after
+    the task completes, until the block is consumed."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_op()
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    copying, moving = _tid(1), _tid(2)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=copying, input_bms=[])
+    bank.on_task_submitted(
+        actor_id=ACTOR, task_id=moving, input_bms=[], outputs_moved=True
+    )
+    copied_ref = _new_output(bank, op, "copied", task_id=copying)
+    moved_ref = _new_output(bank, op, "moved", task_id=moving)
+    source_ref = _new_output(bank, _make_op(), "source")
+    bank.on_task_completed(op=op, task_id=copying)
+    bank.on_task_completed(op=op, task_id=moving)
+
+    def is_moved(ref: _FakeRef) -> bool:
+        return bank.is_block_moved(ref=cast(ObjectRef[Block], ref))
+
+    assert is_moved(moved_ref)
+    assert not is_moved(copied_ref)
+    assert not is_moved(source_ref)
+
+    _consume(bank, moved_ref)
+    assert not is_moved(moved_ref)
+    assert not bank._tasks_with_moved_outputs
 
 
 def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
@@ -974,7 +1004,7 @@ def test_consuming_a_downscaled_actors_outputs_does_not_go_negative():
     This is the ordinary graceful-downscale path: the actor still has a task
     draining, so its entry survives, and its blocks are consumed as they
     stream. Subtracting a block the entry never held would take it below zero,
-    and a negative reads as extra output budget rather than none, since the
+    and a negative reads as extra object store budget rather than none, since the
     budget is the limit minus what the entry holds.
     """
     bank = ResourceBank(data_context=DataContext.get_current())

@@ -136,6 +136,9 @@ class UniqueBlockMetadata:
     # Held back by Ray Data lineage reconstruction until the child task's whole
     # input set is re-produced (see ``ResourceBank.on_output_withheld``).
     withheld_for_reconstruction: bool = False
+    # Whether Ray Core moves this block into its consumer, i.e. the task that
+    # produced it ran with ``_consume_once=True``.
+    moved: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -227,7 +230,10 @@ class LiveObjStore:
     on, no second copy is made, so the caller must report the producer's copy as
     consumed (`on_block_consumed`) at the same time the task's input is counted.
     When the block goes to a task on another node, Ray really does make a second
-    copy, so both are counted and the block shows up twice cluster-wide.
+    copy, so both are counted and the block shows up twice cluster-wide. The
+    exception is a moved block (produced with ``_consume_once=True``): Ray Core
+    frees the producer's copy once the consumer's node pulls it, so the caller
+    reports it consumed at submit time too.
     """
 
     # Inputs (blocks being consumed in tasks, aka in-flight)
@@ -450,6 +456,16 @@ class ActorOutputCounts(NamedTuple):
         """Output blocks still counted against the actor: pulled but not yet
         consumed, or prebuffered (``LiveObjStore.get_output_blocks``)."""
         return self.pulled_blocks + self.prebuffered_blocks
+
+
+class TaskBytesEstimate(NamedTuple):
+    """Expected object store bytes of one task of an actor's operator, from
+    ``ResourceBankBase.task_bytes_estimate``."""
+
+    # One input bundle.
+    input_bytes: float = 0.0
+    # One output block.
+    output_bytes: float = 0.0
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -921,6 +937,17 @@ class PerOpNodeStats(PerOpStats):
             op=self.op, node_id=self.node_id
         )
 
+    def bytes_per_input_estimate(self) -> float:
+        """Expected bytes of one input bundle of a task of this operator.
+
+        Uses the operator's mean over the tasks submitted so far. Before the
+        first one, a bundle is taken to be one block of the cold output size
+        (``cold_bytes_per_output``).
+        """
+        return self.op.metrics.average_bytes_inputs_per_task or cold_bytes_per_output(
+            op=self.op, node_id=self.node_id
+        )
+
 
 @dataclass(kw_only=True)
 class ClusterStats:
@@ -1215,6 +1242,7 @@ class ResourceBankBase(ABC):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -1234,15 +1262,24 @@ class ResourceBankBase(ABC):
     def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
 
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Whether Ray Core moves the block into its consumer.
+
+        False by default, unlike the other methods: a test double that never
+        moves a block has nothing to report.
+        """
+        return False
+
     def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
 
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
-    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
-        """Call ``listener`` with the producing actor's id each time one of its
-        outputs is consumed, which frees that much of its output budget.
+    def add_object_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time an object
+        it produced is consumed, which frees that much of its object store
+        budget.
 
         A no-op by default, unlike the other methods: a pool registers with
         whatever bank it gets, and a test double that never consumes a block
@@ -1310,6 +1347,11 @@ class ResourceBankBase(ABC):
     ) -> float:
         raise NotImplementedError
 
+    def task_bytes_estimate(self, *, actor_id: ActorId) -> TaskBytesEstimate:
+        """Expected bytes of one input bundle and one output block of a task
+        on ``actor_id``."""
+        raise NotImplementedError
+
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
         raise NotImplementedError
 
@@ -1355,12 +1397,14 @@ class ResourceBank(ResourceBankBase):
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
         self.live_block_refs: Dict[str, UniqueBlockMetadata] = {}
+        # Tasks in flight whose outputs are moved (see ``on_task_submitted``).
+        self._tasks_with_moved_outputs: Set[ray.TaskID] = set()
         # Only the executor thread writes `stats` and `live_block_refs`. Consumer
         # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
-        # Called with the producing actor's id when one of its outputs is
-        # consumed (see ``add_output_consumed_listener``).
-        self._output_consumed_listeners: List[Callable[[ActorId], None]] = []
+        # Called with the producing actor's id when an object it produced is
+        # consumed (see ``add_object_consumed_listener``).
+        self._object_consumed_listeners: List[Callable[[ActorId], None]] = []
         # Refs to consume. A Ray Core free carries its UniqueBlockMetadata, so a free
         # for an output since rebuilt under the same ref is skipped.
         self._consumed_refs: List[Tuple[str, Optional[UniqueBlockMetadata]]] = []
@@ -1404,11 +1448,22 @@ class ResourceBank(ResourceBankBase):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
-        """Keep track of which task belongs to which actor."""
+        """Keep track of which task belongs to which actor.
+
+        Args:
+            actor_id: The actor that runs the task.
+            task_id: The submitted task.
+            input_bms: The metadata of the task's input blocks.
+            outputs_moved: Whether the task runs with ``_consume_once=True``, so
+                Ray Core moves its outputs into their consumer.
+        """
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        if outputs_moved:
+            self._tasks_with_moved_outputs.add(task_id)
         self.stats.on_task_submitted(
             actor_id=actor_id,
             task_id=task_id,
@@ -1441,7 +1496,17 @@ class ResourceBank(ResourceBankBase):
             op=op,
             bm=bm,
             task_id=task_id,
+            moved=task_id in self._tasks_with_moved_outputs,
         )
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Whether Ray Core moves the block into its consumer. False for a block
+        the bank doesn't track."""
+        unique_bm = self.live_block_refs.get(
+            ref.hex()  # pyrefly: ignore[missing-attribute]
+        )
+        return unique_bm is not None and unique_bm.moved
 
     @override
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID):
@@ -1449,6 +1514,7 @@ class ResourceBank(ResourceBankBase):
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        self._tasks_with_moved_outputs.discard(task_id)
         op_stats = self.stats.per_operator.get(op)
         if op_stats is None or not op_stats.actors.has_task_info(task_id=task_id):
             return
@@ -1667,14 +1733,14 @@ class ResourceBank(ResourceBankBase):
             task_id=unique_bm.task_id,
         )
         if actor_id is not None:
-            for listener in self._output_consumed_listeners:
+            for listener in self._object_consumed_listeners:
                 listener(actor_id)
 
     @override
-    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
-        """Call ``listener`` with the producing actor's id each time one of its
-        outputs is consumed, as ``drain_consumed_blocks`` applies it."""
-        self._output_consumed_listeners.append(listener)
+    def add_object_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time an object
+        it produced is consumed, as ``drain_consumed_blocks`` applies it."""
+        self._object_consumed_listeners.append(listener)
 
     @override
     def deregister_actor(self, *, actor_id: ActorId) -> None:
@@ -1736,6 +1802,25 @@ class ResourceBank(ResourceBankBase):
         if actor_info is None:
             return ActorOutputCounts()
         return actor_info.get_output_counts()
+
+    @override
+    def task_bytes_estimate(self, *, actor_id: ActorId) -> TaskBytesEstimate:
+        """See ``PerOpNodeStats.bytes_per_input_estimate`` and
+        ``bytes_per_output_estimate``."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        op_stats = self.stats.actor_to_operator.get(actor_id)
+        # Protect against pending actors.
+        if op_stats is None:
+            return TaskBytesEstimate()
+        actor_info = op_stats.actors.get_actor_info(actor_id=actor_id)
+        if actor_info is None:
+            return TaskBytesEstimate()
+        op_node_stats = actor_info.op_node_stats
+        return TaskBytesEstimate(
+            input_bytes=op_node_stats.bytes_per_input_estimate(),
+            output_bytes=op_node_stats.bytes_per_output_estimate(),
+        )
 
     @override
     def live_object_store(
@@ -1846,6 +1931,7 @@ class ResourceBank(ResourceBankBase):
         # all tracked stats and refs regardless of which operators are passed in.
         self.stats.clear()
         self.live_block_refs = {}
+        self._tasks_with_moved_outputs = set()
         self._reserved_headroom_bytes = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
@@ -1915,7 +2001,7 @@ def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
 
     Uses the actor pool's estimate for that node, then the operator's target
     block size, then ``DEFAULT_BYTES_PER_OUTPUT``. The pool has no estimate
-    when every actor on the node has an unlimited output budget.
+    when every actor on the node has an unlimited object store budget.
     """
     estimate = None
     if isinstance(op, ActorPoolOperator):

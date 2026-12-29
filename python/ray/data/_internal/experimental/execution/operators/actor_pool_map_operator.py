@@ -7,8 +7,8 @@ protocol:
 - **Dispatch**: ``_maybe_dispatch_next_bundle`` only enqueues full bundles onto
   the operator's internal task-submission queue. The streaming executor drives
   submission through ``can_submit_task()`` / ``launch_task()``. Actor selection
-  and per-actor input/output budgets live in ``_ExperimentalActorPool`` (see
-  ``actor_pool.py``); the operator turns the output budgets into
+  and per-actor task-count and object store budgets live in ``_ExperimentalActorPool`` (see
+  ``actor_pool.py``); the operator turns the object store budgets into
   ``task_pull_request``s that bound how much generator output the executor may
   pull per actor.
 
@@ -70,12 +70,12 @@ from ray.data._internal.compute import ActorPoolStrategy
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
 from ray.data._internal.execution.bundle_queue import BaseBundleQueue
 from ray.data._internal.execution.execution_flags import (
-    BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
+    BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO,
     BUDGET_BASED_BLOCK_SIZING,
     CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
     PER_ACTOR_INPUT_BACKPRESSURE_LIMIT,
+    PER_ACTOR_OBJECT_STORE_BUDGET,
     PER_ACTOR_OUTPUT_BACKPRESSURE_LIMIT,
-    PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT,
     WITHHELD_DEADLOCK_WAIT_MAX_S,
 )
 from ray.data._internal.execution.interfaces import (
@@ -130,6 +130,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
     WithheldDeadlock,
     find_withheld_deadlock,
 )
+from ray.data._internal.logical.operators.map_operator import StreamingRepartition
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.exceptions import ActorUnschedulableError, RayActorError
@@ -151,7 +152,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Floor on how much ``relieve_backpressure_deadlock`` raises an actor's output-bytes cap
+# Floor on how much ``relieve_backpressure_deadlock`` raises an actor's object store budget
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 
@@ -320,11 +321,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Withheld reconstruction output (ref hex) -> the actor it is charged
         # to, for the withheld-deadlock check.
         self._withheld_producer: Dict[str, ActorId] = {}
-        # Deadlocked actors waiting for node peers to free output budget, by
+        # Deadlocked actors waiting for node peers to free object store budget, by
         # when each first waited (see ``relieve_withheld_deadlock``).
         self._withheld_wait_started: Dict[ActorId, float] = {}
         # Parsed once on first use: constraints are fixed for the op's lifetime.
         self._placement_constraint: Optional[PlacementConstraint] = None
+        # Whether tasks produce their outputs with ``_consume_once=True``, so
+        # Ray Core moves them into the consumer. Set at planning time by the
+        # ``ConfigureConsumeOnceOutputs`` rule.
+        # The actor op this op's outputs are moved into (produced with
+        # ``_consume_once=True``), or None when they are copied. Set by the
+        # planner (``ConfigureConsumeOnceOutputs``); it can sit behind a Union.
+        self._moved_outputs_consumer: Optional[
+            "ExperimentalActorPoolMapOperator"
+        ] = None
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -560,9 +570,65 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
+        if self._moved_outputs_consumer is not None:
+            logger.info(
+                "%s moves its outputs into %s",
+                self.name,
+                self._moved_outputs_consumer.name,
+            )
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
+
+    @property
+    def consume_outputs_once(self) -> bool:
+        """Whether this op's outputs are moved into its consumer by Ray Core
+        (produced with ``_consume_once=True``)."""
+        return self._moved_outputs_consumer is not None
+
+    def _should_move_outputs(self) -> bool:
+        """Whether a task submitted now produces moved outputs: this op has a
+        moved-outputs consumer and it can take moved inputs now
+        (``accepts_moved_inputs``)."""
+        consumer = self._moved_outputs_consumer
+        return consumer is not None and consumer.accepts_moved_inputs()
+
+    def accepts_moved_inputs(self) -> bool:
+        """Whether this op can take moved inputs now.
+
+        An ``on_start`` hook (a ``Datasink`` write) may probe the first input's
+        schema in a normal task, which Ray Core refuses for a moved block. So
+        an op with one takes moved inputs only once the hook has run; until
+        then its producers copy.
+        """
+        return self._on_start is None or self._on_start_called
+
+    def runs_streaming_repartition(self) -> bool:
+        """Whether this op runs a streaming repartition, alone or fused."""
+        return any(
+            isinstance(logical_op, StreamingRepartition)
+            for logical_op in self._logical_operators
+        )
+
+    def set_moved_outputs_consumer(
+        self, consumer: Optional["ExperimentalActorPoolMapOperator"]
+    ) -> None:
+        """Set the actor op this op's outputs are moved into, or None to copy
+        them. A moved output is produced with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``), which checks
+        that every output goes, whole, to exactly one actor task of
+        ``consumer``.
+        """
+        self._moved_outputs_consumer = consumer
+
+    def set_inputs_moved(self, inputs_moved: bool) -> None:
+        """Set whether this op's inputs are moved by Ray Core, i.e. its
+        upstream produces them with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``).
+        """
+        self.actor_pool.set_inputs_moved(inputs_moved)
 
     @override
     def _scale_to_initial_size(self) -> None:
@@ -759,7 +825,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             self.resource_bank.on_output_withheld(ref=entry.ref)
             self._withheld_producer[_ref_hex(entry.ref)] = actor_id
-        self.actor_pool.on_output_budget_changed(actor_id)
+        self.actor_pool.on_object_store_usage_changed(actor_id)
         if displaced is not None and displaced is not output:
             self._drop_withheld_outputs([[displaced]])
 
@@ -791,7 +857,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # The pool caches whether an actor is backpressured without its withheld
         # outputs, and these blocks now count toward that.
         for producer in producers:
-            self.actor_pool.on_output_budget_changed(producer)
+            self.actor_pool.on_object_store_usage_changed(producer)
 
     @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -936,7 +1002,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         max_num_output_bytes_per_actor: Optional[int] = (
             compute_strategy.max_num_output_bytes_per_actor
-            or PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT
+            or PER_ACTOR_OBJECT_STORE_BUDGET
         )
 
         max_num_outputs_per_actor: Optional[int] = (
@@ -1090,12 +1156,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             target_max_block_size = self._target_block_size()
             # None means the user disabled chopping -- leave blocks whole.
             if target_max_block_size is not None:
-                output_limit = self.actor_pool.output_bytes_limit(
+                output_limit = self.actor_pool.object_store_budget(
                     self.actor_pool.get_actor_logical_id(actor)
                 )
                 assert math.isfinite(output_limit) and output_limit > 0
                 target_max_block_size = min(
-                    int(output_limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO),
+                    int(output_limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO),
                     target_max_block_size,
                 )
 
@@ -1131,7 +1197,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         task_index = self._next_data_task_idx
 
         ctx = self._create_task_context(actor, bundle)
-        gen = self._submit_to_actor(actor, bundle, ctx)
+        move_outputs = self._should_move_outputs()
+        gen = self._submit_to_actor(actor, bundle, ctx, move_outputs=move_outputs)
 
         self._submit_data_task(
             gen=gen,
@@ -1154,6 +1221,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id=actor_logical_id,
             task_id=ray_task_id,
             input_bms=list(bundle.metadata),
+            outputs_moved=move_outputs,
         )
 
         self._record_locality_metrics(
@@ -1178,12 +1246,22 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 self._input_queue_bytes_by_node[node_id] = remaining
         self._metrics.on_input_dequeued(bundle, input_index=0)
 
-    def _submit_to_actor(self, actor: ActorHandle, bundle: RefBundle, ctx: TaskContext):
+    def _submit_to_actor(
+        self,
+        actor: ActorHandle,
+        bundle: RefBundle,
+        ctx: TaskContext,
+        *,
+        move_outputs: bool,
+    ):
         """Submit the map task for ``bundle`` to ``actor``; returns the
-        streaming generator."""
+        streaming generator. ``move_outputs`` produces the task's outputs with
+        ``_consume_once=True``."""
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
+        if move_outputs:
+            actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id, **extra_labels},
@@ -1207,7 +1285,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Per-output bookkeeping: bank registration and overshoot detection."""
         ray_task_id = self._task_ray_id.get(task_index)
         target_block_size = ctx.target_max_block_size_override
-        output_bytes_limit = self.actor_pool.output_bytes_limit(
+        object_store_budget = self.actor_pool.object_store_budget(
             actor_id=actor_logical_id
         )
         for entry in output.blocks:
@@ -1230,16 +1308,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 + actor_live.num_prebuffered_output_bytes
             )
             if (
-                math.isfinite(output_bytes_limit)
-                and output_bytes_limit > 0
-                and total_output_bytes > 1.5 * output_bytes_limit
+                math.isfinite(object_store_budget)
+                and object_store_budget > 0
+                and total_output_bytes > 1.5 * object_store_budget
             ):
                 self._warn_output_limit_overshoot(
-                    actor, total_output_bytes, output_bytes_limit
+                    actor, total_output_bytes, object_store_budget
                 )
         # The pulled output used up some of the actor's budget, which may make
         # it output-backpressured.
-        self.actor_pool.on_output_budget_changed(actor_logical_id)
+        self.actor_pool.on_object_store_usage_changed(actor_logical_id)
 
     def _warn_block_size_overshoot(
         self, actor: ActorHandle, size_bytes: int, target: int
@@ -1268,8 +1346,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             logger.warning(
                 f"{self.name}: actor={actor} has "
                 f"{memory_string(total_bytes)} of outstanding "
-                f"output, which is more than 150% of its output-bytes "
-                f"limit {memory_string(limit)}. This "
+                f"output, which is more than 150% of its object store "
+                f"budget {memory_string(limit)}. This "
                 "warning is logged once per operator; see the "
                 "data_actor_only_operator_output_overshoots metric "
                 "for the full count."
@@ -1309,12 +1387,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         for entry in inputs.blocks:
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
 
-    def max_output_bytes_for_actor(self, actor_id: ActorId) -> float:
+    def object_store_budget_for_actor(self, actor_id: ActorId) -> float:
         """The (soft) maximum number of bytes that we can pull for this actor.
         Actors can handle multiple tasks, so we apply the limit at a per-actor
         level. It's a soft maximum because we cannot be precise in how many
         bytes an actor can produce."""
-        return self.actor_pool.output_bytes_limit(actor_id=actor_id)
+        return self.actor_pool.object_store_budget(actor_id=actor_id)
 
     def max_outputs_for_actor(self, actor_id: ActorId) -> float:
         """The (hard) maximum number of outputs that we can pull for this actor.
@@ -1377,6 +1455,93 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
 
+    def relieve_undrainable_budget_deadlock(self) -> bool:
+        """Give actors room to pull past their object store budget when their
+        moved inputs and prebuffered outputs fill it.
+
+        Consuming an actor's outputs frees only its pulled outputs. Its moved
+        inputs (``input_bytes_charged_to_object_store_budget``) and prebuffered
+        outputs stay counted until its tasks complete, and a task may need to
+        hand off outputs to complete. Once those two fill the budget, waiting
+        never frees it, so this doesn't wait for the operator's other actors to
+        stall as ``relieve_backpressure_deadlock`` does. Admission gives a task
+        room for its input and one output, but an idle actor takes any input,
+        and the sizes are estimates.
+
+        Each stuck actor is granted the shortfall plus one output from its
+        node's free object store, then its peers' unused budget
+        (``HeadroomFunding.WITHIN_NODE_BUDGET``). On a node where neither can
+        fund any stuck actor and no actor holds such a grant yet, one stuck
+        actor is granted the rest unbacked, accepting the risk of a spill: a
+        node full of stuck actors then works through them one at a time instead
+        of spilling for all of them. A grant is given back once its
+        actor has no tasks in flight, and admission leaves grants out
+        (``_ExperimentalActorPool._fits_another_task``), so the actor takes no
+        new input meanwhile. Returns whether anything was granted.
+        """
+        pool = self.actor_pool
+        reason = HeadroomReason.UNDRAINABLE_BUDGET
+        stuck: List[Tuple[NodeIdStr, ActorId, int]] = []
+        for node_id, states in pool.alive_actor_states_by_node().items():
+            for actor_id in states:
+                input_bytes = pool.input_bytes_charged_to_object_store_budget(actor_id)
+                if input_bytes == 0:
+                    continue
+                counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
+                shortfall_bytes = (
+                    input_bytes
+                    + counts.prebuffered_bytes
+                    - self.object_store_budget_for_actor(actor_id=actor_id)
+                )
+                if shortfall_bytes < 0:
+                    continue
+                num_bytes = int(
+                    math.ceil(
+                        shortfall_bytes
+                        + self.resource_bank.bytes_per_output_estimate(
+                            op=self, node_id=node_id
+                        )
+                    )
+                )
+                stuck.append((node_id, actor_id, num_bytes))
+
+        nodes_with_grant = {
+            node_id
+            for node_id, states in pool.alive_actor_states_by_node().items()
+            if any(pool.holds_headroom(actor_id, reason) for actor_id in states)
+        }
+        granted = False
+        for node_id, actor_id, num_bytes in stuck:
+            if (
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=reason,
+                    num_bytes=num_bytes,
+                    num_outputs=0,
+                    funding=HeadroomFunding.WITHIN_NODE_BUDGET,
+                )
+                > 0
+            ):
+                nodes_with_grant.add(node_id)
+                granted = True
+
+        for node_id, actor_id, num_bytes in stuck:
+            if node_id in nodes_with_grant:
+                continue
+            if (
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=reason,
+                    num_bytes=num_bytes,
+                    num_outputs=0,
+                    funding=HeadroomFunding.IMMEDIATE,
+                )
+                > 0
+            ):
+                nodes_with_grant.add(node_id)
+                granted = True
+        return granted
+
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
         all its drainable outputs are consumed: what is left (withheld plus
@@ -1388,7 +1553,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         if live.num_withheld_output_blocks == 0:
             return False
         return (
-            self.max_output_bytes_for_actor(actor_id=actor_id)
+            self.object_store_budget_for_actor(actor_id=actor_id)
             - live.num_withheld_output_bytes
             - live.num_prebuffered_output_bytes
             <= 0
@@ -1526,7 +1691,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         stuck_bytes = (
             live.num_withheld_output_bytes
             + live.num_prebuffered_output_bytes
-            - self.max_output_bytes_for_actor(actor_id=actor_id)
+            - self.object_store_budget_for_actor(actor_id=actor_id)
         )
         stuck_blocks = (
             live.num_withheld_output_blocks
@@ -1679,7 +1844,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         pool = self.actor_pool
         # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
         # all serving actors: this is the deadlock hatch's trigger, which asks
-        # whether every task in flight is blocked on output budget. All tasks on
+        # whether every task in flight is blocked on object store budget. All tasks on
         # an actor share its budget, so that is every active actor being
         # output-backpressured. At the pipeline tail a couple of blocked actors
         # sit beside idle ones with no input; counting the idle ones would
@@ -1731,8 +1896,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
         """With low object store, the operator may not have enough budget
         for prebuffered outputs. Returns True if at least one actor with tasks
-        in flight has more budget than its prebuffered outputs; False if every
-        working actor is stalled on them.
+        in flight has more budget than its prebuffered outputs and charged
+        inputs (``input_bytes_charged_to_object_store_budget``); False if every working actor is
+        stalled on them.
 
         Only working actors count: an idle actor (say, one the sizer just
         added) has a full budget and no prebuffered outputs, but its spare
@@ -1749,11 +1915,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     actor_id=actor_id
                 )
                 limit = TaskPullRequest(
-                    bytes_to_read=self.max_output_bytes_for_actor(actor_id=actor_id),
+                    bytes_to_read=self.object_store_budget_for_actor(actor_id=actor_id),
                     blocks_to_read=self.max_outputs_for_actor(actor_id=actor_id),
                 )
                 usage = TaskPullRequest(
-                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes,
+                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes
+                    + self.actor_pool.input_bytes_charged_to_object_store_budget(
+                        actor_id
+                    ),
                     blocks_to_read=actor_object_store.num_prebuffered_output_blocks,
                 )
                 if limit.all_fields_gt(usage):

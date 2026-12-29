@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 from unittest import mock
 
 import pyarrow as pa
@@ -23,7 +23,7 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
 )
 from ray.data._internal.compute import ActorPoolStrategy
 from ray.data._internal.execution.execution_flags import (
-    BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
+    BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO,
     PER_ACTOR_INPUT_BACKPRESSURE_LIMIT,
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
@@ -42,6 +42,7 @@ from ray.data._internal.execution.resource_bank import (
     ActorOutputCounts,
     LiveObjStore,
     ResourceBankBase,
+    TaskBytesEstimate,
 )
 from ray.data._internal.experimental.execution.operators import (
     actor_pool as pool_mod,
@@ -93,6 +94,10 @@ class _RecordingResourceBank(ResourceBankBase):
 
     def __init__(self, node_resources: Optional[ExecutionResources] = None):
         self.deregistered: List[str] = []
+        # Refs reported consumed through ``on_block_consumed``, in order.
+        self.consumed: List[ObjectRef[Any]] = []
+        # Refs that ``is_block_moved`` reports as moved.
+        self.moved: Set[ObjectRef[Any]] = set()
         self._node_resources = node_resources or ExecutionResources(
             cpu=4, object_store_memory=1024**3
         )
@@ -102,6 +107,12 @@ class _RecordingResourceBank(ResourceBankBase):
         # Free object store per node, for escape-hatch grants; reservations
         # come out of it.
         self.free_bytes_by_node: Dict[str, float] = {}
+        # What ``task_bytes_estimate`` reports for every actor.
+        self.task_estimate = TaskBytesEstimate()
+
+    @override
+    def task_bytes_estimate(self, *, actor_id: str) -> TaskBytesEstimate:
+        return self.task_estimate
 
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
@@ -128,7 +139,11 @@ class _RecordingResourceBank(ResourceBankBase):
 
     @override
     def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
-        pass
+        self.consumed.append(input_ref)
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Any]) -> bool:
+        return ref in self.moved
 
     @override
     def node_capacity(self, node_id: NodeIdStr) -> ExecutionResources:
@@ -325,7 +340,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool.pending_to_running(ready_ref)
         return actor
 
-    def _output_bytes_limit(
+    def _object_store_budget(
         self,
         *,
         node_resources: ExecutionResources,
@@ -333,18 +348,18 @@ class TestExperimentalActorPool(unittest.TestCase):
         per_actor_resource_usage: Optional[ExecutionResources] = None,
     ) -> float:
         """Build a one-actor pool, bring the actor up (which derives its budget
-        in ``pending_to_running``), and return its output-bytes limit."""
+        in ``pending_to_running``), and return its object store budget."""
         pool = self._create_pool(
             max_num_output_bytes_per_actor=max_num_output_bytes_per_actor,
             per_actor_resource_usage=per_actor_resource_usage,
             node_resources=node_resources,
         )
         actor = self._add_ready_actor(pool)
-        return pool.output_bytes_limit(pool.get_actor_logical_id(actor))
+        return pool.object_store_budget(pool.get_actor_logical_id(actor))
 
-    # ---- dynamic per-actor output-bytes limit tests ----
+    # ---- dynamic per-actor object store budget tests ----
 
-    def test_output_bytes_limit_derived_from_object_store_size(self):
+    def test_object_store_budget_derived_from_object_store_size(self):
         """With no explicit per-actor output limit, the limit is derived from the
         node's (coordinator-allocated) object store: a fraction of it, split by
         the actor's CPU share of the node, rounded to MiB. It scales with the
@@ -356,10 +371,10 @@ class TestExperimentalActorPool(unittest.TestCase):
             (2 * 1024**3, 256 * MiB),
             (8 * 1024**3, 1024 * MiB),
         ]
-        with mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5):
+        with mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5):
             for object_store_bytes, expected in cases:
                 with self.subTest(object_store_bytes=object_store_bytes):
-                    limit = self._output_bytes_limit(
+                    limit = self._object_store_budget(
                         node_resources=ExecutionResources(
                             cpu=4, object_store_memory=object_store_bytes
                         ),
@@ -367,17 +382,17 @@ class TestExperimentalActorPool(unittest.TestCase):
                     )
                     self.assertEqual(limit, expected)
 
-    def test_output_bytes_limit_scales_with_per_actor_cpu_share(self):
+    def test_object_store_budget_scales_with_per_actor_cpu_share(self):
         """The derived limit is the actor's CPU share of the node's usable object
         store: a 2-CPU actor on a 4-CPU node gets twice a 1-CPU actor's budget."""
         node = ExecutionResources(cpu=4, object_store_memory=8 * 1024**3)
-        with mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5):
-            one_cpu = self._output_bytes_limit(
+        with mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5):
+            one_cpu = self._object_store_budget(
                 node_resources=node,
                 max_num_output_bytes_per_actor=None,
                 per_actor_resource_usage=ExecutionResources(cpu=1),
             )
-            two_cpu = self._output_bytes_limit(
+            two_cpu = self._object_store_budget(
                 node_resources=node,
                 max_num_output_bytes_per_actor=None,
                 per_actor_resource_usage=ExecutionResources(cpu=2),
@@ -385,7 +400,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         self.assertEqual(one_cpu, 1024 * MiB)  # 4 GiB usable / 4 cpu * 1
         self.assertEqual(two_cpu, 2048 * MiB)  # * 2
 
-    def test_output_bytes_limit_normalizes_on_cpu_only(self):
+    def test_object_store_budget_normalizes_on_cpu_only(self):
         """The derived budget normalizes on CPU alone; memory and GPU are
         ignored. This avoids handing an actor nearly the whole object store when
         a non-CPU dimension is tiny relative to the node (e.g. a small memory
@@ -406,7 +421,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         # the CPU-share derivation this test is exercising (6.25 GiB > 2 GiB).
         expected = int((50 * 1024**3 / 8) / MiB) * MiB
         with (
-            mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5),
+            mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5),
             mock.patch.object(
                 pool_mod, "PER_ACTOR_OBJECT_STORE_MAX_BYTES", 100 * 1024**3
             ),
@@ -419,21 +434,21 @@ class TestExperimentalActorPool(unittest.TestCase):
                 ExecutionResources(cpu=1, memory=1, gpu=1),
             ):
                 with self.subTest(per_actor=per_actor):
-                    limit = self._output_bytes_limit(
+                    limit = self._object_store_budget(
                         node_resources=node,
                         max_num_output_bytes_per_actor=None,
                         per_actor_resource_usage=per_actor,
                     )
                     self.assertEqual(limit, expected)
 
-    def test_explicit_output_bytes_limit_overrides_derivation(self):
+    def test_explicit_object_store_budget_overrides_derivation(self):
         """An explicit ``max_num_output_bytes_per_actor`` (within the system
         bounds) is used verbatim, so the node object-store size does not affect it
         (derivation is bypassed)."""
         explicit = 100 * MiB
         for object_store_bytes in (1 * 1024**3, 100 * 1024**3):
             with self.subTest(object_store_bytes=object_store_bytes):
-                limit = self._output_bytes_limit(
+                limit = self._object_store_budget(
                     node_resources=ExecutionResources(
                         cpu=4, object_store_memory=object_store_bytes
                     ),
@@ -441,12 +456,12 @@ class TestExperimentalActorPool(unittest.TestCase):
                 )
                 self.assertEqual(limit, explicit)
 
-    def test_output_bytes_limit_clamped_to_system_max(self):
+    def test_object_store_budget_clamped_to_system_max(self):
         """A derived budget above the system ceiling is clamped down to it."""
         # 100 GiB object store, fraction 0.5, 1-CPU/4-CPU share -> ~12.5 GiB
         # derived, well above the system ceiling.
-        with mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5):
-            limit = self._output_bytes_limit(
+        with mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5):
+            limit = self._object_store_budget(
                 node_resources=ExecutionResources(
                     cpu=4, object_store_memory=100 * 1024**3
                 ),
@@ -454,25 +469,25 @@ class TestExperimentalActorPool(unittest.TestCase):
             )
         self.assertEqual(limit, pool_mod.PER_ACTOR_OBJECT_STORE_MAX_BYTES)
 
-    def test_output_bytes_limit_clamped_to_system_min(self):
+    def test_object_store_budget_clamped_to_system_min(self):
         """A derived budget below the system floor is clamped up to it (and no
         longer errors on a tiny node)."""
         # 4 MiB object store, fraction 0.5, 1-CPU/4-CPU share -> 0.5 MiB derived
         # (floors to 0), well below the system floor.
-        with mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5):
-            limit = self._output_bytes_limit(
+        with mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5):
+            limit = self._object_store_budget(
                 node_resources=ExecutionResources(cpu=4, object_store_memory=4 * MiB),
                 max_num_output_bytes_per_actor=None,
             )
         self.assertEqual(limit, pool_mod.PER_ACTOR_OBJECT_STORE_MIN_BYTES)
 
-    def test_output_bytes_limit_zero_cpu_share_floored_to_min(self):
+    def test_object_store_budget_zero_cpu_share_floored_to_min(self):
         """A zero per-actor CPU share (num_cpus=0), or a CPU-less landing node,
         can't yield a CPU-proportional budget -- it falls back to 0 (no divide-
         by-zero, no error) and the MIN floor pins it to the system minimum."""
-        with mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5):
+        with mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5):
             # num_cpus=0 actor on a CPU-bearing node.
-            zero_cpu_actor = self._output_bytes_limit(
+            zero_cpu_actor = self._object_store_budget(
                 node_resources=ExecutionResources(
                     cpu=4, object_store_memory=8 * 1024**3
                 ),
@@ -480,7 +495,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                 per_actor_resource_usage=ExecutionResources(cpu=0),
             )
             # 1-CPU actor landing on a CPU:0 node (e.g. a GPU-only node).
-            zero_cpu_node = self._output_bytes_limit(
+            zero_cpu_node = self._object_store_budget(
                 node_resources=ExecutionResources(
                     cpu=0, gpu=4, object_store_memory=8 * 1024**3
                 ),
@@ -490,7 +505,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         self.assertEqual(zero_cpu_actor, pool_mod.PER_ACTOR_OBJECT_STORE_MIN_BYTES)
         self.assertEqual(zero_cpu_node, pool_mod.PER_ACTOR_OBJECT_STORE_MIN_BYTES)
 
-    def test_explicit_output_bytes_limit_escapes_bounds(self):
+    def test_explicit_object_store_budget_escapes_bounds(self):
         """An explicit ``max_num_output_bytes_per_actor`` is an override used
         verbatim -- it is NOT clamped into the system [min, max] range (only the
         auto-derived budget is). So a user value above the ceiling or below the
@@ -501,25 +516,25 @@ class TestExperimentalActorPool(unittest.TestCase):
             100,  # below the system floor
         ):
             with self.subTest(explicit=explicit):
-                limit = self._output_bytes_limit(
+                limit = self._object_store_budget(
                     node_resources=node,
                     max_num_output_bytes_per_actor=explicit,
                 )
                 self.assertEqual(limit, explicit)
 
-    def test_output_bytes_limit_bounds_are_overridable(self):
+    def test_object_store_budget_bounds_are_overridable(self):
         """The clamp on the derived budget reads the (env-backed) bound constants,
         so overriding them moves the ceiling/floor the derived budget is pinned
         to."""
         with (
-            mock.patch.object(pool_mod, "OBJECT_STORE_OUTPUT_FRACTION", 0.5),
+            mock.patch.object(pool_mod, "ACTOR_OBJECT_STORE_FRACTION", 0.5),
             mock.patch.object(pool_mod, "PER_ACTOR_OBJECT_STORE_MAX_BYTES", 256 * MiB),
             mock.patch.object(pool_mod, "PER_ACTOR_OBJECT_STORE_MIN_BYTES", 64 * MiB),
         ):
             # Derived is 4 GiB usable / 4 cpu = 1 GiB, clamped down to the 256 MiB
             # ceiling.
             self.assertEqual(
-                self._output_bytes_limit(
+                self._object_store_budget(
                     node_resources=ExecutionResources(
                         cpu=4, object_store_memory=8 * 1024**3
                     ),
@@ -530,7 +545,7 @@ class TestExperimentalActorPool(unittest.TestCase):
             # Derived is 128 MiB usable / 4 cpu = 32 MiB, clamped up to the 64 MiB
             # floor.
             self.assertEqual(
-                self._output_bytes_limit(
+                self._object_store_budget(
                     node_resources=ExecutionResources(
                         cpu=4, object_store_memory=256 * MiB
                     ),
@@ -551,6 +566,71 @@ class TestExperimentalActorPool(unittest.TestCase):
         if actor is not None:
             pool.on_task_submitted(actor, bundle)
         return actor
+
+    def test_submit_releases_moved_remote_inputs_from_producer(self):
+        """A local input is released from its producer at submit time. A
+        remote input is too when the block is moved; otherwise it stays charged
+        until the task completes."""
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                pool = self._create_pool()
+                self._add_ready_actor(pool, node_id="node1")
+                local = _make_bundle(100, node_id="node1")
+                remote = _make_bundle(100, node_id="node2")
+                bank = cast(_RecordingResourceBank, pool.resource_bank)
+                if moved:
+                    bank.moved.update(remote.block_refs)
+
+                assert self._select_and_submit(pool, local) is not None
+                assert bank.consumed == list(local.block_refs)
+
+                bank.consumed.clear()
+                assert self._select_and_submit(pool, remote) is not None
+                expected = list(remote.block_refs) if moved else []
+                assert bank.consumed == expected
+
+    def test_moved_inputs_count_against_the_object_store_budget(self):
+        """With moved inputs, an actor's tasks' inputs count against its object
+        store budget: they shrink its pull budget, and it takes another task
+        only if the budget fits one more input and output. An idle actor takes
+        any input. An undrainable-budget grant lets it pull more but not take
+        more input, and is given back once the actor is idle."""
+        for inputs_moved in (False, True):
+            with self.subTest(inputs_moved=inputs_moved):
+                pool = self._create_pool(max_tasks_in_flight=3)
+                pool.set_inputs_moved(inputs_moved)
+                bank = cast(_RecordingResourceBank, pool.resource_bank)
+                bank.task_estimate = TaskBytesEstimate(
+                    input_bytes=600, output_bytes=400
+                )
+                bank.free_bytes_by_node["node1"] = 10**9
+                actor = self._add_ready_actor(pool)
+                actor_id = pool.get_actor_logical_id(actor)
+                budget = int(pool.object_store_budget(actor_id))
+
+                big = _make_bundle(budget - 500)
+                assert self._select_and_submit(pool, big) == actor
+                charged = big.size_bytes() if inputs_moved else 0
+                pull_budget = pool.output_pull_budget(actor_id).bytes_to_read
+                assert pull_budget == budget - charged
+                admitted = pool.select_actors(bundle=_make_bundle(100))
+                assert (admitted is None) is inputs_moved
+
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=HeadroomReason.UNDRAINABLE_BUDGET,
+                    num_bytes=5000,
+                    num_outputs=1,
+                )
+                pull_budget = pool.output_pull_budget(actor_id).bytes_to_read
+                assert pull_budget == budget + 5000 - charged
+                admitted = pool.select_actors(bundle=_make_bundle(100))
+                assert (admitted is None) is inputs_moved
+
+                pool.on_task_completed(actor, big)
+                # Idle again: the grant is given back.
+                assert pool.object_store_budget(actor_id) == budget
+                assert self._select_and_submit(pool, _make_bundle(100)) == actor
 
     # ---- max_tasks_in_flight tests ----
 
@@ -587,7 +667,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     def test_output_backpressured_actor_takes_no_tasks(self):
-        """An actor whose output budget is used up takes no tasks, free slots
+        """An actor whose object store budget is used up takes no tasks, free slots
         or not. A change to its budget re-syncs it at once, without waiting
         for the next ``refresh_actor_state``."""
         pool = self._create_pool(max_tasks_in_flight=2)
@@ -597,21 +677,21 @@ class TestExperimentalActorPool(unittest.TestCase):
         with mock.patch.object(
             pool,
             "_recompute_output_backpressure",
-            lambda _id: (backpressured["value"], backpressured["value"]),
+            lambda _id, _counts: (backpressured["value"], backpressured["value"]),
         ):
             # An idle actor's budget changes only through its outputs, which
             # report it; ``refresh_actor_state`` re-syncs only busy actors.
-            pool.on_output_budget_changed(actor_id)
+            pool.on_object_store_usage_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
             # Its output is consumed: budget freed.
             backpressured["value"] = False
-            pool.on_output_budget_changed(actor_id)
+            pool.on_object_store_usage_changed(actor_id)
             assert self._select_and_submit(pool, _make_bundle(1000)) == actor
 
             # Its output is pulled: budget used up again.
             backpressured["value"] = True
-            pool.on_output_budget_changed(actor_id)
+            pool.on_object_store_usage_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     def test_releasing_withheld_outputs_resyncs_idle_producer(self):
@@ -648,7 +728,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                 op._resource_bank = bank
                 op._reconstruction_outputs = {}
                 op._withheld_producer = {ref.hex(): actor_id}
-                pool.on_output_budget_changed(actor_id)
+                pool.on_object_store_usage_changed(actor_id)
                 assert pool.is_output_backpressured(actor_id)
                 assert not pool.is_output_backpressured(actor_id, count_withheld=False)
 
@@ -698,7 +778,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         with mock.patch.object(
             pool,
             "_recompute_output_backpressure",
-            lambda actor_id: (actor_id == busy_id, actor_id == busy_id),
+            lambda actor_id, _counts: (actor_id == busy_id, actor_id == busy_id),
         ):
             pool.on_task_submitted(busy, _make_bundle(100))
             pool.refresh_actor_state()
@@ -1088,7 +1168,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert pool.select_actors() is None
 
     def _cap(self, pool: _ExperimentalActorPool, actor: ActorHandle) -> float:
-        return pool._running_actors[actor].max_num_output_bytes
+        return pool._running_actors[actor].object_store_budget
 
     def test_grant_takes_free_node_store_first_and_reserves_it(self):
         """A grant comes out of the node's free object store first, and that
@@ -1346,8 +1426,8 @@ class TestExperimentalActorPool(unittest.TestCase):
         lenders. Each actor's lent bytes match the grants that hold them."""
         states = list(pool._node_to_actor_states.get(node_id, {}).values())
         grants = [grant for state in states for grant in state.grants]
-        assert sum(state.max_num_output_bytes for state in states) == sum(
-            state.default_max_num_output_bytes for state in states
+        assert sum(state.object_store_budget for state in states) == sum(
+            state.default_object_store_budget for state in states
         ) + sum(
             grant.bytes_from_free_space + grant.bytes_unbacked + grant.bytes_orphaned
             for grant in grants
@@ -1430,7 +1510,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         default = 10_000_000
         # Target block size -> floor. Unknown target: budget-derived blocks.
         cases = [
-            (None, int(default * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO)),
+            (None, int(default * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO)),
             (1_000_000, 1_000_000),
             (128 * MiB, default),
         ]
@@ -1475,7 +1555,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         no known target, the budget-derived size is the guess."""
         pool = self._create_pool()
         limit = 64 * MiB
-        budget_based = limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO
+        budget_based = limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO
         cases = [
             (None, False, budget_based),
             (None, True, budget_based),
@@ -1521,7 +1601,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert not pool.holds_headroom(actor_id, HeadroomReason.BACKPRESSURE_DEADLOCK)
 
     def test_hatch_grant_is_given_back_when_a_new_actor_is_ready(self):
-        """A starting actor brings its own output budget only once it is ready,
+        """A starting actor brings its own object store budget only once it is ready,
         so the hatch's grant stays while it starts and is given back then."""
         pool = self._create_pool()
         cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
@@ -1838,9 +1918,9 @@ class TestExperimentalActorPool(unittest.TestCase):
         a1 = self._add_ready_actor(pool, node_id="node1")
         a2 = self._add_ready_actor(pool, node_id="node1")
         b1 = self._add_ready_actor(pool, node_id="node2")
-        pool._running_actors[b1].max_num_output_bytes = 2 * limit
+        pool._running_actors[b1].object_store_budget = 2 * limit
 
-        expected = limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO
+        expected = limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO
         assert pool.estimate_bytes_per_output(node_id="node1") == pytest.approx(
             expected
         )
@@ -1849,12 +1929,12 @@ class TestExperimentalActorPool(unittest.TestCase):
         )
         assert pool.estimate_bytes_per_output(node_id="node3") is None
 
-        pool._running_actors[a1].max_num_output_bytes = float("inf")
+        pool._running_actors[a1].object_store_budget = float("inf")
         assert pool.estimate_bytes_per_output(node_id="node1") == pytest.approx(
             expected
         )
 
-        pool._running_actors[a2].max_num_output_bytes = float("inf")
+        pool._running_actors[a2].object_store_budget = float("inf")
         assert pool.estimate_bytes_per_output(node_id="node1") is None
         assert pool.estimate_bytes_per_output(node_id="node2") == pytest.approx(
             2 * expected
@@ -1892,6 +1972,71 @@ def _make_actor_op(
     )
 
 
+@pytest.mark.parametrize(
+    "on_start, on_start_called, consume_once",
+    [
+        pytest.param(None, False, True, id="no-hook-moves"),
+        pytest.param(lambda schema: None, False, False, id="before-hook-copies"),
+        pytest.param(lambda schema: None, True, True, id="after-hook-moves"),
+    ],
+)
+def test_moves_into_a_write_only_after_its_on_start(
+    on_start, on_start_called, consume_once
+):
+    """A write's ``on_start`` may probe its first input in a normal task, which
+    can't take a moved block, so the producer copies until the hook has run."""
+    op = _make_actor_op({"num_cpus": 1})
+    write = _make_actor_op({"num_cpus": 1})
+    write._on_start = on_start
+    write._on_start_called = on_start_called
+    op.set_moved_outputs_consumer(write)
+    op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
+    actor = mock.Mock()
+
+    op._submit_to_actor(
+        actor,
+        _make_bundle(100),
+        mock.Mock(),
+        move_outputs=op._should_move_outputs(),
+    )
+
+    options = actor.submit.options.call_args.kwargs
+    assert options.get("_consume_once", False) is consume_once
+
+
+@pytest.mark.parametrize("on_start_called", [False, True])
+def test_launched_task_tells_the_bank_whether_its_outputs_move(on_start_called):
+    """The bank records the same choice the task was submitted with. A block
+    copied before the consumer's ``on_start`` ran must not count as moved, or
+    its producer's budget is released while the copy is still there."""
+    op = _make_actor_op({"num_cpus": 1})
+    write = _make_actor_op({"num_cpus": 1})
+    write._on_start = lambda schema: None
+    write._on_start_called = on_start_called
+    op.set_moved_outputs_consumer(write)
+    op._resource_bank = mock.Mock()
+
+    def submit_data_task(**kwargs):
+        op._data_tasks[op._next_data_task_idx] = mock.Mock()
+
+    with (
+        mock.patch.object(
+            op, "_pick_next_actor", return_value=(mock.Mock(), _make_bundle(100))
+        ),
+        mock.patch.object(op, "_actor_pool", mock.Mock(spec=_ExperimentalActorPool)),
+        mock.patch.object(op, "_dequeue_bundle_for_dispatch"),
+        mock.patch.object(op, "_create_task_context"),
+        mock.patch.object(op, "_submit_to_actor") as submit_to_actor,
+        mock.patch.object(op, "_submit_data_task", side_effect=submit_data_task),
+        mock.patch.object(op, "_record_locality_metrics"),
+    ):
+        op.launch_task()
+
+    reported = op._resource_bank.on_task_submitted.call_args.kwargs["outputs_moved"]
+    assert reported is on_start_called
+    assert submit_to_actor.call_args.kwargs["move_outputs"] is on_start_called
+
+
 @pytest.mark.parametrize("uses_fn", [False, True])
 def test_only_a_ray_remote_args_fn_mints_a_pg_per_actor(uses_fn):
     """An op mints a PG per actor only when it has a ``ray_remote_args_fn``;
@@ -1900,18 +2045,16 @@ def test_only_a_ray_remote_args_fn_mints_a_pg_per_actor(uses_fn):
     assert op.placement_constraint().mints_pg_per_actor is uses_fn
 
 
-def test_system_output_bytes_limit_env_setting():
-    """The system default (RAY_DATA_PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT,
-    surfaced as PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT) is used as the actor
-    output-bytes limit when the ActorPoolStrategy doesn't set one; an explicit
+def test_system_object_store_budget_env_setting():
+    """The system default (RAY_DATA_PER_ACTOR_OBJECT_STORE_BUDGET,
+    surfaced as PER_ACTOR_OBJECT_STORE_BUDGET) is used as the actor
+    object store budget when the ActorPoolStrategy doesn't set one; an explicit
     strategy value wins over it.
 
     There is no public getter for the computed pool config, so the assertions
     read ``_config`` directly."""
     env_limit = 123 * MiB
-    with mock.patch.object(
-        op_mod, "PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT", env_limit
-    ):
+    with mock.patch.object(op_mod, "PER_ACTOR_OBJECT_STORE_BUDGET", env_limit):
         # Strategy leaves it unset -> the system env value is used.
         op = _make_actor_op({"num_cpus": 1})
         assert op.actor_pool._config.max_num_output_bytes_per_actor == env_limit
@@ -2000,7 +2143,7 @@ def test_create_task_context_ignores_budget_by_default(restore_data_context):
     blocks as the original task."""
     restore_data_context.target_max_block_size = 10 * MiB
     op = _make_actor_op({"num_cpus": 1})
-    with mock.patch.object(op.actor_pool, "output_bytes_limit") as output_limit:
+    with mock.patch.object(op.actor_pool, "object_store_budget") as output_limit:
         ctx = op._create_task_context(mock.Mock(name="actor"))
     output_limit.assert_not_called()
     assert ctx.target_max_block_size_override == op.target_max_block_size_override
@@ -2049,7 +2192,7 @@ def test_create_task_context_clamps_block_size_to_configured_target(
     op = _make_actor_op({"num_cpus": 1})
     actor = mock.Mock(name="actor")
 
-    # Large output budget: ratio-derived size would exceed the configured
+    # Large object store budget: ratio-derived size would exceed the configured
     # target; keep the configured target.
     large_limit = 128 * MiB
     with (
@@ -2057,23 +2200,23 @@ def test_create_task_context_clamps_block_size_to_configured_target(
             op.actor_pool, "get_actor_logical_id", return_value="actor-1"
         ),
         mock.patch.object(
-            op.actor_pool, "output_bytes_limit", return_value=large_limit
+            op.actor_pool, "object_store_budget", return_value=large_limit
         ),
     ):
         ctx = op._create_task_context(actor)
     assert ctx.target_max_block_size_override == configured
 
-    # Small output budget: ratio-derived size is below the configured target;
-    # shrink to fit under the actor's output-bytes limit.
+    # Small object store budget: ratio-derived size is below the configured target;
+    # shrink to fit under the actor's object store budget.
     small_limit = 4 * MiB
-    expected = int(small_limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO)
+    expected = int(small_limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO)
     assert expected < configured
     with (
         mock.patch.object(
             op.actor_pool, "get_actor_logical_id", return_value="actor-1"
         ),
         mock.patch.object(
-            op.actor_pool, "output_bytes_limit", return_value=small_limit
+            op.actor_pool, "object_store_budget", return_value=small_limit
         ),
     ):
         ctx = op._create_task_context(actor)
@@ -2321,7 +2464,7 @@ def test_user_custom_scheduling_strategy_is_rejected():
 
 
 def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
-    # A starting actor brings no output budget until it is ready, so refreshing
+    # A starting actor brings no object store budget until it is ready, so refreshing
     # the op must not give back the hatch's grants (pending_to_running does).
     from ray.data._internal.execution.operators.actor_pool_map_operator import (
         ActorPoolMapOperator,
@@ -2376,7 +2519,7 @@ def test_all_active_actors_output_backpressured_counts_active_actors(
     blocked_active, expected
 ):
     # all_active_actors_output_backpressured() is the deadlock hatch's
-    # trigger: is every task in flight blocked on its output budget? Tasks on
+    # trigger: is every task in flight blocked on its object store budget? Tasks on
     # an actor share its budget, so that is every actor with tasks in flight
     # being blocked. At the pipeline tail 2 actors hold blocked tasks on a
     # 38-actor pool that is otherwise idle: counting the idle actors would read
@@ -2395,7 +2538,7 @@ def test_all_active_actors_output_backpressured_counts_active_actors(
         # the blocked tasks still in flight need the hatch.
         pytest.param(0, 2, 0, True, id="all_draining"),
         pytest.param(1, 1, 0, True, id="serving_and_draining"),
-        # A starting actor brings no output budget until it's ready, so it
+        # A starting actor brings no object store budget until it's ready, so it
         # doesn't switch the hatch off.
         pytest.param(0, 2, 1, True, id="pending"),
     ],
@@ -2513,12 +2656,15 @@ def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, ex
     pool._resource_bank = SimpleNamespace(
         get_actor_output_counts=lambda actor_id: ActorOutputCounts.from_live(live)
     )
-    pool.output_bytes_limit = lambda actor_id: 100
+    pool.object_store_budget = lambda actor_id: 100
     pool.output_count_limit = lambda actor_id: 4
+    pool._inputs_moved = False
 
     budget = pool.output_pull_budget("a", count_withheld=count_withheld)
     assert (budget.bytes_to_read, budget.blocks_to_read) == expected
-    backpressured, without_withheld = pool._recompute_output_backpressure("a")
+    backpressured, without_withheld = pool._recompute_output_backpressure(
+        "a", ActorOutputCounts.from_live(live)
+    )
     assert (backpressured if count_withheld else without_withheld) is (
         expected == (0, 0)
     )

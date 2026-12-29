@@ -217,13 +217,13 @@ class ActorOnlyRecorders:
             "Cumulative count, per operator, of output-limit overshoots by "
             "kind: 'block_size' (a produced block exceeded 150% of its target "
             "block size) and 'output_bytes' (an actor's outstanding output "
-            "exceeded 150% of its output-bytes limit)."
+            "exceeded 150% of its object store budget)."
         ),
         tag_keys=ActorOnlyTags.DATASET_OPERATOR_KIND.value,
     )
 
     # Lineage reconstruction. A re-made block is withheld until its child's
-    # whole input set is back, charged against its actor's output budget; when
+    # whole input set is back, charged against its actor's object store budget; when
     # that wedges actors for good, the hatch grants one of them more room.
     op_withheld_outputs = Gauge(
         "data_actor_only_operator_withheld_outputs",
@@ -372,8 +372,8 @@ class ActorOnlyMetrics:
         self._record_overshoot(op_tag, kind="block_size")
 
     def record_output_limit_overshoot(self, op_tag: str) -> None:
-        """An actor's outstanding output exceeded 150% of its output-bytes
-        limit."""
+        """An actor's outstanding output exceeded 150% of its object store
+        budget."""
         self._record_overshoot(op_tag, kind="output_bytes")
 
     def _record_overshoot(self, op_tag: str, *, kind: str) -> None:
@@ -630,7 +630,7 @@ class ActorOnlyMetrics:
                 ObjStoreUnit.BLOCKS: [],
             }
             for actor_id in pool.get_logical_ids():
-                bytes_limit = pool.output_bytes_limit(actor_id)
+                bytes_limit = pool.object_store_budget(actor_id)
                 blocks_limit = pool.output_count_limit(actor_id)
                 if math.isfinite(bytes_limit):
                     limits_by_unit[ObjStoreUnit.BYTES].append(bytes_limit)
