@@ -6,7 +6,7 @@ from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.arrow_file_scanner import ArrowFileScanner
 from ray.data._internal.datasource_v2.common.file_pruners import (
-    PartitionPredicatePruner,
+    _partition_predicate_pruner,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     combine_predicates,
@@ -140,13 +140,8 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
 
     @override
     def _create_partition_pruner(self) -> Optional[FilePruner]:
-        if self.partitioning is None or self.partition_predicate is None:
-            return None
-        return PartitionPredicatePruner(
-            self.partitioning,
-            self.partition_predicate,
-            schema=self.schema,
-            keep_unknown=True,
+        return _partition_predicate_pruner(
+            self.partitioning, self.partition_predicate, self.schema
         )
 
     def read_schema(self) -> pa.Schema:

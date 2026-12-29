@@ -1,3 +1,4 @@
+import math
 from enum import Enum
 from functools import cached_property, partial
 from typing import (
@@ -159,6 +160,14 @@ class FileReader(Reader[FileManifest]):
             synthesized_columns
         )
         self._schema = schema
+        # Adaptive batch sizing: ``None`` for ``_explicit_batch_size`` and
+        # ``_target_block_size`` unless a subclass sets them. ``_sampled_batch_size``
+        # stays ``None`` until the first read sizes batches. Not an ``object()``
+        # sentinel: a reader pickled before its first read would get a copy
+        # that no longer compares identical to it.
+        self._explicit_batch_size: Optional[int] = None
+        self._target_block_size: Optional[int] = None
+        self._sampled_batch_size: Optional[int] = None
 
     @cached_property
     def _partition_keys(self) -> Set[str]:
@@ -409,18 +418,32 @@ class FileReader(Reader[FileManifest]):
     def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
         """Return the batch size to use for scanning.
 
-        Subclasses can override this to implement adaptive batch sizing, using
-        the ``manifest`` (e.g. footer-derived per-chunk stats) to avoid re-I/O.
+        Uses the explicit size, a cached estimate, or a metadata estimate from
+        :meth:`_estimate_batch_size`, falling back to ``self._batch_size``.
         """
-        return self._batch_size
+        if self._explicit_batch_size is not None:
+            return self._explicit_batch_size
+        if self._sampled_batch_size is not None:
+            return self._sampled_batch_size
+        if self._target_block_size is None:
+            return self._batch_size
+        estimated = self._estimate_batch_size(dataset=dataset, manifest=manifest)
+        batch_size = self._batch_size if estimated is None else estimated
+        self._sampled_batch_size = batch_size
+        return batch_size
+
+    def _estimate_batch_size(
+        self, dataset: pds.Dataset, manifest: FileManifest
+    ) -> Optional[int]:
+        """Estimate the first batch's row count from metadata, or ``None``."""
+        return None
 
     def _on_batch_read(self, table: pa.Table) -> None:
-        """Hook called after each batch is read.
-
-        Subclasses can override this to update internal state (e.g., refine
-        batch size estimates from actual data).
-        """
-        pass
+        """Refine the adaptive batch size from the batch just read."""
+        if self._target_block_size is None or table.nbytes == 0 or table.num_rows == 0:
+            return
+        row_size = table.nbytes / table.num_rows
+        self._sampled_batch_size = max(math.ceil(self._target_block_size / row_size), 1)
 
     def _arrow_scanner_kwargs(self) -> dict:
         """Additional keyword arguments passed to ``pds.Dataset.scanner()``.

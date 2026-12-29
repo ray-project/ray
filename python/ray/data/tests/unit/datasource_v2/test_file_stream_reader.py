@@ -446,6 +446,21 @@ def test_datasource_lists_empty_files(tmp_path):
     assert listed == [[(str(empty), 0)], [(str(empty), 0)]]
 
 
+def test_reader_replaces_same_named_synthesized_column(tmp_path):
+    path = _write(tmp_path / "a.txt", "a\n")
+    reader = LineReader(synthesized_columns=(PathColumn(name="line"),))
+    table = pa.concat_tables(list(reader.read(manifest_of(path))))
+    assert table.column_names == ["line"]
+    assert table.column("line").to_pylist() == [str(path)]
+
+
+def test_reader_keeps_columns_not_in_planned_schema(tmp_path):
+    path = _write(tmp_path / "a.txt", "a\n")
+    reader = LineReader(schema=pa.schema([("year", pa.string())]))
+    table = pa.concat_tables(list(reader.read(manifest_of(path))))
+    assert table.column_names == ["year", "line"]
+
+
 if __name__ == "__main__":
     import sys
 

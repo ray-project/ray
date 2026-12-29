@@ -77,6 +77,43 @@ def _raise_on_partition_field_clash(partition_names, column_names) -> None:
             )
 
 
+def _fill_missing_planned_columns(
+    table: pa.Table, schema: Optional[pa.Schema], wanted: Optional[Set[str]]
+) -> pa.Table:
+    """Null-fill planned columns this file lacks, in schema order; keep extras."""
+    if schema is None:
+        return table
+    num_rows = table.num_rows
+    for field in schema:
+        if field.name in table.column_names:
+            continue
+        if wanted is not None and field.name not in wanted:
+            continue
+        table = table.append_column(field.name, pa.nulls(num_rows, type=field.type))
+    planned = [name for name in schema.names if name in table.column_names]
+    extra = [name for name in table.column_names if name not in schema.names]
+    return table.select(planned + extra)
+
+
+def _append_synthesized_columns(
+    table: pa.Table,
+    unit: ReadUnit,
+    rows_before: int,
+    synthesized_columns: Sequence[SynthesizedColumn],
+    wanted: Optional[Set[str]],
+) -> pa.Table:
+    """Append the wanted synthesized columns, replacing any of the same name."""
+    num_rows = table.num_rows
+    position = ReadUnitPosition(unit=unit, rows_before=rows_before)
+    for column in synthesized_columns:
+        if wanted is not None and column.name not in wanted:
+            continue
+        if column.name in table.column_names:
+            table = table.drop([column.name])
+        table = table.append_column(column.name, column.compute(position, num_rows))
+    return table
+
+
 @DeveloperAPI
 class FileStreamReader(Reader[FileManifest], ABC):
     """Reads each file of a manifest as one byte stream, one file at a time.
@@ -236,8 +273,10 @@ class FileStreamReader(Reader[FileManifest], ABC):
         num_rows = table.num_rows
         unit = ReadUnit(id=path, source=path, count=1)
         table = self._append_partition_columns(table, path, wanted)
-        table = self._append_synthesized_columns(table, unit, rows_before, wanted)
-        table = self._fill_missing_planned_columns(table, wanted)
+        table = _append_synthesized_columns(
+            table, unit, rows_before, self._synthesized_columns, wanted
+        )
+        table = _fill_missing_planned_columns(table, self._schema, wanted)
         if self._columns is not None:
             produced = set(table.column_names)
             kept = [c for c in self._columns if c in produced]
@@ -251,24 +290,6 @@ class FileStreamReader(Reader[FileManifest], ABC):
             table = table.select(kept)
         raise_on_pickle_object_columns(table)
         return table
-
-    def _fill_missing_planned_columns(
-        self, table: pa.Table, wanted: Optional[Set[str]]
-    ) -> pa.Table:
-        """Null-fill planned columns this file's path lacks, in schema order."""
-        schema = self._schema
-        if schema is None:
-            return table
-        num_rows = table.num_rows
-        for field in schema:
-            if field.name in table.column_names:
-                continue
-            if wanted is not None and field.name not in wanted:
-                continue
-            table = table.append_column(field.name, pa.nulls(num_rows, type=field.type))
-        planned = [name for name in schema.names if name in table.column_names]
-        extra = [name for name in table.column_names if name not in schema.names]
-        return table.select(planned + extra)
 
     def _append_partition_columns(
         self, table: pa.Table, path: str, wanted: Optional[Set[str]]
@@ -295,24 +316,6 @@ class FileStreamReader(Reader[FileManifest], ABC):
             table = table.append_column(
                 name, _broadcast_partition_value(name, value, num_rows, self._schema)
             )
-        return table
-
-    def _append_synthesized_columns(
-        self,
-        table: pa.Table,
-        unit: ReadUnit,
-        rows_before: int,
-        wanted: Optional[Set[str]],
-    ) -> pa.Table:
-        """Append the wanted synthesized columns, replacing any of the same name."""
-        num_rows = table.num_rows
-        position = ReadUnitPosition(unit=unit, rows_before=rows_before)
-        for column in self._synthesized_columns:
-            if wanted is not None and column.name not in wanted:
-                continue
-            if column.name in table.column_names:
-                table = table.drop([column.name])
-            table = table.append_column(column.name, column.compute(position, num_rows))
         return table
 
 
