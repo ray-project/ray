@@ -72,11 +72,12 @@ def test_reads_rows_appended_after_start(iceberg_table):
     ds = _read(catalog_kwargs, start_snapshot_id=first, end_snapshot_id=second)
     assert _ids(ds) == [2, 3]
 
-    # Without an end, the read runs to the current snapshot. The count comes
-    # from the rows read, not from the snapshot summary, which counts all five.
+    # Without an end, the read runs to the current snapshot. Count before
+    # reading, when the snapshot summary, which counts all five rows, would
+    # otherwise answer.
     ds = _read(catalog_kwargs, start_snapshot_id=first)
-    assert _ids(ds) == [2, 3, 4]
     assert ds.count() == 3
+    assert _ids(ds) == [2, 3, 4]
 
 
 @needs_incremental_scan
