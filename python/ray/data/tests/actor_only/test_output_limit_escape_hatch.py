@@ -4,7 +4,7 @@ Fake-driven: the hatch only reads a handful of operator methods and one
 ResourceBank field, so the fakes implement exactly that surface.
 """
 from types import SimpleNamespace
-from typing import Any, Collection, cast
+from typing import Any, Collection, Dict, cast
 
 import pytest
 from typing_extensions import override
@@ -14,7 +14,11 @@ from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.output_splitter import OutputSplitter
-from ray.data._internal.execution.resource_bank import LiveObjStore, ResourceBankBase
+from ray.data._internal.execution.resource_bank import (
+    ActorOutputCounts,
+    LiveObjStore,
+    ResourceBankBase,
+)
 from ray.data._internal.execution.util import make_ref_bundles
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
@@ -120,6 +124,10 @@ class _FakeActorPoolOp(_FakeQueueOp, ExperimentalActorPoolMapOperator):
     @override
     def relieve_withheld_deadlock(self) -> bool:
         return self.withheld_wedge
+
+    @override
+    def relieve_undrainable_budget_deadlock(self) -> bool:
+        return False
 
     @property
     # pyrefly: ignore[bad-override]  # partial test double
@@ -288,9 +296,10 @@ def test_budget_check_counts_only_working_actors():
     """Condition (b) of the hatch reads the operator's budget check. Only
     actors with tasks in flight count: an idle actor (e.g. one the sizer just
     added) keeps a full, untouched budget that relieves nothing, so a stall on
-    the working actors must still read as "not enough budget"."""
+    the working actors must still read as "not enough budget". Inputs charged
+    to an actor's budget (moved inputs) take room like prebuffered outputs."""
 
-    def _op(states, prebuffered_bytes):
+    def _op(states, prebuffered_bytes, charged_input_bytes=None):
         bank = SimpleNamespace(
             live_object_store=lambda actor_id: LiveObjStore(
                 num_prebuffered_output_bytes=prebuffered_bytes.get(actor_id, 0),
@@ -299,7 +308,10 @@ def test_budget_check_counts_only_working_actors():
         )
         return SimpleNamespace(
             actor_pool=SimpleNamespace(
-                alive_actor_states_by_node=lambda: {"n1": states}
+                alive_actor_states_by_node=lambda: {"n1": states},
+                input_bytes_charged_to_object_store_budget=lambda actor_id: (
+                    charged_input_bytes or {}
+                ).get(actor_id, 0),
             ),
             resource_bank=bank,
             object_store_budget_for_actor=lambda actor_id: 100,
@@ -317,8 +329,85 @@ def test_budget_check_counts_only_working_actors():
     ok = SimpleNamespace(num_tasks_in_flight=1)
     stalled_and_ok = _op({"busy": busy, "ok": ok}, {"busy": 300, "ok": 10})
     assert check(cast(Any, stalled_and_ok)) is True
+    # Its moved inputs fill the rest of its budget: stalled.
+    ok_but_full = _op({"busy": busy, "ok": ok}, {"busy": 300, "ok": 10}, {"ok": 90})
+    assert check(cast(Any, ok_but_full)) is False
     # Nothing working: nothing is stalled.
     assert check(cast(Any, _op({"idle": idle}, {}))) is True
+
+
+_BACKED_TRIES = [
+    ("stuck1", "within_node_budget"),
+    ("stuck2", "within_node_budget"),
+    ("stuck_n2", "within_node_budget"),
+    ("stuck_n3", "within_node_budget"),
+]
+
+
+@pytest.mark.parametrize(
+    "free_bytes_by_node, expected_unbacked",
+    [
+        pytest.param({"n1": 100, "n2": 100, "n3": 100}, [], id="free_store_funds_all"),
+        pytest.param(
+            {"n1": 0, "n2": 0, "n3": 100},
+            [("stuck1", "immediate")],
+            id="node_without_room_falls_back_while_another_node_is_funded",
+        ),
+        pytest.param(
+            {"n1": 0, "n2": 0, "n3": 0},
+            [("stuck1", "immediate"), ("stuck_n3", "immediate")],
+            id="one_unbacked_grant_per_node_without_one",
+        ),
+    ],
+)
+def test_undrainable_budget_deadlock_grants(free_bytes_by_node, expected_unbacked):
+    """Actors whose moved inputs and prebuffered outputs fill their budget are
+    granted the shortfall plus one output within their node's budget (free
+    store, then peers' unused budget), even while other actors have room. On a
+    node where none can be funded that way, one actor gets it unbacked, and
+    never on a node where an actor already holds such a grant (n2's holder)."""
+    node_by_actor = {
+        "copied": "n1",
+        "ok": "n1",
+        "stuck1": "n1",
+        "stuck2": "n1",
+        "holder": "n2",
+        "stuck_n2": "n2",
+        "stuck_n3": "n3",
+    }
+    input_bytes = {"ok": 50, "stuck1": 90, "stuck2": 90, "stuck_n2": 90, "stuck_n3": 90}
+    grants = []
+
+    def grant(actor_id, *, num_bytes, funding, **kwargs):
+        assert num_bytes == 15  # 90 inputs + 20 prebuffered - 100 budget + 5
+        grants.append((actor_id, funding.value))
+        free = free_bytes_by_node[node_by_actor[actor_id]]
+        return num_bytes if funding.value == "immediate" or num_bytes <= free else 0
+
+    states_by_node: Dict[str, Dict[str, None]] = {}
+    for actor_id, node_id in node_by_actor.items():
+        states_by_node.setdefault(node_id, {})[actor_id] = None
+    op = SimpleNamespace(
+        actor_pool=SimpleNamespace(
+            alive_actor_states_by_node=lambda: states_by_node,
+            input_bytes_charged_to_object_store_budget=lambda actor_id: (
+                input_bytes.get(actor_id, 0)
+            ),
+            grant_output_headroom=grant,
+            holds_headroom=lambda actor_id, reason: actor_id == "holder",
+        ),
+        resource_bank=SimpleNamespace(
+            get_actor_output_counts=lambda actor_id: ActorOutputCounts(
+                prebuffered_bytes=20
+            ),
+            bytes_per_output_estimate=lambda op, node_id: 5,
+        ),
+        object_store_budget_for_actor=lambda actor_id: 100,
+    )
+
+    relieve = ExperimentalActorPoolMapOperator.relieve_undrainable_budget_deadlock
+    assert relieve(cast(Any, op)) is True
+    assert grants == _BACKED_TRIES + expected_unbacked
 
 
 class _RemoteBundleSplitter(OutputSplitter):

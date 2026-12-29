@@ -455,6 +455,16 @@ class ActorOutputCounts(NamedTuple):
         return self.pulled_blocks + self.prebuffered_blocks
 
 
+class TaskBytesEstimate(NamedTuple):
+    """Expected object store bytes of one task of an actor's operator, from
+    ``ResourceBankBase.task_bytes_estimate``."""
+
+    # One input bundle.
+    input_bytes: float = 0.0
+    # One output block.
+    output_bytes: float = 0.0
+
+
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
 class TaskInfo:
     # None for actorless ops (read/input/limit). They generate
@@ -924,6 +934,17 @@ class PerOpNodeStats(PerOpStats):
             op=self.op, node_id=self.node_id
         )
 
+    def bytes_per_input_estimate(self) -> float:
+        """Expected bytes of one input bundle of a task of this operator.
+
+        Uses the operator's mean over the tasks submitted so far. Before the
+        first one, a bundle is taken to be one block of the cold output size
+        (``cold_bytes_per_output``).
+        """
+        return self.op.metrics.average_bytes_inputs_per_task or cold_bytes_per_output(
+            op=self.op, node_id=self.node_id
+        )
+
 
 @dataclass(kw_only=True)
 class ClusterStats:
@@ -1312,6 +1333,11 @@ class ResourceBankBase(ABC):
     def bytes_per_output_estimate(
         self, *, op: PhysicalOperator, node_id: NodeIdStr
     ) -> float:
+        raise NotImplementedError
+
+    def task_bytes_estimate(self, *, actor_id: ActorId) -> TaskBytesEstimate:
+        """Expected bytes of one input bundle and one output block of a task
+        on ``actor_id``."""
         raise NotImplementedError
 
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
@@ -1740,6 +1766,25 @@ class ResourceBank(ResourceBankBase):
         if actor_info is None:
             return ActorOutputCounts()
         return actor_info.get_output_counts()
+
+    @override
+    def task_bytes_estimate(self, *, actor_id: ActorId) -> TaskBytesEstimate:
+        """See ``PerOpNodeStats.bytes_per_input_estimate`` and
+        ``bytes_per_output_estimate``."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        op_stats = self.stats.actor_to_operator.get(actor_id)
+        # Protect against pending actors.
+        if op_stats is None:
+            return TaskBytesEstimate()
+        actor_info = op_stats.actors.get_actor_info(actor_id=actor_id)
+        if actor_info is None:
+            return TaskBytesEstimate()
+        op_node_stats = actor_info.op_node_stats
+        return TaskBytesEstimate(
+            input_bytes=op_node_stats.bytes_per_input_estimate(),
+            output_bytes=op_node_stats.bytes_per_output_estimate(),
+        )
 
     @override
     def live_object_store(
