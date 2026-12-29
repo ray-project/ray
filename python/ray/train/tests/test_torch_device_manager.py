@@ -380,6 +380,10 @@ def test_setup_tpu_multislice():
         assert tpu_env_vars["MEGASCALE_SLICE_ID"] == ("0" if rank < 8 else "1")
 
 
+@pytest.mark.skipif(
+    not is_v2_enabled(),
+    reason="TPU device manager and backend are V2-only features.",
+)
 def test_setup_tpu_multislice_respects_chips_per_vm():
     """Verify _TorchBackend._setup_tpu_multislice assigns slice IDs using the TPU count resolved from chips_per_vm."""
     # Real ScalingConfig: 4 workers across 2 two-VM v6e 2x4 slices -> [0, 0, 1, 1].

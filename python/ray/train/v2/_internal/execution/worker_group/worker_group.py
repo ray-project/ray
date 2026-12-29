@@ -645,11 +645,19 @@ class WorkerGroup(ExecutionGroup):
                 accelerator_version = get_tpu_version_from_type(
                     scaling_config.accelerator_type
                 )
+                # worker_group_context.resources_per_worker comes from
+                # ScalingConfig._resources_per_worker_not_none, which drops zero
+                # entries; pass CPU=0 explicitly so SlicePlacementGroup does not
+                # add its default 1 CPU per bundle.
+                resources_per_bundle = {
+                    "CPU": 0,
+                    **worker_group_context.resources_per_worker,
+                }
                 spg = SlicePlacementGroup(
                     topology=scaling_config.topology,
                     accelerator_version=accelerator_version,
                     num_slices=worker_group_context.num_slices,
-                    resources_per_bundle=worker_group_context.resources_per_worker,
+                    resources_per_bundle=resources_per_bundle,
                     strategy=worker_group_context.placement_strategy,
                     head_reservation_timeout_s=self._worker_group_start_timeout_s,
                     chips_per_vm=scaling_config.chips_per_vm,

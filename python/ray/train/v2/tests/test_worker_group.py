@@ -1,5 +1,6 @@
 import collections
 import dataclasses
+import itertools
 import os
 import time
 from typing import Dict, List, Optional
@@ -9,10 +10,15 @@ import pytest
 
 import ray
 import ray.train.health as health
+import ray.util.tpu as tpu_util
 from ray._common.test_utils import SignalActor, wait_for_condition
+from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray._private.state import state as ray_state
 from ray.exceptions import RayActorError, RayTaskError
 from ray.runtime_env import RuntimeEnv
+from ray.train._internal.autoscaling_coordinator_client import (
+    build_train_resource_request,
+)
 from ray.train.health._internal.probe_utils import ScheduledProbe
 from ray.train.health.probe import ProbeResult, WorkerProbe
 from ray.train.v2._internal.callbacks import backend_setup
@@ -45,7 +51,7 @@ from ray.train.v2._internal.execution.worker_group import (
     WorkerGroupContext,
     WorkerGroupState,
 )
-from ray.train.v2._internal.util import ObjectRefWrapper
+from ray.train.v2._internal.util import ObjectRefWrapper, bundle_to_remote_args
 from ray.train.v2.api.config import RunConfig, ScalingConfig
 from ray.train.v2.tests.util import DummyObjectRefWrapper, create_dummy_run_context
 from ray.util.state import list_actors
@@ -438,6 +444,89 @@ def test_tpu_slice_placement_group_forwards_chips_per_vm(monkeypatch):
     monkeypatch.setattr(wg_mod, "SlicePlacementGroup", _raise_value_error)
     with pytest.raises(ValueError, match="invalid TPU config"):
         wg._create_placement_group(tpu_scaling_config, wg._worker_group_context)
+
+
+@pytest.mark.parametrize(
+    "resources_per_worker, expected_cpu, num_workers, chips_per_vm, num_slices",
+    [
+        pytest.param(None, 1, 2, 4, 1, id="omitted_keeps_default_cpu"),
+        pytest.param({}, 0, 2, 4, 1, id="empty_dict_zero_cpu"),
+        pytest.param({"CPU": 0}, 0, 2, 4, 1, id="explicit_int_zero_cpu"),
+        pytest.param({"CPU": 0.0}, 0, 2, 4, 1, id="explicit_float_zero_cpu"),
+        pytest.param({"CPU": 2}, 2, 2, 4, 1, id="explicit_positive_cpu"),
+        pytest.param({"custom": 1}, 0, 2, 4, 1, id="custom_only_zero_cpu"),
+        pytest.param({"CPU": 0, "TPU": 4}, 0, 2, 4, 1, id="explicit_tpu_zero_cpu"),
+        pytest.param({"TPU": 4}, 0, 2, 4, 1, id="explicit_tpu_omitted_cpu"),
+        pytest.param({"CPU": 0}, 0, 4, 4, 2, id="multi_slice_zero_cpu"),
+        pytest.param({"CPU": 0}, 0, 1, 8, 1, id="single_host_zero_cpu"),
+    ],
+)
+def test_tpu_slice_placement_group_cpu_matches_coordinator(
+    monkeypatch,
+    resources_per_worker,
+    expected_cpu,
+    num_workers,
+    chips_per_vm,
+    num_slices,
+):
+    """SlicePlacementGroup bundles must match Train's normalized CPU request
+    (including keeping 1 CPU when omitted and 0 CPUs when explicitly zero or
+    omitted from a supplied dict) so placement matches the coordinator and
+    worker actor options."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    slice_counter = itertools.count()
+    captured_bundles = []
+
+    def _fake_placement_group(*args, **kwargs):
+        captured_bundles.append(kwargs["bundles"])
+        return MagicMock()
+
+    monkeypatch.setattr(
+        tpu_util,
+        "reserve_tpu_slice",
+        lambda *args, **kwargs: (f"slice-{next(slice_counter)}", MagicMock()),
+    )
+    monkeypatch.setattr(tpu_util, "placement_group", _fake_placement_group)
+
+    scaling_config = ScalingConfig(
+        num_workers=num_workers,
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        topology="2x4",
+        chips_per_vm=chips_per_vm,
+        resources_per_worker=resources_per_worker,
+    )
+    normalized_resources = scaling_config._resources_per_worker_not_none
+    original_normalized = normalized_resources.copy()
+    coordinator_bundles, _ = build_train_resource_request(scaling_config, num_workers)
+    actor_args = bundle_to_remote_args(normalized_resources)
+
+    run_ctx = dataclasses.replace(
+        create_dummy_run_context(), scaling_config=scaling_config
+    )
+    wg = _default_inactive_worker_group(
+        train_run_context=run_ctx,
+        worker_group_context=_default_worker_group_context(
+            num_workers=num_workers,
+            resources_per_worker=normalized_resources,
+            num_slices=num_slices,
+        ),
+    )
+    wg._create_placement_group(scaling_config, wg._worker_group_context)
+
+    assert len(captured_bundles) == 1
+    bundles = captured_bundles[0]
+    assert len(bundles) == num_workers
+    assert normalized_resources == original_normalized
+
+    expected_total_cpu = expected_cpu * num_workers
+    assert scaling_config.total_resources.get("CPU", 0) == expected_total_cpu
+    assert sum(b.get("CPU", 0) for b in coordinator_bundles) == expected_total_cpu
+    assert actor_args["num_cpus"] * num_workers == expected_total_cpu
+    assert sum(b.get("CPU", 0) for b in bundles) == expected_total_cpu
+    assert [
+        {k: v for k, v in b.items() if v != 0} for b in bundles
+    ] == coordinator_bundles
 
 
 def test_worker_group_start_cleans_up_pg_on_base_exception(monkeypatch):
