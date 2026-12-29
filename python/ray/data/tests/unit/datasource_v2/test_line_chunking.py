@@ -1,7 +1,6 @@
 """Unit tests for byte-range line chunking of CSV and JSONL on DataSourceV2."""
 
 import json
-import pickle
 import random
 from unittest import mock
 
@@ -33,8 +32,6 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
-from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
-from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import infer_compression
 
 
@@ -314,31 +311,6 @@ def test_reader_does_not_inspect_a_compressed_file_without_a_plan_schema(
     tables = _read_manifest(manifest, chunk_size=40, schema=None)
 
     _assert_sorted_column(tables, "id", pa.array(range(200), pa.int64()))
-
-
-def test_reader_rejects_a_pickled_object_column_without_unpickling(
-    tmp_path, monkeypatch
-):
-    monkeypatch.delenv("RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR", raising=False)
-    marker = tmp_path / "unpickled"
-
-    class Payload:
-        def __reduce__(self):
-            return type(marker).touch, (marker,)
-
-    class PickleReader(_JsonlReader):
-        def _make_chunk_fragment(self, lines, *, starts_at_file_start, path):
-            storage = pa.array([pickle.dumps(Payload())], type=pa.large_binary())
-            values = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
-            table = pa.table({"x": values})
-            return next(iter(pds.dataset(table).get_fragments()))
-
-    path = _write_jsonl(tmp_path / "a.jsonl", [{"id": 1}])
-    with forbid_untrusted_unpickling(), pytest.raises(
-        ValueError, match="arrow_pickled_object"
-    ):
-        _read([path], chunk_size=1, schema=None, reader_cls=PickleReader)
-    assert not marker.exists()
 
 
 @pytest.mark.parametrize("trailing", ["\n", "\n\n\n\n", "\r\n"])

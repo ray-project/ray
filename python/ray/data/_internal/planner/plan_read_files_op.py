@@ -2,8 +2,8 @@
 
 ``ReadFiles`` consumes ``FileManifest`` blocks from an upstream
 ``ListFiles`` physical op. This planner wires one map transform —
-``do_read`` — that calls ``scanner.create_reader().read(manifest)`` for
-each incoming bucket.
+``do_read`` — that reads each incoming bucket with the reader from
+``scanner.create_reader()``, through ``guarded_read``.
 
 V2 reads never rename columns at the read stage; column renaming is
 always handled by a ``Project`` operator above ``ReadFiles``.
@@ -21,10 +21,10 @@ same dispatch shape V1 uses for ``plan_read_op_with_checkpoint_filter``.
 from __future__ import annotations
 
 import logging
-from functools import partial
 from typing import Iterable, List
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.reader import guarded_read
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -34,10 +34,7 @@ from ray.data._internal.execution.operators.map_transformer import (
 )
 from ray.data._internal.logical.operators import ReadFiles
 from ray.data._internal.output_buffer import OutputBlockSizeOption
-from ray.data._internal.untrusted_unpickling import (
-    forbid_untrusted_unpickling,
-    guard_iterator,
-)
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data.block import Block
 from ray.data.context import DataContext
 
@@ -72,9 +69,10 @@ def plan_read_files_op(
                 manifest = scanner.prune_input_split(FileManifest(block))
             if len(manifest) == 0:
                 continue
-            # Forbid unpickling flag set around the reader only; ``block_udf`` and fused
-            # downstream transforms run between yields, unguarded.
-            for table in guard_iterator(partial(reader.read, manifest)):
+            # ``guarded_read`` sets the forbid flag around the reader only;
+            # ``block_udf`` and fused downstream transforms run between yields,
+            # unguarded.
+            for table in guarded_read(reader, manifest):
                 if block_udf is not None:
                     table = block_udf(table)
                 yield table

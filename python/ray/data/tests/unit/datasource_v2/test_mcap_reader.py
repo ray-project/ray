@@ -38,7 +38,7 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
 from ray.data._internal.datasource_v2.formats.mcap.mcap_scanner import MCAPScanner
 from ray.data._internal.datasource_v2.formats.mcap.mcap_summary import message_row_id
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.untrusted_unpickling import guard_iterator
+from ray.data._internal.datasource_v2.interfaces.reader import guarded_read
 from ray.data.tests.unit.datasource_v2.mcap_testing import (
     BASE_TIME,
     CHUNKED_FILE_MESSAGES,
@@ -183,8 +183,7 @@ def read_task_with(scanner, datasource, max_errored_blocks=1):
     task = as_read_task(*list_manifests(datasource, preserve_order=True))
     tables = []
     with pytest.raises(Exception) as error:
-        # The read operator runs the reader with unpickling forbidden.
-        for table in guard_iterator(lambda: scanner.create_reader().read(task)):
+        for table in guarded_read(scanner.create_reader(), task):
             tables.append(table)
     return tables, error.value
 
