@@ -1,8 +1,9 @@
 """Catalog connectors for Ray Data readers.
 
-A :class:`Catalog` resolves a table name into a readable source (location +
-credentials) for a reader such as :func:`ray.data.read_delta`,
-:func:`ray.data.read_parquet`, or :func:`ray.data.read_iceberg`.
+A :class:`Catalog` resolves a table name, or a volume path, into a readable
+source (location + credentials) for a reader such as
+:func:`ray.data.read_delta`, :func:`ray.data.read_parquet`, or
+:func:`ray.data.read_iceberg`.
 """
 
 import logging
@@ -53,6 +54,23 @@ _AZURE_STORAGE_SAS_TOKEN_OPTION = "azure_storage_sas_token"
 # PyIceberg introduced Basic and noop REST auth managers in 0.10.0.
 _GRAVITINO_PYICEBERG_VERSION_MIN = "0.10.0"
 
+_VOLUMES_PREFIX = "/Volumes/"
+
+
+def _split_volume_path(path: str) -> Tuple[str, str]:
+    """Split ``/Volumes/<catalog>/<schema>/<volume>/<path>``.
+
+    Returns ``("<catalog>.<schema>.<volume>", "<path>")``. The path is empty at
+    the volume root.
+    """
+    parts = path[len(_VOLUMES_PREFIX) :].rstrip("/").split("/")
+    if len(parts) < 3 or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(
+            "Expected a volume path like "
+            f"/Volumes/<catalog>/<schema>/<volume>/<path>, got {path!r}."
+        )
+    return ".".join(parts[:3]), "/".join(parts[3:])
+
 
 def _parse_azure_url(url: str) -> Tuple[str, str, str]:
     """Split ``abfss://<container>@<account>.dfs.core.windows.net/<key>``.
@@ -89,11 +107,13 @@ def _normalize_host(host: str) -> str:
 
 @PublicAPI(stability="alpha")
 class ReaderFormat(str, Enum):
-    """Which reader is asking the catalog to resolve a table."""
+    """Which reader is asking the catalog to resolve a table or path."""
 
     DELTA = "delta"
     PARQUET = "parquet"
     ICEBERG = "iceberg"
+    # Other file readers, such as `read_images` and `read_binary_files`.
+    FILES = "files"
 
 
 @DeveloperAPI
@@ -125,6 +145,7 @@ class ResolvedSource:
     * ``read_delta``:   ``path`` + (``storage_options`` and/or ``filesystem``)
     * ``read_parquet``: ``path`` + ``filesystem``
     * ``read_iceberg``: ``catalog_kwargs`` + ``table_identifier``
+    * ``read_images``, ``read_binary_files``: ``path`` + ``filesystem``
 
     Unused fields are ``None``.
     """
@@ -155,7 +176,8 @@ class Catalog(ABC):
         """Resolve ``table`` for the given ``reader`` and access ``mode``.
 
         Args:
-            table: The name of the table to resolve.
+            table: The name of the table to resolve, or a volume path for catalogs
+                that have volumes.
             reader: The reader that asks for the table. It determines which fields of
                 the result are set.
             mode: Whether to vend read or write credentials.
@@ -176,6 +198,13 @@ class DatabricksUnityCatalog(Catalog):
     returns configuration pointing PyIceberg at Unity Catalog's Iceberg REST
     catalog endpoint.
 
+    It also resolves volume paths, ``/Volumes/<catalog>/<schema>/<volume>/<path>``,
+    for :func:`~ray.data.read_parquet`, :func:`~ray.data.read_images` and
+    :func:`~ray.data.read_binary_files`, with read-only credentials from Unity
+    Catalog's volume credential vending. Databricks has that API in Public
+    Preview. It needs ``databricks-sdk>=0.106.0`` and ``READ VOLUME`` on the
+    volume. Writing to volumes isn't supported.
+
     Args:
         url: Databricks workspace URL (e.g.
             ``"https://dbc-XXXX.cloud.databricks.com"``). Required unless
@@ -186,7 +215,7 @@ class DatabricksUnityCatalog(Catalog):
             :class:`~ray.data._internal.datasource.databricks_credentials.DatabricksCredentialProvider`.
             If provided, ``url``/``token`` are ignored.
         region: AWS region for S3 access (e.g. ``"us-west-2"``). Required for
-            AWS-backed tables; not needed for Azure/GCP.
+            AWS-backed tables and volumes; not needed for Azure/GCP.
 
     Example:
         >>> import ray
@@ -197,6 +226,9 @@ class DatabricksUnityCatalog(Catalog):
         ... )
         >>> ds = ray.data.read_delta(  # doctest: +SKIP
         ...     "main.sales.transactions", catalog=catalog
+        ... )
+        >>> ds = ray.data.read_images(  # doctest: +SKIP
+        ...     "/Volumes/main/raw/landing/images", catalog=catalog
         ... )
     """
 
@@ -244,20 +276,77 @@ class DatabricksUnityCatalog(Catalog):
     ) -> ResolvedSource:
         assert reader is not None and isinstance(reader, ReaderFormat)
         assert mode is not None and isinstance(mode, CatalogAccessMode)
+        if table.startswith(_VOLUMES_PREFIX):
+            return self._resolve_volume(table, reader, mode)
         if reader is ReaderFormat.ICEBERG:
             return self._resolve_iceberg(table)
         if reader in (ReaderFormat.DELTA, ReaderFormat.PARQUET):
             return self._resolve_storage(table, reader, mode)
+        if reader is ReaderFormat.FILES:
+            raise ValueError(
+                "read_images and read_binary_files read Unity Catalog volumes. "
+                "Pass a path like /Volumes/<catalog>/<schema>/<volume>/<path>, "
+                f"not the table {table!r}."
+            )
         # Reached only if a new ReaderFormat is added without handling here.
         raise ValueError(f"DatabricksUnityCatalog does not support format={reader!r}")
 
-    # ---- storage-credential vending (delta / parquet) ----------------------
+    # ---- storage-credential vending (tables and volumes) -------------------
     def _resolve_storage(
         self, table: str, reader: ReaderFormat, mode: CatalogAccessMode
     ) -> ResolvedSource:
         table_info = self._get_table_info(table)
         creds, table_url = self._get_creds(table_info.table_id, mode)
+        source = self._source_from_creds(creds, table_url, reader)
+        source.data_format = self._infer_format(table_info, table_url)
+        return source
 
+    def _resolve_volume(
+        self, path: str, reader: ReaderFormat, mode: CatalogAccessMode
+    ) -> ResolvedSource:
+        if reader not in (ReaderFormat.PARQUET, ReaderFormat.FILES):
+            raise ValueError(
+                "Volume paths are for file readers such as read_parquet, "
+                "read_images and read_binary_files. Read Delta and Iceberg "
+                f"tables by table name, not {path!r}."
+            )
+        if mode is not CatalogAccessMode.READ:
+            raise ValueError("Writing to Unity Catalog volumes isn't supported.")
+        volume_name, sub_path = _split_volume_path(path)
+        try:
+            # pyrefly: ignore[missing-module-attribute]  # databricks-sdk>=0.106.0
+            from databricks.sdk.service.catalog import VolumeOperation
+        except ImportError as e:
+            raise ImportError(
+                "Reading Unity Catalog volumes requires databricks-sdk>=0.106.0. "
+                'Upgrade with `pip install -U "databricks-sdk>=0.106.0"`.'
+            ) from e
+
+        volume = self._call_with_token_refresh(
+            lambda w: w.volumes.read(name=volume_name)
+        )
+        creds = self._call_with_token_refresh(
+            lambda w: (
+                w.temporary_volume_credentials.generate_temporary_volume_credentials(
+                    volume_id=volume.volume_id,
+                    operation=VolumeOperation.READ_VOLUME,
+                )
+            )
+        )
+        # `url` is the volume's storage location; the path inside the volume
+        # goes under it.
+        url = creds.url.rstrip("/")
+        return self._source_from_creds(
+            creds, f"{url}/{sub_path}" if sub_path else url, reader
+        )
+
+    def _source_from_creds(
+        self, creds: Any, url: str, reader: ReaderFormat
+    ) -> ResolvedSource:
+        """Turn a table or volume credential response into a ``ResolvedSource``.
+
+        Both responses carry the same credential fields.
+        """
         # Vended credentials travel only inside the objects that use them: an
         # explicit pyarrow filesystem for the data files, and `storage_options`
         # for deltalake's object_store (the Delta transaction log read and the
@@ -265,7 +354,7 @@ class DatabricksUnityCatalog(Catalog):
         # They're never written to `os.environ` or the cluster `runtime_env`:
         # there they would override the instance role for every other cloud
         # access in the job, with a short-lived credential scoped to this one
-        # table, so writes to the user's own buckets would fail.
+        # table or volume, so writes to the user's own buckets would fail.
         filesystem = None
         storage_options = None
         if creds.aws_temp_credentials is not None:
@@ -296,14 +385,14 @@ class DatabricksUnityCatalog(Catalog):
         elif creds.azure_user_delegation_sas is not None:
             # Delta needs no filesystem -- the SAS travels in `storage_options`,
             # which deltalake's object_store reads and which pickles into the
-            # read tasks. Parquet is filesystem-only, so it needs an explicit
-            # `AzureFileSystem` carrying the SAS.
+            # read tasks. The file readers are filesystem-only, so they need an
+            # explicit `AzureFileSystem` carrying the SAS.
             storage_options = self._azure_storage_options(
                 creds.azure_user_delegation_sas
             )
-            if reader is ReaderFormat.PARQUET:
+            if reader in (ReaderFormat.PARQUET, ReaderFormat.FILES):
                 filesystem = self._build_azure_filesystem(
-                    table_url, creds.azure_user_delegation_sas
+                    url, creds.azure_user_delegation_sas
                 )
                 # Drop the `<container>@<account>.dfs.core.windows.net`
                 # authority. PyArrow only parses that Hadoop-style form when it
@@ -314,17 +403,14 @@ class DatabricksUnityCatalog(Catalog):
                 # and 404. The account lives on the filesystem object instead.
                 # Same reasoning as `_rewrite_azure_blob_https_url` in
                 # `datasource/path_util.py`.
-                table_url = _azure_url_without_authority(table_url)
+                url = _azure_url_without_authority(url)
         else:
             raise ValueError(
                 "No known credential type found in Databricks UC response."
             )
 
         return ResolvedSource(
-            path=table_url,
-            filesystem=filesystem,
-            storage_options=storage_options,
-            data_format=self._infer_format(table_info, table_url),
+            path=url, filesystem=filesystem, storage_options=storage_options
         )
 
     # ---- iceberg REST catalog ---------------------------------------------

@@ -22,7 +22,7 @@ from ray.data.tests.catalog_test_utils import FakeCatalog
 # conftest provides ray_start_regular_shared
 from ray.data.tests.conftest import *  # noqa: F401,F403
 
-pytest.importorskip("databricks.sdk")
+uc_sdk = pytest.importorskip("databricks.sdk.service.catalog")
 from databricks.sdk.service.catalog import (  # noqa: E402
     AwsCredentials,
     AzureUserDelegationSas,
@@ -30,6 +30,14 @@ from databricks.sdk.service.catalog import (  # noqa: E402
     GcpOauthToken,
     GenerateTemporaryTableCredentialResponse,
     TableInfo,
+    VolumeInfo,
+)
+
+# databricks-sdk added volume credential vending in 0.106.0. Ray's Python 3.11
+# CI images pin an older version.
+requires_volume_api = pytest.mark.skipif(
+    not hasattr(uc_sdk, "VolumeOperation"),
+    reason="Unity Catalog volumes need databricks-sdk>=0.106.0",
 )
 
 AWS_RESP = GenerateTemporaryTableCredentialResponse(
@@ -334,6 +342,164 @@ def test_resolve_gcp_delta_raises(uc_catalog, isolated_env):
 
 
 # ---------------------------------------------------------------------------
+# DatabricksUnityCatalog volumes
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def uc_volume_client():
+    """A faked workspace client that knows the volume ``main.raw.landing``."""
+    client = mock.MagicMock()
+    client.volumes.read.return_value = VolumeInfo(volume_id="vid-123")
+    with mock.patch.object(
+        DatabricksUnityCatalog, "_workspace_client", return_value=client
+    ):
+        yield client
+
+
+def _vend_volume_creds(client, **creds):
+    gen = client.temporary_volume_credentials.generate_temporary_volume_credentials
+    gen.return_value = uc_sdk.GenerateTemporaryVolumeCredentialResponse(**creds)
+    return gen
+
+
+@requires_volume_api
+@pytest.mark.parametrize("reader", [ReaderFormat.PARQUET, ReaderFormat.FILES])
+@pytest.mark.parametrize(
+    "creds,filesystem_type,expected_path",
+    [
+        (
+            dict(
+                url="s3://bucket/vol/",
+                aws_temp_credentials=AWS_RESP.aws_temp_credentials,
+            ),
+            pafs.S3FileSystem,
+            "s3://bucket/vol/docs",
+        ),
+        (
+            dict(
+                url="abfss://c@acct.dfs.core.windows.net/vol",
+                azure_user_delegation_sas=AzureUserDelegationSas(sas_token="sv=1"),
+            ),
+            pafs.AzureFileSystem,
+            # The account moves onto the filesystem, as for Parquet tables.
+            "abfs://c/vol/docs",
+        ),
+        (
+            dict(
+                url="gs://bucket/vol",
+                gcp_oauth_token=GcpOauthToken(oauth_token="ya29.tok"),
+                expiration_time=4102444800000,
+            ),
+            pafs.GcsFileSystem,
+            "gs://bucket/vol/docs",
+        ),
+    ],
+)
+def test_resolve_volume(
+    uc_catalog,
+    uc_volume_client,
+    isolated_env,
+    reader,
+    creds,
+    filesystem_type,
+    expected_path,
+):
+    gen = _vend_volume_creds(uc_volume_client, **creds)
+
+    resolved = uc_catalog.resolve("/Volumes/main/raw/landing/docs", reader=reader)
+
+    uc_volume_client.volumes.read.assert_called_once_with(name="main.raw.landing")
+    gen.assert_called_once_with(
+        volume_id="vid-123", operation=uc_sdk.VolumeOperation.READ_VOLUME
+    )
+    assert resolved.path == expected_path
+    assert isinstance(resolved.filesystem, filesystem_type)
+
+
+@requires_volume_api
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/Volumes/main/raw/landing", "s3://bucket/vol"),
+        ("/Volumes/main/raw/landing/", "s3://bucket/vol"),
+        ("/Volumes/main/raw/landing/a/b.png", "s3://bucket/vol/a/b.png"),
+    ],
+)
+def test_resolve_volume_path_inside_volume(
+    uc_catalog, uc_volume_client, isolated_env, path, expected
+):
+    _vend_volume_creds(
+        uc_volume_client,
+        url="s3://bucket/vol",
+        aws_temp_credentials=AWS_RESP.aws_temp_credentials,
+    )
+
+    resolved = uc_catalog.resolve(path, reader=ReaderFormat.FILES)
+
+    assert resolved.path == expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Volumes/main/raw",
+        "/Volumes/main//landing/docs",
+        "/Volumes/main/raw/landing/../other",
+        "/Volumes/main/raw/landing/./docs",
+    ],
+)
+def test_resolve_volume_rejects_malformed_path(uc_catalog, uc_volume_client, path):
+    with pytest.raises(ValueError, match="Expected a volume path"):
+        uc_catalog.resolve(path, reader=ReaderFormat.FILES)
+    assert uc_volume_client.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "path,reader,mode,match",
+    [
+        # Volumes hold files; Delta and Iceberg tables resolve by name.
+        (
+            "/Volumes/main/raw/landing/t",
+            ReaderFormat.DELTA,
+            CatalogAccessMode.READ,
+            "file readers",
+        ),
+        (
+            "/Volumes/main/raw/landing/t",
+            ReaderFormat.ICEBERG,
+            CatalogAccessMode.READ,
+            "file readers",
+        ),
+        (
+            "/Volumes/main/raw/landing/out",
+            ReaderFormat.PARQUET,
+            CatalogAccessMode.WRITE,
+            "Writing",
+        ),
+        # read_images and read_binary_files take a volume path, not a table.
+        ("main.sales.txns", ReaderFormat.FILES, CatalogAccessMode.READ, "/Volumes/"),
+    ],
+)
+def test_resolve_volume_rejects_unsupported_use(
+    uc_catalog, uc_volume_client, path, reader, mode, match
+):
+    with pytest.raises(ValueError, match=match):
+        uc_catalog.resolve(path, reader=reader, mode=mode)
+    assert uc_volume_client.mock_calls == []
+
+
+def test_resolve_volume_needs_recent_databricks_sdk(
+    uc_catalog, uc_volume_client, monkeypatch
+):
+    monkeypatch.delattr(uc_sdk, "VolumeOperation", raising=False)
+
+    with pytest.raises(ImportError, match="databricks-sdk>=0.106.0"):
+        uc_catalog.resolve("/Volumes/main/raw/landing/docs", reader=ReaderFormat.FILES)
+    assert uc_volume_client.mock_calls == []
+
+
+# ---------------------------------------------------------------------------
 # Reader integration via a fake catalog (no network)
 # ---------------------------------------------------------------------------
 
@@ -391,6 +557,37 @@ def test_read_delta_with_catalog(ray_start_regular_shared, tmp_path):
     assert catalog.calls == [
         ("main.db.tbl", ReaderFormat.DELTA, CatalogAccessMode.READ)
     ]
+
+
+@pytest.mark.parametrize("read_fn", [ray.data.read_binary_files, ray.data.read_images])
+def test_read_files_with_catalog(ray_start_regular_shared, tmp_path, read_fn):
+    from PIL import Image
+
+    Image.new("RGB", (4, 4)).save(tmp_path / "a.png")
+    catalog = _FakeCatalog(
+        ResolvedSource(path=str(tmp_path), filesystem=pafs.LocalFileSystem())
+    )
+
+    ds = read_fn("/Volumes/main/raw/landing/images", catalog=catalog)
+
+    assert ds.count() == 1
+    assert catalog.calls == [
+        ("/Volumes/main/raw/landing/images", ReaderFormat.FILES, CatalogAccessMode.READ)
+    ]
+
+
+@pytest.mark.parametrize(
+    "read_fn",
+    [ray.data.read_parquet, ray.data.read_binary_files, ray.data.read_images],
+)
+def test_catalog_rejects_multiple_paths(read_fn):
+    catalog = _FakeCatalog(ResolvedSource(path="unused"))
+    with pytest.raises(ValueError, match="single table name or volume path"):
+        read_fn(
+            ["/Volumes/main/raw/landing/a", "/Volumes/main/raw/landing/b"],
+            catalog=catalog,
+        )
+    assert catalog.calls == []
 
 
 def test_read_iceberg_uses_catalog_resolved_kwargs():
