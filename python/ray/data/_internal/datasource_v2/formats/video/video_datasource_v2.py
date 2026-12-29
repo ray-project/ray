@@ -79,7 +79,7 @@ class VideoDatasourceV2(FileStreamDatasourceV2):
         _check_import(self, module="decord", package="decord")
         video_decode.validate_fps(fps)
         video_decode.validate_resize(resize)
-        super().__init__(paths, name="Video", **kwargs)
+        super().__init__(paths, name="VideoV2", **kwargs)
         self._include_timestamps = include_timestamps
         self._fps = fps
         self._resize = resize
