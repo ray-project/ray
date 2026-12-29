@@ -1,6 +1,7 @@
 import asyncio
 import sys
 from typing import List
+from unittest.mock import Mock
 
 import pytest
 
@@ -605,6 +606,79 @@ class TestReplicaLifecycleOnDeploymentTargetUpdate:
 
 class TestTokenTTL:
     """Tests for the token TTL auto-reclaim feature."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("acquire_again", [False, True], ids=["idle", "active"])
+    async def test_released_waiter_does_not_expire(self, monkeypatch, acquire_again):
+        clock = Mock()
+        monkeypatch.setattr("ray.serve.experimental.capacity_queue.time", clock)
+        clock.time.return_value = 0.0
+        queue = _create_queue(token_ttl_s=10)
+        # Run the reaper on demand rather than waiting for a periodic tick.
+        queue._ttl_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queue._ttl_task
+
+        waiter = asyncio.create_task(queue.acquire())
+        await asyncio.sleep(0)
+        assert queue.get_num_waiters() == 1
+        queue.register_replica("replica1", 1)
+        replica_id = await waiter
+        assert replica_id == "replica1"
+        queue.release(replica_id)
+
+        if acquire_again:
+            clock.time.return_value = 9.0
+            assert await queue.acquire() == replica_id
+        else:
+            assert not queue._in_flight_timestamps[replica_id]
+
+        # Only the released grant would be old enough to expire now.
+        clock.time.return_value = 11.0
+        queue._reap_expired_tokens_once()
+        if acquire_again:
+            assert await queue.acquire(timeout_s=0) is None
+            assert queue._replicas[replica_id].in_flight == 1
+            assert list(queue._in_flight_timestamps[replica_id]) == [9.0]
+        else:
+            assert queue._replicas[replica_id].in_flight == 0
+        assert queue._total_ttl_reclaims == 0
+
+    @pytest.mark.asyncio
+    async def test_multiple_slow_path_waiters_fifo_and_ttl_accounting(
+        self, monkeypatch
+    ):
+        """Multiple queued waiters are fulfilled in FIFO order without phantom timestamps."""
+        clock = Mock()
+        monkeypatch.setattr("ray.serve.experimental.capacity_queue.time", clock)
+        clock.time.return_value = 0.0
+        queue = _create_queue(token_ttl_s=10)
+        queue._ttl_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queue._ttl_task
+
+        completion_order: List[int] = []
+
+        async def waiter(waiter_id: int):
+            replica_id = await queue.acquire(timeout_s=5.0)
+            assert replica_id == "replica1"
+            completion_order.append(waiter_id)
+            queue.release(replica_id)
+
+        tasks = [asyncio.create_task(waiter(i)) for i in range(3)]
+        await asyncio.sleep(0)
+        assert queue.get_num_waiters() == 3
+
+        queue.register_replica("replica1", 1)
+        await asyncio.gather(*tasks)
+
+        assert completion_order == [0, 1, 2]
+        assert queue._replicas["replica1"].in_flight == 0
+        assert not queue._in_flight_timestamps["replica1"]
+
+        clock.time.return_value = 11.0
+        queue._reap_expired_tokens_once()
+        assert queue._total_ttl_reclaims == 0
 
     @pytest.mark.asyncio
     async def test_expired_token_reclaimed(self):

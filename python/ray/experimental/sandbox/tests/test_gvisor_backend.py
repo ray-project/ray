@@ -1993,8 +1993,9 @@ def test_resolve_exec_user(monkeypatch):
     }
     reads = []
 
-    def fake_read_file(sandbox_id, path):
+    def fake_read_file(sandbox_id, path, max_bytes=None):
         assert sandbox_id == "sb-1"
+        assert max_bytes == base._ACCOUNT_FILE_MAX_BYTES
         reads.append(path)
         return files[path]
 
@@ -2016,7 +2017,7 @@ def test_resolve_exec_user(monkeypatch):
         backend._resolve_exec_user("sb-1", "postfix:nosuch")
 
     # An account file the sandbox cannot serve is an exec error, not a crash.
-    def unreadable(sandbox_id, path):
+    def unreadable(sandbox_id, path, max_bytes=None):
         raise SandboxError("cat: not found")
 
     monkeypatch.setattr(backend, "read_file", unreadable)
@@ -2105,17 +2106,13 @@ def test_commands_in_a_limited_sandbox_skip_the_cgroup_join(
         "status": SandboxStatus.RUNNING,
     }
     launched = []
+    popen = subprocess.Popen
 
-    class _Done:
-        returncode = 0
+    def launch(args, **kwargs):
+        launched.append(args)
+        return popen(["true"], **kwargs)
 
-        def __init__(self, args, **kwargs):
-            launched.append(args)
-
-        def communicate(self, input=None, timeout=None):
-            return b"", b""
-
-    monkeypatch.setattr(gvisor.subprocess, "Popen", _Done)
+    monkeypatch.setattr(gvisor.subprocess, "Popen", launch)
     backend.exec_command("sb-1", ["true"])
     backend.write_file("sb-1", "/tmp/x", b"x")
     backend.read_file("sb-1", "/tmp/x")

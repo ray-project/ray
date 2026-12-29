@@ -180,6 +180,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -1268,6 +1269,8 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
         timeout: Optional[float] = None,
         keep_stdout: bool = True,
         merge: bool = False,
+        max_bytes: Optional[int] = None,
+        stop_over_max: bool = False,
     ) -> Tuple[int, bytes, bytes]:
         """Run a process in the container to completion.
 
@@ -1279,6 +1282,11 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
             timeout: Seconds before it's killed, or None for no limit.
             keep_stdout: Keep its stdout; False reads and discards it.
             merge: Return its stderr in its stdout, in the order both arrive.
+            max_bytes: Keep at most this many bytes, plus one to show that
+                there were more, of its stdout and of its stderr (of both
+                together with ``merge``). The rest is read and dropped, so
+                the process never blocks on a full pipe. None keeps all.
+            stop_over_max: Kill it once its stdout goes over ``max_bytes``.
 
         Returns:
             Its exit status, stdout and stderr.
@@ -1343,9 +1351,19 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
             # Too big for one message to the agent, such as a huge argv or env.
             raise SandboxExecError(f"{self.name} exec failed: {err}") from err
 
-        output: Dict[str, List[bytes]] = {STDOUT: [], STDERR: []}
+        limit = None if max_bytes is None else max_bytes + 1
+        output = {STDOUT: bytearray(), STDERR: bytearray()}
         sinks = {STDOUT: output[STDOUT], STDERR: output[STDOUT if merge else STDERR]}
+        sinks_lock = threading.Lock()  # With merge, both streams share one.
+        over_max = threading.Event()
         errors: List[BaseException] = []
+
+        def keep(stream: str, data: bytes) -> None:
+            with sinks_lock:
+                sink = sinks[stream]
+                sink += data if limit is None else data[: limit - len(sink)]
+                if stop_over_max and len(output[STDOUT]) == limit:
+                    over_max.set()
 
         def pump(stream: str) -> None:
             # kata-agent ends a stream 500 ms after the command exits, even if
@@ -1360,7 +1378,9 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                     data = agent.read(_CONTAINER_ID, exec_id, stream)
                     if data:
                         if keep_stdout or stream == STDERR:
-                            sinks[stream].append(data)
+                            keep(stream, data)
+                        if over_max.is_set():
+                            return
                         continue
                     if ended and time.monotonic() - started < _DRAIN_SECONDS / 2:
                         return
@@ -1405,6 +1425,14 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                 )
             return not any(thread.is_alive() for thread in threads[:2])
 
+        if stop_over_max:
+            # The other stream ends only with the command, which writes on.
+            threads[0].join(
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            if over_max.is_set():
+                self._stop_command(meta, agent, exec_id, join_all)
+                return _KILLED_STATUS, bytes(output[STDOUT]), bytes(output[STDERR])
         if not join_all(deadline):
             self._stop_command(meta, agent, exec_id, join_all)
             raise timed_out()
@@ -1446,7 +1474,7 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                 self._mark_gone(sandbox_id, agent)
         elif errors:
             raise SandboxExecError(f"{self.name} exec failed: {errors[0]}")
-        return status, b"".join(output[STDOUT]), b"".join(output[STDERR])
+        return status, bytes(output[STDOUT]), bytes(output[STDERR])
 
     def _stop_command(
         self,
@@ -1669,8 +1697,11 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Run a command in the sandbox's container, through its VM's agent."""
+        if max_output_bytes is not None and max_output_bytes < 0:
+            raise ValueError("max_output_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
         if isinstance(command, list):
@@ -1688,7 +1719,11 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                 process, args=["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", *argv]
             )
             status, stdout, stderr = self._run(
-                sandbox_id, meta, shell_process, timeout=timeout
+                sandbox_id,
+                meta,
+                shell_process,
+                timeout=timeout,
+                max_bytes=max_output_bytes,
             )
             if (
                 status == _START_FAILED_STATUS
@@ -1701,14 +1736,25 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                 if deadline is not None:
                     timeout = max(0.0, deadline - time.monotonic())
                 status, stdout, stderr = self._run(
-                    sandbox_id, meta, process, timeout=timeout, merge=True
+                    sandbox_id,
+                    meta,
+                    process,
+                    timeout=timeout,
+                    merge=True,
+                    max_bytes=max_output_bytes,
                 )
             # Why a command couldn't start, which goes in the output, as
             # runsc's does on gVisor, rather than nowhere.
             stdout += stderr
+            if max_output_bytes is not None:
+                stdout = stdout[: max_output_bytes + 1]
         else:
             status, stdout, stderr = self._run(
-                sandbox_id, meta, process, timeout=timeout
+                sandbox_id,
+                meta,
+                process,
+                timeout=timeout,
+                max_bytes=max_output_bytes,
             )
         return ExecResult(
             exit_code=status,
@@ -1773,12 +1819,25 @@ class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend)
                 f"{stderr.decode('utf-8', errors='replace')}"
             )
 
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read a file in the sandbox through ``cat``."""
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         status, stdout, stderr = self._run(
-            sandbox_id, meta, self._exec_process(meta, ["cat", "--", path])
+            sandbox_id,
+            meta,
+            self._exec_process(meta, ["cat", "--", path]),
+            max_bytes=max_bytes,
+            stop_over_max=max_bytes is not None,
         )
+        if max_bytes is not None and len(stdout) > max_bytes:
+            raise SandboxFileTooLargeError(
+                f"File '{path}' inside sandbox '{sandbox_id}' is larger than "
+                f"{max_bytes} bytes"
+            )
         if status != 0:
             raise SandboxError(
                 f"File not found or read error '{path}' inside sandbox "

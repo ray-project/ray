@@ -154,7 +154,8 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
-                             GetOrCreateRuntimeEnvCallback callback) override {
+                             GetOrCreateRuntimeEnvCallback callback,
+                             const std::string &source_process) override {
     if (hold_runtime_env_replies) {
       num_held_runtime_env_requests++;
       return;
@@ -174,7 +175,8 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   };
 
   void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
-                                  DeleteRuntimeEnvIfPossibleCallback callback) override {
+                                  DeleteRuntimeEnvIfPossibleCallback callback,
+                                  const std::string &source_process) override {
     auto it = runtime_env_reference.find(serialized_runtime_env);
     RAY_CHECK(it != runtime_env_reference.end());
     runtime_env_reference[serialized_runtime_env] -= 1;

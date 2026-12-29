@@ -12,13 +12,15 @@ PyArrow's statistics could drop are applied by the reader after the read, so
 their columns are read too; the rest stay in a ``Filter`` above the read.
 
 With no filter or limit, it reports the pinned snapshot's row count from the
-snapshot summary, so ``count()`` runs no task.
+snapshot summary, so ``count()`` runs no task, and takes a global ``min()`` or
+``max()`` of columns whose bounds are exact, which the reader answers per file
+from the manifest (``IcebergFileReader``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import pyarrow as pa
 from typing_extensions import override
@@ -26,6 +28,7 @@ from typing_extensions import override
 from ray.data._internal.datasource_v2.common.pushdown_utils import combine_predicates
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (
     IcebergFileReader,
+    exact_bound_size,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (
     split_predicate,
@@ -41,6 +44,7 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
     SupportsFilterPushdown,
     SupportsLimitPushdown,
+    SupportsMinMaxPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data._internal.planner.plan_expression.expression_visitors import (
@@ -64,6 +68,7 @@ class IcebergScanner(
     SupportsFilterPushdown,
     SupportsColumnPruning,
     SupportsLimitPushdown,
+    SupportsMinMaxPushdown,
 ):
     """What every read task needs to decode an Iceberg table's files.
 
@@ -82,6 +87,8 @@ class IcebergScanner(
     predicate: Optional[Expr] = None
     # Rows in the pinned snapshot, from its summary; ``None`` if it doesn't say.
     snapshot_row_count: Optional[int] = None
+    # Columns whose min and max the reader may answer from file bounds.
+    min_max_columns: Tuple[str, ...] = ()
 
     def _pruned_schema(self) -> "Schema":
         from pyiceberg.schema import Schema
@@ -115,15 +122,36 @@ class IcebergScanner(
         The summary counts the whole snapshot, so any filter declines it, even
         one Iceberg answers per file.
         """
-        from pyiceberg.expressions import AlwaysTrue
-
-        if (
-            self.limit is not None
-            or self.predicate is not None
-            or not isinstance(self.row_filter, AlwaysTrue)
-        ):
+        if not self._reads_every_row():
             return None
         return self.snapshot_row_count
+
+    def _reads_every_row(self) -> bool:
+        from pyiceberg.expressions import AlwaysTrue
+
+        return (
+            self.limit is None
+            and self.predicate is None
+            and isinstance(self.row_filter, AlwaysTrue)
+        )
+
+    @override
+    def push_min_max(self, columns: List[str]) -> Optional["IcebergScanner"]:
+        if self.min_max_columns == tuple(columns):
+            return self
+        # Bounds cover every row of a file only when nothing drops rows.
+        if not self._reads_every_row():
+            return None
+        fields = {field.name: field for field in self.projected_schema.fields}
+        for column in columns:
+            if (
+                column not in fields
+                or exact_bound_size(field_type=fields[column].field_type) is None
+            ):
+                return None
+        return replace(
+            self.prune_columns(columns=columns), min_max_columns=tuple(columns)
+        )
 
     @override
     def push_filters(self, predicate: Expr) -> Tuple["IcebergScanner", Optional[Expr]]:
@@ -196,4 +224,7 @@ class IcebergScanner(
             drop_all_columns=row_count_only,
             after_read_filter=after_read,
             output_columns=output_columns if drop_filter_columns else None,
+            # A filter or limit pushed after the min/max would leave rows the
+            # bounds still count.
+            min_max_from_bounds=bool(self.min_max_columns) and self._reads_every_row(),
         )

@@ -1,8 +1,7 @@
 """Actor-only-backend overrides for operator fusion.
 
-Active only when ``actor_only_backend_enabled()`` is true. Swapped into the physical
-ruleset in place of the default :class:`FuseOperators` by
-``ray.data._internal.logical.optimizers`` (see ``_sync_actor_only_rules``).
+Selected for plans whose DataContext enables the actor-only backend by
+``ray.data._internal.logical.optimizers``.
 
 Relative to the default fusion rule, this rule (all gating lives in :meth:`_can_fuse`, so it
 applies uniformly to the Map->Map, Map->AllToAll, and

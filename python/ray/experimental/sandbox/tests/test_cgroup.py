@@ -271,14 +271,17 @@ def test_backend_applies_oom_priority_to_start_exec_and_file_io(
     process.poll.return_value = None
     process.communicate.return_value = (b"output", b"")
     commands = []
+    real_popen = subprocess.Popen
 
     def popen(args, **kwargs):
         commands.append(args)
-        if "--pid-file" in args:
-            # As the launcher does, and `runsc run` once the container exists.
-            if limited:
-                (Path(args[3]) / "cgroup.procs").write_text(str(process.pid))
-            Path(args[args.index("--pid-file") + 1]).write_text(str(process.pid))
+        if "--pid-file" not in args:
+            # exec and file I/O: the backend reads the process's own pipes.
+            return real_popen(["printf", "output"], **kwargs)
+        # As the launcher does, and `runsc run` once the container exists.
+        if limited:
+            (Path(args[3]) / "cgroup.procs").write_text(str(process.pid))
+        Path(args[args.index("--pid-file") + 1]).write_text(str(process.pid))
         return process
 
     monkeypatch.setattr(subprocess, "Popen", popen)

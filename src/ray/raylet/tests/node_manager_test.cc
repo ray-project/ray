@@ -77,14 +77,32 @@ class FakeLocalObjectManager : public LocalObjectManagerInterface {
       std::shared_ptr<absl::flat_hash_set<ObjectID>> objects_pending_deletion)
       : objects_pending_deletion_(objects_pending_deletion) {}
 
-  void PinObjectsAndWaitForFree(const std::vector<ObjectID> &object_ids,
-                                std::vector<std::unique_ptr<RayObject>> &&objects,
-                                const rpc::Address &owner_address,
-                                const ObjectID &generator_id = ObjectID::Nil()) override {
+  void PinObjectsAndWaitForFree(
+      const std::vector<ObjectID> &object_ids,
+      std::vector<std::unique_ptr<RayObject>> &&objects,
+      const rpc::Address &owner_address,
+      const ObjectID &generator_id = ObjectID::Nil(),
+      const WorkerID &producer_worker_id = WorkerID::Nil()) override {
     pinned_objects.insert(pinned_objects.end(), object_ids.begin(), object_ids.end());
+    for (const ObjectID &object_id : object_ids) {
+      producer_worker_ids.emplace(object_id, producer_worker_id);
+    }
   }
 
   std::vector<ObjectID> pinned_objects;
+  absl::flat_hash_map<ObjectID, WorkerID> producer_worker_ids;
+
+  WorkerID GetProducerWorkerId(const ObjectID &object_id) const override {
+    auto it = producer_worker_ids.find(object_id);
+    return it == producer_worker_ids.end() ? WorkerID::Nil() : it->second;
+  }
+
+  bool HasDiskCopy(const ObjectID &object_id) const override {
+    return disk_copies.contains(object_id);
+  }
+
+  // Settable by tests: objects spilled or being spilled.
+  absl::flat_hash_set<ObjectID> disk_copies;
 
   // NOOP
   void SpillObjectUptoMaxThroughput() override {}
@@ -820,6 +838,37 @@ TEST_F(NodeManagerTest, TestPinningAnObjectPendingDeletionFails) {
   EXPECT_FALSE(failed_pin_reply.successes(0));
 }
 
+TEST_F(NodeManagerTest, TestPinObjectIDsRecordsTheProducer) {
+  rpc::Address owner_addr;
+  plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
+  const WorkerID producer_worker_id = WorkerID::FromRandom();
+  const ObjectID with_producer = ObjectID::FromRandom();
+  const ObjectID without_producer = ObjectID::FromRandom();
+  for (const ObjectID &id : {with_producer, without_producer}) {
+    RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+        id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  }
+
+  rpc::PinObjectIDsRequest request_with_producer;
+  request_with_producer.add_object_ids(with_producer.Binary());
+  request_with_producer.set_producer_worker_id(producer_worker_id.Binary());
+  rpc::PinObjectIDsRequest request_without_producer;
+  request_without_producer.add_object_ids(without_producer.Binary());
+  for (const rpc::PinObjectIDsRequest &request :
+       {request_with_producer, request_without_producer}) {
+    rpc::PinObjectIDsReply reply;
+    node_manager_->HandlePinObjectIDs(
+        request,
+        &reply,
+        [](Status s, std::function<void()> success, std::function<void()> failure) {});
+    ASSERT_TRUE(reply.successes(0));
+  }
+
+  EXPECT_EQ(local_object_manager_->GetProducerWorkerId(with_producer),
+            producer_worker_id);
+  EXPECT_TRUE(local_object_manager_->GetProducerWorkerId(without_producer).IsNil());
+}
+
 TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
   rpc::Address owner_addr;
   owner_addr.set_worker_id(WorkerID::FromRandom().Binary());
@@ -831,26 +880,30 @@ TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
 
   // This node already holds the primary copy: nothing to do.
   local_object_manager_->primary_copies.insert(id);
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
+            PinResult::kPinned);
   EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
   EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
   local_object_manager_->primary_copies.erase(id);
 
   // The object is not in the store: nothing is pinned or reported.
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
             PinResult::kNotInStore);
   EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
   EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
 
   RAY_UNUSED(fake_store_client_->TryCreateImmediately(
       id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  const WorkerID producer = WorkerID::FromRandom();
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, producer),
+            PinResult::kPinned);
   EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{id});
   EXPECT_EQ(fake_object_directory_->primary_moved_objects, std::vector<ObjectID>{id});
+  EXPECT_EQ(local_object_manager_->GetProducerWorkerId(id), producer);
 
   // The object is pending deletion: the pin is refused.
   objects_pending_deletion_->emplace(id);
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
             PinResult::kNotPinnable);
   EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
   EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
@@ -861,10 +914,281 @@ TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
       orphan, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
   node_manager_->failed_workers_cache_.insert(
       WorkerID::FromBinary(owner_addr.worker_id()));
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(orphan, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(orphan, owner_addr, WorkerID::Nil()),
             PinResult::kNotPinnable);
   EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
   EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
+}
+
+// The producer's hook runs once, when the object's last copy on the node is deleted.
+class NodeManagerOnObjectFreedTest : public NodeManagerTest {
+ protected:
+  NodeManagerOnObjectFreedTest()
+      : producer_(std::make_shared<raylet::MockWorker>(producer_id_, 10, clock_)) {
+    producer_->Connect(producer_client_);
+    fake_worker_pool_.registered_worker_by_id = producer_;
+  }
+
+  void AddRamCopy(const WorkerID &producer_worker_id) {
+    fake_object_manager_->local_object_producer_worker_ids[object_id_] =
+        producer_worker_id;
+    ObjectInfo object_info;
+    object_info.object_id = object_id_;
+    object_info.producer_worker_id = producer_worker_id;
+    node_manager_->HandleObjectLocal(object_info);
+  }
+
+  // Reads the copy's producer before deleting it, as the raylet does.
+  void DeleteRamCopy() {
+    const WorkerID producer_worker_id =
+        fake_object_manager_->GetLocalObjectProducerWorkerId(object_id_);
+    fake_object_manager_->local_object_producer_worker_ids.erase(object_id_);
+    node_manager_->HandleObjectMissing(object_id_, producer_worker_id);
+  }
+
+  void AddDiskCopy() { local_object_manager_->disk_copies.insert(object_id_); }
+
+  void DeleteDiskCopy() {
+    local_object_manager_->disk_copies.erase(object_id_);
+    node_manager_->HandleSpilledCopyDeleted(object_id_, producer_id_);
+  }
+
+  // The producer's pin, which this node records as the primary copy.
+  void Pin(const WorkerID &producer_worker_id) {
+    local_object_manager_->primary_copies.insert(object_id_);
+    local_object_manager_->producer_worker_ids[object_id_] = producer_worker_id;
+  }
+
+  // An actor task on this node takes the object as an arg.
+  void Consume(bool is_move = true, const rpc::Address &owner_address = {}) {
+    rpc::ObjectReference ref;
+    ref.set_object_id(object_id_.Binary());
+    *ref.mutable_owner_address() = owner_address;
+    node_manager_->HandleMovedActorCallArgs(WorkerID::FromRandom(), {ref}, {is_move});
+  }
+
+  bool FiredAtConsume() const {
+    return node_manager_->objects_freed_at_consume_.contains(object_id_);
+  }
+
+  // The objects the producer was told about, in order.
+  std::vector<ObjectID> FreedObjects() const {
+    std::vector<ObjectID> freed;
+    for (const rpc::OnObjectFreedRequest &request :
+         producer_client_->on_object_freed_requests) {
+      EXPECT_EQ(WorkerID::FromBinary(request.intended_worker_id()), producer_id_);
+      freed.push_back(ObjectID::FromBinary(request.object_id()));
+    }
+    return freed;
+  }
+
+  const ObjectID object_id_ = ObjectID::FromRandom();
+  const WorkerID producer_id_ = WorkerID::FromRandom();
+  std::shared_ptr<rpc::FakeCoreWorkerClient> producer_client_ =
+      std::make_shared<rpc::FakeCoreWorkerClient>();
+  std::shared_ptr<raylet::MockWorker> producer_;
+};
+
+TEST_F(NodeManagerOnObjectFreedTest, NeverSpilledFiresWhenTheCopyIsDeleted) {
+  AddRamCopy(producer_id_);
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, SpilledFiresWhenTheDiskCopyIsDeletedLast) {
+  // The in-memory copy is deleted first, by the free or by eviction.
+  AddRamCopy(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+  DeleteDiskCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, SpilledFiresWhenTheRamCopyIsDeletedLast) {
+  AddRamCopy(producer_id_);
+  AddDiskCopy();
+  DeleteDiskCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, RestoredCopyFiresWhenTheDiskCopyIsDeletedLast) {
+  AddRamCopy(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  // A restored or received copy records no producer.
+  AddRamCopy(WorkerID::Nil());
+  DeleteRamCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+  DeleteDiskCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, RestoredCopyFiresWhenTheRamCopyIsDeletedLast) {
+  AddRamCopy(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  AddRamCopy(WorkerID::Nil());
+  DeleteDiskCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, NoProducerDoesNotFire) {
+  AddRamCopy(WorkerID::Nil());
+  DeleteRamCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveFiresOnceAndTheFreeDoesNotFireAgain) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  Consume();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  // A retry of the consuming task, or the same arg moved twice.
+  Consume();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveBeforeThePinFiresFromTheCopyList) {
+  AddRamCopy(producer_id_);
+  Consume();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveBeforeThePinRecordsTheProducerOnTheConsumerPin) {
+  AddRamCopy(producer_id_);
+  rpc::Address owner_address;
+  owner_address.set_worker_id(WorkerID::FromRandom().Binary());
+  owner_address.set_node_id(NodeID::FromRandom().Binary());
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      object_id_,
+      owner_address,
+      1024,
+      nullptr,
+      1024,
+      nullptr,
+      plasma::flatbuf::ObjectSource::CreatedByWorker,
+      0));
+  Consume(/*is_move=*/true, owner_address);
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  // The producer's own pin never arrives, for example because the producer died.
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{object_id_});
+  const WorkerID pinned_producer = local_object_manager_->GetProducerWorkerId(object_id_);
+  EXPECT_EQ(pinned_producer, producer_id_);
+  // Spilled, then freed.
+  AddDiskCopy();
+  DeleteRamCopy();
+  EXPECT_TRUE(FiredAtConsume());
+  // Deleting the disk copy passes the producer the pin recorded.
+  local_object_manager_->disk_copies.erase(object_id_);
+  node_manager_->HandleSpilledCopyDeleted(object_id_, pinned_producer);
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest,
+       MovedSpilledObjectDoesNotFireAgainWhenRamCopyIsLast) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  AddDiskCopy();
+  Consume();
+  DeleteDiskCopy();
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest,
+       MovedSpilledObjectDoesNotFireAgainWhenDiskCopyIsLast) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  AddDiskCopy();
+  Consume();
+  DeleteRamCopy();
+  EXPECT_TRUE(FiredAtConsume());
+  DeleteDiskCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveAfterEvictionFiresFromThePinRecord) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  Consume();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  // Restored for the consumer, then freed with the disk copy deleted first.
+  AddRamCopy(WorkerID::Nil());
+  DeleteDiskCopy();
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MovedRestoredObjectDoesNotFireAgainWhenDiskIsLast) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  Consume();
+  AddRamCopy(WorkerID::Nil());
+  DeleteRamCopy();
+  DeleteDiskCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, FreeDuringTheRestoreDoesNotFireAgain) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  Consume();
+  // The free deletes the disk copy before the restored copy is sealed.
+  DeleteDiskCopy();
+  EXPECT_FALSE(FiredAtConsume());
+  AddRamCopy(WorkerID::Nil());
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, ArgThatIsNotMovedFiresAtTheFree) {
+  AddRamCopy(producer_id_);
+  Pin(producer_id_);
+  Consume(/*is_move=*/false);
+  EXPECT_TRUE(FreedObjects().empty());
+  DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveOfACopyFromAnotherNodeDoesNotFire) {
+  // A received copy, pinned here by the move with no producer.
+  AddRamCopy(WorkerID::Nil());
+  Pin(WorkerID::Nil());
+  Consume();
+  DeleteRamCopy();
+  EXPECT_TRUE(FreedObjects().empty());
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, DeadProducerDoesNotFire) {
+  fake_worker_pool_.registered_worker_by_id = nullptr;
+  AddRamCopy(producer_id_);
+  AddDiskCopy();
+  DeleteRamCopy();
+  DeleteDiskCopy();
+  EXPECT_TRUE(FreedObjects().empty());
 }
 
 namespace {

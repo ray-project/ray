@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import selectors
 import shlex
 import shutil
 import subprocess
@@ -83,6 +84,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -261,6 +263,68 @@ _EXEC_KILL_GRACE_SECONDS = 5.0
 
 # The most times a timed-out command's processes are listed and killed.
 _EXEC_KILL_ROUNDS = 5
+
+
+def _communicate(
+    proc: subprocess.Popen,
+    timeout: Optional[float] = None,
+    max_bytes: Optional[int] = None,
+    stop_over_max: bool = False,
+) -> Tuple[bytes, Optional[bytes]]:
+    """``proc.communicate()`` that keeps at most ``max_bytes`` + 1 of each output.
+
+    The byte over ``max_bytes`` tells the caller that an output went over.
+    The rest is read and dropped, so the process never blocks on a full
+    pipe.
+
+    Args:
+        proc: A process started with ``stdout=PIPE`` and no stdin pipe.
+        timeout: Seconds to wait for the outputs to end and the process to
+            exit, or None to wait as long as they take.
+        max_bytes: Keep at most this many bytes, plus one, of each output.
+            None keeps all of it.
+        stop_over_max: Return as soon as stdout goes over ``max_bytes``,
+            without waiting for the process, which the caller must stop.
+
+    Returns:
+        What was kept of stdout and of stderr; None for stderr if the
+        process writes it to stdout.
+
+    Raises:
+        subprocess.TimeoutExpired: The outputs didn't end, or the process
+            didn't exit, within ``timeout`` seconds. A later call goes on
+            reading the outputs that are still open.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if proc.stdout is None:
+        raise ValueError("_communicate requires stdout=PIPE")
+    limit = None if max_bytes is None else max_bytes + 1
+    outputs = {p: bytearray() for p in (proc.stdout, proc.stderr) if p is not None}
+
+    def kept() -> Tuple[bytes, Optional[bytes]]:
+        stderr = outputs.get(proc.stderr)
+        return bytes(outputs[proc.stdout]), None if stderr is None else bytes(stderr)
+
+    with selectors.DefaultSelector() as selector:
+        for pipe in outputs:
+            if not pipe.closed:
+                selector.register(pipe, selectors.EVENT_READ)
+        while selector.get_map():
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in selector.select(left):
+                data = os.read(key.fd, 65536)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                output = outputs[key.fileobj]
+                output += data if limit is None else data[: limit - len(output)]
+                if stop_over_max and len(outputs[proc.stdout]) == limit:
+                    return kept()
+    proc.wait(None if deadline is None else max(deadline - time.monotonic(), 0))
+    return kept()
 
 
 def _exec_processes(procfs_dump: str, root_pid: int) -> List[int]:
@@ -443,7 +507,9 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
 
         try:
             # The instance id pins the image in the cache while this sandbox
-            # lives (its EROFS image is the sandbox's root filesystem).
+            # lives (its EROFS image is the sandbox's root filesystem). Pinned
+            # only once the owner file names the image, so whenever this
+            # process dies, a reclaim can release the pin.
             image_dir = self._image_manager.pull_image(
                 config.image,
                 timeout_seconds=config.timeout_seconds,
@@ -455,6 +521,10 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
                 config.workdir or self._image_manager.get_workdir(config.image) or "/"
             )
         except Exception as err:
+            if isinstance(err, SandboxCreationError):
+                # It says what failed, as a pull's error (say, an unknown
+                # image) does, so the caller gets it as raised.
+                raise
             raise SandboxCreationError(
                 f"Failed to initialize local sandbox directory '{root_dir}': {err}"
             ) from err
@@ -795,8 +865,11 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a process inside the running gVisor sandbox instance via runsc exec."""
+        if max_output_bytes is not None and max_output_bytes < 0:
+            raise ValueError("max_output_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
@@ -834,14 +907,14 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
                 env=runsc_env(),
             )
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                stdout, stderr = _communicate(proc, timeout, max_output_bytes)
             except subprocess.TimeoutExpired as err:
                 # Killing `runsc exec` alone leaves the command running in the
                 # sandbox, with its output pipes open until it exits.
                 self._kill_exec(config, sandbox_id, pid_file)
                 proc.kill()
                 try:
-                    proc.communicate(timeout=_EXEC_KILL_GRACE_SECONDS)
+                    _communicate(proc, _EXEC_KILL_GRACE_SECONDS, max_bytes=0)
                 except subprocess.TimeoutExpired:
                     # A process that escaped the kill still holds the pipes.
                     proc.stdout.close()
@@ -992,8 +1065,12 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
         _, stderr = proc.communicate(input=content)
         return proc.returncode, stderr
 
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read binary content from a file inside the local gVisor sandbox directory."""
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
@@ -1009,7 +1086,17 @@ class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBack
             stderr=subprocess.PIPE,
             env=runsc_env(),
         )
-        stdout, stderr = proc.communicate()
+        stdout, stderr = _communicate(proc, max_bytes=max_bytes, stop_over_max=True)
+        if max_bytes is not None and len(stdout) > max_bytes:
+            # With its output pipe closed, `cat` dies at its next write.
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.kill()
+            proc.wait()
+            raise SandboxFileTooLargeError(
+                f"File '{path}' inside sandbox '{sandbox_id}' is larger than "
+                f"{max_bytes} bytes"
+            )
         if proc.returncode != 0:
             err = stderr.decode("utf-8", errors="replace")
             raise SandboxError(

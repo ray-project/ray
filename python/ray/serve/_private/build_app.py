@@ -91,6 +91,12 @@ class BuiltApplication:
     ingress_request_router_deployment: Optional[Deployment] = None
     # When set, the application serves as an application level router.
     is_router_application: bool = False
+    # When set, only router applications route to this application. HAProxy
+    # gives it no public route.
+    is_router_application_target: bool = False
+    # How long HAProxy waits for a router application's decision. None uses
+    # RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+    router_route_timeout_s: Optional[float] = None
 
     def validate_single_fastapi_ingress(self) -> None:
         """Validate that the application has at most one FastAPI ingress."""
@@ -185,6 +191,7 @@ def build_app(
     if (
         RAY_SERVE_ENABLE_HA_PROXY
         and ingress_request_router is None
+        and not app._router_application_target
         and _has_custom_request_router(app._bound_deployment)
     ):
         raise RayServeException(CUSTOM_INGRESS_REQUEST_ROUTER_UNSUPPORTED_ERROR)
@@ -259,6 +266,8 @@ def build_app(
         external_scaler_enabled=external_scaler_enabled,
         ingress_request_router_deployment=ingress_request_router_deployment,
         is_router_application=is_router_application,
+        is_router_application_target=app._router_application_target,
+        router_route_timeout_s=app._router_route_timeout_s,
     )
 
 

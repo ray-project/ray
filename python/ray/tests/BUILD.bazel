@@ -72,6 +72,7 @@ py_test_module_list(
         "test_multiprocessing_standalone.py",
         "test_node_label_scheduling_strategy.py",
         "test_object_spilling_2.py",
+        "test_on_object_freed_fire.py",
         "test_placement_group.py",
         "test_ray_event_export_task_events.py",
         "test_ray_event_export_worker_events.py",
@@ -105,6 +106,7 @@ py_test_module_list(
         "test_job.py",
         "test_kill_subprocesses.py",
         "test_memstat.py",
+        "test_worker_fork_server.py",
     ],
     tags = [
         "exclusive",
@@ -566,6 +568,7 @@ py_test_module_list(
         "test_numba.py",
         "test_object_out_of_scope_callback.py",
         "test_object_spilling_no_asan.py",
+        "test_on_object_freed.py",
         "test_open_telemetry_metric_recorder.py",
         "test_placement_group_metrics.py",
         "test_protobuf_compatibility.py",

@@ -39,7 +39,7 @@ class FakeBackend(BaseSandboxBackend):
     def write_file(self, sandbox_id, path, content, append=False):
         pass
 
-    def read_file(self, sandbox_id, path):
+    def read_file(self, sandbox_id, path, max_bytes=None):
         return b""
 
     def get_status(self, sandbox_id):

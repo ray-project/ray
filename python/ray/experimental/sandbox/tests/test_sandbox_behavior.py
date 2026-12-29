@@ -31,7 +31,9 @@ from ray.experimental.sandbox.backend.base import SandboxStatus
 from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES, SandboxConfig
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
+    SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -784,6 +786,61 @@ def test_reclaim_stops_a_sandbox_whose_owner_died_alone(sandbox_backend):
 
 def test_owner_interrupt_leaves_its_sandbox_running(sandbox_backend):
     check_owner_interrupt(sandbox_backend, "none")
+
+
+@pytest.mark.parametrize("combine_output", [False, True])
+def test_output_over_its_cap_is_cut(sandbox_backend, combine_output):
+    """64 MiB of output with a 1 MiB cap comes back as 1 MiB plus the byte
+    that shows it was cut. The rest is read and dropped, so the command isn't
+    blocked on a full pipe and exits by itself."""
+    mib = 1024 * 1024
+    runtime = SandboxRuntime(backend=sandbox_backend)
+    instance_id = runtime.create(image="busybox:latest", shell="/bin/sh")
+    try:
+        result = runtime.exec(
+            instance_id,
+            f"head -c {64 * mib} /dev/zero; echo done >&2; exit 3",
+            timeout=60,
+            combine_output=combine_output,
+            max_output_bytes=mib,
+        )
+        assert result.exit_code == 3, result.stderr
+        if combine_output:
+            assert result.output == bytes(mib + 1)
+        else:
+            assert result.stdout == "\0" * (mib + 1)
+            assert result.stderr == "done\n"
+    finally:
+        runtime.delete(instance_id)
+
+
+def test_a_file_over_the_read_cap_is_refused(sandbox_backend):
+    """A read stops at its cap, so even an endless file can't hold it up, and
+    leaves no `cat` running."""
+    mib = 1024 * 1024
+    runtime = SandboxRuntime(backend=sandbox_backend)
+    instance_id = runtime.create(image="busybox:latest", shell="/bin/sh")
+    try:
+        write = runtime.exec(instance_id, f"head -c {64 * mib} /dev/zero > /big")
+        assert write.exit_code == 0, write.stderr
+        for path in ("/big", "/dev/zero"):
+            with pytest.raises(SandboxFileTooLargeError):
+                runtime.read_file(instance_id, path, max_bytes=mib)
+        content = runtime.read_file(instance_id, "/big", max_bytes=64 * mib)
+        assert len(content) == 64 * mib
+        # A missing file is still reported as missing, however small the cap.
+        with pytest.raises(SandboxError) as err:
+            runtime.read_file(instance_id, "/missing", max_bytes=0)
+        assert not isinstance(err.value, SandboxFileTooLargeError)
+        # A killed process left as a zombie has an empty cmdline. The pattern
+        # doesn't match the command that holds it.
+        cats = r"cat /proc/[0-9]*/cmdline | tr '\0' ' ' | grep -c 'cat -- [/]'"
+        deadline = time.monotonic() + 10
+        while runtime.exec(instance_id, cats).stdout.strip() != "0":
+            assert time.monotonic() < deadline, "cat outlived the refused read"
+            time.sleep(0.2)
+    finally:
+        runtime.delete(instance_id)
 
 
 def test_combined_output_in_an_image_without_a_shell(sandbox_backend, tmp_path):

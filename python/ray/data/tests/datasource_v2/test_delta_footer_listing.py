@@ -15,6 +15,7 @@ import pytest
 
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
+    DeltaTableInfo,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     PARTITION_VALUES_COLUMN,
@@ -42,7 +43,9 @@ def row_group_table(tmp_path) -> str:
 
 
 def _list_files(path: str, **kwargs) -> List[Dict[str, Any]]:
-    datasource = DeltaDatasourceV2(deltalake.DeltaTable(path))
+    datasource = DeltaDatasourceV2(
+        DeltaTableInfo.from_table(deltalake.DeltaTable(path))
+    )
     # As ``read_delta`` does: the listing sizes files as cast to the table's schema.
     indexer = datasource._get_file_indexer().with_read_schema(
         datasource.infer_schema(None)
@@ -102,6 +105,31 @@ def test_partition_column_is_sized_by_the_logs_value(
     }
 
     assert sizes[long] - sizes[short] == (len(long) - len(short)) * rows
+
+
+def test_mixed_filter_reads_a_null_partition_from_the_log(
+    ray_start_regular_shared, tmp_path
+):
+    """The path holds ``p=__HIVE_DEFAULT_PARTITION__``; the log holds null."""
+    path = str(tmp_path / "null_partition")
+    deltalake.write_deltalake(
+        path,
+        pa.table({"x": list(range(100)) * 2, "p": [None] * 100 + ["a"] * 100}),
+        partition_by=["p"],
+        writer_properties=deltalake.WriterProperties(max_row_group_size=20),
+    )
+
+    rows = _list_files(path, predicate=col("p").is_null() | (col("x") < 10))
+
+    groups: dict[str | None, list[int]] = {}
+    for row in rows:
+        groups.setdefault(row[PARTITION_VALUES_COLUMN]["p"], []).extend(
+            _row_groups([row])
+        )
+    assert {p: sorted(ids) for p, ids in groups.items()} == {
+        None: [0, 1, 2, 3, 4],
+        "a": [0],
+    }
 
 
 if __name__ == "__main__":

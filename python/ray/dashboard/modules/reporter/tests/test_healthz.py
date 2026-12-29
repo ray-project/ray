@@ -15,6 +15,8 @@ def test_healthz_head(monkeypatch, ray_start_cluster):
     h = ray_start_cluster.add_node(dashboard_port=dashboard_port)
     uri = f"http://localhost:{dashboard_port}/api/gcs_healthz"
     wait_for_condition(lambda: requests.get(uri).status_code == 200)
+    assert requests.get(uri, params={"require_leader": "true"}).status_code == 200
+    assert requests.get(uri, params={"require_leader": "x"}).status_code == 400
     h.all_processes[ray_constants.PROCESS_TYPE_GCS_SERVER][0].process.kill()
     # It'll either timeout or just return an error
     try:
@@ -67,6 +69,10 @@ def test_unified_healthz_head(monkeypatch, ray_start_cluster):
     resp = requests.get(uri)
     assert "raylet: success" in resp.text
     assert "gcs: success" in resp.text
+    resp = requests.get(uri, params={"require_leader": "true"})
+    assert resp.status_code == 200
+    assert "gcs: success" in resp.text
+    assert requests.get(uri, params={"require_leader": "x"}).status_code == 400
 
     h.all_processes[ray_constants.PROCESS_TYPE_GCS_SERVER][0].process.kill()
     wait_for_condition(lambda: requests.get(uri).status_code == 503)

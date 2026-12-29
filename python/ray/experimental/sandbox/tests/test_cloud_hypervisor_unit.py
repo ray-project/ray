@@ -47,6 +47,7 @@ from ray.experimental.sandbox.backend.vm.ttrpc import (
     TtrpcError,
 )
 from ray.experimental.sandbox.config import SandboxConfig
+from ray.experimental.sandbox.exceptions import SandboxFileTooLargeError
 from ray.experimental.sandbox.image_manager import (
     STATIC_DEFAULT_OCI_SPEC,
     get_default_oci_spec,
@@ -3077,6 +3078,87 @@ def test_combined_output_without_a_shell_merges_the_streams():
     assert agent.process["args"] == ["/app", "x"]
     assert agent.process["cwd"] == "/work"
     assert "A=1" in agent.process["env"]
+
+
+class _StreamingAgent(_FakeAgent):
+    """Streams ``streams`` in chunks, and records what's killed."""
+
+    def __init__(self, stdout=b"", stderr=b"", endless=False):
+        super().__init__()
+        self.left = {STDOUT: stdout, STDERR: stderr}
+        self.endless = endless
+        self.killed = threading.Event()
+
+    def exec_process(self, container_id, exec_id, process, timeout=None):
+        pass
+
+    def read(self, container_id, exec_id, stream):
+        if self.endless and stream == STDOUT and not self.killed.is_set():
+            return b"x" * 4096
+        if self.endless and stream == STDERR:
+            # Ends only with the process, as a real one does.
+            self.killed.wait(10)
+        data, self.left[stream] = self.left[stream][:4096], self.left[stream][4096:]
+        return data
+
+    def wait_process(self, container_id, exec_id):
+        return 7
+
+
+def _running_with_config(agent):
+    backend, sid, meta = _running(agent)
+    meta.update(
+        config=SandboxConfig(image="x", backend="cloud-hypervisor"),
+        spec={"process": {"env": []}},
+        cwd="/",
+    )
+    return backend, sid, meta
+
+
+def test_exec_keeps_at_most_max_output_bytes():
+    """Each stream is read to its end, and cut one byte past the cap, which
+    tells the caller that it was."""
+    agent = _StreamingAgent(stdout=b"o" * 100_000, stderr=b"e" * 100_000)
+    backend, sid, _ = _running_with_config(agent)
+    result = backend.exec_command(sid, ["x"], max_output_bytes=5000)
+    assert result.exit_code == 7
+    assert result.stdout == "o" * 5001
+    assert result.stderr == "e" * 5001
+    assert agent.left == {STDOUT: b"", STDERR: b""}
+
+
+@pytest.mark.parametrize("limit, kept", [(0, 1), (5000, 5001), (None, 200_000)])
+def test_merged_output_shares_one_cap(limit, kept):
+    agent = _StreamingAgent(stdout=b"o" * 100_000, stderr=b"e" * 100_000)
+    backend, sid, meta = _running_with_config(agent)
+    _, stdout, stderr = backend._run(
+        sid, meta, {"args": ["x"], "env": []}, merge=True, max_bytes=limit
+    )
+    assert (len(stdout), stderr) == (kept, b"")
+
+
+def test_a_read_over_its_cap_kills_the_cat(monkeypatch):
+    agent = _StreamingAgent(endless=True)
+    backend, sid, _ = _running_with_config(agent)
+    monkeypatch.setattr(backend, "_kill_command", lambda *a: agent.killed.set())
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 9000 bytes"):
+        backend.read_file(sid, "/dev/zero", max_bytes=9000)
+    assert agent.killed.is_set()
+
+
+def test_a_file_of_exactly_the_cap_is_read():
+    agent = _StreamingAgent(stdout=b"x" * 9000)
+    agent.wait_process = lambda *a: 0
+    backend, sid, _ = _running_with_config(agent)
+    assert backend.read_file(sid, "/f", max_bytes=9000) == b"x" * 9000
+
+
+def test_negative_byte_limits_are_refused():
+    backend, sid, _ = _running_with_config(_FakeAgent())
+    with pytest.raises(ValueError, match="max_output_bytes"):
+        backend.exec_command(sid, ["true"], max_output_bytes=-1)
+    with pytest.raises(ValueError, match="max_bytes"):
+        backend.read_file(sid, "/f", max_bytes=-1)
 
 
 def test_starting_the_container_is_bounded_by_the_creates_timeout(tmp_path):

@@ -197,6 +197,10 @@ def _pinned_cpus(bundle_dirs: Sequence[str]) -> List[List[int]]:
     return used
 
 
+# The most of /etc/passwd or /etc/group that resolving an exec's user reads.
+_ACCOUNT_FILE_MAX_BYTES = 16 * 1024 * 1024
+
+
 def _lookup_db_entry(text: str, name: str) -> Optional[List[str]]:
     """Return the fields of the ``name`` entry in passwd- or group-style text."""
     for line in text.splitlines():
@@ -327,6 +331,10 @@ class BaseSandboxBackend(ABC):
     #: manifest without the field is gVisor's), or None to skip the check.
     #: ``SandboxRuntime.restore`` refuses a checkpoint of another backend.
     checkpoint_format: Optional[str] = None
+    #: Whether the backend caches the images it runs on the Ray node, as the
+    #: default ``ImageManager`` does. If so, ``image_scheduling_strategy``
+    #: places one image's sandboxes on one node, so that they share its cache.
+    caches_images_on_node: bool = True
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
@@ -371,6 +379,7 @@ class BaseSandboxBackend(ABC):
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a command synchronously inside the sandbox.
 
@@ -388,6 +397,10 @@ class BaseSandboxBackend(ABC):
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
                 the order written, in ``ExecResult.output``.
+            max_output_bytes: Keep at most this many bytes, plus one to show
+                that there were more, of stdout and of stderr (of the
+                combined output with ``combine_output``). The rest is read
+                and dropped rather than held in memory. None keeps all of it.
 
         Returns:
             An ExecResult instance containing stdout, stderr, and exit code.
@@ -413,15 +426,22 @@ class BaseSandboxBackend(ABC):
         pass
 
     @abstractmethod
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read content from a file inside the sandbox.
 
         Args:
             sandbox_id: Unique string identifier of the sandbox.
             path: Target file path inside the sandbox environment.
+            max_bytes: Refuse a file larger than this rather than read all
+                of it. None reads any size.
 
         Returns:
             Raw bytes content of the requested file.
+
+        Raises:
+            SandboxFileTooLargeError: The file is larger than ``max_bytes``.
         """
         pass
 
@@ -492,7 +512,8 @@ class BaseSandboxBackend(ABC):
     def _read_account_file(self, sandbox_id: str, path: str) -> str:
         """``/etc/passwd`` or ``/etc/group`` as the running sandbox sees it."""
         try:
-            return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
+            content = self.read_file(sandbox_id, path, _ACCOUNT_FILE_MAX_BYTES)
+            return content.decode("utf-8", errors="replace")
         except SandboxError as err:
             raise SandboxExecError(
                 f"cannot read {path} inside the sandbox to resolve a user name "
