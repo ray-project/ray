@@ -45,8 +45,8 @@ class ExecutionTimeoutError(Exception):
 @DeveloperAPI
 class LineageReconstructionError(ObjectLostError):
     """Raised when Ray Data lineage reconstruction can't recover a failed task.
-    Either reconstruction couldn't start, or the task ran out of memory too many
-    times in a row.
+    Either reconstruction couldn't start, or, on the actor-only backend, the task ran
+    out of memory too many times in a row.
 
     Args:
         lost_error: The error of the failed task.
