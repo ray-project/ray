@@ -259,11 +259,7 @@ class ArrowConversionError(Exception):
 
     def __reduce__(self):
         # Serialize the truncated data without the column prefix or raw values.
-        return (
-            type(self),
-            (super().__str__(), self.column_name, self.pa_type),
-            self.__dict__,
-        )
+        return type(self), (super().__str__(),), self.__dict__
 
 
 @DeveloperAPI
