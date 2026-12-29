@@ -25,6 +25,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ray.data._internal.datasource_v2.interfaces.reader import (
+    EmitsPythonObjects,
     Reader as DataSourceV2Reader,
 )
 from ray.data._internal.object_extensions.arrow import (
@@ -679,8 +680,9 @@ def test_guarded_read_covers_a_reader_however_it_is_built(make_reader):
 
 
 def test_guarded_read_passes_object_columns_a_reader_declares():
-    class _ObjectReader(_YieldingReader):
-        emits_python_objects = True
+    class _ObjectReader(_YieldingReader, EmitsPythonObjects):
+        def emits_python_objects(self) -> bool:
+            return True
 
     table = _pickled_object_table()
 

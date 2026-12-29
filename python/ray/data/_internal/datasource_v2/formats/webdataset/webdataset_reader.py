@@ -34,7 +34,10 @@ from ray.data._internal.datasource_v2.formats.webdataset.webdataset_utils import
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
-from ray.data._internal.datasource_v2.interfaces.reader import Reader
+from ray.data._internal.datasource_v2.interfaces.reader import (
+    EmitsPythonObjects,
+    Reader,
+)
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
@@ -77,16 +80,11 @@ def _estimate_bytes(value: Any) -> int:
 
 
 @DeveloperAPI
-class WebDatasetReader(Reader[FileManifest]):
+class WebDatasetReader(Reader[FileManifest], EmitsPythonObjects):
     """Reads the tar shards in a manifest and yields Arrow tables.
 
     Each shard is read sequentially from start to end.
     """
-
-    # A decoded value Arrow can't type (a PIL image, for example) becomes a
-    # pickled-object column. Ray pickles it here from the decoded value; the
-    # shard's own pickles stay behind ``allow_unsafe_deserialization``.
-    emits_python_objects = True
 
     def __init__(
         self,
@@ -135,6 +133,12 @@ class WebDatasetReader(Reader[FileManifest]):
             synthesized_columns
         )
         self._target_block_size = target_block_size
+
+    def emits_python_objects(self) -> bool:
+        # A decoded value Arrow can't type (a PIL image, for example) becomes a
+        # pickled-object column. Ray pickles it here from the decoded value; the
+        # shard's own pickles stay behind ``allow_unsafe_deserialization``.
+        return True
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
         retried_io_errors = DataContext.get_current().retried_io_errors

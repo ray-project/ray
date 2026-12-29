@@ -115,7 +115,7 @@ reader has to keep it.
   a reader doesn't check the tables it yields. It still calls
   `raise_on_pickle_object_columns(table)` on a table it reads values from
   without yielding. Ray Data code that calls `reader.read` directly instead of
-  through `guarded_read`, or a reader that sets `emits_python_objects` without
+  through `guarded_read`, or a reader that mixes in `EmitsPythonObjects` without
   building those columns from values it decoded itself, is a remote code
   execution bug.
 - Credentials and connection details never appear in logs or exception
