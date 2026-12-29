@@ -111,17 +111,40 @@ def test_read_xml_fills_columns_a_file_lacks_with_nulls(
     assert rows_same(ds.to_pandas(), expected)
 
 
+@pytest.fixture
+def one_and_two_authors(tmp_path):
+    # `author` repeats in b.xml only, so its columns are a string in a.xml
+    # and a list in b.xml unless `list_tags` names it.
+    (tmp_path / "a.xml").write_text(
+        '<r><book id="1"><author><name>A</name></author></book></r>'
+    )
+    (tmp_path / "b.xml").write_text(
+        '<r><book id="2"><author><name>B</name></author>'
+        "<author><name>C</name></author></book></r>"
+    )
+    return tmp_path
+
+
 def test_read_xml_fails_when_files_disagree_on_a_repeated_tag(
-    ray_start_regular_shared, tmp_path
+    ray_start_regular_shared, one_and_two_authors
 ):
-    # `tag` repeats in a.xml, so it is a list there, and a string in b.xml.
-    (tmp_path / "a.xml").write_text("<r><row><tag>x</tag><tag>y</tag></row></r>")
-    (tmp_path / "b.xml").write_text("<r><row><tag>z</tag></row></r>")
+    ds = ray.data.read_xml(str(one_and_two_authors), record_tag="book")
 
-    ds = ray.data.read_xml(str(tmp_path), record_tag="row")
-
-    with pytest.raises(ArrowSchemaUnificationError, match="'tag': "):
+    with pytest.raises(ArrowSchemaUnificationError, match="'author.name': "):
         ds.to_pandas()
+
+
+def test_read_xml_list_tags_make_files_agree(
+    ray_start_regular_shared, one_and_two_authors
+):
+    ds = ray.data.read_xml(
+        str(one_and_two_authors), record_tag="book", list_tags=["author"]
+    )
+
+    assert sorted(ds.take_all(), key=lambda row: row["@id"]) == [
+        {"@id": "1", "author.name": ["A"]},
+        {"@id": "2", "author.name": ["B", "C"]},
+    ]
 
 
 def test_read_xml_ignores_missing_paths(ray_start_regular_shared, books_dir):

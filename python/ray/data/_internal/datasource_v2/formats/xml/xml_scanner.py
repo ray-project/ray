@@ -1,7 +1,7 @@
 """The XML ``Scanner``: the read's options plus the optimizer's pushdowns."""
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import FrozenSet, Optional
 
 import pyarrow as pa
 from typing_extensions import override
@@ -23,9 +23,11 @@ class XMLScanner(FileStreamScanner):
 
     Attributes:
         record_tag: The tag of the elements to read as rows.
+        list_tags: Tags whose columns are lists even where they occur once.
     """
 
     record_tag: str = field(kw_only=True)
+    list_tags: FrozenSet[str] = frozenset()
 
     @override
     def read_schema(self) -> Optional[pa.Schema]:
@@ -35,4 +37,8 @@ class XMLScanner(FileStreamScanner):
 
     @override
     def create_reader(self) -> XMLReader:
-        return XMLReader(record_tag=self.record_tag, **self._reader_kwargs())
+        return XMLReader(
+            record_tag=self.record_tag,
+            list_tags=self.list_tags,
+            **self._reader_kwargs(),
+        )

@@ -180,6 +180,20 @@ def test_reader_reads_a_compressed_file(tmp_path):
     assert _read(XMLReader(record_tag="row"), path).to_pylist() == [{"v": "1"}]
 
 
+def test_reader_makes_the_list_tags_lists_where_they_occur_once(tmp_path):
+    path = _write(
+        tmp_path / "a.xml",
+        '<r><row><tag k="1">a</tag><author><alias>x</alias></author></row>'
+        "<row/></r>",
+    )
+    reader = XMLReader(record_tag="row", list_tags=frozenset({"tag", "alias"}))
+
+    assert _read(reader, path).to_pylist() == [
+        {"tag": ["a"], "tag.@k": ["1"], "author.alias": ["x"]},
+        {"tag": None, "tag.@k": None, "author.alias": None},
+    ]
+
+
 def test_reader_types_do_not_depend_on_the_limit(tmp_path):
     # `Dataset.schema()` reads with a limit of one row, and must show the
     # types a full read gives: `tag` repeats in the second record only.
@@ -279,6 +293,15 @@ def test_datasource_rejects_a_missing_record_tag(record_tag):
     with pytest.raises(ValueError, match="`record_tag` must be the tag"):
         XMLDatasourceV2(
             ["a.xml"], record_tag=record_tag  # pyrefly: ignore[bad-argument-type]
+        )
+
+
+def test_datasource_rejects_a_string_of_list_tags():
+    with pytest.raises(ValueError, match="`list_tags` must be a list of tags"):
+        XMLDatasourceV2(
+            ["a.xml"],
+            record_tag="row",
+            list_tags="author",  # pyrefly: ignore[bad-argument-type]
         )
 
 

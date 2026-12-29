@@ -3162,6 +3162,7 @@ def read_xml(
     paths: Union[str, List[str]],
     *,
     record_tag: str,
+    list_tags: Optional[List[str]] = None,
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
     arrow_open_stream_args: Optional[Dict[str, Any]] = None,
     partition_filter: Optional[PathPartitionFilter] = None,
@@ -3206,13 +3207,15 @@ def read_xml(
     ``DataContext.target_max_block_size``: once a tag repeats in any of them,
     its columns are lists in all of them. A column that is a list in one file
     and a string in another can't be combined, so the read, or a later step
-    that combines their rows, fails with an error that names the column.
+    that combines their rows, fails with an error that names the column. To
+    read such files, name the tag in ``list_tags``: its columns are then lists
+    in every file, with one item where it occurs once.
 
     Tags and attributes in a namespace keep the ``{uri}name`` form of
-    :mod:`xml.etree.ElementTree`, both in ``record_tag`` and in column names.
-    Each file's XML declaration or byte order mark gives its encoding, which
-    is UTF-8 when neither does. A file that isn't well-formed XML fails the
-    read with an error that names the file. To skip such files, set
+    :mod:`xml.etree.ElementTree`, in ``record_tag``, ``list_tags`` and column
+    names. Each file's XML declaration or byte order mark gives its encoding,
+    which is UTF-8 when neither does. A file that isn't well-formed XML fails
+    the read with an error that names the file. To skip such files, set
     ``max_errored_blocks`` on the :class:`~ray.data.context.DataContext`.
     Ray Data then drops the rest of the failed read task, which can include
     other files.
@@ -3259,6 +3262,9 @@ def read_xml(
         paths: A single file or directory, or a list of file or directory paths.
             A list of paths can contain both files and directories.
         record_tag: The tag of the elements to read as rows, such as ``"book"``.
+        list_tags: Tags whose columns are always lists, even in a file where the
+            tag never repeats, such as ``["author"]``. By default, a tag's
+            columns are lists only in the files where it repeats.
         filesystem: The PyArrow filesystem
             implementation to read from. These filesystems are specified in the
             `PyArrow docs <https://arrow.apache.org/docs/python/api/\
@@ -3319,6 +3325,7 @@ def read_xml(
     datasource = XMLDatasourceV2(
         _normalize_paths_to_strings(paths),
         record_tag=record_tag,
+        list_tags=list_tags,
         filesystem=filesystem,
         open_stream_args=arrow_open_stream_args,
         partitioning=partitioning,

@@ -2,7 +2,7 @@
 library's ``iterparse``."""
 
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, Iterator, List, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Set, Tuple
 
 import pyarrow as pa
 from typing_extensions import override
@@ -138,21 +138,29 @@ class XMLReader(FileStreamReader):
     whole. A table ends once the records in it span
     ``DataContext.target_max_block_size`` bytes of the file. Its columns and
     their types come from its records: a tag that occurs more than once under
-    one parent in any of them makes its columns lists in every row of the
-    table. A row limit doesn't end a table early, so it can't change the
-    types: ``Dataset.schema()`` reads with a limit of one row and must show
-    the types a full read gives.
+    one parent in any of them, or that ``list_tags`` names, makes its columns
+    lists in every row of the table. A row limit doesn't end a table early,
+    so it can't change the types: ``Dataset.schema()`` reads with a limit of
+    one row and must show the types a full read gives.
     """
 
-    def __init__(self, *, record_tag: str, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        record_tag: str,
+        list_tags: FrozenSet[str] = frozenset(),
+        **kwargs: Any,
+    ):
         """Initialize the reader.
 
         Args:
             record_tag: The tag of the elements to read as rows.
+            list_tags: Tags whose columns are lists even where they occur once.
             **kwargs: Arguments of :class:`FileStreamReader`.
         """
         super().__init__(**kwargs)
         self._record_tag = record_tag
+        self._list_tags = list_tags
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
@@ -184,8 +192,9 @@ class XMLReader(FileStreamReader):
     ) -> pa.Table:
         """Build a table of ``num_rows`` records from their flattened values.
 
-        A tag level of a key that ``repeated`` names stays a list in every
-        row; any other level holds one item, which replaces the list.
+        A tag level of a key that ``repeated`` or ``list_tags`` names stays a
+        list in every row; any other level holds one item, which replaces the
+        list.
         """
         arrays: Dict[str, pa.Array] = {}
         names: Set[str] = set()
@@ -200,7 +209,10 @@ class XMLReader(FileStreamReader):
             if not self._wants(name):
                 continue
             tags = key[:-1] if key and key[-1].startswith("@") else key
-            keep = tuple(tags[: i + 1] in repeated for i in range(len(tags)))
+            keep = tuple(
+                tags[: i + 1] in repeated or tags[i] in self._list_tags
+                for i in range(len(tags))
+            )
             column_type = pa.string()
             for _ in range(sum(keep)):
                 column_type = pa.list_(column_type)
