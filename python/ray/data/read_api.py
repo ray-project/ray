@@ -4512,6 +4512,154 @@ def read_webdataset(
     )
 
 
+_HTML_FILE_EXTENSIONS = ["html", "htm"]
+
+
+@PublicAPI(stability="alpha")
+def read_html(
+    paths: Union[str, List[str]],
+    *,
+    filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    arrow_open_stream_args: Optional[Dict[str, Any]] = None,
+    partition_filter: Optional[PathPartitionFilter] = None,
+    partitioning: Optional[Partitioning] = None,
+    include_paths: bool = False,
+    ignore_missing_paths: bool = False,
+    file_extensions: Optional[List[str]] = _HTML_FILE_EXTENSIONS,
+    shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+    concurrency: Optional[int] = None,
+    override_num_blocks: Optional[int] = None,
+    num_cpus: Optional[float] = None,
+    num_gpus: Optional[float] = None,
+    memory: Optional[float] = None,
+    # Advanced Ray remote parameters
+    label_selector: Optional[Dict[str, str]] = None,
+    fallback_strategy: Optional[List[Dict[str, Any]]] = None,
+    max_calls: Optional[int] = None,
+    resources: Optional[Dict[str, float]] = None,
+    accelerator_type: Optional[str] = None,
+    runtime_env: Optional[Dict[str, Any]] = None,
+) -> Dataset:
+    """Creates a :class:`~ray.data.Dataset` from the text of HTML files.
+
+    Each file is one row with three string columns:
+
+    - ``text``: the page's text outside ``<script>``, ``<style>`` and
+      ``<title>`` elements. Each block of text, such as a paragraph or a list
+      item, is on its own line, and runs of whitespace collapse to one space.
+    - ``title``: the text of the page's ``<title>``, or ``None`` if it has none.
+    - ``description``: the ``content`` of the page's
+      ``<meta name="description">``, or ``None`` if it has none.
+
+    Ray Data parses the files with Python's :mod:`html.parser`, so this needs no
+    other library. It decodes each file with the encoding that its byte order
+    mark or ``<meta charset>`` declares, or else UTF-8, and replaces bytes that
+    aren't valid in that encoding with U+FFFD. Since every file is one row,
+    :meth:`~ray.data.Dataset.count` opens no file.
+
+    Note:
+        This function always uses the DataSourceV2 reader, whatever the
+        ``use_datasource_v2`` setting of :class:`~ray.data.context.DataContext`.
+
+    Examples:
+        >>> import ray
+        >>> ds = ray.data.read_html("s3://anonymous@ray-example-data/index.html")
+        >>> ds.schema()
+        Column       Type
+        ------       ----
+        text         string
+        title        string
+        description  string
+        >>> ds.take(1)
+        [{'text': 'Batoidea\\nBatoidea is a superorder of cartilaginous fishes...', 'title': None, 'description': None}]
+
+    Args:
+        paths: A single file or directory, or a list of file or directory paths.
+            A list of paths can contain both files and directories.
+        filesystem: The PyArrow filesystem
+            implementation to read from. These filesystems are specified in the
+            `PyArrow docs <https://arrow.apache.org/docs/python/api/\
+            filesystems.html#filesystem-implementations>`_. Specify this parameter if
+            you need to provide specific configurations to the filesystem. By default,
+            the filesystem is automatically selected based on the scheme of the paths.
+            For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        arrow_open_stream_args: kwargs passed to
+            `pyarrow.fs.FileSystem.open_input_stream <https://arrow.apache.org/docs/\
+                python/generated/pyarrow.fs.FileSystem.html\
+                    #pyarrow.fs.FileSystem.open_input_stream>`_
+            when opening input files to read.
+        partition_filter: A
+            :class:`~ray.data.datasource.partitioning.PathPartitionFilter`. Use
+            with a custom callback to read only selected partitions of a dataset.
+        partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
+            that describes how paths are organized. Defaults to ``None``.
+        include_paths: If ``True``, include the path to each HTML file. File paths are
+            stored in the ``'path'`` column.
+        ignore_missing_paths: If ``True``, ignores any file or directory paths in
+            ``paths`` that are not found. Defaults to ``False``.
+        file_extensions: A list of file extensions to filter files by. Defaults to
+            ``["html", "htm"]``.
+        shuffle: If setting to ``"files"``, randomly shuffle input files order
+            before read. If setting to :class:`~ray.data.FileShuffleConfig`, you can
+            pass a seed to shuffle the input files. Defaults to not shuffle with
+            ``None``.
+        concurrency: The maximum number of Ray tasks to run concurrently. Set this
+            to control number of tasks to run concurrently. This doesn't change the
+            total number of tasks run or the total number of output blocks. By default,
+            concurrency is dynamically decided based on the available resources.
+        override_num_blocks: Override the number of output blocks from all read tasks.
+            By default, the number of output blocks is dynamically decided based on
+            input data size and available resources. You shouldn't manually set this
+            value in most cases.
+        num_cpus: The number of CPUs to reserve for each parallel read worker.
+        num_gpus: The number of GPUs to reserve for each parallel read worker. For
+            example, specify `num_gpus=1` to request 1 GPU for each parallel read
+            worker.
+        memory: The heap memory in bytes to reserve for each parallel read worker.
+        label_selector: Labels required on the node where each read task runs.
+        fallback_strategy: Alternative label requirements that Ray tries in order if
+            ``label_selector`` can't be satisfied.
+        max_calls: The maximum number of read tasks a worker runs before exiting.
+        resources: Custom resources to reserve for each read task, expressed as a
+            mapping from resource name to quantity.
+        accelerator_type: The accelerator type required for each read task.
+        runtime_env: The runtime environment to use for each read task.
+
+    Returns:
+        A :class:`~ray.data.Dataset` with the text, title and description of each
+        HTML file.
+    """  # noqa: E501
+    from ray.data._internal.datasource_v2.formats.html.html_datasource_v2 import (
+        HTMLDatasourceV2,
+    )
+
+    datasource = HTMLDatasourceV2(
+        _normalize_paths_to_strings(paths),
+        filesystem=filesystem,
+        open_stream_args=arrow_open_stream_args,
+        partitioning=partitioning,
+        file_extensions=file_extensions,
+        ignore_missing_paths=ignore_missing_paths,
+        include_paths=include_paths,
+        shuffle=shuffle,
+    )
+    return _read_datasource_v2(
+        datasource,
+        parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+        num_cpus=num_cpus,
+        num_gpus=num_gpus,
+        memory=memory,
+        label_selector=label_selector,
+        fallback_strategy=fallback_strategy,
+        max_calls=max_calls,
+        resources=resources,
+        accelerator_type=accelerator_type,
+        runtime_env=runtime_env,
+        concurrency=concurrency,
+        partition_filter=partition_filter,
+    )
+
+
 @PublicAPI
 def read_binary_files(
     paths: Union[str, List[str]],
