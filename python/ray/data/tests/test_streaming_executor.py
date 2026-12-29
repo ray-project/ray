@@ -2936,6 +2936,12 @@ def test_executor_shutdown_skips_cluster_cleanup_when_ray_is_down(
     for op in executor._topology:
         op.shutdown(Timer(), force=True)
     rows.close()
+    # ``close`` doesn't wait for the iterator's threads. One that calls Ray after the
+    # fixture shuts it down exits the whole test process.
+    for thread in threading.enumerate():
+        if thread.name in ("Prefetcher", "iter_threaded"):
+            thread.join(timeout=30)
+            assert not thread.is_alive()
 
 
 if __name__ == "__main__":
