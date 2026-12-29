@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sys
@@ -9,7 +10,11 @@ import pytest
 
 from ray._private.authentication_test_utils import reset_auth_token_state
 from ray._private.runtime_env.context import RuntimeEnvContext, expand_run_option
-from ray._private.runtime_env.image_uri import _modify_context_impl
+from ray._private.runtime_env.image_uri import (
+    _WORKER_PATH_MARKER,
+    _create_impl,
+    _modify_context_impl,
+)
 from ray.core.generated.common_pb2 import Language
 
 TOKEN = "secret-token-value"
@@ -328,6 +333,66 @@ def test_launch_runs_without_shell_and_keeps_job_env_in_container(auth_env):
         "fake-image",
         "/fake/default_worker.py",
     ]
+
+
+WORKER_PATH = "/usr/lib/python3/site-packages/ray/_private/workers/default_worker.py"
+
+
+def _probe(stdout: str, stderr: str = "", returncode: int = 0) -> Tuple[str, List[str]]:
+    """Runs _create_impl against a fake podman.
+
+    Returns the worker path and the podman argv.
+    """
+    process = mock.Mock(returncode=returncode)
+    process.communicate = mock.AsyncMock(
+        return_value=(stdout.encode(), stderr.encode())
+    )
+    create = mock.AsyncMock(return_value=process)
+    with mock.patch("asyncio.create_subprocess_exec", create):
+        worker_path = asyncio.run(
+            _create_impl("fake-image", logging.getLogger(__name__))
+        )
+    return worker_path, list(create.call_args.args)
+
+
+def test_worker_path_comes_from_stdout():
+    worker_path, argv = _probe(
+        stdout=f"image banner\n{_WORKER_PATH_MARKER}{WORKER_PATH}\n",
+        stderr="Trying to pull fake-image...\nCopying blob 1/7\n",
+    )
+
+    assert worker_path == WORKER_PATH
+    assert argv[:3] == ["podman", "run", "--rm"]
+    image = argv.index("fake-image")
+    assert argv[image + 1 : image + 3] == ["python", "-c"]
+    # Nothing is shared with the container through a host directory.
+    assert "-v" not in argv
+    assert not any("/shared" in arg for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "default_worker.py",
+        "-x.py",
+        "/fake/default_worker.txt",
+        "/fake/default\x1b_worker.py",
+        "",
+    ],
+)
+def test_rejects_invalid_worker_path(value):
+    with pytest.raises(ValueError, match="Invalid worker path"):
+        _probe(stdout=f"{_WORKER_PATH_MARKER}{value}\n")
+
+
+def test_rejects_output_without_worker_path():
+    with pytest.raises(ValueError, match="Couldn't find"):
+        _probe(stdout=f"{WORKER_PATH}\n")
+
+
+def test_raises_when_podman_fails():
+    with pytest.raises(RuntimeError, match="returncode=125"):
+        _probe(stdout="", stderr="no such image", returncode=125)
 
 
 if __name__ == "__main__":
