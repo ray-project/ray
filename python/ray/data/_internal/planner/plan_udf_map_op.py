@@ -231,6 +231,10 @@ def plan_streaming_repartition_op(
     if op.target_num_bytes_per_block is not None:
         # Bundle inputs until they reach the byte target, then cut the task's
         # output at it, as `DataContext.target_max_block_size` cuts map outputs.
+        # A `target_max_block_size` override for this operator's tasks would
+        # replace the target; today only the experimental actor-only backend's
+        # budget-based block sizing sets one. The target isn't an operator
+        # override because InheritTargetMaxBlockSizeRule would copy it upstream.
         output_block_size_option = OutputBlockSizeOption.of(
             target_max_block_size=op.target_num_bytes_per_block
         )

@@ -2343,7 +2343,7 @@ class Dataset:
              * When ``num_blocks`` and ``shuffle=True`` are specified Ray Data performs a full distributed shuffle producing exactly ``num_blocks`` blocks.
              * When ``num_blocks`` and ``shuffle=False`` are specified, Ray Data does NOT perform full shuffle, instead opting in for splitting and combining of the blocks attempting to minimize the necessary data movement (relative to full-blown shuffle). Exactly ``num_blocks`` will be produced.
              * If ``target_num_rows_per_block`` is set (exclusive with ``num_blocks`` and ``shuffle``), streaming repartitioning will be executed, where blocks will be made to carry no more than ``target_num_rows_per_block`` rows. Smaller blocks will be combined into bigger ones up to ``target_num_rows_per_block`` as well.
-             * If ``target_num_bytes_per_block`` is set (exclusive with ``num_blocks``, ``target_num_rows_per_block``, ``shuffle`` and ``strict=True``), streaming repartitioning combines consecutive blocks until they reach about ``target_num_bytes_per_block`` bytes and splits larger blocks. It doesn't need to know the size of the dataset up front.
+             * If ``target_num_bytes_per_block`` is set (exclusive with ``shuffle``), streaming repartitioning combines consecutive blocks until they reach about ``target_num_bytes_per_block`` bytes and splits larger blocks.
 
             .. image:: /data/images/dataset-shuffle.svg
                 :align: center
@@ -2382,9 +2382,7 @@ class Dataset:
             num_blocks: Number of blocks after repartitioning.
             target_num_rows_per_block: [Experimental] The target number of rows per block to
                 repartition. Performs streaming repartitioning of the dataset (no shuffling).
-                Note that exactly one of `num_blocks`, `target_num_rows_per_block`
-                and `target_num_bytes_per_block` must be set. When
-                `target_num_rows_per_block` is set, it only repartitions
+                When `target_num_rows_per_block` is set, it only repartitions
                 :class:`Dataset` :ref:`blocks <dataset_concept>` that are larger than
                 `target_num_rows_per_block`. Note that the system will internally
                 figure out the number of rows per :ref:`blocks <dataset_concept>` for
@@ -2394,21 +2392,16 @@ class Dataset:
             target_num_bytes_per_block: [Experimental] The target size of each
                 output block in bytes. Performs streaming repartitioning of the
                 dataset (no shuffling): Ray Data combines consecutive blocks until
-                they reach this size and splits blocks that are larger, so it
-                doesn't need to know the size of the dataset up front. Sizes are
-                the in-memory sizes of blocks, so files written from them are
-                usually smaller after compression and encoding. Blocks come out
-                close to the target, not exact: a block can be up to about 1.5
-                times the target, the last block and the remainders of split
-                blocks can be smaller, and a row larger than the target becomes a
-                block of its own. Ray Data splits a block at its average row
-                size, so when row sizes vary a lot within a block, its pieces can
-                land further from the target. For the
-                output of this operation, this target replaces
-                ``DataContext.target_max_block_size``; operations after it still
-                cut their output blocks at ``DataContext.target_max_block_size``.
-                Can't be combined with ``num_blocks``,
-                ``target_num_rows_per_block``, ``shuffle=True`` or ``strict=True``.
+                they reach this size and splits larger ones, so it doesn't need
+                to know the size of the dataset up front. Sizes are in-memory
+                block sizes, so files written from these blocks are usually
+                smaller. A block can be up to about 1.5 times the target; the
+                last block and the remainders of split blocks can be smaller,
+                and a row larger than the target becomes a block of its own.
+                Ray Data splits a block at its average row size, so rows of very
+                different sizes in one block can land further from the target.
+                This target replaces ``DataContext.target_max_block_size`` for
+                this operation's output only.
             strict: If ``True``, ``repartition`` guarantees that all output blocks,
                 except for the last one, will have exactly ``target_num_rows_per_block`` rows.
                 If ``False``, ``repartition`` uses best-effort bundling and may produce at most
