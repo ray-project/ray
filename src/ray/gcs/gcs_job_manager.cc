@@ -485,7 +485,7 @@ void GcsJobManager::HandleGetAllJobInfo(rpc::GetAllJobInfoRequest request,
       const JobID job_id = *it->second.begin();
       gcs_table_storage_.JobTable().Get(
           job_id,
-          {[job_id, on_done = std::move(on_done), reply, send_reply_callback](
+          {[job_id, on_done = std::move(on_done), reply, send_reply_callback = std::move(send_reply_callback)](
                Status status, std::optional<rpc::JobTableData> data) {
              if (!status.ok()) {
                GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
