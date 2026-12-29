@@ -1,9 +1,11 @@
 import collections
 import copy
+import functools
 import html
 import inspect
 import itertools
 import logging
+import operator
 import time
 import warnings
 from typing import (
@@ -2313,6 +2315,108 @@ class Dataset:
 
         logical_plan = LogicalPlan(filter_op, self.context)
         return Dataset._from_parent(self, logical_plan)
+
+    @PublicAPI(api_group=BT_API_GROUP, stability="alpha")
+    def dropna(
+        self,
+        how: Literal["any", "all"] = "any",
+        *,
+        thresh: Optional[int] = None,
+        subset: Optional[Union[str, List[str]]] = None,
+    ) -> "Dataset":
+        """Drop rows with missing values.
+
+        A value is missing if it's null or, in a floating-point column, NaN, as
+        in pandas and PySpark. To drop rows with nulls but keep NaN, filter with
+        :meth:`Expr.is_not_null() <ray.data.expressions.Expr.is_not_null>`
+        instead.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"a": 1, "b": 1.0},
+            ...     {"a": None, "b": 2.0},
+            ...     {"a": None, "b": float("nan")},
+            ... ])
+            >>> ds.dropna().take_all()
+            [{'a': 1, 'b': 1.0}]
+            >>> ds.dropna(subset=["b"]).take_all()
+            [{'a': 1, 'b': 1.0}, {'a': None, 'b': 2.0}]
+            >>> ds.dropna(how="all").take_all()
+            [{'a': 1, 'b': 1.0}, {'a': None, 'b': 2.0}]
+
+        Time complexity: O(dataset size / parallelism)
+
+        Args:
+            how: ``"any"`` drops a row if any of the checked columns is missing
+                a value. ``"all"`` drops a row only if all of them are.
+            thresh: Keep only rows with at least this many non-missing values in
+                the checked columns. If set, ``how`` is ignored, as in PySpark.
+            subset: The column or columns to check. If ``None``, check every
+                column. Ray Data then needs the dataset's schema, and runs the
+                dataset up to its first block if the schema isn't known yet.
+
+        Returns:
+            A new dataset without the rows that have missing values.
+
+        Raises:
+            ValueError: If ``how`` isn't ``"any"`` or ``"all"``, ``thresh`` is
+                negative, or ``subset`` is empty, repeats a column, or names a
+                column the dataset doesn't have.
+        """
+        import pyarrow.compute as pc
+
+        from ray.data.expressions import _create_pyarrow_compute_udf
+
+        if how not in ("any", "all"):
+            raise ValueError(f"how must be 'any' or 'all', got {how!r}.")
+        if thresh is not None and (
+            isinstance(thresh, bool) or not isinstance(thresh, int) or thresh < 0
+        ):
+            raise ValueError(f"thresh must be a non-negative integer, got {thresh!r}.")
+
+        columns = self._na_columns(subset, "subset")
+        if not columns:
+            return self
+        is_missing = _create_pyarrow_compute_udf(
+            pc.is_null, return_dtype=DataType.bool()
+        )
+        present = [~is_missing(col(c), nan_is_null=True) for c in columns]
+        if thresh is not None:
+            num_present = functools.reduce(
+                operator.add, (p.cast(DataType.int64()) for p in present)
+            )
+            return self.filter(expr=num_present >= thresh)
+        combine = operator.and_ if how == "any" else operator.or_
+        return self.filter(expr=functools.reduce(combine, present))
+
+    def _na_columns(
+        self, columns: Optional[Union[str, List[str]]], arg_name: str
+    ) -> List[str]:
+        """Return the columns that ``dropna`` acts on.
+
+        Args:
+            columns: A column name, a list of column names, or ``None`` for
+                every column.
+            arg_name: The argument ``columns`` came from, for error messages.
+
+        Returns:
+            The column names, or an empty list if ``columns`` is ``None`` and
+            the dataset has no schema because it has no blocks.
+        """
+        if columns is None:
+            return self.columns() or []
+
+        sort_key = SortKey(columns)
+        names = sort_key.get_columns()
+        if not names:
+            raise ValueError(f"{arg_name} must name at least one column.")
+        if len(set(names)) != len(names):
+            raise ValueError(f"{arg_name} repeats a column: {names}.")
+        # A no-op if the schema isn't known without running the dataset. Then a
+        # missing column fails when the dataset runs.
+        sort_key.validate_schema(self.schema(fetch_if_missing=False))
+        return names
 
     @PublicAPI(api_group=SSR_API_GROUP)
     def repartition(
