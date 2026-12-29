@@ -2,12 +2,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Optional, Tuple, cast
 
-import pyarrow as pa
 import pytest
 
 from ray.data._internal.logical.operators import Join, JoinSide
 from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
-from ray.data.datatype import DataType
 from ray.data.expressions import Expr, col
 
 # Left input produces ``a`` and ``b``; right input produces ``x`` and ``y``.
@@ -57,24 +55,6 @@ TEST_CASES = [
         expected_left=a.is_null(),
         expected_right=x.is_null(),
         description="Non-comparison leaves are accepted whole or not at all",
-    ),
-    DerivationTestCase(
-        predicate=x.is_not_null() | ((y + y) > 0),
-        expected_left=None,
-        expected_right=None,
-        description="A one-sided OR with arithmetic stays above the join",
-    ),
-    DerivationTestCase(
-        predicate=(a + b).cast(DataType.from_arrow(pa.int64())) > 0,
-        expected_left=None,
-        expected_right=None,
-        description="Casting the result cannot undo overflow in a narrow input",
-    ),
-    DerivationTestCase(
-        predicate=((a == 1) & ((x + y) > 0)) | ((a == 2) & (x > 0)),
-        expected_left=(a == 1) | (a == 2),
-        expected_right=None,
-        description="Derive the safe left disjunction without moving arithmetic",
     ),
     # ====================================================================
     # AND keeps the conjuncts a side can use

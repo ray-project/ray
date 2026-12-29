@@ -17,6 +17,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    Union,
 )
 
 if TYPE_CHECKING:
@@ -255,6 +256,81 @@ def plan_streaming_repartition_op(
     return operator
 
 
+def _widen_exactly(
+    column: Union[pa.ChunkedArray, pd.Series], declared: pa.DataType
+) -> Optional[Union[pa.Array, pa.ChunkedArray]]:
+    """Cast ``column`` to ``declared`` if that's a wider number type.
+
+    Returns ``None`` if it isn't, or if a value would change: int64 can't hold the
+    largest uint64 values, and float64 rounds integers above 2**53.
+    """
+    is_pandas = isinstance(column, pd.Series)
+    try:
+        actual = pa.array(column.iloc[:0]).type if is_pandas else column.type
+        if declared == actual or not all(
+            pa.types.is_integer(t) or pa.types.is_floating(t)
+            for t in (declared, actual)
+        ):
+            return None
+        unified = pa.unify_schemas(
+            [pa.schema([("c", actual)]), pa.schema([("c", declared)])],
+            promote_options="permissive",
+        )
+        if unified.field("c").type != declared:
+            return None
+        return (pa.array(column) if is_pandas else column).cast(declared)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        # The second one is for NumPy types Arrow lacks, such as float128.
+        return None
+
+
+def _widen_filter_columns(
+    block: Block, declared_types: Dict[str, pa.DataType]
+) -> Block:
+    """Cast columns stored in a narrower number type than the schema declares.
+
+    Otherwise ``x + x`` could wrap in an int8 block but not in an int64 one.
+    Never narrows, because a schema can come from the first block only.
+    Returns ``block`` itself if there's nothing to cast.
+    """
+    is_arrow = isinstance(block, pa.Table)
+    name_counts = collections.Counter(block.column_names if is_arrow else block.columns)
+    widened_columns = {}
+    for name, declared in declared_types.items():
+        if name_counts[name] != 1:
+            # Evaluation reports a duplicated column.
+            continue
+        column = block[name]
+        if not is_arrow and not (
+            pd.api.types.is_integer_dtype(column.dtype)
+            or pd.api.types.is_float_dtype(column.dtype)
+        ):
+            continue
+        widened = _widen_exactly(column, declared)
+        if widened is None:
+            continue
+        if not is_arrow:
+            target = (
+                declared.to_pandas_dtype()
+                if isinstance(column.dtype, np.dtype)
+                else pd.ArrowDtype(declared)
+            )
+            widened = column.astype(target)
+        widened_columns[name] = widened
+    if not widened_columns:
+        return block
+    if is_arrow:
+        for name, column in widened_columns.items():
+            index = block.schema.get_field_index(name)
+            block = block.set_column(index, name, column)
+        return block
+    # A shallow copy shares the other columns' data with the original block.
+    block = block.copy(deep=False)
+    for name, column in widened_columns.items():
+        block[name] = column
+    return block
+
+
 def _sparse_filter_input(
     block: Block,
     predicate_columns: List[str],
@@ -284,10 +360,11 @@ def _sparse_filter_input(
 def _make_block_filter(
     predicate_expr: "Expr", schema: Optional[Schema]
 ) -> Callable[[Block], Block]:
-    """Build a filter that treats declared columns a block lacks as nulls.
+    """Build a filter that evaluates blocks with the types the schema declares.
 
-    Output blocks keep their own columns: the nulls only decide which rows pass.
-    Columns the schema doesn't declare still raise.
+    Declared columns a block lacks count as nulls, and narrower numbers are
+    widened. Both only decide which rows pass: output blocks keep their own
+    columns and types. Columns the schema doesn't declare still raise.
     """
     predicate_columns = get_column_references(predicate_expr)
     declared_types: Dict[str, pa.DataType] = {}
@@ -309,6 +386,10 @@ def _make_block_filter(
         predicate_expr.is_idempotent() and predicate_expr.get_type(schema) == pa.bool_()
     )
 
+    from ray.data._internal.planner.plan_expression.expression_evaluator import (
+        eval_expr,
+    )
+
     def filter_block(block: Block) -> Block:
         accessor = BlockAccessor.for_block(block)
         # from_arrow also accepts IPC bytes, decoded by the accessor.
@@ -319,7 +400,11 @@ def _make_block_filter(
         present = set(column_names)
         absent = [name for name in predicate_columns if name not in present]
         if not absent:
-            return accessor.filter(predicate_expr)
+            inputs = _widen_filter_columns(block, declared_types)
+            if inputs is block:
+                return accessor.filter(predicate_expr)
+            mask = eval_expr(predicate_expr, inputs)
+            return block.filter(mask) if isinstance(block, pa.Table) else block[mask]
         # Look up every absent column before skipping so a typo still raises.
         for name in absent:
             if name not in declared_types:
@@ -334,13 +419,12 @@ def _make_block_filter(
             # as filtering with a mask does.
             return block.slice(0, 0) if isinstance(block, pa.Table) else block.iloc[:0]
 
-        from ray.data._internal.planner.plan_expression.expression_evaluator import (
-            eval_expr,
-        )
-
         # Evaluate the whole predicate in Arrow, as the join would. Converting
         # even an intermediate null to pandas can make NaN != value pass.
-        inputs = _sparse_filter_input(block, predicate_columns, declared_types)
+        inputs = _widen_filter_columns(
+            _sparse_filter_input(block, predicate_columns, declared_types),
+            declared_types,
+        )
         mask = eval_expr(predicate_expr, inputs)
         if isinstance(block, pa.Table):
             return block.filter(mask)

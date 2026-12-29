@@ -8,6 +8,9 @@ import pytest
 
 import ray
 from ray.data._internal.logical.operators import Join, JoinType
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 from ray.data._internal.util import MiB, rows_same
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
@@ -1130,6 +1133,9 @@ def test_join_predicate_pushdown_splits_conjuncts(
     assert rows_same(filtered_ds.to_pandas(), expected_pd)
 
 
+# With one partition, the join promotes z itself. With more, int8 and int64 rows
+# usually land in different partitions.
+@pytest.mark.parametrize("num_partitions", [1, 4, 16])
 @pytest.mark.parametrize(
     "predicate, expected_keys",
     [
@@ -1145,37 +1151,75 @@ def test_join_predicate_pushdown_splits_conjuncts(
         ),
     ],
 )
-def test_join_filter_arithmetic_after_promotion(
-    ray_start_regular_shared_2_cpus, predicate, expected_keys
+def test_join_filter_arithmetic_uses_declared_types(
+    ray_start_regular_shared_2_cpus, predicate, expected_keys, num_partitions
 ):
-    # Combining the two right blocks in one partition promotes z to int64.
-    # On the sparse block alone, int8 addition wraps 100 + 100 to -56.
-    def build():
-        left = ray.data.from_arrow(
-            pa.table({"k": [1, 2, 3], "keep": [True, True, False]})
-        )
-        right = ray.data.from_arrow(
-            [
-                pa.table({"k": [1, 3], "status": ["ok", "ok"], "z": [1, 1]}),
-                pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
-            ]
-        )
-        return left.join(right, join_type="inner", on=("k",), num_partitions=1)
-
-    # The independent left filter can still push. Pushing even just
-    # status.is_null() on the right would remove the only int64 block.
-    condition = col("keep") & predicate
-    expected = build().materialize().filter(expr=condition).take_all()
-    filtered = build().filter(expr=condition)
-    plan = _optimized_plan(filtered)
-    _assert_filter_with(plan.dag, predicate)
-    join = plan.dag.input_dependencies[0]
-    _assert_filter_with(join.input_dependencies[0], col("keep"))
-    _assert_num_filters(plan, 2)
-    assert sorted(row["k"] for row in expected) == expected_keys
-    assert sorted(filtered.take_all(), key=lambda row: row["k"]) == sorted(
-        expected, key=lambda row: row["k"]
+    # The right input declares z as int64, but its sparse block stores int8,
+    # where 100 + 100 wraps to -56.
+    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3], "keep": [True, True, False]}))
+    right = ray.data.from_arrow(
+        [
+            pa.table({"k": [1, 3], "status": ["ok", "ok"], "z": [1, 1]}),
+            pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
+        ]
     )
+    filtered = left.join(
+        right, join_type="inner", on=("k",), num_partitions=num_partitions
+    ).filter(expr=col("keep") & predicate)
+
+    plan = _optimized_plan(filtered)
+    assert isinstance(plan.dag, Join)
+    left_input, right_input = plan.dag.input_dependencies
+    _assert_filter_with(left_input, col("keep"))
+    _assert_filter_with(right_input, predicate)
+    assert sorted(row["k"] for row in filtered.take_all()) == expected_keys
+
+
+def test_join_cross_side_arithmetic_uses_declared_types(
+    ray_start_regular_shared_2_cpus,
+):
+    # This filter needs both sides, so it runs on the join's output blocks.
+    left = ray.data.from_arrow(
+        pa.table({"k": [1, 2], "a": pa.array([100, 100], type=pa.int8())})
+    )
+    right = ray.data.from_arrow(
+        [
+            pa.table({"k": [1], "z": [1]}),
+            pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
+        ]
+    )
+    joined = left.join(right, join_type="inner", on=("k",), num_partitions=16)
+    rows = joined.filter(expr=(col("a") + col("z")) > 0).take_all()
+    assert sorted(row["k"] for row in rows) == [1, 2]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_join_arithmetic_filter_reaches_scan(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    left_path, right_path = str(tmp_path / "left"), str(tmp_path / "right")
+    ids = list(range(10))
+    ray.data.from_arrow(pa.table({"k": ids, "a": ids, "b": ids})).write_parquet(
+        left_path
+    )
+    ray.data.from_arrow(pa.table({"k": ids})).write_parquet(right_path)
+    filtered = (
+        ray.data.read_parquet(left_path)
+        .join(
+            ray.data.read_parquet(right_path),
+            join_type="inner",
+            on=("k",),
+            num_partitions=2,
+        )
+        .filter(expr=(col("a") > 5) & ((col("b") + 1) > 8))
+    )
+
+    plan = _optimized_plan(filtered)
+    assert isinstance(plan.dag, Join)
+    _assert_num_filters(plan, 0)
+    predicate = plan.dag.input_dependencies[0].scanner.predicate
+    assert get_column_references(predicate) == ["a", "b"]
+    assert sorted(row["k"] for row in filtered.take_all()) == [8, 9]
 
 
 def test_join_chained_one_sided_filters_both_push(ray_start_regular_shared_2_cpus):

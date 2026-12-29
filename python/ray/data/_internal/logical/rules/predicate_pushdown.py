@@ -1,12 +1,11 @@
 import copy
 from dataclasses import dataclass, is_dataclass, replace
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     derive_implied_predicate,
     has_arithmetic,
-    iter_arithmetic_expressions,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -15,7 +14,6 @@ from ray.data._internal.logical.interfaces import (
     LogicalPlan,
     PredicatePassThroughBehavior,
     Rule,
-    SourceOperator,
 )
 from ray.data._internal.logical.operators import (
     AbstractAllToAll,
@@ -387,18 +385,6 @@ class PredicatePushdown(Rule):
             return filter_op
 
         inputs = conditional_op.input_dependencies
-        arithmetic_columns = {
-            name
-            for term in iter_arithmetic_expressions(filter_op.predicate_expr)
-            for name in get_column_references(term)
-        }
-        if arithmetic_columns:
-            left, right = output_to_input_by_side
-            output_to_input_by_side = (
-                cls._filterable_columns(inputs[0], left, arithmetic_columns),
-                cls._filterable_columns(inputs[1], right, arithmetic_columns),
-            )
-
         pushed: List[List[Expr]] = [[] for _ in inputs]
         residual: List[Expr] = []
 
@@ -471,27 +457,6 @@ class PredicatePushdown(Rule):
             processed_join_conjuncts=tuple(residual),
         )
 
-    @staticmethod
-    def _filterable_columns(
-        op: LogicalOperator, columns: Dict[str, str], arithmetic_columns: Set[str]
-    ) -> Dict[str, str]:
-        """Keep an input intact if filtering it could change arithmetic types."""
-        import pyarrow as pa
-
-        if arithmetic_columns.isdisjoint(columns):
-            return columns
-        # Even a filter on another column can remove the only int64 block
-        # before the join combines it with an int8 block. A single schema
-        # for a whole dataset or a multi-block bundle cannot rule that out.
-        bundles = op.output_data() if isinstance(op, SourceOperator) else None
-        if not bundles or not isinstance(bundles[0].schema, pa.Schema):
-            return {}
-        schema = bundles[0].schema
-        for bundle in bundles:
-            if len(bundle.blocks) != 1 or bundle.schema != schema:
-                return {}
-        return columns
-
     @classmethod
     def _can_push_to_side(
         cls,
@@ -500,12 +465,11 @@ class PredicatePushdown(Rule):
         side: JoinSide,
         predicate: Expr,
     ) -> bool:
-        """Whether this side can evaluate the predicate before the join."""
+        """Whether predicate (over the join's output) can be evaluated on
+        side's input: the join type allows filtering that side early and the
+        input produces every column the predicate references.
+        """
         if not join.allows_predicate_pushdown_to(side):
-            return False
-        # The join can promote a narrow integer before arithmetic. Evaluating
-        # on individual blocks instead can overflow and discard matching rows.
-        if has_arithmetic(expr=predicate):
             return False
         side_columns = output_to_input_by_side[side.value]
         return all(c in side_columns for c in get_column_references(predicate))

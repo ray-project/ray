@@ -321,6 +321,22 @@ def test_pruned_scan_keeps_materialized_schema(
     assert result.schema().names == ["k", "score"]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_empty_materialize_drops_unverified_schema(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    def rename(table):
+        if table.num_rows == 0:
+            raise ValueError("needs rows")
+        return table.rename_columns(["b"])
+
+    pq.write_table(pa.table({"a": [1]}), tmp_path / "data.parquet")
+    ds = ray.data.read_parquet(str(tmp_path / "data.parquet"), _block_udf=rename)
+    assert ds.schema().names == ["b"]
+    # No blocks, and the transform can't run on an empty table to get a schema.
+    assert ds.limit(0).materialize().schema() is None
+
+
 @ray.remote
 class Counter:
     def __init__(self):

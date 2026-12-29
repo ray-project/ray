@@ -1,10 +1,14 @@
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
 
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.planner.plan_expression import expression_evaluator
-from ray.data._internal.planner.plan_udf_map_op import _make_block_filter
+from ray.data._internal.planner.plan_udf_map_op import (
+    _make_block_filter,
+    _widen_filter_columns,
+)
 from ray.data._internal.tensor_extensions.arrow import ArrowConversionError
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
@@ -192,6 +196,150 @@ def test_sparse_pandas_filter_rejects_duplicate_column():
     predicate = (col("score") > 0) & (col("k") > 0)
     with pytest.raises(KeyError, match="Ambiguous filter column 'k'"):
         _make_block_filter(predicate, SCHEMA)(block)
+
+
+def _int8_block(kind, values):
+    """A block that stores ``score`` as int8, narrower than ``SCHEMA`` declares."""
+    keys = list(range(len(values)))
+    if kind == "arrow":
+        return pa.table({"k": keys, "score": pa.array(values, type=pa.int8())})
+    dtype = {
+        "numpy": "int8",
+        "nullable": "Int8",
+        "arrow_dtype": pd.ArrowDtype(pa.int8()),
+    }[kind]
+    return pd.DataFrame({"k": keys, "score": pd.Series(values, dtype=dtype)})
+
+
+BLOCK_KINDS = ["arrow", "numpy", "nullable", "arrow_dtype"]
+
+
+@pytest.mark.parametrize("kind", BLOCK_KINDS)
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param((col("score") + col("score")) > 0, id="add"),
+        pytest.param(
+            (col("score") + col("score")).cast(DataType.from_arrow(pa.int64())) > 0,
+            id="cast_result",
+        ),
+        pytest.param((col("score") * col("score")) == 10000, id="multiply"),
+    ],
+)
+def test_filter_evaluates_narrow_column_with_declared_type(kind, sparse, predicate):
+    # In int8, 100 + 100 wraps to -56 and 100 * 100 to 16.
+    block = _int8_block(kind, [100, 100])
+    schema = SCHEMA
+    if sparse:
+        schema = SCHEMA.append(pa.field("status", pa.string()))
+        predicate = predicate & col("status").is_null()
+    result = _make_block_filter(predicate, schema)(block)
+
+    # Every row passes, and the output keeps its columns and narrow type.
+    assert BlockAccessor.for_block(result).schema() == (
+        BlockAccessor.for_block(block).schema()
+    )
+    assert _column(result, "k") == [0, 1]
+
+
+@pytest.mark.parametrize("kind", BLOCK_KINDS)
+def test_filter_widens_abs_of_smallest_integer(kind):
+    block = _int8_block(kind, [-128, 1])
+    result = _make_block_filter(col("score").abs() > 1, SCHEMA)(block)
+    assert _column(result, "k") == [0]
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_filter_evaluates_integers_as_declared_float(as_pandas):
+    schema = pa.schema([("k", pa.int64()), ("score", pa.float64())])
+    block = pa.table({"k": [0], "score": [2**40]})
+    if as_pandas:
+        block = block.to_pandas()
+    # In int64, 2**80 wraps to 0.
+    result = _make_block_filter((col("score") * col("score")) > 0, schema)(block)
+    assert _column(result, "k") == [0]
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_filter_never_rounds_large_integers(as_pandas):
+    # float64 rounds 2**53 + 1 to 2**53.
+    schema = pa.schema([("k", pa.int64()), ("score", pa.float64())])
+    block = pa.table({"k": [0, 1], "score": [2**53, 2**53 + 1]})
+    if as_pandas:
+        block = block.to_pandas()
+    result = _make_block_filter(col("score") > 2**53, schema)(block)
+    assert _column(result, "k") == [1]
+
+
+@pytest.mark.skipif(
+    np.dtype(np.longdouble).itemsize <= 8, reason="longdouble is float64 here"
+)
+def test_filter_accepts_pandas_type_arrow_lacks():
+    schema = pa.schema([("score", pa.float64())])
+    block = pd.DataFrame({"score": np.array([-1, 2], dtype=np.longdouble)})
+    result = _make_block_filter(col("score") > 0, schema)(block)
+    pd.testing.assert_frame_equal(result, block.iloc[[1]])
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+@pytest.mark.parametrize(
+    "actual, declared, value",
+    [
+        # A mixed Arrow and pandas input declares only its first block's schema.
+        pytest.param(pa.int64(), pa.int8(), 300, id="integer"),
+        pytest.param(pa.float64(), pa.int64(), 0.5, id="float"),
+    ],
+)
+def test_filter_never_narrows_column(actual, declared, value, as_pandas):
+    schema = pa.schema([("k", pa.int64()), ("score", declared)])
+    block = pa.table({"k": [0], "score": pa.array([value], type=actual)})
+    if as_pandas:
+        block = block.to_pandas()
+    result = _make_block_filter(col("score") > 0, schema)(block)
+    assert _column(result, "score") == [value]
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_filter_evaluates_uint64_as_declared_int64(as_pandas):
+    # In uint64, 1 - 2 wraps to a large number.
+    schema = pa.schema([("z", pa.int64()), ("w", pa.uint64())])
+    block = pa.table({"z": pa.array([1], pa.uint64()), "w": pa.array([2], pa.uint64())})
+    if as_pandas:
+        block = block.to_pandas()
+    result = _make_block_filter((col("z") - col("w")) > col("z"), schema)(block)
+    assert _column(result, "z") == []
+
+
+def test_filter_keeps_uint64_column_declared_as_int64():
+    # Arrow promotes uint64 to int64, where this value is negative.
+    block = pd.DataFrame({"k": [0], "score": pd.Series([2**63], dtype="uint64")})
+    result = _make_block_filter(col("score") > 0, SCHEMA)(block)
+    pd.testing.assert_frame_equal(result, block)
+
+
+def test_widening_pandas_columns_shares_other_columns():
+    block = pd.DataFrame(
+        {
+            "a": pd.Series([1, 2], dtype="int8"),
+            "b": pd.Series([3, 4], dtype="int16"),
+            "payload": [0.5, 1.5],
+        }
+    )
+    original = block.copy()
+    widened = _widen_filter_columns(block, {"a": pa.int64(), "b": pa.int64()})
+
+    assert widened.dtypes.tolist() == [np.int64, np.int64, np.float64]
+    assert np.shares_memory(widened["payload"].to_numpy(), block["payload"].to_numpy())
+    pd.testing.assert_frame_equal(block, original)
+
+
+def test_filter_widens_pandas_block_with_duplicate_index():
+    block = pd.DataFrame(
+        {"score": pd.Series([100, 0, 100], dtype="int8")},
+    ).set_index(pd.Index([4, 4, 7]))
+    result = _make_block_filter((col("score") + col("score")) > 0, SCHEMA)(block)
+    pd.testing.assert_frame_equal(result, block.iloc[[0, 2]])
 
 
 def _make_score_udf_filter(fn):

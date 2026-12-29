@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, List, Optional, Set
+from typing import TYPE_CHECKING, AbstractSet, Callable, List, Optional, Set
 
 import pyarrow as pa
 
@@ -21,7 +21,6 @@ from ray.data.expressions import (
     LiteralExpr,
     Operation,
     PyArrowComputeUDFExpr,
-    UDFExpr,
     UnaryExpr,
 )
 from ray.data.util.expression_utils import (
@@ -239,27 +238,20 @@ def has_arithmetic(expr: Expr) -> bool:
     truncates to 3. V2 file reads pass their schema to ``Expr.to_pyarrow()``;
     V1 reads don't, so their arithmetic filters stay above the read.
     """
-    return next(iter_arithmetic_expressions(expr), None) is not None
-
-
-def iter_arithmetic_expressions(expr: Expr) -> Iterator[Expr]:
-    """Yield outermost arithmetic expressions without evaluating their operands."""
-    stack = [expr]
-    while stack:
-        node = stack.pop()._unalias()
-        if isinstance(node, BinaryExpr):
-            if node.op in _ARITHMETIC_OPERATIONS:
-                yield node
-            else:
-                stack.extend((node.right, node.left))
-        elif isinstance(node, UnaryExpr):
-            stack.append(node.operand)
-        elif isinstance(node, PyArrowComputeUDFExpr) and node.pc_positional_operands:
-            yield node
-        elif isinstance(node, UDFExpr):
-            # A wrapper such as cast() evaluates its arguments first.
-            stack.extend(node.args)
-            stack.extend(node.kwargs.values())
+    expr = expr._unalias()
+    if isinstance(expr, BinaryExpr):
+        return (
+            expr.op in _ARITHMETIC_OPERATIONS
+            or has_arithmetic(expr=expr.left)
+            or has_arithmetic(expr=expr.right)
+        )
+    if isinstance(expr, UnaryExpr):
+        return has_arithmetic(expr=expr.operand)
+    if isinstance(expr, PyArrowComputeUDFExpr):
+        return expr.pc_positional_operands or any(
+            has_arithmetic(expr=arg) for arg in expr.args
+        )
+    return False
 
 
 @dataclass

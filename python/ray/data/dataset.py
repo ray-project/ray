@@ -2197,6 +2197,9 @@ class Dataset:
             When Ray can infer an input Arrow schema, an expression can
             reference a declared column missing from a block. The filter
             treats that column as null without adding it to the output.
+            Likewise, if a block stores a number in a narrower type than the
+            schema declares, the expression uses the declared type and the
+            output keeps the block's type.
             On those blocks, the expression uses Arrow null semantics even
             for pandas inputs. Referenced pandas columns must be convertible
             to Arrow, and expression UDFs receive Arrow arrays. A column

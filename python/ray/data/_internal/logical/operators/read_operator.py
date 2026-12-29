@@ -320,14 +320,14 @@ class ReadFiles(
         # called with ``tensor_column_schema`` or ``_block_udf``), probe
         # its effect on the schema so downstream consumers see the
         # post-transform column types. Mirrors V1 ``ParquetDatasource``'s
-        # dummy-table trick. Falls back to the scanner schema if the
-        # probe fails — the UDF may require a non-empty input.
+        # dummy-table trick. The schema is unknown if the probe fails: the
+        # UDF may require a non-empty input, and can change any column.
         if self.block_udf is not None and schema is not None:
             try:
                 transformed = self.block_udf(_create_empty_table(schema)).schema
                 schema = transformed.with_metadata(schema.metadata)
             except Exception:
-                pass
+                return None
         return schema
 
     def infer_metadata(self) -> BlockMetadata:
