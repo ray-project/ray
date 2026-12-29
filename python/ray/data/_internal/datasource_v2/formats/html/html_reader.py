@@ -39,7 +39,6 @@ _NON_TEXT_TAGS = frozenset({"script", "style", "title"})
 # bytes, and browsers look for it only there.
 _CHARSET_PRESCAN_BYTES = 1024
 _CONTENT_TYPE_CHARSET = re.compile(r"charset\s*=\s*[\"']?([^\s\"';]+)", re.IGNORECASE)
-_WHITESPACE = re.compile(r"\s+")
 
 
 def _collapse_whitespace(text: str) -> str:
@@ -89,7 +88,8 @@ class _PageParser(HTMLParser):
     def handle_data(self, data: str):
         if self._non_text_tag is None:
             # Line breaks in the source are spaces; only tags break lines.
-            self._text_parts.append(_WHITESPACE.sub(" ", data))
+            # ``text`` collapses the other whitespace.
+            self._text_parts.append(data.replace("\n", " "))
         elif self._non_text_tag == "title":
             self._titles[-1] += data
 
@@ -132,12 +132,10 @@ def _decode(data: bytes) -> str:
 
 @DeveloperAPI
 class HTMLReader(FileStreamReader, FixedRowsPerFileMetadata):
-    """Reads HTML files, one row per file.
+    """Reads HTML files, one row per file, into the ``text``, ``title`` and
+    ``description`` columns that ``read_html`` documents.
 
-    The columns are ``text``, the page's text outside ``script``, ``style``
-    and ``title`` elements, ``title`` and ``description``, the content of the
-    first ``<meta name="description">``. ``title`` and ``description`` are null
-    when the page has none. Every file is one row, so ``count()`` opens no file.
+    Every file is one row, so ``count()`` opens no file.
     """
 
     @override
