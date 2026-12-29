@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,7 @@ from ray.autoscaler._private.providers import (
 from ray.autoscaler._private.updater import NodeUpdaterThread
 from ray.autoscaler._private.util import (
     LoadMetricsSummary,
+    ensure_private_dir,
     format_info_string,
     hash_launch_conf,
     hash_runtime_conf,
@@ -117,7 +119,9 @@ def try_get_log_state(provider_config: Dict[str, Any]) -> Optional[dict]:
     return None
 
 
-def try_reload_log_state(provider_config: Dict[str, Any], log_state: dict) -> None:
+def try_reload_log_state(
+    provider_config: Dict[str, Any], log_state: Optional[dict]
+) -> None:
     if not log_state:
         return
     if provider_config["type"] == "aws":
@@ -367,6 +371,169 @@ def create_or_update_cluster(
 
 CONFIG_CACHE_VERSION = 1
 
+# Credentials that providers accept inline in the cluster config. The config
+# cache never stores them: a cache hit copies them back from the caller's
+# config, which has the same values because the cache key hashes them too.
+_CONFIG_CACHE_SECRET_FIELDS = (
+    ("provider", "aws_credentials"),
+    ("provider", "gcp_credentials"),
+    ("provider", "access_key"),
+    ("provider", "access_key_secret"),
+    ("provider", "vsphere_config", "credentials", "password"),
+    ("provider", "vsphere_config", "docker_auth", "password"),
+)
+
+
+def _config_cache_dir_path() -> str:
+    """Return the path of the cluster config cache directory."""
+    return os.path.join(os.path.expanduser("~"), ".ray", "config_cache")
+
+
+def _get_config_cache_dir() -> Optional[str]:
+    """Create or check the directory for the cluster config cache.
+
+    The cache lives in ``~/.ray/config_cache``, which only the current user
+    may access. Returns None if that directory can't be created or fails the
+    check, in which case the caller runs without a cache.
+    """
+    cache_dir = _config_cache_dir_path()
+    ray_dir = os.path.dirname(cache_dir)
+    try:
+        os.makedirs(ray_dir, exist_ok=True)
+        if sys.platform == "win32":
+            # Windows has no POSIX owner or mode bits to check. The home
+            # directory is already private to the user there.
+            os.makedirs(cache_dir, exist_ok=True)
+            return cache_dir
+        if ensure_private_dir(cache_dir):
+            return cache_dir
+        reason = "other users can access it or it isn't a directory you own"
+    except OSError as e:
+        reason = str(e)
+    if log_once("_config_cache_dir_unusable"):
+        cli_logger.warning(
+            "Not using the cluster config cache in {}: {}.", cache_dir, reason
+        )
+    return None
+
+
+def _read_config_cache(path: str) -> Optional[Dict[str, Any]]:
+    """Read a config cache file, or return None to re-resolve the config.
+
+    Reads ``path`` only if it is a regular file (not a symlink) that the
+    current user owns and that no other user can read or write. Returns None
+    if the file is missing, fails that check, or doesn't hold a cache entry.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        cli_logger.warning("Ignoring cached cluster config {}: {}", path, e)
+        return None
+    with os.fdopen(fd, "r") as f:
+        if sys.platform != "win32":
+            st = os.fstat(f.fileno())
+            if not (
+                stat.S_ISREG(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and stat.S_IMODE(st.st_mode) & 0o077 == 0
+            ):
+                cli_logger.warning(
+                    "Ignoring cached cluster config {}: it isn't a file "
+                    "that only you can access.",
+                    path,
+                )
+                return None
+        try:
+            config_cache = json.load(f)
+        except ValueError:
+            config_cache = None
+    if not (
+        isinstance(config_cache, dict)
+        and isinstance(config_cache.get("config"), dict)
+        and isinstance(config_cache["config"].get("provider"), dict)
+    ):
+        cli_logger.warning(
+            "Ignoring cached cluster config {}: it isn't a valid cache entry.", path
+        )
+        return None
+    return config_cache
+
+
+def _write_config_cache(path: str, config_cache: Dict[str, Any]) -> None:
+    """Write a config cache entry to ``path``, readable only by the user.
+
+    Writes a new private file next to ``path`` and renames it into place, so
+    the entry never goes into a file that already exists.
+    """
+    cache_dir = os.path.dirname(path)
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-ray-config-")
+    except OSError as e:
+        cli_logger.warning("Couldn't write cluster config cache {}: {}", path, e)
+        return
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(config_cache, f)
+        os.replace(tmp_path, path)
+    except BaseException as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        if not isinstance(e, OSError):
+            raise
+        cli_logger.warning("Couldn't write cluster config cache {}: {}", path, e)
+
+
+def _strip_config_cache_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of ``config`` without inline provider credentials."""
+    config = copy.deepcopy(config)
+    for field_path in _CONFIG_CACHE_SECRET_FIELDS:
+        parent: Any = config
+        for key in field_path[:-1]:
+            parent = parent.get(key)
+            if not isinstance(parent, dict):
+                break
+        else:
+            parent.pop(field_path[-1], None)
+    return config
+
+
+def _restore_config_cache_secrets(
+    cached_config: Dict[str, Any], config: Dict[str, Any]
+) -> None:
+    """Copy inline provider credentials from ``config`` into ``cached_config``."""
+    for field_path in _CONFIG_CACHE_SECRET_FIELDS:
+        source: Any = config
+        for key in field_path:
+            source = source.get(key) if isinstance(source, dict) else None
+            if source is None:
+                break
+        if source is None:
+            continue
+        target = cached_config
+        for key in field_path[:-1]:
+            target = target.setdefault(key, {})
+        target[field_path[-1]] = copy.deepcopy(source)
+
+
+def _remove_legacy_config_cache(file_name: str) -> None:
+    """Delete a cache file that an older Ray wrote to the shared temp dir.
+
+    Older versions kept the cache in ``tempfile.gettempdir()``, readable by
+    other users. Remove the file for this config if the current user owns it.
+    """
+    if sys.platform == "win32":
+        # The temp dir is per-user on Windows.
+        return
+    legacy_path = os.path.join(tempfile.gettempdir(), file_name)
+    try:
+        st = os.lstat(legacy_path)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            os.unlink(legacy_path)
+    except OSError:
+        pass
+
 
 def _bootstrap_config(
     config: Dict[str, Any], no_config_cache: bool = False
@@ -376,12 +543,21 @@ def _bootstrap_config(
 
     hasher = hashlib.sha256()
     hasher.update(json.dumps([config], sort_keys=True).encode("utf-8"))
-    cache_key = os.path.join(
-        tempfile.gettempdir(), "ray-config-{}".format(hasher.hexdigest())
-    )
+    cache_file_name = "ray-config-{}".format(hasher.hexdigest())
+    _remove_legacy_config_cache(cache_file_name)
+    cache_key: Optional[str]
+    if no_config_cache:
+        # Don't touch the cache, but record where its entry would be, so a
+        # provider can delete a stale one (see Azure's _cleanup_config_cache).
+        cache_key = os.path.join(_config_cache_dir_path(), cache_file_name)
+    else:
+        cache_dir = _get_config_cache_dir()
+        cache_key = os.path.join(cache_dir, cache_file_name) if cache_dir else None
 
-    if os.path.exists(cache_key) and not no_config_cache:
-        config_cache = json.loads(open(cache_key).read())
+    config_cache = None
+    if cache_key is not None and not no_config_cache:
+        config_cache = _read_config_cache(cache_key)
+    if config_cache is not None:
         if config_cache.get("_version", -1) == CONFIG_CACHE_VERSION:
             # todo: is it fine to re-resolve? afaik it should be.
             # we can have migrations otherwise or something
@@ -407,8 +583,8 @@ def _bootstrap_config(
                 )
 
             cached_config = config_cache["config"]
-            if "provider" in cached_config:
-                cached_config["provider"]["_config_cache_path"] = cache_key
+            _restore_config_cache_secrets(cached_config, config)
+            cached_config["provider"]["_config_cache_path"] = cache_key
             return cached_config
         else:
             cli_logger.warning(
@@ -456,16 +632,19 @@ def _bootstrap_config(
             "update your install command."
         )
     resolved_config = provider_cls.bootstrap_config(config)
+    if cache_key is None:
+        return resolved_config
     resolved_config["provider"]["_config_cache_path"] = cache_key
 
     if not no_config_cache:
-        with open(cache_key, "w") as f:
-            config_cache = {
+        _write_config_cache(
+            cache_key,
+            {
                 "_version": CONFIG_CACHE_VERSION,
                 "provider_log_info": try_get_log_state(resolved_config["provider"]),
-                "config": resolved_config,
-            }
-            f.write(json.dumps(config_cache))
+                "config": _strip_config_cache_secrets(resolved_config),
+            },
+        )
     return resolved_config
 
 
