@@ -57,7 +57,7 @@ class PDFDatasourceV2(FileStreamDatasourceV2):
             )
         _check_import(self, module="pypdf", package="pypdf")
         super().__init__(paths, name="PDF", **kwargs)
-        self._granularity = granularity
+        self._granularity: Literal["page", "document"] = granularity
 
     @override
     def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:

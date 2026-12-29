@@ -45,6 +45,7 @@ def _open_pdf(stream: pa.NativeFile, path: str) -> Tuple["pypdf.PdfReader", int]
     parse, raises an error naming it.
     """
     import pypdf
+    from pypdf.errors import FileNotDecryptedError
 
     # Read outside the ``try`` so I/O errors keep their type and message, which
     # ``FileStreamReader`` matches to decide whether to retry.
@@ -52,7 +53,7 @@ def _open_pdf(stream: pa.NativeFile, path: str) -> Tuple["pypdf.PdfReader", int]
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
         return reader, len(reader.pages)
-    except pypdf.errors.FileNotDecryptedError as e:
+    except FileNotDecryptedError as e:
         raise ValueError(
             f"Failed to read PDF file {path!r}: it is encrypted with a password."
         ) from e
