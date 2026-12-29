@@ -12,6 +12,11 @@ catalog's configuration may exist only where the driver runs. Which files to
 read, and reading them, happen in those tasks. When the table's REST catalog
 plans scans on its server, the listing task rebuilds that catalog from the
 properties resolved here (``ServerSidePlanning``) and asks the server instead.
+
+An incremental read (``start_snapshot_id``) pins its end snapshot here as a
+plain read pins the current one, and checks the commits in between: the
+listing task plans PyIceberg's ``IncrementalAppendScan``, which reads only the
+files that append commits added.
 """
 
 from __future__ import annotations
@@ -64,8 +69,9 @@ _BIN_PACKING_BYTES = env_integer("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", 128 * MiB
 class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
     """V2 Iceberg datasource.
 
-    Takes the same arguments as the V1 :class:`IcebergDatasource` so
-    ``read_iceberg``'s signature is unchanged.
+    Takes the V1 :class:`IcebergDatasource`'s arguments, plus
+    ``start_snapshot_id`` and ``end_snapshot_id`` for incremental reads, which
+    only V2 supports.
     """
 
     def __init__(
@@ -75,6 +81,8 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         row_filter: Optional[Union[str, "BooleanExpression"]] = None,
         selected_fields: Tuple[str, ...] = ("*",),
         snapshot_id: Optional[int] = None,
+        start_snapshot_id: Optional[int] = None,
+        end_snapshot_id: Optional[int] = None,
         scan_kwargs: Optional[Dict[str, Any]] = None,
         catalog_kwargs: Optional[Dict[str, Any]] = None,
         bin_packing_bytes: Optional[int] = None,
@@ -107,6 +115,32 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         self._snapshot_id = snapshot_id if snapshot_id is not None else scan_snapshot_id
         # Whether the caller asked for a snapshot, before one is pinned.
         self._time_travel = self._snapshot_id is not None
+        self._start_snapshot_id = start_snapshot_id
+        if start_snapshot_id is None and end_snapshot_id is not None:
+            raise ValueError(
+                "`end_snapshot_id` needs `start_snapshot_id`: an incremental read "
+                "returns the rows appended after the start snapshot."
+            )
+        if start_snapshot_id is not None:
+            if self._time_travel:
+                raise ValueError(
+                    "`snapshot_id` reads one whole snapshot, so it can't be combined "
+                    "with `start_snapshot_id`. To end an incremental read at a "
+                    "snapshot, pass `end_snapshot_id`."
+                )
+            try:
+                from pyiceberg.table import IncrementalAppendScan  # noqa: F401
+            except ImportError:
+                import pyiceberg
+
+                raise ImportError(
+                    "Incremental Iceberg reads (`start_snapshot_id`) require "
+                    f"pyiceberg >= 0.12.0, but {pyiceberg.__version__} is installed. "
+                    'Upgrade with `pip install -U "pyiceberg>=0.12.0"`.'
+                ) from None
+            # The end snapshot is pinned as a plain read pins the current one;
+            # the schema stays the table's current one, as PyIceberg reads it.
+            self._snapshot_id = end_snapshot_id
         self._case_sensitive = self._scan_kwargs.get("case_sensitive", True)
         self._limit = self._scan_kwargs.get("limit")
         self._bin_packing_bytes = (
@@ -170,6 +204,10 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             TOTAL_RECORDS,
         )
 
+        if self._start_snapshot_id is not None:
+            # The summary counts the end snapshot, not the rows appended since
+            # the start.
+            return None
         if ServerSidePlanning.for_table(self.table) is not None:
             return None
         if self.snapshot_id is None:
@@ -209,16 +247,75 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
 
     def _get_file_indexer(self) -> IcebergFileIndexer:
         table = self.table
+        start = self._start_snapshot_id
+        if start is not None:
+            self._check_incremental_range(start)
         return IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs=dict(self._scan_kwargs),
             snapshot_id=self.snapshot_id,
+            start_snapshot_id=start,
             time_travel=self._time_travel,
             row_filter=self._row_filter,
-            server_side_planning=ServerSidePlanning.for_table(table),
+            # PyIceberg plans an incremental scan from the manifests itself.
+            server_side_planning=(
+                None if start is not None else ServerSidePlanning.for_table(table)
+            ),
             selected_fields=self._selected_fields,
         )
+
+    def _check_incremental_range(self, start: int) -> None:
+        """Check the snapshots after ``start_snapshot_id``, up to the pinned end.
+
+        PyIceberg's incremental scan reads the files that append commits in
+        the range added and skips every other commit. A replace (compaction)
+        changes no rows, but an overwrite or delete can change rows the range
+        appended, so the scan would return rows the end snapshot doesn't have.
+
+        Raises:
+            ValueError: If the end snapshot doesn't exist, the start isn't an
+                ancestor of it, or a commit in between isn't an append or a
+                replace.
+        """
+        from pyiceberg.table.snapshots import (
+            Operation,
+            ancestors_between_ids,
+            is_parent_ancestor_of,
+        )
+
+        name = self._table_identifier
+        end = self.snapshot_id
+        metadata = self.table.metadata
+        if end is None:
+            raise ValueError(
+                f"Iceberg table {name!r} has no snapshots, so it has no "
+                f"`start_snapshot_id` {start!r}."
+            )
+        if metadata.snapshot_by_id(end) is None:
+            raise ValueError(
+                f"Iceberg table {name!r} has no snapshot {end!r} (`end_snapshot_id`)."
+            )
+        if start == end:
+            # Nothing was committed after the start: the read is empty.
+            return
+        if not is_parent_ancestor_of(end, start, metadata):
+            raise ValueError(
+                f"`start_snapshot_id` {start!r} isn't an ancestor of snapshot {end} "
+                f"of Iceberg table {name!r}."
+            )
+        for snapshot in ancestors_between_ids(start, end, metadata):
+            # A v1 table's snapshot may not record its operation.
+            operation = snapshot.summary.operation if snapshot.summary else None
+            if operation not in (Operation.APPEND, Operation.REPLACE):
+                kind = operation.value if operation else "unknown"
+                raise ValueError(
+                    f"Can't read the rows appended to Iceberg table {name!r} after "
+                    f"snapshot {start}: snapshot {snapshot.snapshot_id} in that "
+                    f"range has operation {kind!r}, and an incremental read allows "
+                    "only 'append' and 'replace' commits. Read a whole snapshot "
+                    "with `snapshot_id` instead."
+                )
 
     @override
     def get_file_partitioner(

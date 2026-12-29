@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.manifest import DataFile
     from pyiceberg.schema import Schema
-    from pyiceberg.table import DataScan
+    from pyiceberg.table import DataScan, IncrementalAppendScan
     from pyiceberg.types import NestedField
 
 
@@ -147,10 +147,14 @@ def _get_empty_projection_schema() -> "Schema":
     )
 
 
-def scan_projection(scan: "DataScan", *, time_travel: bool) -> "Schema":
+def scan_projection(
+    scan: "DataScan | IncrementalAppendScan", *, time_travel: bool
+) -> "Schema":
     """The schema ``scan`` reads: the snapshot's on time travel, else the
-    table's current one."""
-    if not time_travel:
+    table's current one, which an incremental scan always reads."""
+    from pyiceberg.table import DataScan
+
+    if not time_travel and isinstance(scan, DataScan):
         # A scan with a snapshot id projects that snapshot's schema, which
         # misses a schema change made after the last write.
         scan = scan.update(snapshot_id=None)

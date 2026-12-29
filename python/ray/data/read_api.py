@@ -6427,6 +6427,8 @@ def read_iceberg(
     parallelism: int = -1,
     selected_fields: Tuple[str, ...] = ("*",),
     snapshot_id: Optional[int] = None,
+    start_snapshot_id: Optional[int] = None,
+    end_snapshot_id: Optional[int] = None,
     scan_kwargs: Optional[Dict[str, str]] = None,
     catalog_kwargs: Optional[Dict[str, str]] = None,
     catalog: Optional["Catalog"] = None,
@@ -6484,6 +6486,13 @@ def read_iceberg(
         ... ).filter(col("column_name") == "literal_value")
         >>> # Select specific columns
         >>> ds = ds.select_columns(["col1", "col2"])  #doctest: +SKIP
+        >>> # Read only the rows appended after snapshot 1234, up to the
+        >>> # current snapshot
+        >>> ds = ray.data.read_iceberg( #doctest: +SKIP
+        ...     table_identifier="db_name.table_name",
+        ...     start_snapshot_id=1234,
+        ...     catalog_kwargs={"name": "default", "type": "glue"}
+        ... )
 
     Args:
         table_identifier: Fully qualified table identifier (``db_name.table_name``)
@@ -6495,7 +6504,19 @@ def read_iceberg(
             Which columns from the data to read, passed directly to
             PyIceberg's load functions. Should be an tuple of string column names.
         snapshot_id: Optional snapshot ID for the Iceberg table, by default the latest
-            snapshot is used
+            snapshot is used. Can't be combined with ``start_snapshot_id``.
+        start_snapshot_id: Read only the rows appended by commits after this
+            snapshot, up to ``end_snapshot_id``. The start snapshot itself isn't
+            read, and it must be an ancestor of the end snapshot. If the two are
+            the same snapshot, the dataset is empty. Every commit in the range
+            must be an append or a replace (compaction): an overwrite or delete
+            raises ``ValueError``, because it can change rows that were appended.
+            Rows are read in the table's current schema, so a column added after
+            a row was written is null for that row. Needs PyIceberg 0.12.0 or
+            later and the V2 reader.
+        end_snapshot_id: The last snapshot an incremental read includes. Needs
+            ``start_snapshot_id``. By default, the table's current snapshot when
+            ``read_iceberg`` is called.
         scan_kwargs: Optional arguments to pass to PyIceberg's Table.scan() function
              (e.g., case_sensitive, limit, etc.)
         catalog_kwargs: Optional arguments to pass to PyIceberg's catalog.load_catalog()
@@ -6588,6 +6609,8 @@ def read_iceberg(
                 row_filter=row_filter,
                 selected_fields=selected_fields,
                 snapshot_id=snapshot_id,
+                start_snapshot_id=start_snapshot_id,
+                end_snapshot_id=end_snapshot_id,
                 scan_kwargs=scan_kwargs,
                 catalog_kwargs=catalog_kwargs,
             ),
@@ -6601,6 +6624,12 @@ def read_iceberg(
             accelerator_type=accelerator_type,
             runtime_env=runtime_env,
             ray_remote_args=ray_remote_args,
+        )
+
+    if start_snapshot_id is not None or end_snapshot_id is not None:
+        raise ValueError(
+            "`start_snapshot_id` and `end_snapshot_id` need the V2 Iceberg reader. "
+            "Set `DataContext.get_current().use_datasource_v2 = True`."
         )
 
     # Setup the Datasource

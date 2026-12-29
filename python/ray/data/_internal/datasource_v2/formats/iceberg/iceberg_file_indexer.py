@@ -30,6 +30,10 @@ gives it to the ``DataScan``, so PyIceberg asks the server for the file list
 instead of reading the manifests itself, as ``Table.scan`` does on the driver.
 The server may leave a file's residual out, so the listing works it out from
 the file's partition values, as local planning does.
+
+An incremental read plans PyIceberg's ``IncrementalAppendScan`` instead, which
+lists only the files that append commits after ``start_snapshot_id`` added, up
+to the pinned snapshot. It always reads the manifests itself.
 """
 
 from __future__ import annotations
@@ -85,7 +89,7 @@ if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.io import FileIO
     from pyiceberg.schema import Schema
-    from pyiceberg.table import DataScan, FileScanTask, Table
+    from pyiceberg.table import DataScan, FileScanTask, IncrementalAppendScan, Table
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.types import IcebergType
 
@@ -179,6 +183,7 @@ class IcebergFileIndexer(FileIndexer):
         scan_kwargs: Dict[str, Any],
         snapshot_id: Optional[int],
         row_filter: "BooleanExpression",
+        start_snapshot_id: Optional[int] = None,
         time_travel: bool = False,
         selected_fields: Tuple[str, ...] = ("*",),
         server_side_planning: Optional[ServerSidePlanning] = None,
@@ -188,6 +193,9 @@ class IcebergFileIndexer(FileIndexer):
         self._io = io
         self._scan_kwargs = scan_kwargs
         self._snapshot_id = snapshot_id
+        # Set for an incremental read, which lists the files that appends
+        # after this snapshot added, up to ``snapshot_id``.
+        self._start_snapshot_id = start_snapshot_id
         # Whether the caller asked for ``snapshot_id``; see ``scan_projection``.
         self._time_travel = time_travel
         self._row_filter = row_filter
@@ -244,7 +252,7 @@ class IcebergFileIndexer(FileIndexer):
         tasks: List["FileScanTask"] = []
         matched: List[bool] = []
         matched_rows = 0
-        for task in scan.plan_files():
+        for task in self._plan_files(scan):
             if planned_on_server:
                 task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
@@ -270,7 +278,7 @@ class IcebergFileIndexer(FileIndexer):
 
     def _decoded_projection(
         self,
-        scan: "DataScan",
+        scan: "DataScan | IncrementalAppendScan",
         predicate: Optional["Expr"],
         projected_columns: Optional[List[str]],
     ) -> Optional["Schema"]:
@@ -327,8 +335,19 @@ class IcebergFileIndexer(FileIndexer):
         table metadata.
         """
         scan, _ = self._data_scan()
-        for task in scan.plan_files():
+        for task in self._plan_files(scan):
             yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
+
+    def _plan_files(
+        self, scan: "DataScan | IncrementalAppendScan"
+    ) -> Iterable["FileScanTask"]:
+        if self._start_snapshot_id is not None and (
+            self._start_snapshot_id == self._snapshot_id
+        ):
+            # Nothing was committed after the start. PyIceberg rejects that
+            # range instead of planning no files.
+            return []
+        return scan.plan_files()
 
     def _planning_server(self) -> Optional[ServerSidePlanning]:
         """The REST catalog that plans this scan, if any.
@@ -338,7 +357,9 @@ class IcebergFileIndexer(FileIndexer):
         """
         return self._server_side_planning if self._snapshot_id is not None else None
 
-    def _data_scan(self, predicate: Optional["Expr"] = None) -> Tuple["DataScan", bool]:
+    def _data_scan(
+        self, predicate: Optional["Expr"] = None
+    ) -> Tuple["DataScan | IncrementalAppendScan", bool]:
         """The scan to plan, and whether part of ``predicate`` runs after the read."""
         from pyiceberg.table import DataScan
 
@@ -373,15 +394,29 @@ class IcebergFileIndexer(FileIndexer):
                 "catalog": server.load_catalog(),
                 "table_identifier": server.table_identifier,
             }
-        scan = DataScan(
-            table_metadata=self._table_metadata,
-            io=self._io,
-            row_filter=row_filter,
-            selected_fields=self._selected_fields,
-            snapshot_id=self._snapshot_id,
-            **planning_kwargs,
-            **self._scan_kwargs,
-        )
+        scan: "DataScan | IncrementalAppendScan"
+        if self._start_snapshot_id is not None:
+            from pyiceberg.table import IncrementalAppendScan
+
+            scan = IncrementalAppendScan(
+                table_metadata=self._table_metadata,
+                io=self._io,
+                row_filter=row_filter,
+                selected_fields=self._selected_fields,
+                from_snapshot_id=self._start_snapshot_id,
+                to_snapshot_id=self._snapshot_id,
+                **self._scan_kwargs,
+            )
+        else:
+            scan = DataScan(
+                table_metadata=self._table_metadata,
+                io=self._io,
+                row_filter=row_filter,
+                selected_fields=self._selected_fields,
+                snapshot_id=self._snapshot_id,
+                **planning_kwargs,
+                **self._scan_kwargs,
+            )
         logger.debug(
             "Planning Iceberg scan of %s (snapshot %s, filter %s)",
             self._table_metadata.location,
@@ -392,7 +427,7 @@ class IcebergFileIndexer(FileIndexer):
 
 
 def _residual_from_partition(
-    scan: "DataScan", task: "FileScanTask"
+    scan: "DataScan | IncrementalAppendScan", task: "FileScanTask"
 ) -> "BooleanExpression":
     """The residual local planning gives ``task``, from its partition values.
 

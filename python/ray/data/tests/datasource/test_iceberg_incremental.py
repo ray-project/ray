@@ -1,0 +1,223 @@
+"""``read_iceberg``'s incremental reads: ``start_snapshot_id`` and ``end_snapshot_id``."""
+
+import sys
+from typing import Any, Dict, List, Tuple
+
+import pyarrow as pa
+import pyiceberg.table
+import pytest
+from pyiceberg.catalog import load_catalog
+from pyiceberg.table import Table
+from pyiceberg.types import DoubleType
+
+import ray
+from ray.data.expressions import col
+
+_HAS_INCREMENTAL_SCAN = hasattr(pyiceberg.table, "IncrementalAppendScan")
+needs_incremental_scan = pytest.mark.skipif(
+    not _HAS_INCREMENTAL_SCAN, reason="needs PyIceberg 0.12.0 or later"
+)
+pytestmark = pytest.mark.usefixtures("ray_start_regular_shared")
+
+
+@pytest.fixture
+def iceberg_table(tmp_path) -> Tuple[Table, Dict[str, Any]]:
+    """An empty table ``db.t`` with columns ``id`` and ``name``."""
+    catalog_kwargs = {
+        "name": "incremental",
+        "type": "sql",
+        "uri": f"sqlite:///{tmp_path}/catalog.db",
+        "warehouse": f"file://{tmp_path}",
+    }
+    catalog = load_catalog(**catalog_kwargs)
+    catalog.create_namespace("db")
+    table = catalog.create_table(
+        "db.t", schema=pa.schema([("id", pa.int64()), ("name", pa.string())])
+    )
+    return table, catalog_kwargs
+
+
+def _current_snapshot_id(table: Table) -> int:
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    return snapshot.snapshot_id
+
+
+def _append(table: Table, ids: List[int]) -> int:
+    """Append one row per id and return the new snapshot's id."""
+    table.append(
+        pa.table({"id": pa.array(ids, pa.int64()), "name": [str(i) for i in ids]})
+    )
+    return _current_snapshot_id(table)
+
+
+def _read(catalog_kwargs: Dict[str, Any], **kwargs: Any) -> ray.data.Dataset:
+    return ray.data.read_iceberg(
+        table_identifier="db.t", catalog_kwargs=dict(catalog_kwargs), **kwargs
+    )
+
+
+def _ids(ds: ray.data.Dataset) -> List[int]:
+    return sorted(row["id"] for row in ds.take_all())
+
+
+@needs_incremental_scan
+def test_reads_rows_appended_after_start(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    first = _append(table, [0, 1])
+    second = _append(table, [2, 3])
+    _append(table, [4])
+
+    # The start is excluded and the end included.
+    ds = _read(catalog_kwargs, start_snapshot_id=first, end_snapshot_id=second)
+    assert _ids(ds) == [2, 3]
+
+    # Without an end, the read runs to the current snapshot. The count comes
+    # from the rows read, not from the snapshot summary, which counts all five.
+    ds = _read(catalog_kwargs, start_snapshot_id=first)
+    assert _ids(ds) == [2, 3, 4]
+    assert ds.count() == 3
+
+
+@needs_incremental_scan
+def test_start_at_the_end_reads_nothing(iceberg_table):
+    # A pipeline that polls with its last snapshot gets an empty dataset when
+    # nothing was committed since; PyIceberg alone rejects that range.
+    table, catalog_kwargs = iceberg_table
+    _append(table, [0])
+    current = _append(table, [1])
+
+    ds = _read(catalog_kwargs, start_snapshot_id=current)
+    assert ds.take_all() == []
+    assert ds.schema().names == ["id", "name"]
+
+
+@needs_incremental_scan
+def test_end_is_pinned_when_read_is_called(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    first = _append(table, [0])
+    _append(table, [1])
+
+    ds = _read(catalog_kwargs, start_snapshot_id=first)
+    _append(table, [2])
+    assert _ids(ds) == [1]
+
+
+@needs_incremental_scan
+def test_filter_and_column_pruning(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    first = _append(table, [0, 3])
+    _append(table, [2, 3, 4])
+
+    ds = (
+        _read(catalog_kwargs, start_snapshot_id=first)
+        .filter(expr=col("id") >= 3)
+        .select_columns(["name"])
+    )
+    assert sorted(row["name"] for row in ds.take_all()) == ["3", "4"]
+
+
+@needs_incremental_scan
+def test_reads_rows_in_the_current_schema(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    start = _append(table, [0])
+    _append(table, [1])
+    with table.update_schema() as update:
+        # pyrefly: ignore[missing-argument]  # pydantic fills ``root``.
+        update.add_column("score", DoubleType())
+    table.append(pa.table({"id": [2], "name": ["2"], "score": [0.5]}))
+
+    rows = _read(catalog_kwargs, start_snapshot_id=start).take_all()
+    assert sorted(rows, key=lambda row: row["id"]) == [
+        {"id": 1, "name": "1", "score": None},
+        {"id": 2, "name": "2", "score": 0.5},
+    ]
+
+
+@needs_incremental_scan
+@pytest.mark.parametrize(
+    "delete_filter, operation",
+    [
+        # Drops the whole file that the second append wrote.
+        ("id >= 2", "delete"),
+        # Rewrites that file without the row.
+        ("id == 3", "overwrite"),
+    ],
+)
+def test_rejects_deletes_and_overwrites_in_the_range(
+    iceberg_table, delete_filter, operation
+):
+    table, catalog_kwargs = iceberg_table
+    start = _append(table, [0, 1])
+    _append(table, [2, 3])
+    table.delete(delete_filter)
+    after_delete = _current_snapshot_id(table)
+    _append(table, [4])
+
+    with pytest.raises(ValueError, match=f"has operation '{operation}'"):
+        _read(catalog_kwargs, start_snapshot_id=start)
+    # A range that starts after the delete holds only the last append.
+    assert _ids(_read(catalog_kwargs, start_snapshot_id=after_delete)) == [4]
+
+
+@needs_incremental_scan
+@pytest.mark.parametrize(
+    "start, end, message",
+    [
+        ("second", "first", "isn't an ancestor"),
+        ("missing", None, "isn't an ancestor"),
+        ("first", "missing", "has no snapshot 12345"),
+    ],
+)
+def test_rejects_snapshots_outside_the_history(iceberg_table, start, end, message):
+    table, catalog_kwargs = iceberg_table
+    ids = {
+        "first": _append(table, [0]),
+        "second": _append(table, [1]),
+        "missing": 12345,
+        None: None,
+    }
+    with pytest.raises(ValueError, match=message):
+        _read(catalog_kwargs, start_snapshot_id=ids[start], end_snapshot_id=ids[end])
+
+
+@needs_incremental_scan
+def test_rejects_a_start_on_a_table_without_snapshots(iceberg_table):
+    _, catalog_kwargs = iceberg_table
+    with pytest.raises(ValueError, match="has no snapshots"):
+        _read(catalog_kwargs, start_snapshot_id=1)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"end_snapshot_id": 1}, "needs `start_snapshot_id`"),
+        ({"snapshot_id": 1, "start_snapshot_id": 2}, "can't be combined"),
+        (
+            {"scan_kwargs": {"snapshot_id": 1}, "start_snapshot_id": 2},
+            "can't be combined",
+        ),
+    ],
+)
+def test_rejects_conflicting_arguments(iceberg_table, kwargs, message):
+    _, catalog_kwargs = iceberg_table
+    with pytest.raises(ValueError, match=message):
+        _read(catalog_kwargs, **kwargs)
+
+
+def test_v1_reader_rejects_incremental_reads(iceberg_table, restore_data_context):
+    _, catalog_kwargs = iceberg_table
+    restore_data_context.use_datasource_v2 = False
+    with pytest.raises(ValueError, match="need the V2 Iceberg reader"):
+        _read(catalog_kwargs, start_snapshot_id=1)
+
+
+@pytest.mark.skipif(_HAS_INCREMENTAL_SCAN, reason="this PyIceberg reads incrementally")
+def test_needs_pyiceberg_with_incremental_scans(iceberg_table):
+    _, catalog_kwargs = iceberg_table
+    with pytest.raises(ImportError, match="pyiceberg >= 0.12.0"):
+        _read(catalog_kwargs, start_snapshot_id=1)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-v", __file__]))
