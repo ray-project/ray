@@ -1194,7 +1194,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         task_index = self._next_data_task_idx
 
         ctx = self._create_task_context(actor, bundle)
-        gen = self._submit_to_actor(actor, bundle, ctx)
+        move_outputs = self._should_move_outputs()
+        gen = self._submit_to_actor(actor, bundle, ctx, move_outputs=move_outputs)
 
         self._submit_data_task(
             gen=gen,
@@ -1217,6 +1218,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id=actor_logical_id,
             task_id=ray_task_id,
             input_bms=list(bundle.metadata),
+            outputs_moved=move_outputs,
         )
 
         self._record_locality_metrics(
@@ -1241,13 +1243,21 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 self._input_queue_bytes_by_node[node_id] = remaining
         self._metrics.on_input_dequeued(bundle, input_index=0)
 
-    def _submit_to_actor(self, actor: ActorHandle, bundle: RefBundle, ctx: TaskContext):
+    def _submit_to_actor(
+        self,
+        actor: ActorHandle,
+        bundle: RefBundle,
+        ctx: TaskContext,
+        *,
+        move_outputs: bool,
+    ):
         """Submit the map task for ``bundle`` to ``actor``; returns the
-        streaming generator."""
+        streaming generator. ``move_outputs`` produces the task's outputs with
+        ``_consume_once=True``."""
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
-        if self._should_move_outputs():
+        if move_outputs:
             actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",

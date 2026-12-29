@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 from unittest import mock
 
 import pyarrow as pa
@@ -96,6 +96,8 @@ class _RecordingResourceBank(ResourceBankBase):
         self.deregistered: List[str] = []
         # Refs reported consumed through ``on_block_consumed``, in order.
         self.consumed: List[ObjectRef[Any]] = []
+        # Refs that ``is_block_moved`` reports as moved.
+        self.moved: Set[ObjectRef[Any]] = set()
         self._node_resources = node_resources or ExecutionResources(
             cpu=4, object_store_memory=1024**3
         )
@@ -138,6 +140,10 @@ class _RecordingResourceBank(ResourceBankBase):
     @override
     def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
         self.consumed.append(input_ref)
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Any]) -> bool:
+        return ref in self.moved
 
     @override
     def node_capacity(self, node_id: NodeIdStr) -> ExecutionResources:
@@ -563,23 +569,24 @@ class TestExperimentalActorPool(unittest.TestCase):
 
     def test_submit_releases_moved_remote_inputs_from_producer(self):
         """A local input is released from its producer at submit time. A
-        remote input is too when the pool's inputs are moved; otherwise it
-        stays charged until the task completes."""
-        for inputs_moved in (False, True):
-            with self.subTest(inputs_moved=inputs_moved):
+        remote input is too when the block is moved; otherwise it stays charged
+        until the task completes."""
+        for moved in (False, True):
+            with self.subTest(moved=moved):
                 pool = self._create_pool()
-                pool.set_inputs_moved(inputs_moved)
                 self._add_ready_actor(pool, node_id="node1")
                 local = _make_bundle(100, node_id="node1")
                 remote = _make_bundle(100, node_id="node2")
                 bank = cast(_RecordingResourceBank, pool.resource_bank)
+                if moved:
+                    bank.moved.update(remote.block_refs)
 
                 assert self._select_and_submit(pool, local) is not None
                 assert bank.consumed == list(local.block_refs)
 
                 bank.consumed.clear()
                 assert self._select_and_submit(pool, remote) is not None
-                expected = list(remote.block_refs) if inputs_moved else []
+                expected = list(remote.block_refs) if moved else []
                 assert bank.consumed == expected
 
     def test_moved_inputs_count_against_the_object_store_budget(self):
@@ -1986,10 +1993,48 @@ def test_moves_into_a_write_only_after_its_on_start(
     op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
     actor = mock.Mock()
 
-    op._submit_to_actor(actor, _make_bundle(100), mock.Mock())
+    op._submit_to_actor(
+        actor,
+        _make_bundle(100),
+        mock.Mock(),
+        move_outputs=op._should_move_outputs(),
+    )
 
     options = actor.submit.options.call_args.kwargs
     assert options.get("_consume_once", False) is consume_once
+
+
+@pytest.mark.parametrize("on_start_called", [False, True])
+def test_launched_task_tells_the_bank_whether_its_outputs_move(on_start_called):
+    """The bank records the same choice the task was submitted with. A block
+    copied before the consumer's ``on_start`` ran must not count as moved, or
+    its producer's budget is released while the copy is still there."""
+    op = _make_actor_op({"num_cpus": 1})
+    write = _make_actor_op({"num_cpus": 1})
+    write._on_start = lambda schema: None
+    write._on_start_called = on_start_called
+    op.set_moved_outputs_consumer(write)
+    op._resource_bank = mock.Mock()
+
+    def submit_data_task(**kwargs):
+        op._data_tasks[op._next_data_task_idx] = mock.Mock()
+
+    with (
+        mock.patch.object(
+            op, "_pick_next_actor", return_value=(mock.Mock(), _make_bundle(100))
+        ),
+        mock.patch.object(op, "_actor_pool", mock.Mock(spec=_ExperimentalActorPool)),
+        mock.patch.object(op, "_dequeue_bundle_for_dispatch"),
+        mock.patch.object(op, "_create_task_context"),
+        mock.patch.object(op, "_submit_to_actor") as submit_to_actor,
+        mock.patch.object(op, "_submit_data_task", side_effect=submit_data_task),
+        mock.patch.object(op, "_record_locality_metrics"),
+    ):
+        op.launch_task()
+
+    reported = op._resource_bank.on_task_submitted.call_args.kwargs["outputs_moved"]
+    assert reported is on_start_called
+    assert submit_to_actor.call_args.kwargs["move_outputs"] is on_start_called
 
 
 @pytest.mark.parametrize("uses_fn", [False, True])

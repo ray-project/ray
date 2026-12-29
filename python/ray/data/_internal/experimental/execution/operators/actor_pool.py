@@ -167,8 +167,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Kills drained actors off the scheduling loop. The executor owns it and
         # injects it via ``set_actor_killer``.
         self._actor_killer: Optional[FireAndForgetRunner] = None
-        # Whether this pool's inputs were produced with ``_consume_once=True``
-        # (moved by Ray Core). Set by the operator via ``set_inputs_moved``.
+        # Whether the planner has this pool's producers move their outputs into
+        # it (``set_inputs_moved``). Its first inputs may still be copies; the
+        # bank knows which (``ResourceBankBase.is_block_moved``).
         self._inputs_moved: bool = False
         self._create_actor_fn = create_actor_fn
         self._map_worker_cls_name = map_worker_cls_name
@@ -290,7 +291,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def set_inputs_moved(self, inputs_moved: bool) -> None:
         """Set whether this pool's inputs are moved by Ray Core (produced with
-        ``_consume_once=True``). See ``on_task_submitted``."""
+        ``_consume_once=True``). See
+        ``input_bytes_charged_to_object_store_budget``."""
         self._inputs_moved = inputs_moved
 
     def set_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
@@ -782,9 +784,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # pull, which grows while the consumer node's object store is full.
         target_node_id = state.actor_location
         for entry in input_bundle.blocks:
-            if self._inputs_moved or not is_cross_node_transfer(
+            if not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
-            ):
+            ) or self.resource_bank.is_block_moved(ref=entry.ref):
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
 
         # Selected by `select_actors`, so it must have been available and thus
