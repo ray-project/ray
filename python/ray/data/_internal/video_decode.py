@@ -126,6 +126,30 @@ def validate_decode_resources(
         )
 
 
+def default_max_calls(
+    decode_device: str,
+    *,
+    max_calls: Optional[int],
+    ray_remote_args: Optional[Dict[str, Any]],
+) -> Optional[int]:
+    """Return the read tasks' ``max_calls``: 0, no limit, for ``"cuda"`` unless
+    the caller set it.
+
+    Ray starts a new worker for each task that reserves a GPU unless
+    ``max_calls`` says otherwise, and each new worker imports torch and creates
+    a CUDA context again: on an L4, that made reading 2-second clips 10x
+    slower. A reused worker keeps its CUDA context, 400 to 500 MiB of GPU
+    memory, while it waits for its next task.
+    """
+    if (
+        decode_device != "cuda"
+        or max_calls is not None
+        or "max_calls" in (ray_remote_args or {})
+    ):
+        return max_calls
+    return 0
+
+
 def frame_stride(source_fps: Optional[float], fps: Optional[int]) -> int:
     """Keep every ``stride``-th frame to sample ``source_fps`` down to ``fps``."""
     if fps is None or not source_fps:

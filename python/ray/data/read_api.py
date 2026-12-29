@@ -4232,9 +4232,8 @@ def read_lerobot(
             later built for your CUDA version (so lerobot 0.7 or later), and a
             GPU that can decode the dataset's codec; otherwise the read raises
             an error that names the cause, rather than falling back to the CPU.
-            Ray starts a new worker for each task that reserves a GPU; pass
-            ``max_calls=0`` to reuse workers, so each read task doesn't
-            initialize CUDA again.
+            Read tasks reuse their workers unless you set ``max_calls``, so
+            CUDA starts once per worker; see ``max_calls``.
             Frames are copied to host memory as uint8, as on the CPU, and
             differ from CPU-decoded frames by about one level per pixel.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
@@ -4267,6 +4266,10 @@ def read_lerobot(
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
         max_calls: The maximum number of read tasks a worker runs before exiting.
+            With ``decode_device="cuda"``, it defaults to ``0``, no limit: Ray
+            would otherwise start a new worker, and CUDA again, for each read
+            task that reserves a GPU. Each idle worker keeps 400 to 500 MiB of
+            GPU memory; pass ``max_calls=1`` to release it after every task.
         resources: Custom resources to reserve for each read task, expressed as a
             mapping from resource name to quantity.
         accelerator_type: The accelerator type required for each read task.
@@ -4284,6 +4287,9 @@ def read_lerobot(
     video_decode.validate_decode_device(decode_device)
     video_decode.validate_decode_resources(
         decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
+    max_calls = video_decode.default_max_calls(
+        decode_device, max_calls=max_calls, ray_remote_args=ray_remote_args
     )
 
     valid_granularities = ("file", "episode", "dataset")
