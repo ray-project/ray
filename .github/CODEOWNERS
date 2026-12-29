@@ -158,6 +158,10 @@
 # Compiled dependency lockfile. Gates the build and test environment.
 /python/requirements_compiled.txt @ray-project/ray-ci
 
+# Dependency manifests that Dependabot bumps and no rule above routes to ray-ci.
+/python/ray/dashboard/client/package*.json @ray-project/ray-core @ray-project/ray-ci
+/release/requirements* @ray-project/ray-ci
+
 # Read the Docs build configuration. ray-ci owns the docs build, and
 # ray-docs-reviewers is a silent backup approver.
 /.readthedocs.yaml @ray-project/ray-ci @ray-project/ray-docs-reviewers

@@ -124,6 +124,9 @@ class IcebergFileReader(Reader[FileManifest]):
         )
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        if self._limit is not None and self._limit <= 0:
+            return
+
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
         # Files can disagree on ``string`` vs ``large_string``, so every batch is
@@ -153,6 +156,8 @@ class IcebergFileReader(Reader[FileManifest]):
             if matched_rows:
                 yield _null_rows(matched_rows)
                 rows_yielded = matched_rows
+                if self._limit is not None and rows_yielded >= self._limit:
+                    return
         if self._min_max_from_bounds:
             input_split, stand_ins = _answer_from_bounds(
                 manifest=input_split,
@@ -169,8 +174,6 @@ class IcebergFileReader(Reader[FileManifest]):
             else self._limit - rows_yielded
         )
         for record_batch in self._record_batches(input_split, limit=limit):
-            if self._limit is not None and rows_yielded >= self._limit:
-                return
             table = pa.Table.from_batches([record_batch])
             # Before the cast, which fails opaquely on a pickled column.
             raise_on_pickle_object_columns(table)
@@ -182,6 +185,8 @@ class IcebergFileReader(Reader[FileManifest]):
             if self._drop_all_columns:
                 table = _null_rows(table.num_rows)
             yield table
+            if self._limit is not None and rows_yielded >= self._limit:
+                return
 
     def _apply_after_read_filter(self, table: pa.Table) -> pa.Table:
         if self._after_read_filter is not None:
