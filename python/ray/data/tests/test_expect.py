@@ -1,15 +1,19 @@
+from typing import cast
+
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import ray
+from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import Expect
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.util import rows_same
 from ray.data.datatype import DataType
-from ray.data.exceptions import DataQualityError
+from ray.data.exceptions import DataQualityError, UserCodeException
 from ray.data.expressions import col, udf
+from ray.data.tests.test_util import get_operators_of_type
 from ray.tests.conftest import *  # noqa
 
 
@@ -92,8 +96,10 @@ def test_expect_checks_each_chained_rule(ray_start_regular_shared):
         ds.materialize()
 
 
-def test_expect_passes_empty_blocks(ray_start_regular_shared):
-    ds = ray.data.range(10).filter(expr=col("id") < 0).expect(col("id") > 100)
+def test_expect_passes_empty_blocks_without_columns(ray_start_regular_shared):
+    # A block with no rows and no columns has nothing to check, and evaluating
+    # the rule on it would fail to find the column.
+    ds = ray.data.range(10).map_batches(lambda batch: {}).expect(col("id") > 100)
     assert ds.take_all() == []
 
 
@@ -106,10 +112,26 @@ def test_expect_ignores_max_errored_blocks(
         ds.materialize()
 
 
-def test_expect_rejects_non_boolean_expression(ray_start_regular_shared):
-    ds = ray.data.range(10).expect(col("id") + 1)
-    with pytest.raises(TypeError, match="boolean column"):
-        ds.materialize()
+@udf(return_dtype=DataType.from_arrow(pa.bool_()))
+def broken_rule(x):
+    raise ValueError("broken rule")
+
+
+@pytest.mark.parametrize(
+    "rule,match",
+    [
+        pytest.param(col("id") + 1, "boolean column", id="non_boolean"),
+        pytest.param(col("missing") > 0, "missing", id="missing_column"),
+        # pyrefly: ignore[not-callable]  # @udf mis-annotates the decorated
+        # function as UDFExpr; it is a callable producing UDFExpr.
+        pytest.param(broken_rule(col("id")), "broken rule", id="udf_raises"),
+    ],
+)
+def test_expect_reports_rule_errors_as_user_code_errors(
+    ray_start_regular_shared, rule, match
+):
+    with pytest.raises(UserCodeException, match=match):
+        ray.data.range(10).expect(rule).materialize()
 
 
 @udf(return_dtype=DataType.from_arrow(pa.bool_()))
@@ -137,10 +159,10 @@ def test_expect_keeps_projection_pushdown(ray_start_regular_shared, tmp_path):
     ds = ray.data.read_parquet(str(tmp_path)).expect(col("a") > 0)
     ds = ds.select_columns(["b"])
 
-    op = LogicalOptimizer().optimize(ds._logical_plan).dag
-    while not isinstance(op, Expect):
-        op = op.input_dependencies[0]
-    schema = op.input_dependencies[0].infer_schema()
+    # The optimizer returns the plan type it was given.
+    plan = cast(LogicalPlan, LogicalOptimizer().optimize(ds._logical_plan))
+    (expect_op,) = get_operators_of_type(plan, Expect)
+    schema = expect_op.input_dependencies[0].infer_schema()
     assert schema is not None and set(schema.names) == {"a", "b"}
     assert rows_same(ds.to_pandas(), pd.DataFrame({"b": [3, 4]}))
 

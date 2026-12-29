@@ -1,7 +1,7 @@
 import functools
 import inspect
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -61,6 +61,33 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 CSE_TEMP_COLUMN_PREFIX = "__ray_data_cse_"
+
+
+def _predicate_op_name(op_name: str, predicate_expr: Expr) -> str:
+    """``op_name(<predicate>)``, with the predicate cut to 60 characters."""
+    from ray.data._internal.planner.plan_expression.expression_visitors import (
+        _InlineExprReprVisitor,
+    )
+
+    expr_str = _InlineExprReprVisitor().visit(predicate_expr)
+    max_length = 60
+    if len(expr_str) > max_length:
+        expr_str = expr_str[: max_length - 3] + "..."
+    return f"{op_name}({expr_str})"
+
+
+def _predicate_required_input_columns(
+    predicate_expr: Expr, required_output_columns: Optional[Set[str]]
+) -> Optional[List[Optional[Set[str]]]]:
+    """The input columns an operator that keeps or checks rows with
+    ``predicate_expr`` needs: its consumers' columns plus the predicate's."""
+    if required_output_columns is None:
+        return None
+    from ray.data._internal.planner.plan_expression.expression_visitors import (
+        get_column_references,
+    )
+
+    return [required_output_columns | set(get_column_references(predicate_expr))]
 
 
 @dataclass(frozen=True, repr=False, eq=False, init=False)
@@ -447,30 +474,15 @@ class Filter(
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]
     ) -> Optional[List[Optional[Set[str]]]]:
-        if self.predicate_expr is None or required_output_columns is None:
+        if self.predicate_expr is None:
             return None
-        from ray.data._internal.planner.plan_expression.expression_visitors import (
-            get_column_references,
+        return _predicate_required_input_columns(
+            self.predicate_expr, required_output_columns
         )
-
-        predicate_columns = set(get_column_references(self.predicate_expr))
-        return [required_output_columns | predicate_columns]
 
     def _get_operator_name(self, op_name: str, fn: UserDefinedFunction):
         if self.is_expression_based():
-            # Get a concise inline string representation of the expression
-            from ray.data._internal.planner.plan_expression.expression_visitors import (
-                _InlineExprReprVisitor,
-            )
-
-            expr_str = _InlineExprReprVisitor().visit(self.predicate_expr)
-
-            # Truncate only the final result if too long
-            max_length = 60
-            if len(expr_str) > max_length:
-                expr_str = expr_str[: max_length - 3] + "..."
-
-            return f"{op_name}({expr_str})"
+            return _predicate_op_name(op_name, self.predicate_expr)
         return super()._get_operator_name(op_name, fn)
 
 
@@ -503,7 +515,6 @@ class Expect(
             object.__setattr__(self, "compute", TaskPoolStrategy())
         from ray.data._internal.planner.plan_expression.expression_visitors import (
             _CallableClassUDFCollector,
-            _InlineExprReprVisitor,
         )
 
         # A callable-class UDF needs an actor to hold its instance, and this
@@ -516,35 +527,21 @@ class Expect(
                 "the value with with_column() first, then pass that column to "
                 "expect()."
             )
-
-        expr_str = _InlineExprReprVisitor().visit(self.predicate_expr)
-        max_length = 60
-        if len(expr_str) > max_length:
-            expr_str = expr_str[: max_length - 3] + "..."
-        object.__setattr__(self, "_name", f"Expect({expr_str})")
+        object.__setattr__(
+            self, "_name", _predicate_op_name("Expect", self.predicate_expr)
+        )
 
     def infer_metadata(self) -> BlockMetadata:
         # Leave the row count unknown, so count() runs the check instead of
         # answering from the input's metadata.
-        input_meta = self.input_dependencies[0].infer_metadata()
-        return BlockMetadata(
-            num_rows=None,
-            size_bytes=input_meta.size_bytes,
-            input_files=input_meta.input_files,
-            exec_stats=None,
-        )
+        return replace(super().infer_metadata(), num_rows=None)
 
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]
     ) -> Optional[List[Optional[Set[str]]]]:
-        if required_output_columns is None:
-            return None
-        from ray.data._internal.planner.plan_expression.expression_visitors import (
-            get_column_references,
+        return _predicate_required_input_columns(
+            self.predicate_expr, required_output_columns
         )
-
-        predicate_columns = set(get_column_references(self.predicate_expr))
-        return [required_output_columns | predicate_columns]
 
 
 @dataclass(frozen=True, repr=False, eq=False)

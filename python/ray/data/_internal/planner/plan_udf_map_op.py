@@ -357,18 +357,22 @@ def plan_expect_op(
             if num_rows == 0:
                 yield block
                 continue
-            mask = eval_expr(predicate_expr, block)
-            # Pandas blocks give a pandas or NumPy column.
-            if isinstance(mask, (pd.Series, np.ndarray)):
-                mask = pa.array(mask, from_pandas=True)
-            if not isinstance(
-                mask, (pa.Array, pa.ChunkedArray)
-            ) or not pa.types.is_boolean(mask.type):
-                raise TypeError(
-                    f"Dataset.expect() needs an expression that evaluates to a "
-                    f"boolean column, but {expr_str} evaluated to "
-                    f"{getattr(mask, 'type', type(mask).__name__)}."
-                )
+            try:
+                mask = eval_expr(predicate_expr, block)
+                # Pandas blocks give a pandas or NumPy column.
+                if isinstance(mask, (pd.Series, np.ndarray)):
+                    mask = pa.array(mask, from_pandas=True)
+                if not isinstance(
+                    mask, (pa.Array, pa.ChunkedArray)
+                ) or not pa.types.is_boolean(mask.type):
+                    raise TypeError(
+                        f"Dataset.expect() needs an expression that evaluates to "
+                        f"a boolean column, but {expr_str} evaluated to "
+                        f"{getattr(mask, 'type', type(mask).__name__)}."
+                    )
+            except Exception as e:
+                # The rule is user code, like a with_column() expression.
+                _try_wrap_udf_exception(e)
             # A null counts as a violation, the same rows filter() would drop.
             num_failed = num_rows - (pc.sum(mask).as_py() or 0)
             if num_failed:
