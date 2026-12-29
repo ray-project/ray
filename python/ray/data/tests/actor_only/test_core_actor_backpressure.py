@@ -51,7 +51,7 @@ def _make_actor_op(
 
 
 def test_map_worker_submit_uses_grouped_yields():
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(DataContext.get_current())
     ctx = DataContext.get_current()
     worker_cls = _configure_map_worker_for_core_backpressure(
         type("MapWorker(test)", (_MapWorker,), {}),
@@ -162,7 +162,7 @@ def test_flag_off_keeps_task_level_backpressure(monkeypatch):
     the per-task default and args are byte-identical to the standard backend,
     and the opt-out kwarg still suppresses the per-task default."""
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
-    assert not actor_only_backend_enabled()
+    assert not actor_only_backend_enabled(DataContext.get_current())
 
     ctx = DataContext.get_current()
     op = _make_actor_op({"num_cpus": 1}, op_cls=ActorPoolMapOperator)

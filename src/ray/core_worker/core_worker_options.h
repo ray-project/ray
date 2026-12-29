@@ -33,6 +33,7 @@ namespace ray {
 namespace core {
 
 using FreeActorObjectCallback = std::function<void(const ObjectID &)>;
+using OnObjectFreedCallback = std::function<void(const ObjectID &)>;
 using SetDirectTransportMetadata = std::function<void(
     const ObjectID &object_id, const std::string &direct_transport_metadata)>;
 
@@ -54,6 +55,10 @@ struct CoreWorkerOptions {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *returns,
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_returns,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      // Serialized exception of a failed streaming generator attempt with
+      // attempt_number > 0. Populated by the Python worker only; other language
+      // workers leave it null.
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       std::shared_ptr<LocalMemoryBuffer> &creation_task_exception_pb_bytes,
       bool *is_retryable_error,
       // Human-readable name for the actor class.
@@ -89,6 +94,7 @@ struct CoreWorkerOptions {
         node_manager_port(0),
         task_execution_callback(nullptr),
         free_actor_object_callback(nullptr),
+        on_object_freed_callback(nullptr),
         set_direct_transport_metadata(nullptr),
         check_signals(nullptr),
         initialize_thread_callback(nullptr),
@@ -138,6 +144,8 @@ struct CoreWorkerOptions {
   TaskExecutionCallback task_execution_callback;
   /// Callback to free RDT object from the in-actor RDT store.
   FreeActorObjectCallback free_actor_object_callback;
+  /// Callback to run the actor's `__on_object_freed__` hook for a freed object.
+  OnObjectFreedCallback on_object_freed_callback;
   /// Callback to set the direct transport metadata for an RDT object.
   SetDirectTransportMetadata set_direct_transport_metadata;
   /// Application-language callback to check for signals that have been received

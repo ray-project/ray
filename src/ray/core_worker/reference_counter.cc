@@ -230,7 +230,8 @@ void ReferenceCounter::AddOwnedObject(
     bool add_local_ref,
     const std::optional<NodeID> &pinned_at_node_id,
     const std::optional<std::string> &tensor_transport,
-    MoveState move_state) {
+    MoveState move_state,
+    bool yields_consume_once) {
   absl::MutexLock lock(&mutex_);
   RAY_CHECK(AddOwnedObjectInternal(object_id,
                                    inner_ids,
@@ -241,7 +242,8 @@ void ReferenceCounter::AddOwnedObject(
                                    add_local_ref,
                                    pinned_at_node_id,
                                    tensor_transport,
-                                   move_state))
+                                   move_state,
+                                   yields_consume_once))
       << "Tried to create an owned object that already exists: " << object_id;
 }
 
@@ -309,7 +311,9 @@ void ReferenceCounter::OwnDynamicStreamingTaskReturnRef(const ObjectID &object_i
                                     /*add_local_ref=*/true,
                                     std::optional<NodeID>(),
                                     /*tensor_transport=*/std::nullopt,
-                                    MoveState::NOT_MOVABLE));
+                                    outer_it->second.yields_consume_once_
+                                        ? MoveState::MOVABLE
+                                        : MoveState::NOT_MOVABLE));
 }
 
 void ReferenceCounter::TryReleaseLocalRefs(const std::vector<ObjectID> &object_ids,
@@ -360,7 +364,8 @@ bool ReferenceCounter::AddOwnedObjectInternal(
     bool add_local_ref,
     const std::optional<NodeID> &pinned_at_node_id,
     const std::optional<std::string> &tensor_transport,
-    MoveState move_state) {
+    MoveState move_state,
+    bool yields_consume_once) {
   if (object_id_refs_.contains(object_id)) {
     return false;
   }
@@ -385,6 +390,7 @@ bool ReferenceCounter::AddOwnedObjectInternal(
                                    tensor_transport))
                 .first;
   it->second.move_state_ = move_state;
+  it->second.yields_consume_once_ = yields_consume_once;
   if (move_state != MoveState::NOT_MOVABLE) {
     num_consume_once_objects_++;
   }
@@ -996,10 +1002,14 @@ std::optional<NodeID> ReferenceCounter::UpdateObjectPrimaryMoved(
     // so it still pins the object and stays the primary.
     return std::nullopt;
   }
+  if (it->second.locations_being_freed.contains(node_id)) {
+    // The new node's copy is being freed, so it can't hold the primary. This happens
+    // when a retry of the producer reported the copy before the move did.
+    return std::nullopt;
+  }
   const std::optional<NodeID> previous_primary = it->second.pinned_at_node_id_;
   UpdateOwnedObjectCounters(object_id, it->second, /*decrement=*/true);
   it->second.pinned_at_node_id_ = node_id;
-  it->second.locations_being_freed.erase(node_id);
   std::optional<NodeID> node_to_free;
   // The consumer's node is now the primary. There is nothing to free when there
   // is no previous primary. This would happen when the producer (previous
@@ -1020,6 +1030,27 @@ std::optional<NodeID> ReferenceCounter::UpdateObjectPrimaryMoved(
   }
   UpdateOwnedObjectCounters(object_id, it->second, /*decrement=*/false);
   return node_to_free;
+}
+
+bool ReferenceCounter::MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                                  const NodeID &node_id) {
+  absl::MutexLock lock(&mutex_);
+  auto it = object_id_refs_.find(object_id);
+  if (it == object_id_refs_.end() || freed_objects_.contains(object_id) ||
+      !it->second.owned_by_us_ || it->second.OutOfScope(lineage_pinning_enabled_)) {
+    return false;
+  }
+  if (it->second.move_state_ != MoveState::MOVED) {
+    return false;
+  }
+  // With no primary (recovery is in flight), the reported copy becomes the primary.
+  // A copy on the primary's own node is the primary, so it must not be freed.
+  const std::optional<NodeID> &primary = it->second.pinned_at_node_id_;
+  if (!primary.has_value() || *primary == node_id || is_node_dead_(*primary)) {
+    return false;
+  }
+  it->second.locations_being_freed.insert(node_id);
+  return true;
 }
 
 bool ReferenceCounter::IsPlasmaObjectPinnedOrSpilled(const ObjectID &object_id,

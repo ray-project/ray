@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 from typing import Dict, Optional
@@ -152,6 +153,10 @@ def test_spark_job_server_requires_token_when_auth_enabled(
             server.server_close()
 
 
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="Ray on spark only supports running on POSIX system.",
+)
 def test_executor_reports_rejected_token_as_auth_error(create_auth_token) -> None:
     spark = mock.Mock()
     spark.sparkContext.parallelize.return_value.mapPartitions.side_effect = (

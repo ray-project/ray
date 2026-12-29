@@ -10,6 +10,23 @@ from ray.data._internal.util import infer_compression
 from ray.data.context import DataContext
 
 
+def resolve_compression(path: str, open_stream_args: Dict[str, Any]) -> Optional[str]:
+    """Return the codec ``open_file_stream`` decompresses ``path`` with.
+
+    Args:
+        path: File to open.
+        open_stream_args: Arguments for ``open_input_stream``. A ``compression``
+            given here wins over the file extension.
+
+    Returns:
+        The pyarrow codec name, or ``None`` if the file isn't compressed.
+    """
+    compression = open_stream_args.get("compression")
+    if compression is None:
+        return infer_compression(path)
+    return compression
+
+
 def open_file_stream(
     path: str,
     filesystem: FileSystem,
@@ -30,9 +47,7 @@ def open_file_stream(
         decompressed whole into memory, since Arrow can't stream it.
     """
     open_args = dict(open_stream_args or {})
-    compression = open_args.get("compression")
-    if compression is None:
-        compression = infer_compression(path)
+    compression = resolve_compression(path, open_args)
     # Read in blocks of this size, as the V1 reader does. An HTTP server
     # without range requests (such as ``python -m http.server``) then
     # returns a file up to this size in one request; fsspec's own 5 MiB

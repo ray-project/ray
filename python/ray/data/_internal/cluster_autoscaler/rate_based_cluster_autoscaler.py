@@ -309,7 +309,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
             execution_id=execution_id,
             max_cluster_limits=execution_options.resource_limits,
             utility_calculator=utility_calculator
-            or RollingLogicalUtilizationGauge(resource_manager),
+            or RollingLogicalUtilizationGauge(
+                resource_manager,
+                execution_id=execution_id,
+            ),
             label_selector=execution_options.label_selector,
             autoscaling_coordinator=autoscaling_coordinator,
         )
@@ -730,7 +733,9 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
             logger.warning(msg, exc_info=True)
 
     def get_total_resources(self) -> ExecutionResources:
-        resources = self._autoscaling_coordinator.get_reserved_resources()
+        resources = (
+            self._autoscaling_coordinator.get_reserved_resources().per_node_total()
+        )
         total = ExecutionResources.zero()
         for res in resources.values():
             total = total.add(ExecutionResources.from_resource_dict(res))

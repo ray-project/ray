@@ -233,6 +233,7 @@ def _infer_full_schema_on_workers(
     supports_distributed_reads: bool,
     read_schema_metadata: Optional[Callable] = None,
     read_metadata: Optional[Callable] = None,
+    transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> Optional[FullSchemaInferenceResult]:
     """Read schemas and optional row counts with bounded worker tasks.
 
@@ -334,6 +335,7 @@ def _infer_full_schema_on_workers(
                 [paths[index] for index, _ in schemas],
                 [schema for _, schema in schemas],
                 format_name,
+                transform_schema=transform_schema,
             ),
             total_rows,
         )
@@ -355,6 +357,7 @@ def infer_full_schema_from_files(
     ray_remote_args: Dict[str, Any],
     supports_distributed_reads: bool,
     read_schema_metadata: Optional[Callable] = None,
+    transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> Optional[pa.Schema]:
     """Read schemas on workers or return None for driver inference."""
     result = _infer_full_schema_on_workers(
@@ -365,6 +368,7 @@ def infer_full_schema_from_files(
         ray_remote_args=ray_remote_args,
         supports_distributed_reads=supports_distributed_reads,
         read_schema_metadata=read_schema_metadata,
+        transform_schema=transform_schema,
     )
     return result.schema if result is not None else None
 
@@ -377,6 +381,7 @@ def infer_full_schema_with_metadata_from_files(
     read_metadata: Callable,
     ray_remote_args: Dict[str, Any],
     supports_distributed_reads: bool,
+    transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> Optional[FullSchemaInferenceResult]:
     """Read schemas and a complete row count when worker planning succeeds."""
     if not _metadata_cache_enabled():
@@ -389,6 +394,7 @@ def infer_full_schema_with_metadata_from_files(
         ray_remote_args=ray_remote_args,
         supports_distributed_reads=supports_distributed_reads,
         read_metadata=read_metadata,
+        transform_schema=transform_schema,
     )
 
 
@@ -397,6 +403,7 @@ def infer_schema_from_files(
     read_schema: Callable[[str], pa.Schema],
     *,
     format_name: str,
+    transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> pa.Schema:
     """Read file schemas in input order and apply Ray's existing unifier.
 
@@ -412,12 +419,20 @@ def infer_schema_from_files(
         for start in range(0, len(paths), _SCHEMA_READ_BATCH_SIZE):
             batch = paths[start : start + _SCHEMA_READ_BATCH_SIZE]
             per_file_schemas.extend(executor.map(read_schema, batch))
-    return _merge_file_schemas(paths, per_file_schemas, format_name)
+    return _merge_file_schemas(
+        paths, per_file_schemas, format_name, transform_schema=transform_schema
+    )
 
 
 def _merge_file_schemas(
-    paths: List[str], per_file_schemas: List[pa.Schema], format_name: str
+    paths: List[str],
+    per_file_schemas: List[pa.Schema],
+    format_name: str,
+    *,
+    transform_schema: Optional[Callable[[pa.Schema], pa.Schema]] = None,
 ) -> pa.Schema:
+    if transform_schema is not None:
+        per_file_schemas = [transform_schema(schema) for schema in per_file_schemas]
     try:
         schema = unify_schemas_with_validation(per_file_schemas) or per_file_schemas[0]
     except (pa.ArrowTypeError, pa.ArrowInvalid):

@@ -121,7 +121,6 @@ def test_async_checkpointing_and_validation(ray_start_4_cpus, tmp_path):
             validation=ValidationTaskConfig(fn_kwargs={}),
         )
         # Only track tmpdirs from the post-resume attempt.
-        # TODO: fix bug where async checkpoint upload does not clean up tmpdir if worker fails.
         if checkpoint is not None:
             ray.get(
                 tmpdir_prefix_actor.set_tmpdir_prefix.remote(callback.tmpdir_prefix)

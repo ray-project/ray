@@ -2,6 +2,7 @@
 
 import os
 from collections import Counter
+from functools import partial
 from typing import Any, Dict, cast
 
 import pyarrow as pa
@@ -21,14 +22,31 @@ from ray.util.placement_group import placement_group, remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 _FORMATS = [
-    ("parquet", pq.write_table, ray.data.read_parquet),
-    ("orc", orc.write_table, ray.data.read_orc),
+    pytest.param(
+        "parquet",
+        pq.write_table,
+        partial(ray.data.read_parquet, include_paths="source_file"),
+        ("source_file",),
+        {b"source": b"first"},
+        id="parquet",
+    ),
+    pytest.param("orc", orc.write_table, ray.data.read_orc, (), None, id="orc"),
 ]
 
 
-@pytest.mark.parametrize("name,write,read", _FORMATS)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("name,write,read,path_columns,metadata", _FORMATS)
 def test_schema_reads_use_selected_workers(
-    monkeypatch, tmp_path, ray_start_cluster, name, write, read
+    monkeypatch,
+    tmp_path,
+    ray_start_cluster,
+    datasource_v2,
+    restore_data_context,
+    name,
+    write,
+    read,
+    path_columns,
+    metadata,
 ):
     cluster = ray_start_cluster
     nodes = [
@@ -42,43 +60,50 @@ def test_schema_reads_use_selected_workers(
     )
     cluster.wait_for_nodes()
     ray.init(address=cluster.address)
-    ctx = DataContext.get_current()
-    monkeypatch.setattr(ctx, "use_datasource_v2", True)
-    monkeypatch.setattr(ctx.execution_options, "label_selector", {"schema": "yes"})
+    restore_data_context.execution_options.label_selector = {"schema": "yes"}
     for key, value in dict(
         min_files=0, max_tasks=2, num_cpus=1, batch_size=2, io_concurrency=2
     ).items():
         monkeypatch.setattr(inference, f"_FULL_SCHEMA_INFERENCE_{key.upper()}", value)
     paths = [tmp_path / f"f{i}.{name}" for i in range(12)]
-    for i, path in enumerate(paths):
-        table = (
-            pa.table(
-                {
-                    "id": pa.array([], type=pa.int64()),
-                    "empty_only": pa.array([], type=pa.string()),
-                }
-            )
-            if i == 0
-            else pa.table({"id": [i]})
-        )
-        write(table, path)
+    fields = [
+        pa.field("id", pa.int64(), metadata=metadata),
+        pa.field("empty_only", pa.string()),
+    ]
+    empty_schema = pa.schema(
+        fields + [pa.field(column, pa.int64()) for column in path_columns],
+        metadata=metadata,
+    )
+    write(empty_schema.empty_table(), paths[0])
+    for i, path in enumerate(paths[1:], start=1):
+        write(pa.table({"id": [i], **{c: ["physical"] for c in path_columns}}), path)
     trace = tmp_path / "reads.jsonl"
+    filesystem = _filesystem(trace, require_env="RAY_SCHEMA_TEST")
     dataset = read(
         [str(p) for p in paths],
         merge_schema=True,
-        filesystem=_filesystem(trace, require_env="RAY_SCHEMA_TEST"),
+        filesystem=filesystem,
         runtime_env={"env_vars": {"RAY_SCHEMA_TEST": "enabled"}},
         ray_remote_args={"scheduling_strategy": "SPREAD"},
     )
     schema = dataset.schema(fetch_if_missing=False)
     assert schema is not None
-    assert schema.base_schema == pa.schema(
-        [("id", pa.int64()), ("empty_only", pa.string())]
+    expected_schema = pa.schema(
+        fields + [pa.field(column, pa.string()) for column in path_columns],
+        metadata=metadata,
     )
+    assert schema.base_schema.equals(expected_schema, check_metadata=True)
     records = _records(trace)
     assert {r["node"] for r in records} == {node.node_id for node in nodes}
     assert all(r["pid"] != os.getpid() for r in records)
     assert Counter(r["path"] for r in records) == {str(p): 1 for p in paths}
+    # Only schema tasks are subject to the runtime environment assertion.
+    recorder = filesystem.handler.fs
+    recorder.require_env = recorder.storage_options["require_env"] = None
+    assert sorted(dataset.take_all(), key=lambda row: row["id"]) == [
+        {"id": i, "empty_only": None, **{c: str(path) for c in path_columns}}
+        for i, path in enumerate(paths[1:], start=1)
+    ]
 
 
 @pytest.mark.parametrize(
