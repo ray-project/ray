@@ -79,6 +79,22 @@ def uneven_video_path(tmp_path_factory):
     return path
 
 
+@pytest.fixture(scope="module")
+def late_start_video_path(tmp_path_factory):
+    """Like ``video_path``, but the first frame starts two frames into the
+    stream, as when an encoder delays it for B-frames without an edit list."""
+    path = str(tmp_path_factory.mktemp("video") / "late_start.mp4")
+    start_times = [(i + 2) / FPS for i in range(NUM_FRAMES)]
+    write_video(
+        path,
+        _gray_frames(),
+        fps=FPS,
+        time_base=Fraction(1, 90000),
+        start_times=start_times,
+    )
+    return path
+
+
 def _identify(frames):
     """The index of each decoded frame, read back from its gray level."""
     return torch.round((frames.float().mean(dim=(1, 2, 3)) - 16) / 3).long()
@@ -163,12 +179,15 @@ def test_decode_video_fps_with_uneven_frame_times(uneven_video_path):
 
 
 @pytest.mark.parametrize("fps", [None, 10])
-@pytest.mark.parametrize("video", ["video_path", "no_last_duration_video_path"])
+@pytest.mark.parametrize(
+    "video", ["video_path", "no_last_duration_video_path", "late_start_video_path"]
+)
 def test_decode_video_windows_tile_the_video(request, video, fps):
     video_path = request.getfixturevalue(video)
     expected = decode_video(video_path, device="cpu", fps=fps, include_timestamps=True)
 
-    edges = [0.0, 0.7, 1.35, 2.0]
+    # The last window runs past the end: late_start_video_path ends after 2 s.
+    edges = [0.0, 0.7, 1.35, 2.0, 9.0]
     windows = [
         decode_video(
             video_path,
