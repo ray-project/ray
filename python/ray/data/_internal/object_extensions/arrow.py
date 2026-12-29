@@ -18,6 +18,8 @@ from ray.util.annotations import PublicAPI
 _check_pyarrow_version()
 
 ARROW_PYTHON_OBJECT_EXTENSION_NAME = "ray.data.arrow_pickled_object"
+# Field-metadata key that holds an Arrow extension type's name.
+_ARROW_EXTENSION_NAME_KEY = b"ARROW:extension:name"
 
 
 def raise_on_pickle_object_columns(table: "pa.Table") -> None:
@@ -25,12 +27,13 @@ def raise_on_pickle_object_columns(table: "pa.Table") -> None:
 
     For datasources handed tables that were built before the read (so the
     extension type was never rebuilt under the guard), such as HuggingFace
-    datasets loaded by the user.
+    datasets loaded by the user, and for readers such as ORC that run the same
+    check on each table. Field metadata is checked too, at any nesting depth.
     """
     if not is_unpickling_forbidden():
         return
     pickle_cols = [
-        field.name for field in table.schema if _contains_pickle_object_type(field.type)
+        field.name for field in table.schema if _field_contains_pickle_object(field)
     ]
     if pickle_cols:
         raise UntrustedUnpicklingError(
@@ -43,8 +46,26 @@ def raise_on_pickle_object_columns(table: "pa.Table") -> None:
         )
 
 
+def _field_contains_pickle_object(field: "pa.Field") -> bool:
+    """Return whether ``field`` refers to the pickled-object type.
+
+    Checks the field's own metadata, then its type and any nested fields.
+    """
+    metadata = field.metadata
+    if (
+        metadata is not None
+        and metadata.get(_ARROW_EXTENSION_NAME_KEY)
+        == ARROW_PYTHON_OBJECT_EXTENSION_NAME.encode()
+    ):
+        return True
+    return _contains_pickle_object_type(field.type)
+
+
 def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
-    """Return whether ``dtype`` is, or nests, the pickled-object extension type."""
+    """Return whether ``dtype`` is, or nests, the pickled-object extension type.
+
+    Nested fields are checked with ``_field_contains_pickle_object``.
+    """
     if isinstance(dtype, pa.ExtensionType):
         if dtype.extension_name == ARROW_PYTHON_OBJECT_EXTENSION_NAME:
             return True
@@ -53,8 +74,7 @@ def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
     if pa.types.is_dictionary(dtype):
         return _contains_pickle_object_type(dtype.value_type)
     return any(
-        _contains_pickle_object_type(dtype.field(i).type)
-        for i in range(dtype.num_fields)
+        _field_contains_pickle_object(dtype.field(i)) for i in range(dtype.num_fields)
     )
 
 

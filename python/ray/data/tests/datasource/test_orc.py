@@ -1,5 +1,6 @@
 import json
 import os
+import pickle
 from dataclasses import fields
 from decimal import Decimal
 from pathlib import Path
@@ -14,8 +15,6 @@ import ray
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.orc_datasource import ORCDatasource
-from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
-from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
@@ -352,31 +351,48 @@ def test_read_orc_skips_empty_stripes(monkeypatch):
     assert tables == [pa.table({"id": [1]})]
 
 
-def test_read_orc_rejects_pickle_object_columns(monkeypatch):
-    # The stripe bytes come from the file: build them as Arrow IPC and let
-    # ``read_stripe`` parse them, the way pyarrow's ORC reader would, so the
-    # pickled-object type is rebuilt during the read and refused there.
-    storage = pa.array([b"payload"], type=pa.large_binary())
-    extension_array = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
-    record_batch = pa.record_batch([extension_array], names=["col"])
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, record_batch.schema) as writer:
-        writer.write_batch(record_batch)
-    stripe_bytes = sink.getvalue()
+class _CreatesFileWhenLoaded:
+    def __init__(self, path: str):
+        self._path = path
 
-    class FakeORCFile:
-        nstripes = 1
+    def __reduce__(self):
+        return (open, (self._path, "w"))
 
-        def read_stripe(self, stripe_index):
-            assert stripe_index == 0
-            return pa.ipc.open_stream(stripe_bytes).read_next_batch()
 
-    monkeypatch.setattr(orc, "ORCFile", lambda _: FakeORCFile())
+_PICKLE_OBJECT_FIELD = pa.field(
+    "obj",
+    pa.binary(),
+    metadata={
+        "ARROW:extension:name": "ray.data.arrow_pickled_object",
+        "ARROW:extension:metadata": "",
+    },
+)
 
-    datasource = ORCDatasource.__new__(ORCDatasource)
-    # Run the read function the way the read operator does: under the guard.
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(guard_iterator(lambda: datasource._read_stream(None, "unused")))
+
+@pytest.mark.parametrize(
+    "field,to_value",
+    [
+        pytest.param(_PICKLE_OBJECT_FIELD, lambda value: value, id="top_level"),
+        pytest.param(
+            pa.field("s", pa.struct([_PICKLE_OBJECT_FIELD])),
+            lambda value: {"obj": value},
+            id="struct_child",
+        ),
+    ],
+)
+def test_read_orc_rejects_pickle_object_columns(
+    ray_start_regular_shared, tmp_path, datasource_v2, field, to_value
+):
+    marker = tmp_path / "marker"
+    value = to_value(pickle.dumps(_CreatesFileWhenLoaded(str(marker))))
+    path = os.path.join(tmp_path, "data.orc")
+    _write_orc(
+        path, pa.table([pa.array([value], field.type)], schema=pa.schema([field]))
+    )
+
+    with pytest.raises(Exception, match="arrow_pickled_object"):
+        ray.data.read_orc(path).take_all()
+    assert not marker.exists()
 
 
 def test_read_orc_basic(ray_start_regular_shared, tmp_path, datasource_v2):
