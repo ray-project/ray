@@ -9,9 +9,9 @@ import traceback
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import PackageNotFoundError
-from types import SimpleNamespace
 from typing import Any
 from unittest import mock
+from urllib.error import URLError
 
 import pytest
 
@@ -460,31 +460,65 @@ def test_actual_pyiceberg_auth_configuration(
 
 
 @pytest.fixture
-def delta_sdk(monkeypatch):
-    client = mock.Mock()
-    sdk = SimpleNamespace(GravitinoClient=client, NameIdentifier=mock.Mock())
-    errors = SimpleNamespace(
-        **{
-            name: type(name, (Exception,), {})
-            for name in (
-                "UnauthorizedException",
-                "ForbiddenException",
-                "NotFoundException",
-                "HTTPResponseException",
-                "GravitinoRuntimeException",
-                "RESTException",
-                "UnknownError",
-            )
-        }
+def delta_table_request(catalog, httpserver):
+    audit = {"creator": "tester", "createTime": "2026-01-01T00:00:00Z"}
+    metalake = "/api/metalakes/test"
+    cat = f"{metalake}/catalogs/cat"
+    headers = {"Authorization": "Bearer test-token"}
+    catalog = replace(catalog, uri=httpserver.url_for("/"), main_api_headers=headers)
+
+    def get(path):
+        return httpserver.expect_request(path, method="GET", headers=headers)
+
+    version = {"version": "2.0.0", "compileDate": "2026-01-01", "gitCommit": "abcdef0"}
+    common = {"audit": audit, "comment": "", "properties": {}}
+    get("/api/version").respond_with_json({"code": 0, "version": version})
+    get(metalake).respond_with_json({"code": 0, "metalake": {**common, "name": "test"}})
+    info = dict(common, name="cat", type="relational", provider="lakehouse-generic")
+    get(cat).respond_with_json({"code": 0, "catalog": info})
+    return catalog, get(f"{cat}/schemas/db/tables/tbl"), audit
+
+
+def test_delta_sdk_lookup(delta_table_request):
+    catalog, request, audit = delta_table_request
+    props = {"format": "delta", "external": "true", "location": "s3://b/t"}
+    table = {
+        "name": "tbl",
+        "audit": audit,
+        "columns": [{"name": "id", "type": "long", "nullable": True}],
+        "partitioning": [],
+        "distribution": {"strategy": "none", "number": 0, "funcArgs": []},
+        "properties": props,
+    }
+    request.respond_with_json({"code": 0, "table": table})
+    assert catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA).path == "s3://b/t"
+
+
+@pytest.mark.parametrize(
+    "status, code, kind, error",
+    [
+        pytest.param(400, 1001, "IllegalArgumentException", ValueError, id="invalid"),
+        pytest.param(500, 1002, "RuntimeException", RuntimeError, id="internal"),
+    ],
+)
+def test_delta_table_error_redacted(delta_table_request, status, code, kind, error):
+    catalog, request, _ = delta_table_request
+    request.respond_with_json(
+        {"code": code, "type": kind, "message": "secret-1", "stack": ["secret-2"]},
+        status=status,
     )
-    modules = {"gravitino": sdk, "gravitino.exceptions.base": errors}
-    monkeypatch.setattr("ray.data.catalog.package_version", lambda _: "2.0.0")
-    monkeypatch.setattr("ray.data.catalog.import_module", modules.__getitem__)
-    return client, errors
+    with pytest.raises(error, match="Gravitino table lookup failed") as caught:
+        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
+    assert "secret-" not in "".join(traceback.format_exception(caught.value))
 
 
-def test_delta_rejects_non_generic_catalog(catalog, delta_sdk):
-    delta_client, _ = delta_sdk
+@pytest.fixture
+def delta_client():
+    with mock.patch("gravitino.GravitinoClient") as client:
+        yield client
+
+
+def test_delta_rejects_non_generic_catalog(catalog, delta_client):
     info = delta_client.return_value.load_catalog.return_value
     info.provider.return_value = "lakehouse-iceberg"
     with pytest.raises(ValueError, match="lakehouse-generic"):
@@ -494,7 +528,8 @@ def test_delta_rejects_non_generic_catalog(catalog, delta_sdk):
 @pytest.mark.parametrize(
     "version, message",
     [
-        pytest.param("1.3.1", "1.3.1 is installed", id="old"),
+        pytest.param("1.3.0", "1.3.0 is installed", id="old"),
+        pytest.param("3.0.0", "3.0.0 is installed", id="new"),
         pytest.param(
             PackageNotFoundError(), "requires the Gravitino Python client", id="missing"
         ),
@@ -509,7 +544,7 @@ def test_delta_requires_supported_sdk(catalog, monkeypatch, version, message):
     ):
         with pytest.raises(ImportError, match=message) as caught:
             catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    assert 'pip install "apache-gravitino==2.0.0"' in str(caught.value)
+    assert 'pip install "apache-gravitino>=1.3.1,<3"' in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -526,8 +561,7 @@ def test_delta_requires_supported_sdk(catalog, monkeypatch, version, message):
         pytest.param(None, "properties", id="missing-properties"),
     ],
 )
-def test_delta_invalid_metadata(catalog, delta_sdk, override, message):
-    delta_client, _ = delta_sdk
+def test_delta_invalid_metadata(catalog, delta_client, override, message):
     info = delta_client.return_value.load_catalog.return_value
     info.provider.return_value = "lakehouse-generic"
     tables = info.as_table_catalog.return_value
@@ -539,17 +573,34 @@ def test_delta_invalid_metadata(catalog, delta_sdk, override, message):
         catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
 
 
-def test_delta_maps_untyped_http_denial(catalog, delta_sdk):
-    delta_client, errors = delta_sdk
-    denial = errors.HTTPResponseException("raw error")
-    denial.status_code = 403
-    delta_client.side_effect = denial
-    with pytest.raises(PermissionError, match="Gravitino main API denied access"):
+@pytest.mark.parametrize(
+    "status, error, message",
+    [
+        pytest.param(403, PermissionError, "main API denied access", id="forbidden"),
+        pytest.param(404, FileNotFoundError, "main API was not found", id="not-found"),
+    ],
+)
+def test_delta_sdk_init_http_error(catalog, httpserver, status, error, message):
+    catalog = replace(catalog, uri=httpserver.url_for("/"))
+    httpserver.expect_request("/api/version").respond_with_data("raw error", status)
+    with pytest.raises(error, match=message):
         catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
 
 
-def test_delta_header_with_newline_is_rejected(catalog, delta_sdk):
-    delta_client, _ = delta_sdk
+def test_delta_legacy_client_error(catalog, delta_client, monkeypatch):
+    from gravitino.exceptions import base
+
+    monkeypatch.setattr("ray.data.catalog.package_version", lambda _: "1.3.1")
+    monkeypatch.delattr(base, "HTTPResponseException", raising=False)
+    client = delta_client.return_value
+    client.load_catalog.side_effect = URLError(ConnectionRefusedError("header-secret"))
+    with pytest.raises(RuntimeError, match="ConnectionRefusedError") as caught:
+        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
+    client.close.assert_not_called()
+    assert "header-secret" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_delta_header_with_newline_is_rejected(catalog, delta_client):
     catalog = replace(
         catalog, main_api_headers={"Authorization": "Bearer header-secret\n"}
     )

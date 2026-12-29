@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 from urllib.error import URLError
 from urllib.parse import urljoin, urlparse, urlsplit
 
+from packaging.specifiers import SpecifierSet
 from packaging.version import parse as parse_version
 
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -56,7 +57,7 @@ _AZURE_STORAGE_SAS_TOKEN_OPTION = "azure_storage_sas_token"
 
 # PyIceberg introduced Basic and noop REST auth managers in 0.10.0.
 _GRAVITINO_PYICEBERG_VERSION_MIN = "0.10.0"
-_GRAVITINO_SDK_VERSION = "2.0.0"
+_GRAVITINO_SDK_VERSIONS = ">=1.3.1,<3"
 
 
 def _parse_azure_url(url: str) -> Tuple[str, str, str]:
@@ -544,10 +545,11 @@ class GravitinoCatalog(Catalog):
     including the default ``noop`` authentication manager. Install it with
     ``pip install -U "pyiceberg>=0.10.0"``.
 
-    For Delta reads, install the client on the driver with
-    ``pip install "apache-gravitino==2.0.0"`` and install ``deltalake`` for the
-    reader. The adapter uses the error types from the validated client version
-    2.0.0. See :func:`ray.data.read_delta` for supported table features.
+    For Delta reads, install ``deltalake`` and a compatible Gravitino client
+    on the driver (``apache-gravitino>=1.3.1,<3``). Use client 1.3.1 for a
+    1.3 server and 2.0.0 for a 2.0 server. The client's major and minor version
+    must not exceed the server's. See :func:`ray.data.read_delta` for supported
+    table features.
 
     Args:
         uri: Gravitino main API base URI, for example
@@ -774,7 +776,7 @@ class GravitinoCatalog(Catalog):
             raise ValueError(
                 "Gravitino identifier components must not be dot segments."
             )
-        requirement = f"apache-gravitino=={_GRAVITINO_SDK_VERSION}"
+        requirement = f"apache-gravitino{_GRAVITINO_SDK_VERSIONS}"
         install_hint = f'Install it with `pip install "{requirement}"`.'
         try:
             installed_version = package_version("apache-gravitino")
@@ -783,7 +785,8 @@ class GravitinoCatalog(Catalog):
                 "Gravitino Delta resolution requires the Gravitino Python client. "
                 f"{install_hint}"
             ) from None
-        if installed_version != _GRAVITINO_SDK_VERSION:
+        version = parse_version(installed_version)
+        if version not in SpecifierSet(_GRAVITINO_SDK_VERSIONS):
             raise ImportError(
                 f"Gravitino Delta resolution requires {requirement}, "
                 f"but {installed_version} is installed. {install_hint}"
@@ -798,58 +801,86 @@ class GravitinoCatalog(Catalog):
             if any(char in key or char in value for char in "\r\n"):
                 raise ValueError("main_api_headers must not contain CR or LF.")
             headers[key] = value
+        # The client checks /api/version before loading the metalake.
+        resource = "main API"
         try:
             client = sdk.GravitinoClient(
                 self.uri, self.metalake, request_headers=headers
             )
             try:
+                resource = "catalog"
                 catalog_info = client.load_catalog(catalog)
                 if catalog_info.provider() != "lakehouse-generic":
                     raise ValueError(
                         "Gravitino Delta requires a lakehouse-generic catalog."
                     )
-                properties = (
-                    catalog_info.as_table_catalog()
-                    .load_table(sdk.NameIdentifier.of(schema, name))
-                    .properties()
-                )
+                resource = "table"
+                tables = catalog_info.as_table_catalog()
+                identifier = sdk.NameIdentifier.of(schema, name)
+                try:
+                    loaded_table = tables.load_table(identifier)
+                except RuntimeError as exc:
+                    # The SDK raises a plain RuntimeError for table error 1002.
+                    if type(exc) is not RuntimeError:
+                        raise
+                    raise RuntimeError(
+                        "Gravitino table lookup failed with an internal error."
+                    ) from None
+                properties = loaded_table.properties()
             finally:
-                client.close()
+                # 1.3.1 sends an unsupported HTTP CLOSE (apache/gravitino#13741).
+                # Static headers leave no auth provider to close on that version.
+                if version != parse_version("1.3.1"):
+                    client.close()
         except (errors.UnauthorizedException, errors.ForbiddenException):
             raise PermissionError("Gravitino main API denied access.") from None
+        except errors.NoSuchMetalakeException:
+            raise FileNotFoundError("Gravitino metalake was not found.") from None
+        except errors.NoSuchCatalogException:
+            raise FileNotFoundError("Gravitino catalog was not found.") from None
         except errors.NotFoundException:
-            raise FileNotFoundError(
-                "Gravitino catalog or table was not found."
+            raise FileNotFoundError(f"Gravitino {resource} was not found.") from None
+        except errors.CatalogNotInUseException:
+            raise RuntimeError("The Gravitino catalog is disabled.") from None
+        except errors.IllegalArgumentException:
+            raise ValueError(
+                f"Gravitino {resource} lookup failed due to an invalid argument."
             ) from None
-        except errors.HTTPResponseException as exc:
-            if exc.status_code in (401, 403):
+        except errors.RESTException as exc:
+            # Only SDK 2.x preserves the status on unstructured HTTP errors.
+            status = getattr(exc, "status_code", None)
+            if status in (401, 403):
                 raise PermissionError("Gravitino main API denied access.") from None
-            if exc.status_code == 404:
+            if status == 404:
                 raise FileNotFoundError(
-                    "Gravitino catalog or table was not found."
+                    f"Gravitino {resource} was not found."
                 ) from None
+            detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
             raise RuntimeError(
-                f"Gravitino main API request failed (HTTP {exc.status_code})."
+                f"Gravitino {resource} lookup failed ({detail})."
             ) from None
-        except TimeoutError:
-            raise TimeoutError("Gravitino main API request timed out.") from None
-        except URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
+        except OSError as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(reason, TimeoutError):
                 raise TimeoutError("Gravitino main API request timed out.") from None
-            raise RuntimeError("Gravitino main API request failed.") from None
+            raise RuntimeError(
+                f"Gravitino {resource} lookup failed ({type(reason).__name__})."
+            ) from None
         except JSONDecodeError:
             raise ValueError("Gravitino main API returned invalid JSON.") from None
-        except (AttributeError, KeyError, TypeError):
-            raise ValueError(
-                "Gravitino main API returned an invalid response."
+        except (errors.GravitinoRuntimeException, errors.UnknownError) as exc:
+            # SDK messages can contain server-provided text. Only expose safe context.
+            if str(exc).startswith(
+                "Gravitino does not support the case that the client-side version "
+                "is higher than the server-side version."
+            ):
+                raise RuntimeError(
+                    f"Gravitino client {version} is newer than the server. "
+                    "Install a client compatible with the server version."
+                ) from None
+            raise RuntimeError(
+                f"Gravitino {resource} lookup failed ({type(exc).__name__})."
             ) from None
-        except (
-            errors.GravitinoRuntimeException,
-            errors.RESTException,
-            errors.UnknownError,
-            OSError,
-        ):
-            raise RuntimeError("Gravitino main API request failed.") from None
 
         if not isinstance(properties, dict):
             raise ValueError("Gravitino Delta table properties are missing or invalid.")

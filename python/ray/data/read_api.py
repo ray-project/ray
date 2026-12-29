@@ -6972,8 +6972,8 @@ def read_delta(
             identifier in ``path`` (e.g. ``"catalog.schema.table"``) to its physical
             location. :class:`~ray.data.DatabricksUnityCatalog` can also supply
             storage credentials. With :class:`~ray.data.GravitinoCatalog`, configure
-            storage access through ``storage_options``, ``filesystem``, or your
-            environment.
+            access to the Delta log through ``storage_options`` or your environment.
+            An optional ``filesystem`` controls access to the data files.
         columns: A list of column names to read. Only the specified columns are
             read during the file scan.
         partition_filters: Filters on the table's partition columns, so only the
