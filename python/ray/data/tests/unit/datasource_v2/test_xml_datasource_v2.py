@@ -180,14 +180,17 @@ def test_reader_reads_a_compressed_file(tmp_path):
     assert _read(XMLReader(record_tag="row"), path).to_pylist() == [{"v": "1"}]
 
 
-def test_reader_stops_parsing_at_the_limit(tmp_path):
-    # The file is malformed after its second record, which a reader that
-    # parsed past the limit would hit.
-    path = _write(tmp_path / "a.xml", "<r><row>1</row><row>2</row><row>3</oops>")
+def test_reader_types_do_not_depend_on_the_limit(tmp_path):
+    # `Dataset.schema()` reads with a limit of one row, and must show the
+    # types a full read gives: `tag` repeats in the second record only.
+    path = _write(
+        tmp_path / "a.xml",
+        "<r><row><tag>a</tag></row><row><tag>b</tag><tag>c</tag></row></r>",
+    )
 
-    rows = _read(XMLReader(record_tag="row", limit=2), path).to_pylist()
+    rows = _read(XMLReader(record_tag="row", limit=1), path).to_pylist()
 
-    assert rows == [{"#text": "1"}, {"#text": "2"}]
+    assert rows == [{"tag": ["a"]}]
 
 
 @pytest.mark.parametrize(

@@ -3187,7 +3187,7 @@ def read_xml(
 
     A record is an element whose tag is ``record_tag``, anywhere in a file. An
     element with that tag inside a record is part of that record. Each row has
-    these columns, all strings:
+    these columns, which hold strings:
 
     - ``@<name>`` for each attribute of the record, and ``#text`` for its text.
     - ``<tag>`` for the text of each element inside the record,
@@ -3201,13 +3201,12 @@ def read_xml(
     When a tag occurs more than once under one parent, each column under it is
     a list with one item per element, in the order of the file. Item ``i`` of
     every such list comes from the same element, and is ``None`` when that
-    element lacks the value. Ray Data decides which columns are lists for each
-    block, from its records: once a tag repeats in any record of a block, its
-    columns are lists in every row of the block. A block is a file, or a part
-    of a file larger than ``DataContext.target_max_block_size``. A column that
-    is a list in one block and a string in another can't be combined, so the
-    read, or a later step that combines those blocks, fails with an error that
-    names the column.
+    element lacks the value. Ray Data decides which columns are lists from the
+    records of each file, or of each part of a file larger than
+    ``DataContext.target_max_block_size``: once a tag repeats in any of them,
+    its columns are lists in all of them. A column that is a list in one file
+    and a string in another can't be combined, so the read, or a later step
+    that combines their rows, fails with an error that names the column.
 
     Tags and attributes in a namespace keep the ``{uri}name`` form of
     :mod:`xml.etree.ElementTree`, both in ``record_tag`` and in column names.

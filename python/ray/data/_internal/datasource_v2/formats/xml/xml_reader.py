@@ -92,10 +92,13 @@ def _flatten(element: ET.Element, path: _Key, repeated: Set[_Key]) -> Dict[_Key,
         value under a tag comes from the same element.
     """
     values: Dict[_Key, Any] = {}
-    # The text between child elements is the element's too.
-    text = "".join([element.text or "", *(child.tail or "" for child in element)])
-    if text.strip():
-        values[()] = text.strip()
+    text = element.text or ""
+    if len(element):
+        # The text between child elements is the element's too.
+        text += "".join(child.tail or "" for child in element)
+    text = text.strip()
+    if text:
+        values[()] = text
     for name, value in element.attrib.items():
         values[("@" + name,)] = value
     groups: Dict[str, List[ET.Element]] = {}
@@ -103,8 +106,12 @@ def _flatten(element: ET.Element, path: _Key, repeated: Set[_Key]) -> Dict[_Key,
         groups.setdefault(child.tag, []).append(child)
     for tag, children in groups.items():
         child_path = path + (tag,)
-        if len(children) > 1:
-            repeated.add(child_path)
+        if len(children) == 1:
+            # The common case, without the key union and lookups below.
+            for key, value in _flatten(children[0], child_path, repeated).items():
+                values[(tag, *key)] = [value]
+            continue
+        repeated.add(child_path)
         flats = [_flatten(child, child_path, repeated) for child in children]
         for key in dict.fromkeys(key for flat in flats for key in flat):
             values[(tag, *key)] = [flat.get(key) for flat in flats]
@@ -128,10 +135,12 @@ class XMLReader(FileStreamReader):
     Each file is parsed as a stream with ``xml.etree.ElementTree.iterparse``
     and each record is freed once it is a row, so no file is held in memory
     whole. A table ends once the records in it span
-    ``DataContext.target_max_block_size`` bytes of the file, or reach the row
-    limit, so ``limit`` stops parsing early. Its columns and their types come
-    from its records: a tag that occurs more than once under one parent in
-    any of them makes its columns lists in every row of the table.
+    ``DataContext.target_max_block_size`` bytes of the file. Its columns and
+    their types come from its records: a tag that occurs more than once under
+    one parent in any of them makes its columns lists in every row of the
+    table. A row limit doesn't end a table early, so that it doesn't change
+    the types either, as ``Dataset.schema()``, which reads with a limit of one
+    row, would show.
     """
 
     def __init__(self, *, record_tag: str, **kwargs: Any):
@@ -158,9 +167,7 @@ class XMLReader(FileStreamReader):
                     column.extend([None] * (num_rows - len(column)))
                     column.append(value)
                 num_rows += 1
-                if num_rows == self._limit or (
-                    target is not None and source.num_bytes - start >= target
-                ):
+                if target is not None and source.num_bytes - start >= target:
                     yield self._table(columns, num_rows, repeated)
                     columns, repeated, num_rows = {}, set(), 0
                     start = source.num_bytes

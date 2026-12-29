@@ -1,6 +1,7 @@
 import gzip
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import ray
@@ -52,6 +53,21 @@ def test_read_xml(ray_start_regular_shared, books_dir):
         },
         {"@id": "3", "title": "Emma", "author.name": ["Jane Austen", "Ann"]},
     ]
+
+
+def test_read_xml_schema_shows_the_types_of_a_full_read(
+    ray_start_regular_shared, tmp_path
+):
+    # `author` repeats in the second book only, and `schema()` reads one row.
+    path = tmp_path / "a.xml"
+    path.write_text(BOOKS)
+
+    schema = ray.data.read_xml(str(path), record_tag="book").schema()
+
+    assert (schema.names, schema.types) == (
+        ["@id", "title", "author.name"],
+        [pa.string(), pa.string(), pa.list_(pa.string())],
+    )
 
 
 def test_read_xml_count_limit_and_projection(ray_start_regular_shared, books_dir):
