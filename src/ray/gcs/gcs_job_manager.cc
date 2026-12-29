@@ -30,10 +30,32 @@
 namespace ray {
 namespace gcs {
 
+void GcsJobManager::CacheJobConfig(const JobID &job_id, const rpc::JobConfig &config) {
+  auto &cached = cached_job_configs_[job_id];
+  if (cached) {
+    const auto &metadata = cached->metadata();
+    auto old = metadata.find("job_submission_id");
+    if (old != metadata.end()) {
+      auto it = job_ids_by_filter_.find(old->second);
+      if (it != job_ids_by_filter_.end()) {
+        it->second.erase(job_id);
+        if (it->second.empty()) {
+          job_ids_by_filter_.erase(it);
+        }
+      }
+    }
+  }
+  cached = std::make_shared<rpc::JobConfig>(config);
+  job_ids_by_filter_[job_id.Hex()].insert(job_id);
+  auto submission = config.metadata().find("job_submission_id");
+  if (submission != config.metadata().end()) {
+    job_ids_by_filter_[submission->second].insert(job_id);
+  }
+}
+
 void GcsJobManager::Initialize(const GcsInitData &gcs_init_data) {
   for (const auto &[job_id, job_table_data] : gcs_init_data.Jobs()) {
-    cached_job_configs_[job_id] =
-        std::make_shared<rpc::JobConfig>(job_table_data.config());
+    CacheJobConfig(job_id, job_table_data.config());
     function_manager_.AddJobReference(job_id);
 
     // Recover [running_job_start_times_] from storage.
@@ -134,8 +156,7 @@ void GcsJobManager::HandleAddJob(rpc::AddJobRequest request,
       }
       function_manager_.AddJobReference(job_id);
       RAY_LOG(DEBUG).WithField(job_id) << "Registered job successfully.";
-      cached_job_configs_[job_id] =
-          std::make_shared<rpc::JobConfig>(job_table_data.config());
+      CacheJobConfig(job_id, job_table_data.config());
 
       // Intentionally not checking return value, since the function could be invoked for
       // multiple times and requires idempotency (i.e. due to retry).
@@ -252,15 +273,11 @@ void GcsJobManager::HandleGetAllJobInfo(rpc::GetAllJobInfoRequest request,
                                         rpc::GetAllJobInfoReply *reply,
                                         rpc::SendReplyCallback send_reply_callback) {
   // Get all job info. This is a complex operation:
-  // 1. One GetAll from the job table.
+  // 1. Read matching records from the job table.
   // 2. For each job, Send RPC to core worker for is_running_tasks value.
   // 3. One MultiKVGet for jobs submitted via the Ray Job API.
   // Step 2 and 3 are asynchronous and concurrent among jobs. After all jobs are
   // processed, send the reply.
-  //
-  // We support filtering by job_id or job_submission_id. job_id is easy to handle: just
-  // only get job info by the id. job_submission_id however is not indexed. So we have
-  // to get all job info and filter by job_submission_id.
   RAY_LOG(DEBUG) << "Getting all job info.";
 
   int limit = std::numeric_limits<int>::max();
@@ -456,6 +473,34 @@ void GcsJobManager::HandleGetAllJobInfo(rpc::GetAllJobInfoRequest request,
           "job", job_api_data_keys, {kv_multi_get_callback, io_context_});
     }
   };
+  // Only narrow the storage read when the filter identifies a single driver.
+  // Shared submission IDs and collisions retain the existing limit semantics.
+  if (job_or_submission_id) {
+    auto it = job_ids_by_filter_.find(*job_or_submission_id);
+    if (it == job_ids_by_filter_.end()) {
+      GCS_RPC_SEND_REPLY(send_reply_callback, reply, Status::OK());
+      return;
+    }
+    if (it->second.size() == 1) {
+      const JobID job_id = *it->second.begin();
+      gcs_table_storage_.JobTable().Get(
+          job_id,
+          {[job_id, on_done = std::move(on_done), reply, send_reply_callback](
+               Status status, std::optional<rpc::JobTableData> data) {
+             if (!status.ok()) {
+               GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
+               return;
+             }
+             absl::flat_hash_map<JobID, rpc::JobTableData> result;
+             if (data) {
+               result.emplace(job_id, std::move(*data));
+             }
+             on_done(std::move(result));
+           },
+           io_context_});
+      return;
+    }
+  }
   gcs_table_storage_.JobTable().GetAll({std::move(on_done), io_context_});
 }
 

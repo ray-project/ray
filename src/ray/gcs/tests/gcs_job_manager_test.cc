@@ -14,8 +14,10 @@
 
 #include "ray/gcs/gcs_job_manager.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 #include "ray/common/test_utils.h"
@@ -51,6 +53,18 @@ class FakeCoreWorkerClientConfigurableRunningTasks : public rpc::FakeCoreWorkerC
   int num_running_tasks_;
 };
 
+class CountingJobStore : public gcs::InMemoryStoreClient {
+ public:
+  void AsyncGetAll(
+      const std::string &table_name,
+      Postable<void(absl::flat_hash_map<std::string, std::string>)> callback) override {
+    ++scans;
+    InMemoryStoreClient::AsyncGetAll(table_name, std::move(callback));
+  }
+
+  std::atomic<int> scans{0};
+};
+
 class GcsJobManagerTest : public ::testing::Test {
  public:
   GcsJobManagerTest() : runtime_env_manager_(nullptr) {
@@ -65,7 +79,7 @@ class GcsJobManagerTest : public ::testing::Test {
 
     gcs_publisher_ =
         std::make_unique<pubsub::GcsPublisher>(std::make_unique<pubsub::FakePublisher>());
-    store_client_ = std::make_shared<gcs::InMemoryStoreClient>();
+    store_client_ = std::make_shared<CountingJobStore>();
     gcs_table_storage_ = std::make_shared<gcs::GcsTableStorage>(store_client_);
     kv_ = std::make_unique<gcs::FakeInternalKV>();
     fake_kv_ = std::make_unique<gcs::FakeInternalKV>();
@@ -102,9 +116,20 @@ class GcsJobManagerTest : public ::testing::Test {
   }
 
  protected:
+  rpc::GetAllJobInfoReply Lookup(const std::string &filter) {
+    rpc::GetAllJobInfoRequest request;
+    request.set_job_or_submission_id(filter);
+    rpc::GetAllJobInfoReply reply;
+    std::promise<Status> done;
+    gcs_job_manager_->HandleGetAllJobInfo(
+        request, &reply, [&](Status status, auto, auto) { done.set_value(status); });
+    EXPECT_TRUE(done.get_future().get().ok());
+    return reply;
+  }
+
   instrumented_io_context io_service_;
   std::unique_ptr<std::thread> thread_io_service_;
-  std::shared_ptr<gcs::StoreClient> store_client_;
+  std::shared_ptr<CountingJobStore> store_client_;
   std::shared_ptr<gcs::GcsTableStorage> gcs_table_storage_;
   std::shared_ptr<pubsub::GcsPublisher> gcs_publisher_;
   std::unique_ptr<gcs::GCSFunctionManager> function_manager_;
@@ -408,52 +433,46 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       });
   (void)promise2.get_future().get();
 
-  // Get all jobs with job_id filter.
-  rpc::GetAllJobInfoRequest all_job_info_request;
-  rpc::GetAllJobInfoReply all_job_info_reply;
-  std::promise<bool> all_job_info_promise;
+  const auto by_id = Lookup(job_id2.Hex());
+  ASSERT_EQ(by_id.job_info_list_size(), 1);
+  EXPECT_EQ(by_id.job_info_list(0).job_id(), job_id2.Binary());
+  const auto by_submission = Lookup("submission_1");
+  ASSERT_EQ(by_submission.job_info_list_size(), 1);
+  EXPECT_EQ(by_submission.job_info_list(0).job_id(), job_id1.Binary());
+  EXPECT_EQ(Lookup("does_not_exist").job_info_list_size(), 0);
+  EXPECT_EQ(store_client_->scans.load(), 0);
+}
 
-  all_job_info_request.set_job_or_submission_id(job_id2.Hex());
-  gcs_job_manager_->HandleGetAllJobInfo(
-      all_job_info_request,
-      &all_job_info_reply,
-      [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
-        all_job_info_promise.set_value(true);
-      });
-  (void)all_job_info_promise.get_future().get();
-  ASSERT_EQ(all_job_info_reply.job_info_list().size(), 1);
-  ASSERT_EQ(all_job_info_reply.job_info_list(0).job_id(), job_id2.Binary());
+TEST_F(GcsJobManagerTest, FilterAfterRecovery) {
+  const auto first = JobID::FromInt(1);
+  const auto second = JobID::FromInt(2);
+  const auto third = JobID::FromInt(3);
+  // Two submissions share a name that also matches the first driver's ID.
+  for (const auto &id : {first, second, third}) {
+    auto request =
+        GenAddJobRequest(id, "namespace", id == first ? "finished" : first.Hex());
+    request->mutable_data()->set_is_dead(true);
+    std::promise<Status> stored;
+    gcs_table_storage_->JobTable().Put(
+        id,
+        request->data(),
+        {[&](Status status) { stored.set_value(status); }, io_service_});
+    ASSERT_TRUE(stored.get_future().get().ok());
+  }
+  gcs::GcsInitData data(*gcs_table_storage_);
+  std::promise<void> loaded;
+  data.AsyncLoad({[&]() { loaded.set_value(); }, io_service_});
+  loaded.get_future().get();
+  gcs_job_manager_->Initialize(data);
+  store_client_->scans = 0;
 
-  // Get all jobs with job_submission_id filter.
-  rpc::GetAllJobInfoRequest all_job_info_request2;
-  rpc::GetAllJobInfoReply all_job_info_reply2;
-  std::promise<bool> all_job_info_promise2;
-
-  all_job_info_request2.set_job_or_submission_id("submission_1");
-  gcs_job_manager_->HandleGetAllJobInfo(
-      all_job_info_request2,
-      &all_job_info_reply2,
-      [&all_job_info_promise2](Status, std::function<void()>, std::function<void()>) {
-        all_job_info_promise2.set_value(true);
-      });
-  (void)all_job_info_promise2.get_future().get();
-  ASSERT_EQ(all_job_info_reply2.job_info_list().size(), 1);
-  ASSERT_EQ(all_job_info_reply2.job_info_list(0).job_id(), job_id1.Binary());
-
-  // Get all jobs with mismatched filter.
-  rpc::GetAllJobInfoRequest all_job_info_request3;
-  rpc::GetAllJobInfoReply all_job_info_reply3;
-  std::promise<bool> all_job_info_promise3;
-
-  all_job_info_request3.set_job_or_submission_id("does_not_exist");
-  gcs_job_manager_->HandleGetAllJobInfo(
-      all_job_info_request3,
-      &all_job_info_reply3,
-      [&all_job_info_promise3](Status, std::function<void()>, std::function<void()>) {
-        all_job_info_promise3.set_value(true);
-      });
-  (void)all_job_info_promise3.get_future().get();
-  ASSERT_EQ(all_job_info_reply3.job_info_list().size(), 0);
+  const auto finished = Lookup("finished");
+  ASSERT_EQ(finished.job_info_list_size(), 1);
+  EXPECT_EQ(finished.job_info_list(0).job_id(), first.Binary());
+  EXPECT_TRUE(finished.job_info_list(0).is_dead());
+  EXPECT_EQ(store_client_->scans.load(), 0);
+  EXPECT_EQ(Lookup(first.Hex()).job_info_list_size(), 3);
+  EXPECT_EQ(store_client_->scans.load(), 1);
 }
 
 TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
