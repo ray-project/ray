@@ -7,7 +7,7 @@ import pytest
 import ray
 from ray.data import Datasink
 from ray.data._internal.datasource.kafka_datasink import KafkaDatasink
-from ray.data._internal.datasource.kafka_datasource import (
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
     KafkaAuthConfig,
     _build_consumer_config_for_read,
     _datetime_to_ms,
