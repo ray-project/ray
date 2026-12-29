@@ -118,7 +118,7 @@ Decoding one video at a time leaves most of the GPU's video decoding capacity id
 
 Ray Data merges small blocks to fill a batch, and runs the batches within a block in order. To keep all four calls busy, give each actor at least four full batches, spread over at least four blocks. Each extra call also uses GPU memory for its decoder and frames, so lower `max_concurrent_calls_per_actor` if the GPU runs out of memory.
 
-`decode_video` returns every frame it keeps at once, so bound its memory with `fps`, `resize`, or a time window, `start_seconds` and `end_seconds`. Windows that share an edge never share a frame, so you can split a long recording into windows and decode them in parallel.
+`decode_video` returns every frame it keeps at once, so bound its memory with `fps`, `resize`, or a time window, `start_seconds` and `end_seconds`. Windows that share an edge never share a frame, so you can split a long recording into windows and decode them in parallel. For constant frame rate video whose header counts its frames, as in most MP4, each window reads only the header and the frames near the window; variable frame rate video, MKV, WebM and MPEG-TS are read whole for each window.
 
 (gpu_video_decoding_requirements)=
 
