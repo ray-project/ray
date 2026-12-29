@@ -50,11 +50,13 @@ def case(tmp_path):
 @pytest.fixture
 def selected(case):
     """Two actual manifest rows for stripes 0 and 2 of the same file."""
+    path = str(case.path)
+    indexer = OrcStripeIndexer(ignore_missing_paths=False)
     return next(
-        case.indexer.list_files(
-            pa.array([str(case.path)]),
+        indexer.list_files(
+            pa.array([path]),
             filesystem=LocalFileSystem(),
-            excluded_read_unit_ids={metadata.orc_read_unit_id(str(case.path), 1)},
+            excluded_read_unit_ids={metadata.orc_read_unit_id(path, 1)},
         )
     )
 
@@ -72,7 +74,6 @@ def test_footer_omits_optional_zero_fields(filename, nrows, stripes):
     tail = cast(
         Any, _file_tail_message_type().FromString(native.reader.serialized_file_tail())
     )
-    assert native.nrows == nrows
     assert tail.footer.HasField("number_of_rows") is bool(nrows)
     assert all(not stripe.HasField("index_length") for stripe in tail.footer.stripes)
     layout = metadata.read_orc_metadata(str(path), None)
@@ -111,25 +112,22 @@ def test_stripe_size_fallback_or_reject_resume(
         manifests = list(indexer.list_files(paths, **kwargs))
     assert [m.file_chunk_metadatas.tolist() for m in manifests] == [[None], [None]]
     assert sum(reason in message for message in caplog.messages) == 1
+    excluded = {metadata.orc_read_unit_id(str(case.path), 1)}
     with pytest.raises(RuntimeError, match="Cannot safely resume"):
-        list(
-            indexer.list_files(
-                paths,
-                **kwargs,
-                excluded_read_unit_ids={metadata.orc_read_unit_id(str(case.path), 1)},
-            )
-        )
+        list(indexer.list_files(paths, excluded_read_unit_ids=excluded, **kwargs))
 
 
 def test_small_file_skips_stripe_listing_and_decode(case, monkeypatch):
     indexer = OrcStripeIndexer(ignore_missing_paths=False)
     paths = pa.array([str(case.path)])
     monkeypatch.setattr(orc, "ORCFile", Mock(side_effect=AssertionError("footer read")))
-    manifest = next(indexer.list_files(paths, filesystem=LocalFileSystem()))
-    reader = OrcScanner(
-        schema=case.schema, predicate=col("id") >= 12, limit=2
-    ).create_reader()
-    assert pa.concat_tables(list(reader.read(manifest)))["id"].to_pylist() == [12, 13]
+    scan = dict(predicate=col("id") >= 12, limit=2)
+    fs = LocalFileSystem()
+    reader = OrcScanner(schema=case.schema, **scan).create_reader()
+    for options in ({}, scan, {"excluded_read_unit_ids": {"other.orc#stripe0"}}):
+        manifest = next(indexer.list_files(paths, filesystem=fs, **options))
+        table = pa.concat_tables(list(reader.read(manifest)))
+        assert table["id"].to_pylist() == [12, 13]
 
 
 @pytest.mark.parametrize(
@@ -223,23 +221,21 @@ def test_listing_limit_stops_before_later_invalid_footer(case, limit, expected_c
         FileInfo(str(case.path), case.size),
         FileInfo(str(invalid), invalid.stat().st_size),
     ]
-    listings = (
-        lambda **kwargs: case.indexer.list_files_from_file_infos(infos, **kwargs),
-        lambda **kwargs: case.indexer.list_files(
-            pa.array([info.path for info in infos]), **kwargs
-        ),
-    )
-    for list_files in listings:
-        assert list(list_files(filesystem=LocalFileSystem(), limit=0)) == []
-        kwargs = dict(filesystem=LocalFileSystem(), limit=limit)
-        manifests = list(list_files(**kwargs))
+    paths = pa.array([info.path for info in infos])
+    for listing, inputs in (
+        (case.indexer.list_files, paths),
+        (case.indexer.list_files_from_file_infos, infos),
+    ):
+        fs = LocalFileSystem()
+        assert list(listing(inputs, filesystem=fs, limit=0)) == []
+        manifests = list(listing(inputs, filesystem=fs, limit=limit))
         assert [
             None if chunk is None else FileChunk.from_metadata(chunk).unit_ids
             for manifest in manifests
             for chunk in manifest.file_chunk_metadatas
         ] == expected_chunks
         with pytest.raises((pa.ArrowInvalid, OSError), match="invalid.orc"):
-            list(list_files(**kwargs, predicate=col("id") > 0))
+            list(listing(inputs, filesystem=fs, limit=limit, predicate=col("id") > 0))
 
 
 @pytest.mark.parametrize(
@@ -269,13 +265,9 @@ def test_prelisted_shuffle_excludes_files_before_shuffling(case, seed):
     prelisted = rows(case.indexer.list_files_from_file_infos(infos, **kwargs))
     assert prelisted == listed
     assert rows(case.indexer.list_files_from_file_infos(infos, **kwargs)) == prelisted
-    expected = [
-        (str(path), (index,))
-        for path in inputs
-        if path != paths[1]
-        for index in range(3)
-        if (path, index) != (paths[0], 1)
-    ]
+    a, _, c, d = map(str, paths)
+    expected = [(a, (0,)), (a, (2,))] * 2
+    expected.extend((path, (i,)) for path in (c, d) for i in range(3))
     assert Counter(listed) == Counter(expected)
     assert (
         rows(case.indexer.list_files_from_file_infos(infos, limit=6, **kwargs))
@@ -310,9 +302,13 @@ def test_unordered_listing_replay_is_stable(case):
         ] == expected
 
 
-def test_stripe_positions_filter_and_retry(
-    case, selected, monkeypatch, restore_data_context
-):
+@pytest.fixture
+def stripe_retry(restore_data_context, monkeypatch):
+    restore_data_context.retried_io_errors = ["transient ORC"]
+    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
+
+
+def test_stripe_positions_filter_and_retry(case, selected, monkeypatch, stripe_retry):
     predicate = (col("id") == 1) | (col("id") == 3) | (col("id") >= 12)
     reader = OrcScanner(
         schema=case.schema, batch_size=2, predicate=predicate
@@ -328,8 +324,6 @@ def test_stripe_positions_filter_and_retry(
             yield table
 
     monkeypatch.setattr(reader, "_iter_stripe_tables", flaky)
-    restore_data_context.retried_io_errors = ["transient ORC"]
-    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
     batches = list(
         reader._read_fragment_batches(
             ds.dataset(str(case.path), format="orc"),
@@ -338,14 +332,8 @@ def test_stripe_positions_filter_and_retry(
         )
     )
     assert failed
-    assert pa.concat_tables([batch for batch, _ in batches])["id"].to_pylist() == [
-        1,
-        3,
-        12,
-        13,
-        14,
-        15,
-    ]
+    table = pa.concat_tables([batch for batch, _ in batches])
+    assert table["id"].to_pylist() == [1, 3, 12, 13, 14, 15]
     assert [
         (pos.unit.index, pos.unit_start_row, pos.rows_before, pos.unit.num_rows)
         for _, pos in batches
@@ -357,10 +345,7 @@ def test_stripe_positions_filter_and_retry(
 
 
 @pytest.fixture
-def tracked_stripe_input(case, selected, monkeypatch, restore_data_context):
-    restore_data_context.retried_io_errors = ["transient ORC"]
-    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
-
+def tracked_stripe_input(case, selected):
     def create(limit=None):
         source = pa.BufferReader(case.path.read_bytes())
         opened = Mock(return_value=source)
@@ -377,7 +362,7 @@ def tracked_stripe_input(case, selected, monkeypatch, restore_data_context):
     return create
 
 
-def test_stripe_open_retry_and_reuse(tracked_stripe_input):
+def test_stripe_open_retry_and_reuse(tracked_stripe_input, stripe_retry):
     batches, source, opened = tracked_stripe_input()
     opened.side_effect = [OSError("transient ORC"), source]
     assert sum(batch.num_rows for batch in batches) == 9

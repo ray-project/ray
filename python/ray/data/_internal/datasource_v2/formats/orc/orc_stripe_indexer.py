@@ -34,25 +34,16 @@ ORC_TARGET_BYTES = 128 * 1024 * 1024
 _ORC_CHUNK_TYPE = pa.array([FileChunk((0,), 0, 0).to_metadata()]).type
 
 
-def _orc_manifest(paths, sizes, chunk_metadatas):
+def _orc_manifest(path, size, chunks):
     """Keep whole-file and stripe rows compatible across ORC manifests."""
     return FileManifest(
         pa.table(
             {
-                PATH_COLUMN_NAME: pa.array(paths, type=pa.string()),
-                FILE_SIZE_COLUMN_NAME: pa.array(sizes, type=pa.int64()),
-                FILE_CHUNK_METADATA_COLUMN_NAME: pa.array(
-                    chunk_metadatas, type=_ORC_CHUNK_TYPE
-                ),
+                PATH_COLUMN_NAME: [path] * len(chunks),
+                FILE_SIZE_COLUMN_NAME: pa.array([size] * len(chunks), type=pa.int64()),
+                FILE_CHUNK_METADATA_COLUMN_NAME: pa.array(chunks, type=_ORC_CHUNK_TYPE),
             }
         )
-    )
-
-
-def _has_excluded_stripe(path, excluded):
-    prefix = path + "#stripe"
-    return any(
-        unit.startswith(prefix) and unit[len(prefix) :].isdigit() for unit in excluded
     )
 
 
@@ -109,6 +100,14 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
             **kwargs,
         )
         excluded = excluded_read_unit_ids or frozenset()
+        resume_paths = set()
+        for unit in excluded:
+            source, _, index = unit.rpartition("#stripe")
+            if index.isdigit():
+                resume_paths.add(source)
+
+        # Only an unfiltered limit can be satisfied by counting footer rows.
+        row_limit = limit if predicate is None else None
         columns = projected_columns
         if columns is not None and predicate is not None:
             columns = list(dict.fromkeys([*columns, *get_column_references(predicate)]))
@@ -119,36 +118,37 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
             for path, size in zip(manifest.paths, manifest.known_file_sizes)
         )
         for path, size in files:
-            if size is None:
-                if _has_excluded_stripe(path, excluded):
-                    raise RuntimeError(
-                        f"Cannot resume ORC stripes without layout for {path}"
-                    )
-                yield _orc_manifest([path], [None], [None])
+            resume = path in resume_paths
+            if size is None and resume:
+                raise RuntimeError(
+                    f"Cannot resume ORC stripes without layout for {path}"
+                )
+            if size is None or (
+                size <= self._min_split_size and not resume and row_limit is None
+            ):
+                yield _orc_manifest(path, size, [None])
                 continue
-            # Stripe exclusions and unfiltered limits need footer metadata.
-            if size <= self._min_split_size and not excluded and limit is None:
-                yield _orc_manifest([path], [size], [None])
-                continue
+
             layout = read_orc_metadata(path, filesystem, columns)
-            chunks = []
             stripes = layout.stripes
-            excluded_stripe = stripes is not None and any(
-                orc_read_unit_id(path, stripe.index) in excluded for stripe in stripes
+            if stripes is None and resume:
+                raise RuntimeError(
+                    f"Cannot resume ORC stripes without layout for {path}"
+                )
+            excluded_stripe = resume and any(
+                orc_read_unit_id(path, s.index) in excluded for s in stripes or ()
             )
-            # Avoid changing bin order when earlier files have contributed rows.
-            # The per-task limit must also fit within the first nonempty stripe.
+            # Keep the whole file if the first nonempty stripe satisfies the limit.
             first_rows = next((s.num_rows for s in stripes or () if s.num_rows), 0)
             limit_fits = (
-                predicate is None
-                and limit is not None
-                and matched == 0
-                and limit <= first_rows
+                row_limit is not None and matched == 0 and row_limit <= first_rows
             )
-            split = stripes is not None and (
-                excluded_stripe
-                or (len(stripes) > 1 and size > self._min_split_size and not limit_fits)
+            split = excluded_stripe or (
+                size > self._min_split_size
+                and len(stripes or ()) > 1
+                and not limit_fits
             )
+            chunks = []
             if split:
                 estimate = layout.estimated_max_stripe_bytes
                 if estimate is None or estimate > self._max_decoded_stripe_bytes:
@@ -173,7 +173,7 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
                         or orc_read_unit_id(path, stripe.index) in excluded
                     ):
                         continue
-                    if predicate is None and limit is not None and matched >= limit:
+                    if row_limit is not None and matched >= row_limit:
                         break
                     chunks.append(
                         FileChunk(
@@ -183,27 +183,18 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
                             fully_matched=predicate is None,
                         ).to_metadata()
                     )
-                    if predicate is None:
+                    if row_limit is not None:
                         matched += stripe.num_rows
             else:
-                if stripes is None:
-                    if _has_excluded_stripe(path, excluded):
-                        raise RuntimeError(
-                            f"Cannot resume ORC stripes without layout for {path}"
-                        )
-                    if log_once("orc_stripe_layout_unavailable"):
-                        logger.warning(
-                            "Streaming whole ORC files because PyArrow cannot "
-                            "provide the stripe layout."
-                        )
+                if stripes is None and log_once("orc_stripe_layout_unavailable"):
+                    logger.warning(
+                        "Streaming whole ORC files because PyArrow cannot "
+                        "provide the stripe layout."
+                    )
                 chunks.append(None)
-                if predicate is None:
+                if row_limit is not None:
                     matched += layout.num_rows
             if chunks:
-                yield _orc_manifest(
-                    paths=[path] * len(chunks),
-                    sizes=[size] * len(chunks),
-                    chunk_metadatas=chunks,
-                )
-            if predicate is None and limit is not None and matched >= limit:
+                yield _orc_manifest(path, size, chunks)
+            if row_limit is not None and matched >= row_limit:
                 return

@@ -2,7 +2,7 @@ import math
 from contextlib import ExitStack, closing
 from functools import partial
 from itertools import groupby
-from typing import Any, Dict, Iterator, List, Optional, Sequence, cast
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 import pyarrow as pa
 import pyarrow.dataset as pds
@@ -29,7 +29,6 @@ from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator impor
     estimate_batch_size,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
-    OrcFileMetadata,
     OrcStripeMetadata,
     orc_read_unit_id,
     physical_columns,
@@ -181,43 +180,40 @@ class OrcFileReader(FileReader):
         import pyarrow.orc as orc
 
         filesystem = self._filesystem or LocalFileSystem()
-        reader = layout = None
         ctx = DataContext.get_current()
         with ExitStack() as inputs:
 
             def open_reader():
-                nonlocal reader, layout
-                if reader is None:
-                    try:
-                        source = inputs.enter_context(filesystem.open_input_file(path))
-                        owner = orc.ORCFile(source)
-                        actual = read_orc_layout(owner, path, source.size())
-                        if layout is not None and actual != layout:
-                            raise ValueError(f"ORC layout changed for {path}")
-                        reader, layout = owner, actual
-                    except BaseException:
-                        inputs.close()
-                        raise
-                return reader
+                source = inputs.enter_context(filesystem.open_input_file(path))
+                try:
+                    reader = orc.ORCFile(source)
+                    return reader, read_orc_layout(reader, path, source.size())
+                except BaseException:
+                    inputs.close()
+                    raise
+
+            reader, layout = call_with_retry(
+                open_reader,
+                description=f"open ORC {path}",
+                match=ctx.retried_io_errors,
+                max_attempts=ctx.io_retry_max_attempts,
+            )
 
             def read(stripe):
                 nonlocal reader
                 try:
+                    if reader is None:
+                        reader, actual = open_reader()
+                        if actual != layout:
+                            raise ValueError(f"ORC layout changed for {path}")
                     yield from self._iter_stripe_tables(
-                        open_reader(), path, stripe, scanner_kwargs
+                        reader, path, stripe, scanner_kwargs
                     )
                 except BaseException:
                     inputs.close()
                     reader = None
                     raise
 
-            call_with_retry(
-                open_reader,
-                description=f"open ORC {path}",
-                match=ctx.retried_io_errors,
-                max_attempts=ctx.io_retry_max_attempts,
-            )
-            layout = cast(OrcFileMetadata, layout)
             stripes = layout.stripes
             assert stripes is not None
             for metadata in metadatas:
