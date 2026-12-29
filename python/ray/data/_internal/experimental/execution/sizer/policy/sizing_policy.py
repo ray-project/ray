@@ -117,13 +117,13 @@ _UPSCALE_BUSY_SHARE = 1.0 - SIZER_BOTTLENECK_ARROW_MARGIN
 
 # An op that wastes at least this share of its slot time downscales. Two
 # kinds of time count as waste: time its consumer blocks it (its actors hold
-# full output budgets and add no throughput) and time it is starved (idle
+# full object store budgets and add no throughput) and time it is starved (idle
 # with nothing queued). The margin is the same noise margin as for busy.
 # ``_downscale_floor`` keeps a downscale from overshooting into a busy op.
 _WASTED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
 
 # A blocked op does not downscale while an op it feeds starves at least this
-# share of its slot time: its actors' output budgets are that op's supply.
+# share of its slot time: its actors' object store budgets are that op's supply.
 _CONSUMER_STARVED_MAX = 0.05
 
 # The order the ledger places each rule's request in (lower first).
@@ -434,7 +434,7 @@ class SizingPolicy:
         allocation_settled = (
             ctx.snapshot.seconds_since_allocation_change >= SIZER_ALLOCATION_SETTLE_S
         )
-        # Its actors' output budgets are a starving consumer's supply.
+        # Its actors' object store budgets are a starving consumer's supply.
         feeds_starving_op = self._feeds_starving_op(
             op=op, bottleneck_snapshot=bottleneck_snapshot
         )

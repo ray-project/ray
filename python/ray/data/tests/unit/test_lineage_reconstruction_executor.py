@@ -279,19 +279,19 @@ def test_reconstruction_error_wraps_object_lost_error():
 # Classifying failures
 # ---------------------------------------------------------------------------
 
-LOST, OUT_OF_MEMORY, OTHER = TaskFailure
+LOST_OBJECT, OUT_OF_MEMORY, OTHER = TaskFailure
 
 # How Ray Data classifies each Ray Core error, as (raised by Ray Core, raised inside
 # the task). An error that isn't listed must be OTHER both ways, so if Ray Core adds
 # an error that isn't, its test case fails until someone adds it here.
 CORE_ERROR_TO_FAILURES = {
-    "ActorDiedError": (LOST, LOST),
-    "ObjectFetchTimedOutError": (LOST, LOST),
-    "ObjectFreedError": (LOST, LOST),
-    "ObjectLostError": (LOST, LOST),
-    "ObjectReconstructionFailedError": (LOST, LOST),
-    "OwnerDiedError": (LOST, LOST),
-    "ReferenceCountingAssertionError": (LOST, LOST),
+    "ActorDiedError": (LOST_OBJECT, LOST_OBJECT),
+    "ObjectFetchTimedOutError": (LOST_OBJECT, LOST_OBJECT),
+    "ObjectFreedError": (LOST_OBJECT, LOST_OBJECT),
+    "ObjectLostError": (LOST_OBJECT, LOST_OBJECT),
+    "ObjectReconstructionFailedError": (LOST_OBJECT, LOST_OBJECT),
+    "OwnerDiedError": (LOST_OBJECT, LOST_OBJECT),
+    "ReferenceCountingAssertionError": (LOST_OBJECT, LOST_OBJECT),
     "OutOfMemoryError": (OUT_OF_MEMORY, OTHER),
 }
 
@@ -321,12 +321,18 @@ def test_classify_task_failure(error_cls: Type[Exception]):
 @pytest.mark.parametrize(
     "op_cls, max_oom_retries, expected",
     [
-        pytest.param(TaskPoolMapOperator, 2, {LOST}, id="task_backend"),
+        pytest.param(TaskPoolMapOperator, 2, {LOST_OBJECT}, id="task_backend"),
         pytest.param(
-            ExperimentalActorPoolMapOperator, 2, {LOST, OUT_OF_MEMORY}, id="actor_only"
+            ExperimentalActorPoolMapOperator,
+            2,
+            {LOST_OBJECT, OUT_OF_MEMORY},
+            id="actor_only",
         ),
         pytest.param(
-            ExperimentalActorPoolMapOperator, 0, {LOST}, id="actor_only_no_oom_retries"
+            ExperimentalActorPoolMapOperator,
+            0,
+            {LOST_OBJECT},
+            id="actor_only_no_oom_retries",
         ),
     ],
 )

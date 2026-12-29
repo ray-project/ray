@@ -46,7 +46,7 @@ def _chain(*ops: str) -> Tuple[Adjacency[str], Adjacency[str]]:
         pytest.param(0.0, 0.0, 0.9, Arrow.UPSTREAM, id="consumer-waits"),
         pytest.param(0.2, 0.0, 0.25, Arrow.TIE, id="within-margin"),
         pytest.param(0.5, 0.0, 0.4, Arrow.TIE, id="exactly-the-margin"),
-        # A 1-actor producer, held back by its own output budget, feeds a
+        # A 1-actor producer, held back by its own object store budget, feeds a
         # starved consumer: the producer limits the edge.
         pytest.param(0.0, 0.8, 0.57, Arrow.UPSTREAM, id="producer-self-limited"),
     ],
@@ -404,7 +404,7 @@ def test_observer_attributes_output_backpressure_by_consumer_state(
 ):
     """P's one actor is output-backpressured every step. If C has no idle slot
     at those moments, C holds P back. If C has an idle slot (and, with its
-    queue empty, is starved), P's own output budget holds it back, so P is
+    queue empty, is starved), P's own object store budget holds it back, so P is
     named: more P actors means more blocks in flight."""
     producer = _Op("P", serving=1, obp_actors=1)
     consumer = _Op("C", serving=2, busy_slots=float(consumer_busy_now))

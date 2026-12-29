@@ -9,7 +9,7 @@ loop's dispatch model:
   operator quotes), then asks every actor-pool operator ``can_submit_task()`` /
   ``launch_task()`` until it declines. Backpressure policies and the
   ``ResourceManager``-driven operator ranking are not consulted: admission is
-  owned by the per-actor input/output budgets.
+  owned by the per-actor task-count and object store budgets.
 - **One resource view.** An ``ActorOnlyResourceReporter`` over the shared
   ``AutoscalingCoordinator`` and the ``ResourceBank`` feeds the cluster
   autoscaler's utilization gauge, the ``ResourceBank``'s per-node capacity view,
@@ -378,7 +378,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
         compatibility: an op is backpressured when all its serving actors are
-        blocked on their output budget."""
+        blocked on their object store budget."""
         for op in topology:
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue

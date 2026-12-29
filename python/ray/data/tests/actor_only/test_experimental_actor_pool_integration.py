@@ -228,7 +228,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         num_tasks_in_flight=1,
         num_input_bytes_in_flight=0,
         actor_location=node_id,
-        max_num_output_bytes=250,
+        object_store_budget=250,
         max_num_outputs=2,
         max_tasks_in_flight=4,
         latest_task_submission_ts=0,
@@ -653,7 +653,7 @@ def test_on_task_completed_tolerates_released_actor(two_node_cluster):
 # The output-backpressure path asks the pool for an actor's output
 # limits even after the actor was released (a lingering data-task ref). A bare
 # _id_to_actor[actor_id] lookup KeyError'd there and crashed the
-# executor (relieve_output_deadlock -> is_output_backpressured -> output_bytes_limit);
+# executor (relieve_output_deadlock -> is_output_backpressured -> object_store_budget);
 # a released / unknown actor must yield no constraint instead.
 # ---------------------------------------------------------------------------
 def test_output_limits_tolerate_released_actor(two_node_cluster):
@@ -663,8 +663,8 @@ def test_output_limits_tolerate_released_actor(two_node_cluster):
         id_a = pool.get_actor_logical_id(a)
 
         # Live actor: real per-actor limits.
-        assert pool.output_bytes_limit(id_a) == (
-            pool._running_actors[a].max_num_output_bytes
+        assert pool.object_store_budget(id_a) == (
+            pool._running_actors[a].object_store_budget
         )
         assert pool.output_count_limit(id_a) == (
             pool._running_actors[a].max_num_outputs
@@ -674,11 +674,11 @@ def test_output_limits_tolerate_released_actor(two_node_cluster):
         # constraint, no KeyError.
         pool._release_running_actor(a, force=False)
         assert not pool.has_actor(id_a)
-        assert pool.output_bytes_limit(id_a) == float("inf")
+        assert pool.object_store_budget(id_a) == float("inf")
         assert pool.output_count_limit(id_a) == float("inf")
 
         # Wholly unknown id is likewise tolerated.
-        assert pool.output_bytes_limit("does-not-exist") == float("inf")
+        assert pool.object_store_budget("does-not-exist") == float("inf")
         assert pool.output_count_limit("does-not-exist") == float("inf")
     finally:
         pool.shutdown(force=True)

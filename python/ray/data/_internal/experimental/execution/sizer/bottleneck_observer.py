@@ -110,7 +110,7 @@ class EdgeOBPShareBreakdown:
 
     # The consumer had no idle slot: it is what holds the producer back.
     producer_obp_consumer_full: float
-    # The consumer had an idle slot: the producer's own output budget (blocks
+    # The consumer had an idle slot: the producer's own object store budget (blocks
     # still in flight, counted against it until consumed) held it back.
     producer_obp_consumer_idle: float
 
@@ -257,7 +257,7 @@ def why_should_not_upscale_bottleneck(
 ) -> Optional[str]:
     """Why upscaling the named bottleneck ``op`` would not help this tick,
     or None if it would: a more severe bottleneck upstream limits its input,
-    or a producer feeding it is held back by its own output budget while
+    or a producer feeding it is held back by its own object store budget while
     ``op`` has idle slots. Either way new actors would wait for input."""
     named = dict(snapshot.bottlenecks)
     for other, sev in named.items():
@@ -366,7 +366,7 @@ def _find_bottlenecks(
          block that op. All of the op's output backpressure counts.
        - A completed consumer has no shares, so its edge has no arrow.
 
-       Output backpressure from the op's own output budget does not count.
+       Output backpressure from the op's own object store budget does not count.
     """
     has_outgoing = set()
     for edge in edges:
@@ -568,7 +568,7 @@ class EdgeShareWindow:
             blocked_s: Output-backpressured slot-seconds while the consumer
                 was saturated (no idle slot, or input queued with no actor).
             self_limited_s: Output-backpressured slot-seconds while the
-                consumer had an idle slot, so the producer's own output budget
+                consumer had an idle slot, so the producer's own object store budget
                 held it back.
         """
         if dt <= 0:
