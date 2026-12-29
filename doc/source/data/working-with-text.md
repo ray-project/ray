@@ -67,7 +67,7 @@ ds.show(3)
 
 :::{tab-item} PDF
 
-To read the text of PDF files, call {func}`~ray.data.read_pdfs`. Ray Data creates a row for each page, with the columns `text` and `page_number`. To create a row for each file instead, pass `granularity="document"`. Install `pypdf` first.
+To read the text of PDF files, call {func}`~ray.data.read_pdfs`. Ray Data creates a row for each page, with the columns `text` and `page_number`. To create a row for each file instead, pass `granularity="document"`. Install `pypdf` first, or `pypdf[crypto]` to also read files encrypted with AES.
 
 ```{testcode}
 import ray

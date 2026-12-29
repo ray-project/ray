@@ -4690,10 +4690,12 @@ def read_pdfs(
     row is one file, with the columns ``text``, the text of its pages separated
     by blank lines, and ``num_pages``.
 
-    Ray Data extracts the text with `pypdf <https://pypdf.readthedocs.io>`_,
-    which you install with ``pip install pypdf``. A page with no text layer,
-    such as a scanned page, has the text ``""``. A file that pypdf can't parse,
-    or that needs a password, fails the read with an error that names the file.
+    Ray Data extracts the text with `pypdf <https://pypdf.readthedocs.io>`_.
+    Install it with ``pip install pypdf``, or with
+    ``pip install "pypdf[crypto]"`` to also read files encrypted with AES. A
+    page with no text layer, such as a scanned page, has the text ``""``. A
+    file that pypdf can't parse, or that needs a password, fails the read with
+    an error that names the file.
     To skip such files, set ``max_errored_blocks`` on the
     :class:`~ray.data.context.DataContext`. Ray Data then drops the rest of the
     failed read task, which can include other files.
