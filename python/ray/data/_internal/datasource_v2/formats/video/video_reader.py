@@ -16,8 +16,10 @@ column the read doesn't produce, as V1 does::
 
 With ``decode_device="cuda"``, the GPU's hardware decoder (NVDEC) decodes,
 through ``video_decode``; frames are sampled and resized on the GPU, and only
-the projected columns are copied to host memory. A row limit stops decoding at
-the end of a batch::
+the projected columns are copied to host memory. A row limit caps the batch,
+so ``take(1)`` decodes one frame. A read that keeps neither frames nor
+timestamps, as ``count()`` does, decodes nothing: exact seek mode counts the
+frames when the decoder opens::
 
     file --bytes--> video_decode.open_decoder (NVDEC) --iter_frames-->
         batches of target block size on the GPU --to host--> Arrow tables
@@ -125,7 +127,21 @@ class VideoReader(FileStreamReader):
     def _read_on_gpu(self, stream: pa.NativeFile) -> Iterator[pa.Table]:
         # decord reads a file object whole too.
         decoder = video_decode.open_decoder(stream.read(), device="cuda")
+        with_frames = self._wants("frame")
         with_timestamps = self._include_timestamps and self._wants("frame_timestamp")
+        limit = self._limit
+        if not with_frames and not with_timestamps:
+            # Only frame indices, as for `count()`: none is decoded.
+            indices = video_decode.sampled_frame_indices(decoder, fps=self._fps)
+            frame_index = np.asarray(indices[:limit], dtype=np.int64)
+            if len(frame_index):
+                yield BlockAccessor.batch_to_block({"frame_index": frame_index})
+            return
+
+        frames_per_batch = video_decode.default_frames_per_batch(decoder.metadata)
+        if limit is not None:
+            # The base class stops reading once the limit is met.
+            frames_per_batch = min(frames_per_batch, limit)
         # `frame_index` is always kept, as on the CPU.
         names = [
             name
@@ -137,6 +153,7 @@ class VideoReader(FileStreamReader):
             fps=self._fps,
             resize=self._resize,
             include_timestamps=with_timestamps,
+            frames_per_batch=frames_per_batch,
         )
         for batch in batches:
             columns = {
