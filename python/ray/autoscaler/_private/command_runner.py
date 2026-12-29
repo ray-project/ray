@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -32,6 +33,7 @@ from ray.autoscaler._private.subprocess_output_util import (
     is_output_redirected,
     run_cmd_redirected,
 )
+from ray.autoscaler._private.util import ensure_private_dir
 from ray.autoscaler.command_runner import CommandRunnerInterface
 
 logger = logging.getLogger(__name__)
@@ -142,6 +144,41 @@ def _with_interactive(cmd):
     return ["bash", "--login", "-c", "-i", quote(force_interactive)]
 
 
+def _ensure_owned_dir_private(path: str) -> bool:
+    """Create ``path`` with mode 0700, or take over a directory the user owns.
+
+    Unlike ``ensure_private_dir``, a directory that the current user owns but
+    that has group or other mode bits is set to 0700 instead of rejected, so a
+    directory created with the umask default can be reused. Another user may
+    have added entries to it before the chmod, so the caller must check every
+    entry it uses inside ``path``.
+
+    Args:
+        path: The directory to create or take over.
+
+    Returns:
+        True if ``path`` is now a 0700 directory owned by the current user.
+        False if another user owns it.
+
+    Raises:
+        OSError: If ``path`` is a symlink or can't be created or inspected.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            return False
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return True
+
+
 class SSHOptions:
     def __init__(self, ssh_key, control_path=None, **kwargs):
         self.ssh_key = ssh_key
@@ -239,12 +276,40 @@ class SSHCommandRunner(CommandRunnerInterface):
         else:
             return self.provider.external_ip(self.node_id)
 
-    def _ensure_ssh_control_path(self):
-        if self.ssh_control_path is not None:
-            try:
-                os.makedirs(self.ssh_control_path, mode=0o700, exist_ok=True)
-            except OSError as e:
-                cli_logger.warning("{}", str(e))  # todo: msg
+    def _ensure_ssh_control_path(self) -> None:
+        """Use the control path only if no other user can reach its sockets.
+
+        SSH connects to whatever socket sits at the control path without
+        checking who created it. So both directory levels must be owned by
+        the current user and closed to everyone else; otherwise connection
+        sharing is turned off for this runner.
+        """
+        if self.ssh_control_path is None:
+            return
+        reason = None
+        try:
+            if not (
+                _ensure_owned_dir_private(os.path.dirname(self.ssh_control_path))
+                and ensure_private_dir(self.ssh_control_path)
+            ):
+                reason = "another user owns it or can access it"
+        except OSError as e:
+            reason = str(e)
+        if reason is not None:
+            cli_logger.warning(
+                "Not sharing SSH connections: can't safely use {} ({}).",
+                self.ssh_control_path,
+                reason,
+            )
+            self._disable_ssh_connection_sharing()
+
+    def _disable_ssh_connection_sharing(self) -> None:
+        self.ssh_control_path = None
+        # Change the options in place: `run()` holds a reference to
+        # `self.ssh_options` when it calls this. `ControlPath=none` also
+        # overrides a `ControlPath` in the user's own SSH config.
+        self.ssh_options.arg_dict.pop("ControlPersist", None)
+        self.ssh_options.arg_dict.update(ControlMaster="no", ControlPath="none")
 
     def _get_ssh_target(self):
         self._ensure_ssh_control_path()
