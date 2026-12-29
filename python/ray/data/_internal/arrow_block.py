@@ -20,7 +20,7 @@ import pandas as pd
 import pyarrow
 
 from ray._common.utils import env_integer
-from ray.data._internal.arrow_aggregation import is_boolean_arrow_type
+from ray.data._internal.arrow_aggregation import _nan_to_null, is_boolean_arrow_type
 from ray.data._internal.arrow_ops import transform_polars, transform_pyarrow
 from ray.data._internal.arrow_ops.transform_pyarrow import shuffle
 from ray.data._internal.row import row_repr, row_repr_pretty, row_str
@@ -769,34 +769,44 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
     def __init__(self, col: Union["pyarrow.Array", "pyarrow.ChunkedArray"]):
         super().__init__(col)
 
+    def _agg_column(self, ignore_nulls: bool):
+        # Ray Data counts NaN as null, but Arrow's skip_nulls only skips
+        # nulls: a NaN would poison sum/mean and be counted as a value.
+        # Rewrite NaN to null first so ignore_nulls covers both, matching
+        # the pandas accessor. With ignore_nulls=False the NaN stays and
+        # propagates into the result, also as with pandas.
+        return _nan_to_null(self._column) if ignore_nulls else self._column
+
     def count(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.count(self._column, mode="only_valid" if ignore_nulls else "all")
+        res = pac.count(
+            self._agg_column(ignore_nulls), mode="only_valid" if ignore_nulls else "all"
+        )
         return res.as_py() if as_py else res
 
     def sum(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.sum(self._column, skip_nulls=ignore_nulls)
+        res = pac.sum(self._agg_column(ignore_nulls), skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
     def min(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.min(self._column, skip_nulls=ignore_nulls)
+        res = pac.min(self._agg_column(ignore_nulls), skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
     def max(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.max(self._column, skip_nulls=ignore_nulls)
+        res = pac.max(self._agg_column(ignore_nulls), skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
     def mean(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.mean(self._column, skip_nulls=ignore_nulls)
+        res = pac.mean(self._agg_column(ignore_nulls), skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
     def sum_of_squared_diffs_from_mean(
@@ -811,7 +821,7 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
         if mean is None:
             return None
 
-        column = self._column
+        column = self._agg_column(ignore_nulls)
         if is_boolean_arrow_type(column.type):
             # Treat booleans as 0/1: `subtract` has no boolean kernel.
             column = pac.cast(column, pyarrow.float64())

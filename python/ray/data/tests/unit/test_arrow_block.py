@@ -137,6 +137,50 @@ class TestArrowBlockColumnAccessor:
         assert accessor.to_pylist() == arr.to_pylist()
 
 
+@pytest.mark.parametrize(
+    "arr",
+    [
+        pa.array([1.0, float("nan"), None, 6.0]),
+        pa.chunked_array([[1.0, float("nan")], [None, 6.0]]),
+    ],
+)
+class TestArrowBlockColumnAccessorNaN:
+    """NaN counts as null, as in the pandas accessor: with ignore_nulls it
+    must not poison sum/mean or inflate count (one NaN used to make global
+    aggregations drop the whole block)."""
+
+    def test_count(self, arr):
+        accessor = ArrowBlockColumnAccessor(arr)
+        assert accessor.count(ignore_nulls=True) == 2
+        assert accessor.count(ignore_nulls=False) == 4
+
+    def test_sum(self, arr):
+        accessor = ArrowBlockColumnAccessor(arr)
+        assert accessor.sum(ignore_nulls=True) == 7.0
+        assert np.isnan(accessor.sum(ignore_nulls=False))
+
+    def test_mean(self, arr):
+        accessor = ArrowBlockColumnAccessor(arr)
+        assert accessor.mean(ignore_nulls=True) == 3.5
+        assert np.isnan(accessor.mean(ignore_nulls=False))
+
+    def test_min_max(self, arr):
+        accessor = ArrowBlockColumnAccessor(arr)
+        assert accessor.min(ignore_nulls=True) == 1.0
+        assert accessor.max(ignore_nulls=True) == 6.0
+
+    def test_sum_of_squared_diffs_from_mean(self, arr):
+        accessor = ArrowBlockColumnAccessor(arr)
+        assert accessor.sum_of_squared_diffs_from_mean(ignore_nulls=True) == 12.5
+
+
+def test_all_nan_column_aggregates_to_null():
+    accessor = ArrowBlockColumnAccessor(pa.array([float("nan"), float("nan")]))
+    assert accessor.count(ignore_nulls=True) == 0
+    assert accessor.sum(ignore_nulls=True) is None
+    assert accessor.mean(ignore_nulls=True) is None
+
+
 @pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
 def test_sum_of_squared_diffs_from_mean_large_integers(dtype):
     # Integers beyond 2**53 cannot be cast to float64 with a checked cast.
