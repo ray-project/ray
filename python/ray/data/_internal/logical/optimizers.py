@@ -6,6 +6,9 @@ if TYPE_CHECKING:
     from ray.data._internal.execution.execution_callback import ExecutionCallback
 
 from .ruleset import Ruleset
+from ray.data._internal.experimental.logical.rules.consume_once import (
+    ConfigureConsumeOnceOutputs,
+)
 from ray.data._internal.logical.interfaces import (
     LogicalPlan,
     Optimizer,
@@ -58,6 +61,10 @@ _PHYSICAL_RULESET = Ruleset(
         FuseOperators,
         EnsureLocalAggregateReadsWholePartitions,
         ConfigureMapTaskMemoryUsingOutputSize,
+        # Keep this rule last. Whether an operator can move outputs depends on the
+        # consumer, so the rule must see the final DAG. A rule added after this
+        # rule must not change the DAG's topology.
+        ConfigureConsumeOnceOutputs,
     ]
 )
 

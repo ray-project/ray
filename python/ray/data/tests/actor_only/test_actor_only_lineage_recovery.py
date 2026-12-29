@@ -4,7 +4,9 @@ backend still runs, with a warning (its actors are never restarted by Ray
 core)."""
 import logging
 import os
+import threading
 
+import numpy as np
 import pytest
 
 import ray
@@ -175,6 +177,62 @@ def test_dead_actor_work_is_reconstructed(ray_with_data_reconstruction, tmp_path
 
     _assert_every_row_once(ds)
     assert os.path.exists(marker)
+
+
+@pytest.mark.parametrize("abort_task", [False, True])
+def test_aborted_task_returns_output_room(
+    ray_with_data_reconstruction, monkeypatch, restore_data_context, abort_task
+):
+    """Lineage reconstruction can abort a task on an actor that stays alive. The
+    aborted task keeps yielding blocks that the executor never reads. Those blocks
+    must not use up the actor's output room, or the actor can never yield again."""
+    num_rows, num_outputs_per_actor = 40, 2
+    row_bytes = 100 * 1024
+    # One row per block, so each task of 10 rows yields far more blocks than the
+    # actor may hold.
+    restore_data_context.target_max_block_size = row_bytes
+
+    def add_one(batch):
+        for row_id in batch["id"]:
+            yield {
+                "id": [row_id + 1],
+                "payload": np.zeros((1, row_bytes), dtype=np.uint8),
+            }
+
+    failed = (
+        _inject_failure(monkeypatch, _lost_block_error(), every_attempt=False)
+        if abort_task
+        else []
+    )
+    ds = ray.data.range(num_rows, override_num_blocks=4).map_batches(
+        add_one,
+        batch_size=10,
+        # A single actor, so no other actor can finish the work.
+        compute=ray.data.ActorPoolStrategy(
+            size=1, max_num_outputs_per_actor=num_outputs_per_actor
+        ),
+    )
+    bundles, _, executor = ds._execute_to_iterator()
+    assert executor is not None
+    row_ids = []
+
+    def read_rows():
+        for bundle in bundles:
+            for block in ray.get(list(bundle.block_refs)):
+                row_ids.extend(block["id"].to_pylist())
+
+    # Read on a separate thread, so a stuck dataset fails the test and doesn't hang.
+    reader = threading.Thread(target=read_rows, daemon=True)
+    reader.start()
+    reader.join(timeout=30)
+    is_stuck = reader.is_alive()
+    # Stop a stuck reader before the fixture shuts Ray down.
+    executor.shutdown(force=True)
+    reader.join(timeout=30)
+
+    assert not is_stuck, f"Stuck after {len(row_ids)} of {num_rows} rows"
+    assert sorted(row_ids) == [i + 1 for i in range(num_rows)]
+    assert len(failed) == int(abort_task)
 
 
 if __name__ == "__main__":

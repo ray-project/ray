@@ -344,6 +344,14 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         """
         return type(map_worker_cls_name, (_MapWorker,), {})
 
+    def _extra_map_worker_kwargs(self) -> Dict[str, Any]:
+        """Get extra constructor arguments for the map worker class.
+
+        Returns:
+            Keyword arguments for the class that ``_create_map_worker_cls`` returns.
+        """
+        return {}
+
     def _apply_default_actor_task_remote_args(
         self,
         ray_actor_task_remote_args: Optional[Dict[str, Any]],
@@ -498,6 +506,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             src_fn_name=self.name,
             map_transformer=self._map_transformer_ref,
             actor_location_tracker=self._get_actor_location_tracker(),
+            **self._extra_map_worker_kwargs(),
         )
         res_ref = actor.get_location.options(
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id}
