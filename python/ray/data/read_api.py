@@ -1295,7 +1295,7 @@ def read_videos(
         )
 
         datasource_v2 = VideoDatasourceV2(
-            paths=paths if isinstance(paths, list) else [paths],
+            paths=_normalize_paths_to_strings(paths),
             include_timestamps=include_timestamps,
             fps=fps,
             resize=resize,
