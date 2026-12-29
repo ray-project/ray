@@ -26,7 +26,6 @@ import pytest
 
 from ray.data._internal.datasource_v2.interfaces.reader import (
     Reader as DataSourceV2Reader,
-    guarded_read,
 )
 from ray.data._internal.object_extensions.arrow import (
     AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
@@ -598,7 +597,7 @@ def test_guarded_read_refuses_a_pickled_object_table(tmp_path, tables_before):
     reader = _YieldingReader(
         *tables_before, _pickled_object_table(pickle.dumps(_Payload()))
     )
-    read = guarded_read(reader, None)
+    read = reader.guarded_read(None)
 
     assert [next(read) for _ in tables_before] == tables_before
     with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
@@ -633,7 +632,7 @@ def test_guarded_read_refuses_a_type_named_only_in_nested_field_metadata(
         return pa.RecordBatch.from_arrays(columns, schema=table.schema)
 
     clean = block(None)
-    read = guarded_read(_YieldingReader(clean, block(_NAMES_PICKLED_OBJECT)), None)
+    read = _YieldingReader(clean, block(_NAMES_PICKLED_OBJECT)).guarded_read(None)
 
     assert next(read) == clean
     with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
@@ -646,7 +645,7 @@ def test_guarded_read_runs_with_unpickling_forbidden():
             yield pickle.loads(CLASS_PICKLE)
 
     with pytest.raises(UntrustedUnpicklingError):
-        list(guarded_read(_UnpicklingReader(), None))
+        list(_UnpicklingReader().guarded_read(None))
 
 
 def _mixin_reader(*blocks):
@@ -666,25 +665,17 @@ def _instance_patched_reader(*blocks):
     return reader
 
 
-def _duck_typed_reader(*blocks):
-    class _DuckReader:
-        def read(self, input_split):
-            yield from blocks
-
-    return _DuckReader()
-
-
 @pytest.mark.parametrize(
     "make_reader",
-    [_YieldingReader, _mixin_reader, _instance_patched_reader, _duck_typed_reader],
-    ids=["subclass", "mixin", "instance_patched", "duck_typed"],
+    [_YieldingReader, _mixin_reader, _instance_patched_reader],
+    ids=["subclass", "mixin", "instance_patched"],
 )
 def test_guarded_read_covers_a_reader_however_it_is_built(make_reader):
     table = pa.table({"x": [1]})
 
-    assert list(guarded_read(make_reader(table), None)) == [table]
+    assert list(make_reader(table).guarded_read(None)) == [table]
     with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
-        list(guarded_read(make_reader(_pickled_object_table()), None))
+        list(make_reader(_pickled_object_table()).guarded_read(None))
 
 
 def test_guarded_read_passes_object_columns_a_reader_declares():
@@ -693,13 +684,13 @@ def test_guarded_read_passes_object_columns_a_reader_declares():
 
     table = _pickled_object_table()
 
-    assert list(guarded_read(_ObjectReader(table), None)) == [table]
+    assert list(_ObjectReader(table).guarded_read(None)) == [table]
 
 
 def test_guarded_read_passes_pandas_blocks_through():
     frame = pd.DataFrame({"x": [object()]})
 
-    assert list(guarded_read(_YieldingReader(frame), None)) == [frame]
+    assert list(_YieldingReader(frame).guarded_read(None)) == [frame]
 
 
 if __name__ == "__main__":

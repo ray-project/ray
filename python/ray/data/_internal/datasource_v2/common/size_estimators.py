@@ -6,7 +6,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
-from ray.data._internal.datasource_v2.interfaces.reader import Reader, guarded_read
+from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data.block import BlockAccessor
 from ray.util.annotations import DeveloperAPI
@@ -81,7 +81,7 @@ class SamplingInMemorySizeEstimator(InMemorySizeEstimator):
             sizes=[file_size],
             chunk_metadatas=[None],
         )
-        batches = guarded_read(self._reader, manifest)
+        batches = self._reader.guarded_read(manifest)
 
         try:
             first_batch = next(batches)

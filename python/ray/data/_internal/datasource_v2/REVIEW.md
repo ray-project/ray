@@ -110,7 +110,7 @@ reader has to keep it.
 
 - A read never unpickles untrusted bytes. Arrow data from external input can
   carry `ray.data.arrow_pickled_object` columns that execute code on access.
-  Planning refuses such a column in the inferred schema, and `guarded_read`
+  Planning refuses such a column in the inferred schema, and `Reader.guarded_read`
   runs a reader with unpickling forbidden and checks each block it yields, so
   a reader doesn't check the tables it yields. It still calls
   `raise_on_pickle_object_columns(table)` on a table it reads values from

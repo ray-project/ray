@@ -24,7 +24,7 @@ class Reader(ABC, Generic[InputSplit]):
     The Reader is created by Scanner.create_reader() and is configured with all
     pushdown optimizations (columns, predicates, limits) that were applied.
 
-    Ray Data calls ``read`` through :func:`guarded_read`, which runs it with
+    Ray Data calls ``read`` through :meth:`guarded_read`, which runs it with
     unpickling forbidden and refuses any block it yields with a pickled-object
     column. Add your own check only for a table whose values you read without
     yielding.
@@ -34,6 +34,22 @@ class Reader(ABC, Generic[InputSplit]):
     # values it decoded itself, as WebDataset does. ``guarded_read`` then lets
     # its pickled-object columns through.
     emits_python_objects: bool = False
+
+    def guarded_read(self, input_split: InputSplit) -> Iterator[pa.Table]:
+        """Run ``read`` with unpickling forbidden and check each block.
+
+        Ray Data reads through this, never ``read`` directly. Don't override it.
+
+        Args:
+            input_split: Work unit describing what data to read.
+
+        Returns:
+            Iterator[pa.Table]: The blocks ``read`` yields.
+        """
+        blocks = guard_iterator(lambda: self.read(input_split))
+        if self.emits_python_objects:
+            return blocks
+        return _refuse_pickled_object_blocks(blocks)
 
     @abstractmethod
     def read(self, input_split: InputSplit) -> Iterator[pa.Table]:
@@ -60,19 +76,6 @@ class Reader(ABC, Generic[InputSplit]):
             Iterator[pa.Table]: Iterator of PyArrow Tables containing the read data.
         """
         ...
-
-
-def guarded_read(reader: Reader, input_split: InputSplit) -> Iterator[pa.Table]:
-    """Run ``reader.read`` with unpickling forbidden and check each block.
-
-    Ray Data reads through this, never ``reader.read`` directly, so the guard
-    covers any reader object, whatever class it is and however it was built.
-    """
-    blocks = guard_iterator(lambda: reader.read(input_split))
-    # A reader that doesn't say it builds object columns is checked.
-    if getattr(reader, "emits_python_objects", False):
-        return blocks
-    return _refuse_pickled_object_blocks(blocks)
 
 
 def _refuse_pickled_object_blocks(blocks: Iterator[pa.Table]) -> Iterator[pa.Table]:

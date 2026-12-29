@@ -3,7 +3,7 @@
 ``ReadFiles`` consumes ``FileManifest`` blocks from an upstream
 ``ListFiles`` physical op. This planner wires one map transform —
 ``do_read`` — that reads each incoming bucket with the reader from
-``scanner.create_reader()``, through ``guarded_read``.
+``scanner.create_reader()``, through ``Reader.guarded_read``.
 
 V2 reads never rename columns at the read stage; column renaming is
 always handled by a ``Project`` operator above ``ReadFiles``.
@@ -24,7 +24,6 @@ import logging
 from typing import Iterable, List
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.datasource_v2.interfaces.reader import guarded_read
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -72,7 +71,7 @@ def plan_read_files_op(
             # ``guarded_read`` sets the forbid flag around the reader only;
             # ``block_udf`` and fused downstream transforms run between yields,
             # unguarded.
-            for table in guarded_read(reader, manifest):
+            for table in reader.guarded_read(manifest):
                 if block_udf is not None:
                     table = block_udf(table)
                 yield table
