@@ -6505,15 +6505,18 @@ def read_iceberg(
             PyIceberg's load functions. Should be an tuple of string column names.
         snapshot_id: Optional snapshot ID for the Iceberg table, by default the latest
             snapshot is used. Can't be combined with ``start_snapshot_id``.
-        start_snapshot_id: Read only the rows appended by commits after this
-            snapshot, up to ``end_snapshot_id``. The start snapshot itself isn't
-            read, and it must be an ancestor of the end snapshot. If the two are
-            the same snapshot, the dataset is empty. Every commit in the range
-            must be an append or a replace (compaction): an overwrite or delete
-            raises ``ValueError``, because it can change rows that were appended.
-            Rows are read in the table's current schema, so a column added after
-            a row was written is null for that row. Needs PyIceberg 0.12.0 or
-            later and the V2 reader.
+        start_snapshot_id: Read only the rows that append commits after this
+            snapshot added, up to ``end_snapshot_id``. The start snapshot itself
+            isn't read, and it must be an ancestor of the end snapshot. If the
+            two are the same snapshot, the dataset is empty. As in Spark and
+            PyIceberg, every commit in the range that isn't an append is
+            skipped, so the result isn't the difference between the two
+            snapshots: rows that a delete or overwrite in the range removed
+            still appear, and rows that an overwrite wrote don't. That includes
+            every row an upsert with ``write_iceberg`` writes, updated or new.
+            Rows are read in the table's current schema, so a column added
+            after a row was written is null for that row. Needs PyIceberg
+            0.12.0 or later and the V2 reader.
         end_snapshot_id: The last snapshot an incremental read includes. Needs
             ``start_snapshot_id``. By default, the table's current snapshot when
             ``read_iceberg`` is called.

@@ -14,9 +14,9 @@ plans scans on its server, the listing task rebuilds that catalog from the
 properties resolved here (``ServerSidePlanning``) and asks the server instead.
 
 An incremental read (``start_snapshot_id``) pins its end snapshot here as a
-plain read pins the current one, and checks the commits in between: the
-listing task plans PyIceberg's ``IncrementalAppendScan``, which reads only the
-files that append commits added.
+plain read pins the current one, and checks that the start is an ancestor of
+it. The listing task plans PyIceberg's ``IncrementalAppendScan``, which reads
+only the files that append commits added and skips every other commit.
 """
 
 from __future__ import annotations
@@ -266,26 +266,20 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         )
 
     def _check_incremental_range(self, start: int) -> None:
-        """Check the snapshots after ``start_snapshot_id``, up to the pinned end.
+        """Check ``start_snapshot_id`` against the pinned end snapshot.
 
-        PyIceberg's incremental scan reads the files that append commits in
-        the range added and skips every other commit. A replace (compaction)
-        changes no rows, but an overwrite or delete can change rows the range
-        appended, so the scan would return rows the end snapshot doesn't have.
+        PyIceberg checks the same when the listing task plans the scan; this
+        raises when ``read_iceberg`` is called instead, and lets a start equal
+        to the end read nothing, which PyIceberg rejects.
 
         Args:
             start: ``start_snapshot_id``, which the read excludes.
 
         Raises:
-            ValueError: If the end snapshot doesn't exist, the start isn't an
-                ancestor of it, or a commit in between isn't an append or a
-                replace.
+            ValueError: If the end snapshot doesn't exist or the start isn't
+                an ancestor of it.
         """
-        from pyiceberg.table.snapshots import (
-            Operation,
-            ancestors_between_ids,
-            is_parent_ancestor_of,
-        )
+        from pyiceberg.table.snapshots import is_parent_ancestor_of
 
         name = self._table_identifier
         end = self.snapshot_id
@@ -307,18 +301,6 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 f"`start_snapshot_id` {start!r} isn't an ancestor of snapshot {end} "
                 f"of Iceberg table {name!r}."
             )
-        for snapshot in ancestors_between_ids(start, end, metadata):
-            # A v1 table's snapshot may not record its operation.
-            operation = snapshot.summary.operation if snapshot.summary else None
-            if operation not in (Operation.APPEND, Operation.REPLACE):
-                kind = operation.value if operation else "unknown"
-                raise ValueError(
-                    f"Can't read the rows appended to Iceberg table {name!r} after "
-                    f"snapshot {start}: snapshot {snapshot.snapshot_id} in that "
-                    f"range has operation {kind!r}, and an incremental read allows "
-                    "only 'append' and 'replace' commits. Read a whole snapshot "
-                    "with `snapshot_id` instead."
-                )
 
     @override
     def get_file_partitioner(

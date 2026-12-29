@@ -11,6 +11,7 @@ from pyiceberg.table import Table
 from pyiceberg.types import DoubleType
 
 import ray
+from ray.data import SaveMode
 from ray.data.expressions import col
 
 _HAS_INCREMENTAL_SCAN = hasattr(pyiceberg.table, "IncrementalAppendScan")
@@ -41,6 +42,12 @@ def _current_snapshot_id(table: Table) -> int:
     snapshot = table.current_snapshot()
     assert snapshot is not None
     return snapshot.snapshot_id
+
+
+def _last_operation(table: Table) -> str:
+    snapshot = table.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    return snapshot.summary.operation.value
 
 
 def _append(table: Table, ids: List[int]) -> int:
@@ -141,24 +148,43 @@ def test_reads_rows_in_the_current_schema(iceberg_table):
     [
         # Drops the whole file that the second append wrote.
         ("id >= 2", "delete"),
-        # Rewrites that file without the row.
+        # Replaces that file with a new one that holds only row 2.
         ("id == 3", "overwrite"),
     ],
 )
-def test_rejects_deletes_and_overwrites_in_the_range(
-    iceberg_table, delete_filter, operation
-):
+def test_skips_deletes_in_the_range(iceberg_table, delete_filter, operation):
     table, catalog_kwargs = iceberg_table
     start = _append(table, [0, 1])
     _append(table, [2, 3])
     table.delete(delete_filter)
-    after_delete = _current_snapshot_id(table)
+    assert _last_operation(table) == operation
     _append(table, [4])
 
-    with pytest.raises(ValueError, match=f"has operation '{operation}'"):
-        _read(catalog_kwargs, start_snapshot_id=start)
-    # A range that starts after the delete holds only the last append.
-    assert _ids(_read(catalog_kwargs, start_snapshot_id=after_delete)) == [4]
+    # The deleted rows still appear, and the file the overwrite wrote isn't
+    # read, so row 2 appears once.
+    assert _ids(_read(catalog_kwargs, start_snapshot_id=start)) == [2, 3, 4]
+
+
+@needs_incremental_scan
+def test_skips_rows_an_upsert_writes(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    start = _append(table, [0])
+    _append(table, [1, 2])
+    ray.data.from_items(
+        [{"id": 2, "name": "two"}, {"id": 3, "name": "3"}]
+    ).write_iceberg(
+        table_identifier="db.t",
+        catalog_kwargs=dict(catalog_kwargs),
+        mode=SaveMode.UPSERT,
+        upsert_kwargs={"join_cols": ["id"]},
+    )
+    table.refresh()
+    assert _last_operation(table) == "overwrite"
+
+    # The upsert commits one overwrite, so neither its update of row 2 nor
+    # its new row 3 is read.
+    rows = _read(catalog_kwargs, start_snapshot_id=start).take_all()
+    assert sorted((row["id"], row["name"]) for row in rows) == [(1, "1"), (2, "2")]
 
 
 @needs_incremental_scan
