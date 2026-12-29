@@ -28,6 +28,7 @@ from ray.dashboard.modules.metrics.dashboards.serve_dashboard_panels import (
 from ray.dashboard.modules.metrics.grafana_dashboard_factory import (
     GRAFANA_DASHBOARD_GLOBAL_FILTERS_OVERRIDE_ENV_VAR_TEMPLATE,
     generate_data_llm_grafana_dashboard,
+    generate_default_grafana_dashboard,
 )
 from ray.tests.conftest import _ray_start
 
@@ -283,6 +284,47 @@ def test_cluster_npu_hbm_utilization_uses_reported_capacity():
         '{global_filters}}}) + sum(ray_node_npu_hbm_used{{instance=~"$Instance",'
         "{global_filters}}})) * 100"
     )
+
+
+def test_cluster_memory_utilization_distinguishes_host_and_cgroup():
+    cluster_utilization = next(
+        panel
+        for panel in OVERVIEW_AND_HEALTH_PANELS
+        if panel.title == "Cluster Utilization"
+    )
+    targets_by_legend = {
+        target.legend: target.expr for target in cluster_utilization.targets
+    }
+
+    assert targets_by_legend["Memory (Host RAM)"] == (
+        'sum(ray_node_mem_used_host{{instance=~"$Instance",{global_filters}}}) '
+        "/ on() (sum(ray_node_mem_total_host"
+        '{{instance=~"$Instance",{global_filters}}})) * 100'
+    )
+    assert targets_by_legend["Memory (Cgroup RAM)"] == (
+        'sum(ray_node_cgroup_mem_used{{instance=~"$Instance",{global_filters}}}) '
+        "/ on() (sum(ray_node_cgroup_mem_total"
+        '{{instance=~"$Instance",{global_filters}}})) * 100'
+    )
+    assert "Memory (RAM)" not in targets_by_legend
+
+    content, _ = generate_default_grafana_dashboard()
+    dashboard = json.loads(content)
+    panel_json = next(
+        p for p in dashboard["panels"] if p.get("title") == "Cluster Utilization"
+    )
+    rendered_legends = {t["legendFormat"]: t["expr"] for t in panel_json["targets"]}
+    assert "Memory (Host RAM)" in rendered_legends
+    assert "Memory (Cgroup RAM)" in rendered_legends
+    for legend in ("Memory (Host RAM)", "Memory (Cgroup RAM)"):
+        assert 'SessionName=~"$SessionName"' in rendered_legends[legend]
+        for override in panel_json.get("seriesOverrides", []):
+            if override.get("hiddenSeries"):
+                alias = override.get("alias", "")
+                if alias.startswith("/") and alias.endswith("/"):
+                    assert not re.search(alias[1:-1], legend)
+                else:
+                    assert alias != legend
 
 
 def test_npu_health_panel_preserves_dcmi_severity():
