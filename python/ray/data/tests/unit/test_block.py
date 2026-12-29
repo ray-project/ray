@@ -4,7 +4,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from ray.data._internal.planner.exchange.sort_task_spec import SortKey
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data.block import BlockAccessor, BlockColumnAccessor
 
 
@@ -195,6 +195,45 @@ def test_find_partitions_large_ints_cut_the_same_with_nulls(descending):
         )
         assert [p["value"].to_pylist() for p in partitions[:2]] == expected
         assert partitions[2].num_rows == len(values) - sum(map(len, expected))
+
+
+def test_get_boundaries_from_numeric_samples_with_mixed_directions():
+    max_uint = 2**64 - 1
+    samples = [
+        pa.table(
+            {"id": pa.array([0, max_uint], type=pa.uint64()), "score": [1.0, -0.0]}
+        ),
+        pa.table(
+            {
+                "id": pa.array([max_uint, max_uint, 0], type=pa.uint64()),
+                "score": [0.0, -1.0, 0.0],
+            }
+        ),
+    ]
+
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey(["id", "score"], descending=[True, False]), num_reducers=4
+    )
+
+    assert boundaries == [(max_uint, -0.0), (max_uint, 0.0), (0, 0.0)]
+    assert np.signbit([score for _, score in boundaries]).tolist() == [
+        True,
+        False,
+        False,
+    ]
+
+
+def test_get_boundaries_from_numeric_samples_with_null():
+    samples = [pa.table({"score": [None, 1.0, 1.0, 2.0], "id": [3, 1, 2, 1]})]
+
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey(["score", "id"], descending=[True, True]), num_reducers=4
+    )
+
+    # Preserve the Python sort's NaN placement for descending sample keys.
+    assert np.isnan(boundaries[0][0])
+    assert boundaries[0][1] == 3
+    assert boundaries[1:] == [(2.0, 1), (1.0, 2)]
 
 
 if __name__ == "__main__":
