@@ -22,7 +22,7 @@ from ray.data.tests.catalog_test_utils import FakeCatalog
 # conftest provides ray_start_regular_shared
 from ray.data.tests.conftest import *  # noqa: F401,F403
 
-uc_sdk = pytest.importorskip("databricks.sdk.service.catalog")
+pytest.importorskip("databricks.sdk")
 from databricks.sdk.service.catalog import (  # noqa: E402
     AwsCredentials,
     AzureUserDelegationSas,
@@ -31,13 +31,6 @@ from databricks.sdk.service.catalog import (  # noqa: E402
     GenerateTemporaryTableCredentialResponse,
     TableInfo,
     VolumeInfo,
-)
-
-# databricks-sdk added volume credential vending in 0.106.0. Ray's Python 3.11
-# CI images pin an older version.
-requires_volume_api = pytest.mark.skipif(
-    not hasattr(uc_sdk, "VolumeOperation"),
-    reason="Unity Catalog volumes need databricks-sdk>=0.106.0",
 )
 
 AWS_RESP = GenerateTemporaryTableCredentialResponse(
@@ -357,40 +350,43 @@ def uc_volume_client():
         yield client
 
 
-def _vend_volume_creds(client, **creds):
-    gen = client.temporary_volume_credentials.generate_temporary_volume_credentials
-    gen.return_value = uc_sdk.GenerateTemporaryVolumeCredentialResponse(**creds)
-    return gen
+_AWS_VOLUME_CREDS = {
+    "access_key_id": "AKIA",
+    "secret_access_key": "secret",
+    "session_token": "token",
+}
 
 
-@requires_volume_api
+def _vend_volume_creds(client, response):
+    """Answer the temporary-volume-credentials POST with ``response`` JSON."""
+    client.api_client.do.return_value = response
+    return client.api_client.do
+
+
 @pytest.mark.parametrize("reader", [ReaderFormat.PARQUET, ReaderFormat.FILES])
 @pytest.mark.parametrize(
-    "creds,filesystem_type,expected_path",
+    "response,filesystem_type,expected_path",
     [
         (
-            dict(
-                url="s3://bucket/vol/",
-                aws_temp_credentials=AWS_RESP.aws_temp_credentials,
-            ),
+            {"url": "s3://bucket/vol/", "aws_temp_credentials": _AWS_VOLUME_CREDS},
             pafs.S3FileSystem,
             "s3://bucket/vol/docs",
         ),
         (
-            dict(
-                url="abfss://c@acct.dfs.core.windows.net/vol",
-                azure_user_delegation_sas=AzureUserDelegationSas(sas_token="sv=1"),
-            ),
+            {
+                "url": "abfss://c@acct.dfs.core.windows.net/vol",
+                "azure_user_delegation_sas": {"sas_token": "sv=1"},
+            },
             pafs.AzureFileSystem,
             # The account moves onto the filesystem, as for Parquet tables.
             "abfs://c/vol/docs",
         ),
         (
-            dict(
-                url="gs://bucket/vol",
-                gcp_oauth_token=GcpOauthToken(oauth_token="ya29.tok"),
-                expiration_time=4102444800000,
-            ),
+            {
+                "url": "gs://bucket/vol",
+                "gcp_oauth_token": {"oauth_token": "ya29.tok"},
+                "expiration_time": 4102444800000,
+            },
             pafs.GcsFileSystem,
             "gs://bucket/vol/docs",
         ),
@@ -401,23 +397,23 @@ def test_resolve_volume(
     uc_volume_client,
     isolated_env,
     reader,
-    creds,
+    response,
     filesystem_type,
     expected_path,
 ):
-    gen = _vend_volume_creds(uc_volume_client, **creds)
+    post = _vend_volume_creds(uc_volume_client, response)
 
     resolved = uc_catalog.resolve("/Volumes/main/raw/landing/docs", reader=reader)
 
     uc_volume_client.volumes.read.assert_called_once_with(name="main.raw.landing")
-    gen.assert_called_once_with(
-        volume_id="vid-123", operation=uc_sdk.VolumeOperation.READ_VOLUME
-    )
+    post.assert_called_once()
+    args, kwargs = post.call_args
+    assert args == ("POST", "/api/2.0/unity-catalog/temporary-volume-credentials")
+    assert kwargs["body"] == {"volume_id": "vid-123", "operation": "READ_VOLUME"}
     assert resolved.path == expected_path
     assert isinstance(resolved.filesystem, filesystem_type)
 
 
-@requires_volume_api
 @pytest.mark.parametrize(
     "path,expected",
     [
@@ -431,13 +427,19 @@ def test_resolve_volume_path_inside_volume(
 ):
     _vend_volume_creds(
         uc_volume_client,
-        url="s3://bucket/vol",
-        aws_temp_credentials=AWS_RESP.aws_temp_credentials,
+        {"url": "s3://bucket/vol", "aws_temp_credentials": _AWS_VOLUME_CREDS},
     )
 
     resolved = uc_catalog.resolve(path, reader=ReaderFormat.FILES)
 
     assert resolved.path == expected
+
+
+def test_resolve_volume_requires_storage_url(uc_catalog, uc_volume_client):
+    _vend_volume_creds(uc_volume_client, {"aws_temp_credentials": _AWS_VOLUME_CREDS})
+
+    with pytest.raises(ValueError, match="no storage URL"):
+        uc_catalog.resolve("/Volumes/main/raw/landing/docs", reader=ReaderFormat.FILES)
 
 
 @pytest.mark.parametrize(
@@ -486,16 +488,6 @@ def test_resolve_volume_rejects_unsupported_use(
 ):
     with pytest.raises(ValueError, match=match):
         uc_catalog.resolve(path, reader=reader, mode=mode)
-    assert uc_volume_client.mock_calls == []
-
-
-def test_resolve_volume_needs_recent_databricks_sdk(
-    uc_catalog, uc_volume_client, monkeypatch
-):
-    monkeypatch.delattr(uc_sdk, "VolumeOperation", raising=False)
-
-    with pytest.raises(ImportError, match="databricks-sdk>=0.106.0"):
-        uc_catalog.resolve("/Volumes/main/raw/landing/docs", reader=ReaderFormat.FILES)
     assert uc_volume_client.mock_calls == []
 
 

@@ -202,8 +202,8 @@ class DatabricksUnityCatalog(Catalog):
     for :func:`~ray.data.read_parquet`, :func:`~ray.data.read_images` and
     :func:`~ray.data.read_binary_files`, with read-only credentials from Unity
     Catalog's volume credential vending. Databricks has that API in Public
-    Preview. It needs ``databricks-sdk>=0.106.0`` and ``READ VOLUME`` on the
-    volume. Writing to volumes isn't supported.
+    Preview. It needs ``READ VOLUME`` on the volume. Writing to volumes isn't
+    supported.
 
     Args:
         url: Databricks workspace URL (e.g.
@@ -313,26 +313,32 @@ class DatabricksUnityCatalog(Catalog):
         if mode is not CatalogAccessMode.READ:
             raise ValueError("Writing to Unity Catalog volumes isn't supported.")
         volume_name, sub_path = _split_volume_path(path)
-        try:
-            # pyrefly: ignore[missing-module-attribute]  # databricks-sdk>=0.106.0
-            from databricks.sdk.service.catalog import VolumeOperation
-        except ImportError as e:
-            raise ImportError(
-                "Reading Unity Catalog volumes requires databricks-sdk>=0.106.0. "
-                'Upgrade with `pip install -U "databricks-sdk>=0.106.0"`.'
-            ) from e
+        from databricks.sdk.service.catalog import (
+            GenerateTemporaryPathCredentialResponse,
+        )
 
         volume = self._call_with_token_refresh(
             lambda w: w.volumes.read(name=volume_name)
         )
-        creds = self._call_with_token_refresh(
-            lambda w: (
-                w.temporary_volume_credentials.generate_temporary_volume_credentials(
-                    volume_id=volume.volume_id,
-                    operation=VolumeOperation.READ_VOLUME,
-                )
+        # databricks-sdk has a typed call for this endpoint only from 0.106.0,
+        # so post to it directly. Its response has the same fields as a path
+        # credential response.
+        response = self._call_with_token_refresh(
+            lambda w: w.api_client.do(
+                "POST",
+                "/api/2.0/unity-catalog/temporary-volume-credentials",
+                body={"volume_id": volume.volume_id, "operation": "READ_VOLUME"},
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
             )
         )
+        creds = GenerateTemporaryPathCredentialResponse.from_dict(response)
+        if not creds.url:
+            raise ValueError(
+                f"Unity Catalog returned no storage URL for volume {volume_name!r}."
+            )
         # `url` is the volume's storage location; the path inside the volume
         # goes under it.
         url = creds.url.rstrip("/")
