@@ -242,9 +242,8 @@ def iceberg_metadata(monkeypatch):
     from ray.data._internal.datasource_v2.formats.hive import hive_direct
 
     location = "s3a://warehouse/events"
-    properties = {"s3.endpoint": "https://store.example.test", "s3.region": "us-east-1"}
     registration = hive_direct.HiveIcebergTable(
-        location, f"{location}/metadata/00001.metadata.json", "warehouse", properties
+        location, f"{location}/metadata/00001.metadata.json", "warehouse"
     )
     metadata = new_table_metadata(
         Schema(NestedField(1, "label", StringType())),
@@ -259,7 +258,6 @@ def iceberg_metadata(monkeypatch):
 
         def open_metadata(io, location):
             assert location == registration.metadata_location
-            assert io.properties["s3.endpoint"] == properties["s3.endpoint"]
             return SimpleNamespace(location=location, open=lambda: BytesIO(payload))
 
         monkeypatch.setattr(PyArrowFileIO, "new_input", open_metadata)
@@ -281,39 +279,28 @@ def iceberg_table(iceberg_metadata):
 def read_registered_iceberg(iceberg_metadata):
     from ray.data.tests.unit.datasource_v2.test_hive_hs2 import _Connection, _Cursor
 
-    table = iceberg_metadata(properties={"client.region": "us-east-1"})
+    table = iceberg_metadata()
     handler = "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler"
-    settings = {
-        "hiveconf:fs.s3a.endpoint": table.io_properties["s3.endpoint"],
-        "hiveconf:fs.s3a.endpoint.region": table.io_properties["s3.region"],
-        "hiveconf:fs.s3a.path.style.access": "true",
-        "hiveconf:fs.s3a.connection.ssl.enabled": "true",
-    }
 
     class Cursor(_Cursor):
         def fetchall(self):
-            sql = self.statements[-1]
-            if sql == "DESCRIBE FORMATTED `analytics`.`events`":
-                return [
-                    ("old_label", "string", None),
-                    ("# Detailed Table Information", None, None),
-                    ("Table Type:", "EXTERNAL_TABLE", None),
-                    ("Location:", table.location, None),
-                    ("Table Parameters:", None, None),
-                    ("", "storage_handler", handler),
-                    ("", "table_type", "ICEBERG"),
-                    ("", "metadata_location", table.metadata_location),
-                ]
-            assert sql.startswith("SET ")
-            key = sql[4:]
-            if key not in settings:
-                return [(f"{key} is undefined",)]
-            return [(f"{key}={settings[key]}",)]
+            assert self.statements == ["DESCRIBE FORMATTED `analytics`.`events`"]
+            return [
+                ("old_label", "string", None),
+                ("# Detailed Table Information", None, None),
+                ("Table Type:", "EXTERNAL_TABLE", None),
+                ("Location:", table.location, None),
+                ("Table Parameters:", None, None),
+                ("", "storage_handler", handler),
+                ("", "table_type", "ICEBERG"),
+                ("", "metadata_location", table.metadata_location),
+            ]
 
-    return lambda: read_hive(
+    return lambda **options: read_hive(
         "analytics.events",
         connection_factory=lambda: _Connection(Cursor()),
         read_mode="direct",
+        **options,
     )
 
 
@@ -323,6 +310,54 @@ def test_direct_iceberg_uses_registered_schema(
     dataset = read_registered_iceberg()
     assert dataset.schema().base_schema == pa.schema([("label", pa.large_string())])
     assert dataset.take_all() == []
+
+
+def test_direct_iceberg_rejects_non_s3_filesystem(read_registered_iceberg):
+    from pyarrow.fs import LocalFileSystem
+
+    with pytest.raises(ValueError, match="S3FileSystem"):
+        read_registered_iceberg(filesystem=LocalFileSystem())
+
+
+def test_direct_iceberg_default_s3_uses_native_resolution(monkeypatch):
+    from unittest.mock import Mock
+
+    import pyarrow.fs as fs
+
+    pytest.importorskip("pyiceberg")
+    from ray.data._internal.datasource_v2.formats.hive.hive_iceberg import (
+        _HiveIcebergFileIO,
+    )
+
+    # Keep region and credential discovery offline.
+    s3 = Mock()
+    monkeypatch.setattr(fs, "resolve_s3_region", lambda bucket: "us-west-2")
+    monkeypatch.setattr(fs, "S3FileSystem", s3)
+    io = _HiveIcebergFileIO("ray-iceberg-native", None)
+    io.new_input("s3://ray-iceberg-native/metadata/00001.metadata.json")
+    options = s3.call_args.kwargs
+    assert options["region"] == "us-west-2"
+    assert options.get("endpoint_override") is None
+    assert options.get("access_key") is None and options.get("secret_key") is None
+
+
+def test_direct_iceberg_custom_filesystem_survives_serialization():
+    from pyarrow.fs import S3FileSystem
+
+    pytest.importorskip("pyiceberg")
+    from ray import cloudpickle
+    from ray.data._internal.datasource_v2.formats.hive.hive_iceberg import (
+        _HiveIcebergFileIO,
+    )
+
+    filesystem = S3FileSystem(
+        endpoint_override="store.example.test", region="us-east-1", anonymous=True
+    )
+    io = _HiveIcebergFileIO("warehouse", filesystem)
+    restored = cloudpickle.loads(cloudpickle.dumps(io))
+    assert restored.fs_by_scheme("s3a", "warehouse").equals(filesystem)
+    location = "s3://warehouse/data/key=a%2Fb/file.parquet"
+    assert restored.new_input(location).location == location
 
 
 def test_direct_iceberg_checks_version_before_metadata_io(
@@ -350,21 +385,6 @@ def test_direct_iceberg_checks_version_before_metadata_io(
         pytest.param(
             {"payload": b"invalid"}, "Invalid metadata JSON", id="malformed_metadata"
         ),
-        pytest.param(
-            {"properties": {"s3.endpoint": "http://other"}},
-            "overriding s3.endpoint",
-            id="endpoint",
-        ),
-        pytest.param(
-            {"properties": {"client.region": "us-west-2"}},
-            "overriding the S3 region",
-            id="region_alias_conflict",
-        ),
-        pytest.param(
-            {"properties": {"s3.region": "us-west-2", "client.region": "us-east-1"}},
-            "overriding the S3 region",
-            id="s3_region_precedence",
-        ),
     ],
 )
 def test_direct_iceberg_rejects_bad_metadata(iceberg_table, changes, message):
@@ -372,13 +392,15 @@ def test_direct_iceberg_rejects_bad_metadata(iceberg_table, changes, message):
         iceberg_table(**changes)
 
 
-def test_direct_iceberg_rejects_partitioned_table(iceberg_table):
+def test_direct_iceberg_preserves_partition_history(iceberg_table):
     from pyiceberg.partitioning import PartitionField, PartitionSpec
     from pyiceberg.transforms import IdentityTransform
 
-    spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "label"))
-    with pytest.raises(ValueError, match="unpartitioned table"):
-        iceberg_table(partition_specs=[spec])
+    old_spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "label"))
+    current = PartitionSpec(spec_id=1)
+    table = iceberg_table(partition_specs=[old_spec, current], default_spec_id=1)
+    assert table.spec().is_unpartitioned()
+    assert table.specs()[0] == old_spec
 
 
 def test_direct_iceberg_preserves_only_name_mapping(iceberg_table):
@@ -393,9 +415,14 @@ def test_direct_iceberg_preserves_only_name_mapping(iceberg_table):
         properties={
             "schema.name-mapping.default": mapping,
             "s3.secret-access-key": "synthetic_table_secret",
+            "s3.endpoint": "https://untrusted.invalid",
+            "s3.region": "us-west-2",
+            "py-io-impl": "untrusted.module.FileIO",
         }
     )
     assert table.name_mapping().model_dump_json() == mapping
+    assert table.properties == {"schema.name-mapping.default": mapping}
+    assert not table.io.properties
     assert b"synthetic_table_secret" not in cloudpickle.dumps(
         (table.metadata, table.io)
     )
@@ -404,9 +431,7 @@ def test_direct_iceberg_preserves_only_name_mapping(iceberg_table):
 @pytest.mark.parametrize(
     "uri,message",
     [
-        pytest.param(
-            "s3://warehouse/data/file.parquet", "absolute s3a://", id="scheme"
-        ),
+        pytest.param("file:///data/file.parquet", "absolute s3://", id="scheme"),
         pytest.param("s3a://other/data/file.parquet", "table's S3 bucket", id="bucket"),
     ],
 )

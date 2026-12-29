@@ -4685,26 +4685,23 @@ def read_hive(
         Parquet schema checks add footer I/O that can repeat across splits
         and delay first output.
 
-        For direct Iceberg reads, install ``pyiceberg>=0.11.0`` and use an
-        unpartitioned external table in the default Hive catalog on Hive 4.2.
-        When you create the Dataset, Ray uses the Hive Metastore's
-        ``metadata_location`` to select the Iceberg schema and snapshot.
-        Keep the snapshot's files available through execution. Ray ignores
-        session-level ``type`` and ``iceberg.catalog`` overrides, so Hive SQL
-        may resolve a different table or snapshot.
+        For Iceberg, prefer :func:`~ray.data.read_iceberg` if you can access
+        the catalog directly. If you can access HiveServer2 and S3 but not
+        the Hive Metastore, install ``pyiceberg>=0.11.0`` and use direct mode
+        with an external Iceberg table in the default Hive catalog on Hive 4.2.
+        Ray uses the registered ``metadata_location`` to select the schema and
+        snapshot at Dataset construction. PyIceberg plans partitioned and
+        unpartitioned tables. Keep the snapshot's files available through execution.
 
-        Ray checks ``iceberg.catalog-default.*`` and ``iceberg.catalog.default_iceberg.*``
-        independently. Both require the default Hive catalog and FileIO without
-        a URI override. If an optional catalog or S3A setting is unset, a
-        same-named Hive variable can cause Ray to reject the read.
+        If data files omit identity partition columns, use PyIceberg 0.12.0
+        or later. PyIceberg 0.11.0 and 0.11.1 can read partition values such
+        as ``0``, ``False``, or empty strings as nulls and omit matching rows
+        when filtering.
 
-        Use standard S3A and ``s3a://`` paths in one bucket. HS2 must expose
-        ``fs.s3a.endpoint`` (HTTP or HTTPS), ``fs.s3a.endpoint.region``,
-        ``fs.s3a.path.style.access=true``, and ``fs.s3a.connection.ssl.enabled``
-        matching the URL scheme. Bucket overrides must match these settings.
-        Provide credentials through the PyArrow S3 credential chain on the driver
-        and workers. Per-read ``runtime_env`` applies only to file-reading tasks.
-        Use HS2 mode for Hive row filters and column masking.
+        Use ``s3://`` or ``s3a://`` paths in one bucket. Ray doesn't import storage
+        settings or credentials from Hive. Provide S3 access on the driver and
+        workers, including listing tasks. Per-read ``runtime_env`` applies only
+        to file-reading tasks. Use HS2 mode for Hive row filters and column masking.
 
     Examples:
 
@@ -4786,10 +4783,11 @@ def read_hive(
             non-ACID tables and the native Iceberg reader for the Hive catalog
             profile described in Notes. Queries, custom SerDes, Delta, Hudi,
             and Parquet positional access are unsupported.
-        filesystem: The direct Parquet/ORC filesystem, inferred from LOCATION
-            if omitted. Driver and workers need storage credentials, network
-            access, and client dependencies. HDFS needs Hadoop/libhdfs.
-            For Iceberg, any value except ``None`` raises ``ValueError``.
+        filesystem: For direct Parquet/ORC reads, Ray infers the filesystem
+            from LOCATION if omitted. HDFS needs Hadoop/libhdfs. For Iceberg,
+            PyIceberg uses the default S3 credential chain. Pass a PyArrow
+            ``S3FileSystem`` for a custom endpoint or region. Ray serializes
+            the filesystem for workers, including any explicit credentials.
         merge_schema: For Iceberg, ``True`` raises ``ValueError``. For direct
             Parquet/ORC reads, ``True`` reads all eligible file schemas
             on the driver before returning the Dataset and retains their
@@ -4851,9 +4849,9 @@ def read_hive(
 
         metadata = read_direct_table_metadata(spec)
         if isinstance(metadata, HiveIcebergTable):
-            if filesystem is not None or merge_schema:
+            if merge_schema:
                 raise ValueError(
-                    "Hive Iceberg direct-read does not support filesystem or merge_schema"
+                    "Hive Iceberg direct-read does not support merge_schema"
                 )
             if override_num_blocks is not None:
                 logger.warning(
@@ -4862,7 +4860,7 @@ def read_hive(
                 )
             identifier = spec.table_identifier
             assert identifier is not None
-            source = metadata.create_datasource(identifier)
+            source = metadata.create_datasource(identifier, filesystem=filesystem)
             parallelism = -1
         else:
             source = HiveDirectDatasource(

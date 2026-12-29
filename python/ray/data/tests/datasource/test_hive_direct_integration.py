@@ -129,7 +129,7 @@ def _metadata_only_factory(factory, statements):
             class Cursor:
                 def execute(self, statement):
                     assert statement.startswith("DESCRIBE FORMATTED ") or re.fullmatch(
-                        r"SET (?:hiveconf:)?[a-z0-9_.-]+", statement
+                        r"SET [a-z.]+", statement
                     )
                     statements.append(statement)
                     return cursor.execute(statement)
@@ -152,7 +152,7 @@ def _metadata_lookup_count(statements):
     return sum(statement.startswith("DESCRIBE FORMATTED ") for statement in statements)
 
 
-def _session_factory(factory, positional=None, settings=None):
+def _orc_session_factory(factory, positional, settings=None):
     class Connection:
         def __init__(self):
             self.connection = factory()
@@ -181,7 +181,7 @@ def _hive_table(columns, file_format, positional=None, settings=None, *, backend
     if backend is None:
         backend = "local" if os.environ.get("RAY_HIVE_DIRECT_LOCAL_URI") else "hdfs"
     fs, path, location = _storage(backend)
-    factory = _session_factory(_native_connection_factory(), positional, settings)
+    factory = _orc_session_factory(_native_connection_factory(), positional, settings)
     connection = factory()
     cursor = connection.cursor()
     table = "ray_evolution_" + uuid.uuid4().hex[:12]
@@ -792,6 +792,7 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
     from functools import partial
 
     from ray.data._internal.metadata_exporter import sanitize_for_struct
+    from ray.data.expressions import col
 
     credential_names = (
         "RAY_HIVE_ICEBERG_DENIED_ACCESS_KEY",
@@ -805,9 +806,16 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
         )
     factory = _native_connection_factory()
     table = "ray_iceberg_" + uuid.uuid4().hex[:12]
-    # An unrelated session variable must not change the Iceberg catalog.
-    session = _session_factory(factory, settings={"hivevar:type": "location"})
-    dataset = partial(_read_direct, table, _metadata_only_factory(session, []), None)
+    statements = []
+    # Use the environment's identity on each worker, including the denied one.
+    filesystem = pafs.S3FileSystem(
+        endpoint_override=os.environ.get("RAY_HIVE_DIRECT_S3_ENDPOINT"),
+        scheme=os.environ.get("RAY_HIVE_DIRECT_S3_SCHEME", "https"),
+        region=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+    )
+    dataset = partial(
+        _read_direct, table, _metadata_only_factory(factory, statements), filesystem
+    )
     expected_schema = pa.schema([("id", pa.int64()), ("label", pa.large_string())])
     file_schema = pa.schema(
         [
@@ -828,11 +836,12 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
     with factory() as connection, connection.cursor() as cursor:
 
         def append(id_, label):
-            filename = f"fixture-{id_}.parquet"
+            filename = f"id={id_}/fixture-{id_}.parquet"
             data = pa.table({"id": [id_], "label": [label]}, schema=file_schema)
             _write(fs, f"{path}/data/{filename}", "parquet", data)
             cursor.execute(
-                f"LOAD DATA INPATH '{location}/data/{filename}' INTO TABLE {table}"
+                f"LOAD DATA INPATH '{location}/data/{filename}' INTO TABLE {table} "
+                f"PARTITION (id={id_})"
             )
 
         created = False
@@ -840,7 +849,7 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
         try:
             cursor.execute(
                 f"CREATE EXTERNAL TABLE {table} (id BIGINT, label STRING) "
-                f"STORED BY ICEBERG LOCATION '{location}' "
+                f"PARTITIONED BY SPEC (id) STORED BY ICEBERG LOCATION '{location}' "
                 "TBLPROPERTIES ('format-version'='2', 'write.format.default'='parquet')"
             )
             created = True
@@ -865,6 +874,9 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
             assert all(pid != os.getpid() for _, _, pid in workers)
             assert sorted(rows, key=lambda row: row["id"]) == expected
             assert pinned.schema().base_schema == expected_schema
+            assert pinned.filter(expr=col("id") == 2).select_columns(
+                ["label"]
+            ).take_all() == [{"label": None}]
             assert sorted(dataset().take_all(), key=lambda row: row["id"]) == [
                 *expected,
                 {"id": 3, "label": "later"},
@@ -891,6 +903,9 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
                 denied.take_all()
             failure = str(error.value)
             assert "ReadFilesIcebergV2" in failure and ".parquet" in failure
+            assert statements and all(
+                s.startswith("DESCRIBE FORMATTED ") for s in statements
+            )
         finally:
             try:
                 if created:
