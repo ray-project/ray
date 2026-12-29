@@ -46,6 +46,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     ActorPlacementStrategy,
     pack_actors,
+    spread_actors,
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     BottleneckObserver,
@@ -109,7 +110,8 @@ class OperatorSizer:
     - ``SizerPhase`` (``_maybe_transition_to_new_phase``): WARMUP until the pipeline flows
       (every op has received input and every critical op has produced
       output) and the bottleneck observer has then measured one full window,
-      then STEADY.
+      then STEADY. Each actor takes at most ``max_concurrency`` tasks during
+      WARMUP, and up to ``max_tasks_in_flight_per_actor`` after it.
     - ``OpStatus`` per op (``op_status``): what the sizer may do to it now.
     - ``OpRule`` per op: the one action that sized it this tick.
 
@@ -181,6 +183,15 @@ class OperatorSizer:
             profiles=self._profiles, clock=self._clock
         )
         self._critical_ops = critical_ops(topology)
+
+        # A task cannot move once an actor has it. So during warmup, give each
+        # actor only the tasks it can run at once. The rest wait in the
+        # operator's queue for the actors that are still starting.
+        for op in self._profiles.actor_pool_ops:
+            pool = op.actor_pool
+            pool.set_current_tasks_in_flight_limit(
+                min(pool.slots_per_actor(), pool.max_tasks_in_flight_per_actor())
+            )
 
     # --- one sizing evaluation ------------------------------------------------
 
@@ -376,6 +387,12 @@ class OperatorSizer:
         if self.phase is SizerPhase.WARMUP and self._warmup_complete():
             logger.info("OperatorSizer: phase warmup -> steady")
             self.phase = SizerPhase.STEADY
+            # Lift the warmup limit set in ``bootstrap``.
+            for op in self._profiles.actor_pool_ops:
+                pool = op.actor_pool
+                pool.set_current_tasks_in_flight_limit(
+                    pool.max_tasks_in_flight_per_actor()
+                )
 
     def _warmup_complete(self) -> bool:
         """Whether the bottleneck observer has measured one full window since
@@ -447,7 +464,7 @@ class OperatorSizer:
         PG-managed ops hold nothing here: their placement group is their room.
 
         1. Room an op held until it left ``Held`` this tick is kept out of the
-           free map until the ops still held have packed theirs, then given
+           free map until the ops still held have taken theirs, then given
            back, so the policy grants it to that op first
            (``OpRule.UPSCALE_RELEASED_HOLD``, ranked right after min sizes). Otherwise a held op could take it
            the moment it frees: in backpressure_heterogeneous_memory_nodes, a
@@ -459,11 +476,16 @@ class OperatorSizer:
            while a held op cannot use its room until data reaches it, so a
            min size comes before a hold. Step 1 covers only the tick an op
            leaves ``Held``; this covers an op that falls below its min size
-           later, e.g. when its pending actors expire.
+           later, e.g. when its pending actors expire. This room is spread
+           like the room in step 4.
         3. Each held op keeps the room it held last tick, on the same nodes,
            where it still fits, so held ops do not trade nodes every tick.
         4. Each tops up what it still lacks on the least contended nodes
-           (``ClusterStateSnapshot.contention_by_node``).
+           (``ClusterStateSnapshot.contention_by_node``), spread over the
+           nodes that are equally contended. Ops that start earlier keep off
+           this room, so if it filled a few nodes, those nodes would be the
+           emptiest when the op starts, and most of its actors would land on
+           them.
 
         Steps 2-4 go scarcest op first (``ClusterStateSnapshot.ordered_ops``),
         so an op with few nodes to choose from claims them before an op that
@@ -486,7 +508,7 @@ class OperatorSizer:
         Without step 1, Write's top-up takes g1's and g2's 8 CPUs, and GPU,
         needing 1 CPU per actor, never places one. If GPU's pending actors
         expire a tick later, it is below its min size and no longer leaving
-        ``Held``: step 2 sets its 8 aside before Write packs, the same way.
+        ``Held``: step 2 sets its 8 aside before Write's turn, the same way.
         """
         free = snapshot.free_by_node
         contention = snapshot.contention_by_node
@@ -523,14 +545,12 @@ class OperatorSizer:
             )
             if below_min <= 0:
                 continue
-            nodes = sorted(
-                (n for n in free if n in snapshot.schedulable_nodes_by_op[op]),
-                key=lambda n: (contention.get(n, 0.0), n),
-            )
+            schedulable = snapshot.schedulable_nodes_by_op[op]
             per_actor = pool.per_actor_resource_usage()
-            for node_id in pack_actors(
+            for node_id in spread_actors(
                 free=free,
-                slots=nodes,
+                node_ids=[n for n in free if n in schedulable],
+                contention=contention,
                 per_actor=per_actor,
                 count=below_min,
             ):
@@ -590,15 +610,12 @@ class OperatorSizer:
             held = held_by_op[op]
             lacking = num_to_hold - sum(held.values())
             if lacking > 0:
-                nodes = sorted(
-                    (n for n in free if n in snapshot.schedulable_nodes_by_op[op]),
-                    key=lambda n: (contention.get(n, 0.0), n),
-                )
-                per_actor = op.actor_pool.per_actor_resource_usage()
-                for node_id in pack_actors(
+                schedulable = snapshot.schedulable_nodes_by_op[op]
+                for node_id in spread_actors(
                     free=free,
-                    slots=nodes,
-                    per_actor=per_actor,
+                    node_ids=[n for n in free if n in schedulable],
+                    contention=contention,
+                    per_actor=op.actor_pool.per_actor_resource_usage(),
                     count=lacking,
                 ):
                     held[node_id] = held.get(node_id, 0) + 1

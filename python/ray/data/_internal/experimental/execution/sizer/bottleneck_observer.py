@@ -38,10 +38,11 @@ snapshot.
 from __future__ import annotations
 
 import enum
+import heapq
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -101,7 +102,19 @@ class Arrow(enum.Enum):
 class EdgeOBPShareBreakdown:
     """One edge's joint shares over the window, as fractions of the
     producer's slot time: its output-backpressured time, split by what the
-    consumer was doing at that moment.
+    consumer was doing at that moment::
+
+        producer  | not blocked| output-backpressured                          |
+        consumer               | has idle slot  | no idle slot                 |
+        its queue                               | has room      | full         |
+
+                               |<---- idle ---->|<----------- full ----------->|
+                                                                |< queue_full >|
+                  |<---------------- the producer's slot time ---------------->|
+
+    ``idle``, ``full`` and ``queue_full`` stand for the fields
+    ``producer_obp_consumer_idle``, ``producer_obp_consumer_full`` and
+    ``producer_obp_consumer_queue_full``.
 
     The producer need not be output-backpressured for the whole window. The
     rest of its slot time, ``1 - producer_obp_consumer_full -
@@ -113,6 +126,10 @@ class EdgeOBPShareBreakdown:
     # The consumer had an idle slot: the producer's own output budget (blocks
     # still in flight, counted against it until consumed) held it back.
     producer_obp_consumer_idle: float
+    # The part of ``producer_obp_consumer_full`` when the consumer could not
+    # queue another task either. Only a producer downscale uses it: a consumer
+    # with room in its queue still wants the producer's output.
+    producer_obp_consumer_queue_full: float
 
 
 # Each op's nearest actor-pool neighbours on one side (``prev_ops`` or
@@ -142,6 +159,13 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
+    # How many actors' worth of slot time each op spent not starved in its
+    # busiest readings lately. An idle downscale keeps enough actors for it.
+    peak_unstarved_actors: Dict[K, float] = field(default_factory=dict)
+    # Share of each op's slot time lost to bad pipelining: a task was submitted
+    # to the slot, but the actor sat idle, mostly while the task's input was
+    # fetched. An op is missing until it can be measured.
+    waiting_for_input_shares: Dict[K, float] = field(default_factory=dict)
 
 
 # --- pure analysis ---------------------------------------------------------
@@ -182,20 +206,27 @@ def blocked_by_consumer_share(
     edge_shares: Optional[EdgeSharesByEdge[K]],
 ) -> float:
     """Share of ``op``'s slot time a consumer held it back."""
-    consumers = next_ops[op]
-    # 1. If no consumers, then just measure the raw OBP
-    if not consumers:
-        return shares[op].obp
-    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
-    # that OBP = producer_obp_consumer_full + self-limited.
     return max(
-        _get_edge_share_breakdown_or_default(
-            producer=op,
-            consumer=c,
-            shares=shares,
-            edge_shares=edge_shares,
-        ).producer_obp_consumer_full
-        for c in consumers
+        breakdown.producer_obp_consumer_full
+        for breakdown in _breakdown_per_consumer(
+            op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares
+        )
+    )
+
+
+def blocked_by_full_consumer_share(
+    *, op: K, snapshot: Snapshot[K], next_ops: Adjacency[K]
+) -> float:
+    """Return the share of ``op``'s slot time a consumer held it back while
+    that consumer could not queue another task either."""
+    return max(
+        breakdown.producer_obp_consumer_queue_full
+        for breakdown in _breakdown_per_consumer(
+            op=op,
+            shares=snapshot.shares,
+            next_ops=next_ops,
+            edge_shares=snapshot.edge_shares,
+        )
     )
 
 
@@ -279,7 +310,49 @@ def why_should_not_upscale_bottleneck(
     return None
 
 
+def has_upstream_bottleneck(
+    *, op: K, snapshot: Snapshot[K], next_ops: Adjacency[K]
+) -> bool:
+    """Return whether any op upstream of ``op`` is a named bottleneck."""
+    return any(
+        _path_between(src=other, dst=op, next_ops=next_ops) is not None
+        for other, _ in snapshot.bottlenecks
+        if other is not op
+    )
+
+
 # --- pure analysis: helpers ------------------------------------------------
+
+
+def _breakdown_per_consumer(
+    *,
+    op: K,
+    shares: OpShares[K],
+    next_ops: Adjacency[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]],
+) -> List[EdgeOBPShareBreakdown]:
+    """Return the breakdown of each edge from ``op`` to a consumer. Without
+    consumers, return one that counts all of ``op``'s output backpressure as
+    blocked."""
+    consumers = next_ops[op]
+    if not consumers:
+        return [_all_blocked_breakdown(obp=shares[op].obp)]
+    return [
+        _get_edge_share_breakdown_or_default(
+            producer=op, consumer=c, shares=shares, edge_shares=edge_shares
+        )
+        for c in consumers
+    ]
+
+
+def _all_blocked_breakdown(*, obp: float) -> EdgeOBPShareBreakdown:
+    """Return a breakdown that counts all of ``obp`` as blocked by a full
+    consumer."""
+    return EdgeOBPShareBreakdown(
+        producer_obp_consumer_full=obp,
+        producer_obp_consumer_idle=0.0,
+        producer_obp_consumer_queue_full=obp,
+    )
 
 
 def _get_edge_share_breakdown_or_default(
@@ -300,10 +373,7 @@ def _get_edge_share_breakdown_or_default(
     #    it still records op shares (queued input counts as unstaffed slot time)
     #    but has an empty edge share. Therefore, its ``obp`` is 0.
     # 2. The consumer has completed: its edge windows are dropped with it.
-    return EdgeOBPShareBreakdown(
-        producer_obp_consumer_full=shares[producer].obp,
-        producer_obp_consumer_idle=0.0,
-    )
+    return _all_blocked_breakdown(obp=shares[producer].obp)
 
 
 def _build_edges(
@@ -437,6 +507,70 @@ def _path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]
 # --- sampling --------------------------------------------------------------
 
 
+class _WorkTotals(NamedTuple):
+    """One op's running totals at time ``t``, for ``Snapshot.waiting_for_input_shares``."""
+
+    t: float
+    # Slot-seconds of capacity.
+    slot_s: float
+    # Slot-seconds holding a task on an actor not output-backpressured.
+    occupied_slot_s: float
+    # Seconds tasks spent computing the blocks below.
+    compute_s: float
+    # Output blocks tasks have finished.
+    num_blocks_finished: int
+
+
+def waiting_for_input_share(
+    *,
+    start: _WorkTotals,
+    end: _WorkTotals,
+    max_block_fraction_of_window: float = 0.25,
+) -> Optional[float]:
+    """Return the share of slot time an op's slots had a task but were not
+    computing, mostly because the task's input was still being fetched.
+
+    One slot over a window::
+
+        task submitted                   task done
+        |                                |
+        | fetch input  | compute         | no task |
+        |<-- waiting ->|<-- compute_s -->|         |
+        |<------- occupied_slot_s ------>|         |
+        |<---------------- slot_s ---------------->|
+
+        waiting = occupied_slot_s - compute_s
+        share   = waiting / slot_s
+
+    A task still in the op's queue occupies no slot.
+
+    Args:
+        start: The op's totals at the start of the window.
+        end: The op's totals at the end of the window.
+        max_block_fraction_of_window: The longest an average block may take to
+            compute, as a fraction of the window.
+
+    Returns:
+        The share, at least 0. None if the op had no slot time, finished no
+        block, or its blocks take longer than ``max_block_fraction_of_window``.
+    """
+    window_s = end.t - start.t
+    slot_s = end.slot_s - start.slot_s
+    occupied_slot_s = end.occupied_slot_s - start.occupied_slot_s
+    compute_s = end.compute_s - start.compute_s
+    num_blocks_finished = end.num_blocks_finished - start.num_blocks_finished
+    if slot_s <= 0 or num_blocks_finished <= 0:
+        return None
+    # Long blocks make the share unreliable: compute time only counts once a
+    # block is done, so an unfinished block reads as waiting. They also lose
+    # little to a gap between tasks, so skip them.
+    avg_compute_s_per_block = compute_s / num_blocks_finished
+    if avg_compute_s_per_block > max_block_fraction_of_window * window_s:
+        return None
+    waiting_s = max(0.0, occupied_slot_s - compute_s)
+    return waiting_s / slot_s
+
+
 class _OpSample(NamedTuple):
     """One op's slot time over one interval of ``dt`` seconds. See
     ``bottleneck_observer.md`` for how each field relates to ``SlotUsage``.
@@ -458,6 +592,7 @@ class _EdgeSample(NamedTuple):
     slot_s: float
     blocked_s: float
     self_limited_s: float
+    queue_full_s: float
 
 
 class OpShareWindow:
@@ -539,11 +674,23 @@ class OpShareWindow:
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
+    def unstarved_slots(self) -> Optional[float]:
+        """Return the average number of slots not starved over the window, or
+        None until a full window has been seen."""
+        if self._span_s < self.window_s:
+            return None
+        return (
+            sum(sample.slot_s - sample.starved_s for sample in self._samples)
+            / self._span_s
+        )
+
 
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
     with the parts output-backpressured while the consumer was saturated
-    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``)."""
+    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``),
+    and the saturated part while its queue was full too
+    (``producer_obp_consumer_queue_full``)."""
 
     def __init__(self, window_s: float):
         assert window_s > 0
@@ -552,7 +699,13 @@ class EdgeShareWindow:
         self._span_s = 0.0
 
     def record(
-        self, *, dt: float, slot_s: float, blocked_s: float, self_limited_s: float
+        self,
+        *,
+        dt: float,
+        slot_s: float,
+        blocked_s: float,
+        self_limited_s: float,
+        queue_full_s: float,
     ) -> None:
         """Record one interval.
 
@@ -570,6 +723,8 @@ class EdgeShareWindow:
             self_limited_s: Output-backpressured slot-seconds while the
                 consumer had an idle slot, so the producer's own output budget
                 held it back.
+            queue_full_s: The part of ``blocked_s`` while the consumer could
+                not queue another task either.
         """
         if dt <= 0:
             return
@@ -579,6 +734,7 @@ class EdgeShareWindow:
                 slot_s=slot_s,
                 blocked_s=blocked_s,
                 self_limited_s=self_limited_s,
+                queue_full_s=queue_full_s,
             )
         )
         self._span_s += dt
@@ -600,6 +756,10 @@ class EdgeShareWindow:
                 sample.self_limited_s for sample in self._samples
             )
             / slot_s,
+            producer_obp_consumer_queue_full=sum(
+                sample.queue_full_s for sample in self._samples
+            )
+            / slot_s,
         )
 
 
@@ -616,11 +776,25 @@ class BottleneckObserver:
         min_severity: float = SIZER_BOTTLENECK_MIN_SEVERITY,
     ):
         self.window_s = window_s
+        # Seconds to look back for signals that ``window_s`` is too short for:
+        # - ``Snapshot.waiting_for_input_shares``: compute time is only known
+        #   once a block is done, so a window close to the time one block takes
+        #   reads mostly noise.
+        # - ``Snapshot.peak_unstarved_actors``: a lull can outlast ``window_s``.
+        self._long_window_s = 6 * window_s
         self._profiles = profiles
         self._clock = clock
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
+        # Each op's (tick time, actors not starved) over the last
+        # ``_long_window_s``.
+        self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
+        # Each op's cumulative ``_WorkTotals.occupied_slot_s``.
+        self._occupied_slot_s: Dict["EAPMO", float] = {}
+        # Each op's totals at each tick, back to the newest one at least
+        # ``_long_window_s`` old.
+        self._work_totals: Dict["EAPMO", Deque[_WorkTotals]] = {}
         # Last read of each op's cumulative (busy-slot, slot) seconds.
         self._last_integrals: Dict["EAPMO", Tuple[float, float]] = {}
         self._last_t: Optional[float] = None
@@ -633,6 +807,8 @@ class BottleneckObserver:
         warmup)."""
         self._windows.clear()
         self._edge_windows.clear()
+        self._unstarved_actors.clear()
+        self._work_totals.clear()
 
     def observe(self, topology: "Topology") -> None:
         now = self._clock()
@@ -645,7 +821,13 @@ class BottleneckObserver:
         dispatchable: Dict["EAPMO", bool] = {}
         for op in self._profiles.actor_pool_ops:
             if op.has_completed():
-                for per_op in (self._windows, self._last_integrals):
+                for per_op in (
+                    self._windows,
+                    self._last_integrals,
+                    self._unstarved_actors,
+                    self._occupied_slot_s,
+                    self._work_totals,
+                ):
                     per_op.pop(op, None)
                 for edge in [e for e in self._edge_windows if op in e]:
                     del self._edge_windows[edge]
@@ -662,9 +844,15 @@ class BottleneckObserver:
         # 3. Joint per-edge shares: at this moment, is the consumer saturated
         # (no idle slot, or input queued with no actor)? The producer's
         # output-backpressured slots count as blocked by it if so, otherwise
-        # the producer is held back by the their own budget.
+        # the producer is held back by its own budget. Separately, record
+        # whether the consumer's queue was full too. ``bottleneck_observer.md``
+        # says which decision uses which.
         saturated = {
             op: usage.idle_slots <= 0 if usage.slots > 0 else queued[op] > 0
+            for op, usage in usages.items()
+        }
+        queue_full = {
+            op: saturated[op] and usage.free_queue_positions <= 0
             for op, usage in usages.items()
         }
         for producer, usage in usages.items():
@@ -683,6 +871,7 @@ class BottleneckObserver:
                     slot_s=slot_s[producer],
                     blocked_s=blocked_s,
                     self_limited_s=obp_s - blocked_s,
+                    queue_full_s=obp_s if queue_full[consumer] else 0.0,
                 )
 
     def _record_op(
@@ -730,7 +919,39 @@ class BottleneckObserver:
             starved_s=starved_s,
             unstaffed=usage.serving_actors == 0 and queued > 0,
         )
+        self._occupied_slot_s[op] = self._occupied_slot_s.get(op, 0.0) + non_obp_busy_s
         return slot_s
+
+    def _record_work_totals(self) -> None:
+        """Record each op's running totals, for ``_waiting_for_input_shares``."""
+        now = self._clock()
+        for op, (_, slot_s) in self._last_integrals.items():
+            history = self._work_totals.setdefault(op, deque())
+            history.append(
+                _WorkTotals(
+                    t=now,
+                    slot_s=slot_s,
+                    occupied_slot_s=self._occupied_slot_s[op],
+                    compute_s=op.metrics.block_generation_time,
+                    num_blocks_finished=op.metrics.num_task_outputs_generated,
+                )
+            )
+            while len(history) > 1 and history[1].t <= now - self._long_window_s:
+                history.popleft()
+
+    def _record_unstarved_actors(self) -> None:
+        """Record how many actors' worth of slot time each op spent not
+        starved over its window, and drop the records older than
+        ``_long_window_s``."""
+        now = self._clock()
+        for op, window in self._windows.items():
+            unstarved_slots = window.unstarved_slots()
+            if unstarved_slots is None:
+                continue
+            history = self._unstarved_actors.setdefault(op, deque())
+            history.append((now, unstarved_slots / op.actor_pool.slots_per_actor()))
+            while history[0][0] < now - self._long_window_s:
+                history.popleft()
 
     def snapshot(self) -> Snapshot["EAPMO"]:
         shares: OpShares["EAPMO"] = {}
@@ -743,7 +964,7 @@ class BottleneckObserver:
             joint = window.shares()
             if joint is not None:
                 edge_shares[edge] = joint
-        return analyze(
+        snapshot = analyze(
             shares=shares,
             prev_ops=self._profiles.prev_ops,
             next_ops=self._profiles.next_ops,
@@ -752,9 +973,32 @@ class BottleneckObserver:
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
+        return replace(
+            snapshot,
+            peak_unstarved_actors={
+                op: _average_of_highest([actors for _, actors in history])
+                for op, history in self._unstarved_actors.items()
+            },
+            waiting_for_input_shares=self._waiting_for_input_shares(),
+        )
+
+    def _waiting_for_input_shares(self) -> Dict["EAPMO", float]:
+        """Return each op's ``waiting_for_input_share`` over the last window. An op
+        without a full window, or that cannot be measured, is missing."""
+        waits: Dict["EAPMO", float] = {}
+        for op, history in self._work_totals.items():
+            if history[-1].t - history[0].t < self._long_window_s:
+                continue
+            # None means the share is unreliable, so leave the op out.
+            wait = waiting_for_input_share(start=history[0], end=history[-1])
+            if wait is not None:
+                waits[op] = wait
+        return waits
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
+        self._record_unstarved_actors()
+        self._record_work_totals()
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",
@@ -767,6 +1011,22 @@ class BottleneckObserver:
             ),
         )
         return snapshot
+
+
+def _average_of_highest(readings: Sequence[float], *, fraction: float = 0.1) -> float:
+    """Return the average of the highest ``fraction`` of ``readings``, and of at
+    least one reading.
+
+    Args:
+        readings: At least one value, in any order.
+        fraction: The part of ``readings`` to average, so that a single high
+            reading does not set the result alone.
+
+    Returns:
+        The average. With few readings, this is the highest one.
+    """
+    num_highest = max(1, round(len(readings) * fraction))
+    return sum(heapq.nlargest(num_highest, readings)) / num_highest
 
 
 def _display_names(
@@ -799,6 +1059,7 @@ def format_snapshot(
     edges = ", ".join(
         f"{name(e.producer)}->{name(e.consumer)} "
         f"blocked={e.shares.producer_obp_consumer_full:.2f}"
+        f"/qfull={e.shares.producer_obp_consumer_queue_full:.2f}"
         f"/self={e.shares.producer_obp_consumer_idle:.2f}"
         f"/starved={snapshot.shares[e.consumer].starved:.2f} [{e.arrow.value}]"
         for e in snapshot.edges
@@ -807,6 +1068,11 @@ def format_snapshot(
         f"{name(op)} busy={s.busy:.2f} obp={s.obp:.2f} starved={s.starved:.2f} "
         f"n={sizes.get(op, 0)}"
         + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
+        + (
+            f" waiting_for_input={snapshot.waiting_for_input_shares[op]:.2f}"
+            if op in snapshot.waiting_for_input_shares
+            else ""
+        )
         for op, s in snapshot.shares.items()
     )
     return f"bottlenecks=[{bottlenecks}] | edges=[{edges}] | ops=[{ops}]"

@@ -54,7 +54,8 @@ class OpRule(enum.Enum):
     # From the bottleneck snapshot.
     UPSCALE_BOTTLENECK = "upscale a bottleneck"
     UPSCALE_BUSY = "upscale a busy op while no bottleneck is named"
-    DOWNSCALE_BLOCKED = "downscale an op blocked by its consumer"
+    UPSCALE_SUPPLIER = "upscale an op whose consumer, a bottleneck, waits for input"
+    DOWNSCALE_BLOCKED = "downscale an op blocked by a full consumer"
     DOWNSCALE_IDLE = "downscale an idle op"
     NONE = "no change"
 
@@ -64,6 +65,7 @@ class OpRule(enum.Enum):
 STEP_RULE_DIRECTION: Dict[OpRule, Direction] = {
     OpRule.UPSCALE_BOTTLENECK: Direction.UP,
     OpRule.UPSCALE_BUSY: Direction.UP,
+    OpRule.UPSCALE_SUPPLIER: Direction.UP,
     OpRule.DOWNSCALE_BLOCKED: Direction.DOWN,
     OpRule.DOWNSCALE_IDLE: Direction.DOWN,
 }

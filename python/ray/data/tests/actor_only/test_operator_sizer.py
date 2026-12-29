@@ -159,6 +159,7 @@ def _views_from_fake_ops(monkeypatch):
 class _FakeMetrics:
     def __init__(self):
         self.num_task_outputs_generated = 0
+        self.block_generation_time = 0.0
         self.num_task_inputs_processed = 0
         self.num_outputs_taken = 0
         self.num_tasks_finished = 0
@@ -228,6 +229,7 @@ class _FakePool:
         self.pending = pending
         self.in_flight = in_flight
         self.concurrency = concurrency
+        self.tasks_in_flight_limit = self.max_tasks_in_flight_per_actor()
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -302,6 +304,15 @@ class _FakePool:
 
     def max_actor_concurrency(self):
         return self.concurrency
+
+    def slots_per_actor(self):
+        return self.concurrency
+
+    def max_tasks_in_flight_per_actor(self):
+        return 2 * self.concurrency
+
+    def set_current_tasks_in_flight_limit(self, num_tasks):
+        self.tasks_in_flight_limit = num_tasks
 
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
@@ -471,6 +482,7 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
             obp_busy_slots=0,
             busy_slots=0,
             busy_slot_seconds=0.0,
+            free_queue_positions=0,
         )
 
     def min_max_resource_requirements(self):
