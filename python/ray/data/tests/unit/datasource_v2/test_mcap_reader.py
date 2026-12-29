@@ -38,6 +38,7 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
 from ray.data._internal.datasource_v2.formats.mcap.mcap_scanner import MCAPScanner
 from ray.data._internal.datasource_v2.formats.mcap.mcap_summary import message_row_id
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data.tests.unit.datasource_v2.mcap_testing import (
     BASE_TIME,
     CHUNKED_FILE_MESSAGES,
@@ -182,7 +183,8 @@ def read_task_with(scanner, datasource, max_errored_blocks=1):
     task = as_read_task(*list_manifests(datasource, preserve_order=True))
     tables = []
     with pytest.raises(Exception) as error:
-        for table in scanner.create_reader().read(task):
+        # The read operator runs the reader with unpickling forbidden.
+        for table in guard_iterator(lambda: scanner.create_reader().read(task)):
             tables.append(table)
     return tables, error.value
 
@@ -353,6 +355,20 @@ def test_one_error_names_the_corrupt_chunks_and_the_messages_that_are_not_json(
         f"2 messages that are not valid JSON (first: row id {first_row_id}) of "
         f"MCAP file {b!r}: ZstdError: "
     )
+
+
+def test_a_file_of_json_with_no_common_type_fails_only_its_own_read(
+    tmp_path, restore_max_errored_blocks
+):
+    a, b, c = write_task_files(tmp_path, bad=set())
+    messages = round_robin_messages(CHUNKED_FILE_MESSAGES)
+    messages[5]["data"] = {"seq": "five"}
+    write_mcap(b, messages)
+
+    tables, error = read_one_task([a, b, c])
+
+    assert rows_of(tables) == file_rows(a) + file_rows(c)
+    assert "of one block have no common Arrow type" in str(error)
 
 
 LIMIT = 4  # rows a limited read asks for

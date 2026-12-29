@@ -24,7 +24,9 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.formats.mcap.mcap_chunks import _Selected
 from ray.data._internal.datasource_v2.formats.mcap.mcap_options import ROW_ID_COLUMN
 from ray.data._internal.datasource_v2.formats.mcap.mcap_summary import message_row_id
+from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
 from ray.data._internal.tensor_extensions.arrow import convert_to_pyarrow_array
+from ray.data._internal.untrusted_unpickling import is_unpickling_forbidden
 
 if TYPE_CHECKING:
     from mcap.records import Channel, Schema
@@ -496,9 +498,28 @@ class _MessageTableBuilder:
         if self._json_values is not None:
             # Ray's converter infers a struct from the decoded values.
             # Blocks whose structs differ are unified downstream with nulls.
-            return convert_to_pyarrow_array(self._json_values, "data")
+            return json_values_array(self._json_values, "of one block")
         assert self._payloads is not None
         return self._payloads.finish()
+
+
+def json_values_array(values: List[Any], where: str) -> pa.Array:
+    """Type decoded JSON ``values`` as Ray's converter does.
+
+    Values with no common Arrow type make the converter fall back to pickled
+    objects, which a read refuses. Raise an error that says so instead, as a
+    ``ValueError`` so that a read task skips the file like other bad data.
+    ``where`` says which messages, for the error.
+    """
+    array = convert_to_pyarrow_array(values, "data")
+    if isinstance(array.type, ArrowPythonObjectType) and is_unpickling_forbidden():
+        raise ValueError(
+            f"The JSON messages {where} have no common Arrow type: a field "
+            f"holds values of different types (a number in one message and a "
+            f"string in another, for example). Select topics whose messages "
+            f"share one structure with 'topics' or 'message_types'."
+        )
+    return array
 
 
 def _dictionary_column(
