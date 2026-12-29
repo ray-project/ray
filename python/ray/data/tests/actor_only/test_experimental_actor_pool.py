@@ -62,6 +62,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
     ScaleDownRequest,
     ScaleUpRequest,
 )
+from ray.data._internal.output_buffer import OutputBlockSizeOption
 from ray.data._internal.util import MiB
 from ray.data.block import UNKNOWN_NODE_ID, Block, BlockMetadata
 from ray.data.context import DataContext
@@ -1855,12 +1856,18 @@ def _make_actor_op(
     compute_strategy: Optional[ActorPoolStrategy] = None,
     generator_backpressure_disabled: bool = False,
     is_read_op: bool = False,
+    output_block_size_option: Optional[OutputBlockSizeOption] = None,
 ) -> ExperimentalActorPoolMapOperator:
     """Build a real ExperimentalActorPoolMapOperator the way the planner does."""
     ctx = DataContext.get_current()
     input_op = InputDataBuffer(ctx, input_data=[])
     transformer = MapTransformer(
-        [BlockMapTransformFn(lambda blocks, _ctx: iter(blocks))]
+        [
+            BlockMapTransformFn(
+                lambda blocks, _ctx: iter(blocks),
+                output_block_size_option=output_block_size_option,
+            )
+        ]
     )
     return ExperimentalActorPoolMapOperator(
         map_transformer=transformer,
@@ -2061,6 +2068,35 @@ def test_create_task_context_clamps_block_size_to_configured_target(
     ):
         ctx = op._create_task_context(actor)
     assert ctx.target_max_block_size_override == expected
+
+
+@pytest.mark.parametrize(
+    "output_block_size_option",
+    [
+        pytest.param(
+            OutputBlockSizeOption(target_num_rows_per_block=100), id="row_target"
+        ),
+        pytest.param(
+            OutputBlockSizeOption(target_num_bytes_per_block=64 * MiB),
+            id="byte_target",
+        ),
+    ],
+)
+def test_create_task_context_keeps_a_transform_s_own_block_target(
+    restore_data_context, monkeypatch, output_block_size_option
+):
+    """Budget-based sizing leaves alone a transform with its own row or byte
+    target, such as StreamingRepartition: overriding it would replace the
+    target the user asked for."""
+    monkeypatch.setattr(op_mod, "BUDGET_BASED_BLOCK_SIZING", True)
+    restore_data_context.target_max_block_size = 10 * MiB
+    op = _make_actor_op(
+        {"num_cpus": 1}, output_block_size_option=output_block_size_option
+    )
+    with mock.patch.object(op.actor_pool, "output_bytes_limit") as output_limit:
+        ctx = op._create_task_context(mock.Mock(name="actor"))
+    output_limit.assert_not_called()
+    assert ctx.target_max_block_size_override is None
 
 
 def test_ray_remote_args_fn_must_only_assign_a_placement_group():
