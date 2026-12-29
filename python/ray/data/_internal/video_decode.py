@@ -496,16 +496,26 @@ def get_frames_in_runs(decoder: "VideoDecoder", indices: List[int]) -> "FrameBat
     if len(runs) == 1 and indices == list(range(runs[0][0], runs[0][1] + 1)):
         # One run, in order, as lerobot asks for a file's frames: no copy.
         return _decode_run(decoder, *runs[0], begin=begin, period=period)
-    decoded: Dict[int, Tuple["FrameBatch", int]] = {}
+    decoded = [
+        _decode_run(decoder, first, last, begin=begin, period=period)
+        for first, last in runs
+    ]
+    # Each index's row in the runs laid end to end.
+    row_of: Dict[int, int] = {}
     for first, last in runs:
-        run = _decode_run(decoder, first, last, begin=begin, period=period)
-        for row in range(last - first + 1):
-            decoded[first + row] = (run, row)
-    rows = [decoded[index] for index in indices]
+        for index in range(first, last + 1):
+            row_of[index] = len(row_of)
+    rows = torch.as_tensor([row_of[index] for index in indices])
+
+    def take(name: str) -> "torch.Tensor":
+        parts = [getattr(run, name) for run in decoded]
+        joined = parts[0] if len(parts) == 1 else torch.cat(parts)
+        return joined.index_select(0, rows.to(joined.device))
+
     return FrameBatch(
-        data=torch.stack([run.data[row] for run, row in rows]),
-        pts_seconds=torch.stack([run.pts_seconds[row] for run, row in rows]),
-        duration_seconds=torch.stack([run.duration_seconds[row] for run, row in rows]),
+        data=take("data"),
+        pts_seconds=take("pts_seconds"),
+        duration_seconds=take("duration_seconds"),
     )
 
 
@@ -606,12 +616,17 @@ def _redecode_lost_frames(
         return
     found = _index_of(batch.pts_seconds, begin=begin, period=period)
     lost = sorted({i for i, at in zip(indices, found) if at != i})
+    if not lost:
+        return
+    rows_of: Dict[int, List[int]] = {}
+    for row, index in enumerate(indices):
+        rows_of.setdefault(index, []).append(row)
     for first, last in _runs(lost):
         run = _decode_run(
             decoder, first, last, begin=begin, period=period, from_first=False
         )
-        for row, index in enumerate(indices):
-            if first <= index <= last:
+        for index in range(first, last + 1):
+            for row in rows_of[index]:
                 batch.data[row] = run.data[index - first]
                 batch.pts_seconds[row] = run.pts_seconds[index - first]
                 batch.duration_seconds[row] = run.duration_seconds[index - first]
