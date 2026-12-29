@@ -17,6 +17,9 @@ from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     _read_schema,
     read_file_table_metadata,
 )
+from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
+    parse_describe_formatted,
+)
 from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_to_arrow
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
@@ -100,6 +103,20 @@ def test_metadata_preserves_column_name_whitespace(file_format):
     assert table.schema.names == names
     assert all(field.type == pa.int64() for field in table.schema)
     assert all(field.metadata == {b"hive_type": b"bigint"} for field in table.schema)
+
+
+def test_describe_preserves_property_order_and_literal_values():
+    rows = _metadata(properties={"Field.Delim": "\t "})
+    rows.extend(
+        [
+            ("Storage Desc Params:", None, None),
+            ("field.delim", ",", None),
+            ("", "field.delim", "\t"),
+        ]
+    )
+    metadata = parse_describe_formatted(rows)
+    assert metadata.table_properties == [("Field.Delim", "\t ")]
+    assert metadata.serde_properties == [("field.delim", ","), ("field.delim", "\t")]
 
 
 def test_serde_transactional_key_is_not_a_table_transaction_flag():
@@ -243,6 +260,11 @@ def test_invalid_session_settings_precede_file_planning(
         ],
         _metadata()[:3] + [("# Partition Information", None, None)],
         _metadata(table_type="VIRTUAL_VIEW"),
+        pytest.param(
+            [row for row in _metadata("parquet") if row[0] != "InputFormat:"]
+            + [row for row in _metadata("orc") if row[0] == "InputFormat:"],
+            id="orc_input_with_parquet_serde",
+        ),
         _metadata()[:-1],
         [row for row in _metadata() if row[0] != "Location:"],
         *[

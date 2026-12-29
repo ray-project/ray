@@ -8,7 +8,6 @@ from dataclasses import (
     dataclass,
     field as dataclass_field,
     fields as dataclass_fields,
-    replace,
 )
 from typing import (
     Any,
@@ -37,7 +36,19 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import _connect
-from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_to_arrow
+from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
+    HiveFileTable,
+    normalized_properties,
+    parse_describe_formatted,
+)
+from ray.data._internal.datasource_v2.formats.hive.hive_orc import (
+    ORC_FORMAT,
+    apply_orc_settings,
+)
+from ray.data._internal.datasource_v2.formats.hive.hive_parquet import (
+    PARQUET_FORMAT,
+    validate_parquet_settings,
+)
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (
@@ -61,43 +72,7 @@ from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
-_FORMATS = {
-    (
-        "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
-        "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
-    ): "parquet",
-    (
-        "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
-        "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
-    ): "orc",
-}
-
-
-@dataclass(frozen=True)
-class HiveFileTable:
-    """Validated nonpartitioned file table; contains no HS2 connection."""
-
-    location: str
-    file_format: str
-    schema: pa.Schema
-    force_positional_evolution: bool = False
-    tolerate_missing_schema: bool = True
-    schema_evolution_case_sensitive: bool = False
-
-
-def _read_hive_setting(cursor, option: str, default=None):
-    """Read one setting from the metadata cursor's actual HS2 session."""
-    cursor.execute(f"SET {option}")
-    rows = cursor.fetchall()
-    if len(rows) != 1 or len(rows[0]) != 1:
-        raise ValueError(f"Cannot determine Hive setting {option}")
-    text = str(rows[0][0]).strip()
-    if text == f"{option} is undefined":
-        return default
-    key, separator, value = text.partition("=")
-    if key.strip() != option or not separator:
-        raise ValueError(f"Cannot determine Hive setting {option}")
-    return value.strip().lower()
+_FORMATS = {PARQUET_FORMAT: "parquet", ORC_FORMAT: "orc"}
 
 
 def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
@@ -112,48 +87,12 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         cursor = connection.cursor(user=spec.user)
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
         metadata = _parse_file_table(cursor.fetchall())
+        # Each Impyla cursor opens a separate session. Keep the factory's
+        # overrides by reading settings on the DESCRIBE cursor.
         if metadata.file_format == "parquet":
-            value = _read_hive_setting(cursor, "parquet.column.index.access", "false")
-            if value not in ("true", "false"):
-                raise ValueError("Cannot determine Hive Parquet column mapping mode")
-            if value == "true":
-                raise ValueError(
-                    "Hive direct-read does not support Parquet positional column access"
-                )
-        if metadata.file_format == "orc":
-            # Impyla opens a separate HS2 session for each cursor. Query this
-            # setting on the metadata cursor, including its factory overrides.
-            value = _read_hive_setting(cursor, "orc.force.positional.evolution")
-            if value not in ("true", "false"):
-                raise ValueError("Cannot determine Hive ORC positional mapping mode")
-            level = _read_hive_setting(
-                cursor, "orc.force.positional.evolution.level", "1"
-            )
-            if level != "1":
-                raise ValueError(
-                    "Hive direct-read supports only top-level ORC positional evolution"
-                )
-            evolution = _read_hive_setting(cursor, "hive.exec.schema.evolution")
-            if evolution != "true":
-                raise ValueError("Hive direct-read requires ORC schema evolution")
-            tolerate = _read_hive_setting(cursor, "orc.tolerate.missing.schema")
-            if tolerate is None:
-                tolerate = _read_hive_setting(
-                    cursor, "hive.exec.orc.tolerate.missing.schema", "true"
-                )
-            if tolerate not in ("true", "false"):
-                raise ValueError("Cannot determine Hive ORC missing schema mode")
-            case_sensitive = _read_hive_setting(
-                cursor, "orc.schema.evolution.case.sensitive", "true"
-            )
-            if case_sensitive not in ("true", "false"):
-                raise ValueError("Cannot determine Hive ORC name matching mode")
-            metadata = replace(
-                metadata,
-                force_positional_evolution=value == "true",
-                tolerate_missing_schema=tolerate == "true",
-                schema_evolution_case_sensitive=case_sensitive == "true",
-            )
+            validate_parquet_settings(cursor)
+        elif metadata.file_format == "orc":
+            return apply_orc_settings(cursor, metadata)
         return metadata
     finally:
         # A close failure must not mask the metadata lookup's original error.
@@ -164,53 +103,12 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
             connection.close()
 
 
-def _parse_file_table(rows) -> HiveFileTable:
-    columns: List[pa.Field] = []
-    details: Dict[str, str] = {}
-    table_properties: Dict[str, str] = {}
-    serde_properties: Dict[str, str] = {}
-    in_columns = True
-    properties: Optional[Dict[str, str]] = None
-    for row in rows:
-        if len(row) < 3:
-            raise ValueError("Hive direct-read requires complete table metadata")
-        key, value, comment = (
-            "" if item is None else str(item).strip() for item in row[:3]
-        )
-        if key.startswith("# Partition Information"):
-            raise ValueError("Hive direct-read does not yet support partitioned tables")
-        if key.startswith("# Detailed Table Information"):
-            in_columns = False
-        if key.startswith("#"):
-            if in_columns and not (key == "# col_name" and value == "data_type"):
-                raise ValueError("Unsupported Hive column metadata header")
-            properties = None
-            continue
-        if not key and not value:
-            continue
-        if in_columns:
-            if not key or not value:
-                raise ValueError("Hive direct-read requires complete column metadata")
-            columns.append(
-                pa.field(
-                    # DESCRIBE preserves literal column names, including spaces.
-                    str(row[0]),
-                    hive_type_to_arrow(value),
-                    metadata={b"hive_type": value.encode()},
-                )
-            )
-        elif key == "Table Parameters:":
-            properties = table_properties
-        elif key == "Storage Desc Params:":
-            properties = serde_properties
-        elif key.endswith(":"):
-            properties = None
-            details[key] = value
-        elif properties is not None:
-            if key:
-                properties[key.casefold()] = value
-            else:
-                properties[value.casefold()] = comment
+def _parse_file_table(rows: Iterable[Tuple[Any, ...]]) -> HiveFileTable:
+    metadata = parse_describe_formatted(rows)
+    columns = metadata.columns
+    details = metadata.details
+    table_properties = normalized_properties(metadata.table_properties)
+    serde_properties = normalized_properties(metadata.serde_properties)
 
     if details.get("Table Type:") not in ("MANAGED_TABLE", "EXTERNAL_TABLE"):
         raise ValueError("Hive direct-read requires a managed or external file table")
