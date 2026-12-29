@@ -455,11 +455,6 @@ class StreamingExecutor(Executor, threading.Thread):
                     "recover from such losses, start Ray with ray.init(job_config="
                     "JobConfig(_disable_job_level_lineage_reconstruction=True))."
                 )
-        else:
-            # Actor-only operators switch their DataContext to grouped
-            # block + metadata yields. If the same context later runs with the
-            # backend off, workers must go back to one object per yield.
-            self._data_context._use_grouped_streaming_generator_yields = False
 
         self._resource_manager = ResourceManager(
             self._topology,

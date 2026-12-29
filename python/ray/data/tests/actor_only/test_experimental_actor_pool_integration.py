@@ -82,6 +82,10 @@ class _FakeResourceBank(ResourceBankBase):
         pass
 
     @override
+    def is_block_moved(self, *, ref: ObjectRef[Any]) -> bool:
+        return False
+
+    @override
     def deregister_actor(self, actor_id) -> None:
         pass
 

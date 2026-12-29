@@ -275,7 +275,8 @@ class _ExperimentalActorState:
 
     # Per-actor input admission (see
     # ``_ExperimentalActorPool._is_available_for_scheduling``): the actor
-    # accepts another task while ``num_tasks_in_flight < max_tasks_in_flight``.
+    # accepts another task while ``num_tasks_in_flight < max_tasks_in_flight``
+    # and ``num_input_bytes_in_flight < default_max_num_output_bytes``.
     max_tasks_in_flight: int
 
     latest_task_submission_ts: float

@@ -12,6 +12,14 @@ protocol:
   ``task_pull_request``s that bound how much generator output the executor may
   pull per actor.
 
+- **Output grants**: an actor yields a block only while the actor has output
+  room. ``send_output_grants`` grants more room as downstream operators consume
+  the actor's outputs (see ``output_grants.py``).
+
+- **Moves**: Ray Core moves the outputs of an operator into the consumer if
+  ``ConfigureConsumeOnceOutputs`` chooses the operator. A moved block stops
+  counting against the producer when the operator submits the consumer's task.
+
 - **Draining**: the pool owns the drain lifecycle; the operator keeps the
   output queue in sync (``_sync_draining_priorities`` prioritizes draining
   actors' blocks so the outputs the ResourceBank still counts against them are
@@ -30,13 +38,13 @@ import inspect
 import logging
 import math
 import time
-import types
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
+    Callable,
     DefaultDict,
     Dict,
     FrozenSet,
@@ -60,6 +68,7 @@ if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
 
 import ray
+from ray import ObjectRefGenerator
 from ray._private.runtime_env.redaction import redact_runtime_env
 from ray.actor import ActorHandle
 from ray.data._internal.actor_autoscaler import AutoscalingActorPool
@@ -72,7 +81,6 @@ from ray.data._internal.execution.bundle_queue import BaseBundleQueue
 from ray.data._internal.execution.execution_flags import (
     BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
     BUDGET_BASED_BLOCK_SIZING,
-    CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
     PER_ACTOR_INPUT_BACKPRESSURE_LIMIT,
     PER_ACTOR_OUTPUT_BACKPRESSURE_LIMIT,
     PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT,
@@ -104,9 +112,12 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
     ResourceBankBase,
-    _prebuffer_blocks_from_object_cap,
 )
-from ray.data._internal.execution.util import memory_string, merge_label_selector
+from ray.data._internal.execution.util import (
+    FireAndForgetRunner,
+    memory_string,
+    merge_label_selector,
+)
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
     _ActorOnlyOpMetrics,
 )
@@ -124,12 +135,20 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.operators.placement_constraints import (
     PlacementConstraint,
 )
+from ray.data._internal.experimental.execution.output_grants import (
+    OUTPUT_GRANT_CONCURRENCY_GROUP,
+    OUTPUT_GRANT_CONCURRENCY_GROUP_SIZE,
+    ExecutorGrantLedger,
+    OutputRoom,
+    OutputWindowMapWorker,
+)
 from ray.data._internal.experimental.execution.withheld_deadlock import (
     ActorWaits,
     PlanWaits,
     WithheldDeadlock,
     find_withheld_deadlock,
 )
+from ray.data._internal.logical.operators.map_operator import StreamingRepartition
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.exceptions import ActorUnschedulableError, RayActorError
@@ -171,50 +190,6 @@ _NODE_ID_LABEL_KEY: str = ray._raylet.RAY_NODE_ID_KEY
 def _ref_hex(ref: BlockRef) -> str:
     # pyrefly: ignore[missing-attribute]  # ``ray.types`` alias lacks ``hex``.
     return ref.hex()
-
-
-def _configure_map_worker_for_core_backpressure(
-    map_worker_cls: type, data_context: DataContext
-) -> type:
-    """Configure a map-worker class for the grouped yields the actor-only
-    backend's actor-wide generator cap counts against.
-
-    Wraps ``submit`` with ``_num_objects_per_yield`` so the block and its
-    metadata are reserved atomically against the actor-wide generator cap, and
-    flips the context flag that makes ``yield_block_with_stats`` produce the
-    matching grouped tuples on the worker.
-    """
-    if getattr(map_worker_cls.submit, "__ray_num_objects_per_yield__", None) == (
-        CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD
-    ):
-        data_context._use_grouped_streaming_generator_yields = True
-        return map_worker_cls
-    # Decorate a per-class copy of ``submit``: ``ray.method`` annotates the
-    # function object in place, and the inherited attribute is the function
-    # shared with ``_MapWorker`` -- mutating it would flip grouped yields on
-    # for every operator in the process, including ones created with the
-    # backend disabled.
-    base_submit = map_worker_cls.submit
-    submit_copy = types.FunctionType(
-        base_submit.__code__,
-        base_submit.__globals__,
-        base_submit.__name__,
-        base_submit.__defaults__,
-        base_submit.__closure__,
-    )
-    functools.update_wrapper(submit_copy, base_submit)
-    # ``update_wrapper`` records the original under ``__wrapped__``, and Ray's
-    # actor-class introspection follows it (``inspect.unwrap``) when it reads
-    # a method's ``@ray.method`` options -- it would find the base ``submit``
-    # with no grouped-yield annotation, and the worker's grouped tuples would
-    # then arrive as single objects. This copy IS the method; nothing to unwrap.
-    del submit_copy.__wrapped__  # pyrefly: ignore[missing-attribute]
-    submit_copy.__kwdefaults__ = base_submit.__kwdefaults__
-    map_worker_cls.submit = ray.method(
-        _num_objects_per_yield=CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
-    )(submit_copy)
-    data_context._use_grouped_streaming_generator_yields = True
-    return map_worker_cls
 
 
 def _redact_remote_args(ray_remote_args: Optional[Dict[str, Any]]) -> Any:
@@ -322,6 +297,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._withheld_wait_started: Dict[ActorId, float] = {}
         # Parsed once on first use: constraints are fixed for the op's lifetime.
         self._placement_constraint: Optional[PlacementConstraint] = None
+        # Tracks what the executor granted to, and read from, each actor.
+        # Sends grants and aborts off the scheduling loop. The executor owns the
+        # runner and injects the runner via ``set_background_runner``.
+        self._background_runner: Optional[FireAndForgetRunner] = None
+        self._output_grants = ExecutorGrantLedger(
+            first_room=self.actor_pool.first_output_room()
+        )
+        # The consumer of moved outputs, or None if this operator copies outputs.
+        # ``ConfigureConsumeOnceOutputs`` sets the consumer.
+        self._moved_outputs_consumer: Optional[ExperimentalActorPoolMapOperator] = None
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -557,6 +542,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
+        if self._moved_outputs_consumer is not None:
+            logger.info(
+                "%s moves its outputs into %s",
+                self.name,
+                self._moved_outputs_consumer.name,
+            )
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
@@ -569,11 +560,155 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     @override
     def _create_map_worker_cls(self, map_worker_cls_name: str) -> type:
-        # Grouped block+metadata yields, reserved atomically against the
-        # actor-wide generator cap this backend bounds output with.
-        return _configure_map_worker_for_core_backpressure(
-            super()._create_map_worker_cls(map_worker_cls_name), self.data_context
+        return type(map_worker_cls_name, (OutputWindowMapWorker,), {})
+
+    @override
+    def _extra_map_worker_kwargs(self) -> Dict[str, Any]:
+        return {"first_output_room": self.actor_pool.first_output_room()}
+
+    # --- moves ----------------------------------------------------------------
+
+    def set_moved_outputs_consumer(
+        self, consumer: Optional[ExperimentalActorPoolMapOperator]
+    ) -> None:
+        """Set the operator that takes the moved outputs.
+
+        Args:
+            consumer: The operator that takes the moved outputs, or None to copy
+                outputs.
+
+        NOTE: Only ``ConfigureConsumeOnceOutputs`` calls this method. A consumer
+        must pass each block, whole, to exactly one actor task.
+        """
+        self._moved_outputs_consumer = consumer
+
+    def _should_move_outputs(self) -> bool:
+        """Return whether a task submitted now produces moved outputs."""
+        consumer = self._moved_outputs_consumer
+        return consumer is not None and consumer.accepts_moved_inputs()
+
+    def accepts_moved_inputs(self) -> bool:
+        """Return whether this operator can take moved inputs now.
+
+        Returns:
+            False if this operator has an ``on_start`` hook that has not run yet.
+
+        NOTE: An ``on_start`` hook, for example of a ``Datasink`` write, may read
+        the first input in a normal task. Ray Core rejects a moved block there.
+        """
+        return self._on_start is None or self._on_start_called
+
+    def runs_streaming_repartition(self) -> bool:
+        """Return whether this operator runs a streaming repartition.
+
+        Returns:
+            True for a streaming repartition, alone or fused with other operators.
+        """
+        return any(
+            isinstance(logical_op, StreamingRepartition)
+            for logical_op in self._logical_operators
         )
+
+    # --- output grants --------------------------------------------------------
+
+    @override
+    def _on_output_read(self, task_index: int, output: RefBundle) -> None:
+        self._output_grants.on_output_read(
+            actor_id=self._actor_id_for_task(task_index),
+            task_id=self._task_ray_id[task_index].hex(),
+            num_bytes=output.size_bytes(),
+        )
+
+    def set_background_runner(self, runner: FireAndForgetRunner) -> None:
+        """Set the background runner that sends output grants and aborts, and kills
+        the pool's drained actors.
+
+        Args:
+            runner: The runner. The caller owns the runner and shuts it down.
+
+        NOTE: Without a runner, the operator and the pool make the calls inline.
+        """
+        self._background_runner = runner
+        self.actor_pool.set_background_runner(runner)
+
+    def _send_to_actors(self, send: Callable[[], Any]) -> None:
+        """Run actor calls off the scheduling loop.
+
+        Args:
+            send: Makes the actor calls.
+
+        NOTE: An actor call waits for a lock in Ray Core, which can stall the
+        scheduling loop. The delay is safe: grants are running totals, and an abort
+        only gives back room.
+        """
+        if self._background_runner is not None:
+            self._background_runner.submit(send)
+        else:
+            send()
+
+    def _on_task_completed_or_aborted(
+        self,
+        *,
+        actor: ActorHandle,
+        actor_id: ActorId,
+        task_id: str,
+        exception: Optional[Exception],
+    ) -> None:
+        """Tell the output grants that the executor stopped reading a task.
+
+        Args:
+            actor: The actor that ran the task.
+            actor_id: The logical id of the actor.
+            task_id: The Ray task that ended.
+            exception: The error of the task, or None if the task succeeded.
+
+        NOTE: Only lineage reconstruction stops reading a task early. Without
+        lineage reconstruction, the executor reads a failed task up to the task's
+        error, and Ray Core may re-run the task to recover a lost block. The actor
+        must not stop that run.
+        """
+        if exception is not None and self._lineage_tracker is not None:
+            read = self._output_grants.on_task_aborted(
+                actor_id=actor_id, task_id=task_id
+            )
+            self._send_to_actors(
+                functools.partial(actor.abort_task.remote, task_id, read)
+            )
+        else:
+            self._output_grants.on_task_completed(actor_id=actor_id, task_id=task_id)
+
+    def send_output_grants(self) -> None:
+        """Grant more output room to the actors that can use more room.
+
+        The executor calls this method once per scheduling step.
+
+        NOTE: This method skips an actor without tasks in flight, because the actor
+        yields nothing. The actor gets a grant in the step that submits a task.
+
+        NOTE: The executor doesn't wait for a grant to arrive. A grant to a dead
+        actor has no effect.
+        """
+        pool = self.actor_pool
+        grants: List[Tuple[ActorHandle, OutputRoom]] = []
+        for actor_id, actor in pool.actors_with_tasks_in_flight():
+            counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
+            grant = self._output_grants.next_grant(
+                actor_id=actor_id,
+                limit=OutputRoom(
+                    blocks=pool.output_count_limit(actor_id=actor_id),
+                    num_bytes=pool.output_bytes_limit(actor_id=actor_id),
+                ),
+                outstanding=OutputRoom(
+                    blocks=counts.pulled_blocks,
+                    num_bytes=counts.pulled_bytes,
+                ),
+            )
+            if grant is not None:
+                grants.append((actor, grant))
+        if grants:
+            self._send_to_actors(functools.partial(_send_grants, grants))
+        if self._output_grants.num_actors() > pool.num_running_actors():
+            self._output_grants.keep_only(set(pool.running_actor_ids()))
 
     @override
     def _apply_default_actor_task_remote_args(
@@ -582,14 +717,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         data_context: DataContext,
     ) -> Dict[str, Any]:
         ray_actor_task_remote_args = dict(ray_actor_task_remote_args or {})
-        if not self._generator_backpressure_disabled:
-            # The actor-wide cap (``_actor_generator_backpressure_num_objects``
-            # on the actor) owns generator backpressure; the per-task budget is
-            # disabled (-1) so it does not compete with the actor-wide waiter.
-            # Set before the base defaults so they leave it alone.
-            ray_actor_task_remote_args.setdefault(
-                "_generator_backpressure_num_objects", -1
-            )
+        # Turn off (-1) Ray Core's per-task limit, because output grants limit the
+        # actor. Set the value before the base method applies its own default.
+        ray_actor_task_remote_args.setdefault("_generator_backpressure_num_objects", -1)
         return super()._apply_default_actor_task_remote_args(
             ray_actor_task_remote_args, data_context
         )
@@ -599,6 +729,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self, scheduling_strategy: SchedulingStrategyT = None
     ) -> Dict[str, Any]:
         remote_args = super()._merge_ray_remote_args()
+        # ``start`` sets the concurrency groups on the actor class. Ray Core
+        # rejects concurrency groups in ``.options()``.
+        remote_args.pop("concurrency_groups", None)
         if self._user_set_ray_remote_args_fn:
             self.validate_ray_remote_args(fn_resolved_args=remote_args)
             # Validation guarantees a PlacementGroupSchedulingStrategy here.
@@ -899,21 +1032,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # or an untargeted placement honoring a label_selector); drop the
             # base default strategy string.
             ray_remote_args.pop("scheduling_strategy", None)
-        if (
-            not self._generator_backpressure_disabled
-            and "_actor_generator_backpressure_num_objects" not in ray_remote_args
-        ):
-            # The actor-wide generator cap is what bounds output on this
-            # backend, so the buffer that sizes it must be a real block count.
-            buffer = data_context._max_num_blocks_in_streaming_gen_buffer
-            assert buffer is not None and buffer > 0, (
-                "_max_num_blocks_in_streaming_gen_buffer must be a positive block "
-                f"count on the actor-only backend, got {buffer!r}"
-            )
-            # Object count: one grouped yield emits block + metadata.
-            ray_remote_args["_actor_generator_backpressure_num_objects"] = (
-                CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD * buffer
-            )
+        # Run grants on a separate thread, because waiting map tasks can hold all
+        # other threads. The default group keeps ``max_concurrency`` threads.
+        ray_remote_args["concurrency_groups"] = {
+            **(ray_remote_args.get("concurrency_groups") or {}),
+            OUTPUT_GRANT_CONCURRENCY_GROUP: OUTPUT_GRANT_CONCURRENCY_GROUP_SIZE,
+        }
         return ray_remote_args
 
     @override
@@ -945,27 +1069,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # number of object refs on the head node. The bytes cap may stay None,
         # which the pool resolves per actor from its node's object store.
         assert max_num_outputs_per_actor is not None
-
-        # The pull budget subtracts the prebuffer reserve from this cap once a
-        # task starts, so a cap at or below it leaves zero; keep one block.
-        min_num_outputs_per_actor = (
-            _prebuffer_blocks_from_object_cap(
-                raw=self._ray_remote_args.get(
-                    "_actor_generator_backpressure_num_objects"
-                )
-            )
-            + 1
-        )
-        if max_num_outputs_per_actor < min_num_outputs_per_actor:
-            if log_once(f"actor_only_output_count_limit_clamped_{id(self)}"):
-                logger.warning(
-                    f"{self.name}: raising the per-actor output-block cap from "
-                    f"{max_num_outputs_per_actor} to {min_num_outputs_per_actor}, "
-                    "one above the generator's prebuffer reserve, so actors can "
-                    "pull outputs. For a smaller cap, lower "
-                    "DataContext._max_num_blocks_in_streaming_gen_buffer."
-                )
-            max_num_outputs_per_actor = min_num_outputs_per_actor
 
         per_actor_resource_usage = ExecutionResources(
             cpu=self._ray_remote_args.get("num_cpus"),
@@ -1128,7 +1231,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         task_index = self._next_data_task_idx
 
         ctx = self._create_task_context(actor, bundle)
-        gen = self._submit_to_actor(actor, bundle, ctx)
+        move_outputs = self._should_move_outputs()
+        gen = self._submit_to_actor(actor, bundle, ctx, move_outputs=move_outputs)
 
         self._submit_data_task(
             gen=gen,
@@ -1151,6 +1255,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id=actor_logical_id,
             task_id=ray_task_id,
             input_bms=list(bundle.metadata),
+            outputs_moved=move_outputs,
         )
 
         self._record_locality_metrics(
@@ -1175,12 +1280,30 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 self._input_queue_bytes_by_node[node_id] = remaining
         self._metrics.on_input_dequeued(bundle, input_index=0)
 
-    def _submit_to_actor(self, actor: ActorHandle, bundle: RefBundle, ctx: TaskContext):
-        """Submit the map task for ``bundle`` to ``actor``; returns the
-        streaming generator."""
+    def _submit_to_actor(
+        self,
+        actor: ActorHandle,
+        bundle: RefBundle,
+        ctx: TaskContext,
+        *,
+        move_outputs: bool,
+    ) -> ObjectRefGenerator:
+        """Submit the map task for a bundle to an actor.
+
+        Args:
+            actor: The actor that runs the task.
+            bundle: The input blocks.
+            ctx: The ``TaskContext`` of the task.
+            move_outputs: Whether the task runs with ``_consume_once=True``.
+
+        Returns:
+            The generator of the task's outputs.
+        """
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
+        if move_outputs:
+            actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id, **extra_labels},
@@ -1295,13 +1418,24 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         NOTE: Release a dead actor before reversing its in-flight count. Otherwise,
         a draining actor that dies on its last task records a completed drain.
         """
+        # Look up the actor first. The bank forgets the task below.
+        actor_id = self._actor_id_for_task(task_index)
         ray_task_id = self._task_ray_id.pop(task_index)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
-        if exception is not None:
-            # The exception can't tell whether this actor died: a lost input block
-            # can carry the death of the actor that produced the block.
-            self.actor_pool.release_if_dead(actor_to_return)
+        # The exception can't tell whether this actor died: a lost input block can
+        # carry the death of the actor that produced the block.
+        is_actor_dead = exception is not None and self.actor_pool.release_if_dead(
+            actor_to_return
+        )
+        # A dead actor has no output room to give back.
+        if not is_actor_dead:
+            self._on_task_completed_or_aborted(
+                actor=actor_to_return,
+                actor_id=actor_id,
+                task_id=ray_task_id.hex(),
+                exception=exception,
+            )
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
         for entry in inputs.blocks:
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
@@ -1753,6 +1887,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     return True
         # Nothing is working, so nothing is stalled.
         return not working
+
+
+def _send_grants(grants: List[Tuple[ActorHandle, OutputRoom]]) -> None:
+    """Send each grant to the grant's actor.
+
+    Args:
+        grants: The actors and their new totals.
+    """
+    for actor, total in grants:
+        actor.grant_object_store_output_room.remote(total)
 
 
 def next_actor_pool_ops(
