@@ -124,6 +124,13 @@ bool IsBootPythonWorkerPrestartDisabled() {
 #endif
 }
 
+std::string RuntimeEnvSourceProcess(Language language,
+                                    const std::vector<std::string> &dynamic_options) {
+  return (language == Language::PYTHON && dynamic_options.empty())
+             ? "raylet"
+             : "raylet_no_fork_server";
+}
+
 #ifdef __linux__
 class ScopedFd {
  public:
@@ -944,7 +951,9 @@ void WorkerPool::MonitorStartingWorkerProcess(const WorkerID &worker_id,
       }
 
       process_failed_pending_registration_++;
-      DeleteRuntimeEnvIfPossible(it->second.runtime_env_info.serialized_runtime_env());
+      DeleteRuntimeEnvIfPossible(
+          it->second.runtime_env_info.serialized_runtime_env(),
+          RuntimeEnvSourceProcess(language, it->second.dynamic_options));
       RemoveWorkerProcess(state, worker_id);
       if (IsIOWorkerType(worker_type)) {
         // Mark the I/O worker as failed.
@@ -1330,7 +1339,8 @@ void WorkerPool::HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job
             RAY_LOG(WARNING) << "[Eagerly] Couldn't create a runtime environment for job "
                              << job_id << ". Error message: " << setup_error_message;
           }
-        });
+        },
+        /*source_process=*/"raylet_eager_install");
   }
 }
 
@@ -1343,7 +1353,8 @@ void WorkerPool::HandleJobFinished(const JobID &job_id) {
   // Check eager install here because we only add URI reference when runtime
   // env install really happens.
   if (NeedToEagerInstallRuntimeEnv(*job_config)) {
-    DeleteRuntimeEnvIfPossible(job_config->runtime_env_info().serialized_runtime_env());
+    DeleteRuntimeEnvIfPossible(job_config->runtime_env_info().serialized_runtime_env(),
+                               /*source_process=*/"raylet_eager_install");
   }
   finished_jobs_.insert(job_id);
 }
@@ -1950,10 +1961,14 @@ void WorkerPool::StartNewWorker(
     } else if (status == PopWorkerStatus::TooManyStartingWorkerProcesses) {
       // TODO(jjyao) As an optimization, we don't need to delete the runtime env
       // but reuse it the next time we retry the request.
-      DeleteRuntimeEnvIfPossible(serialized_runtime_env);
+      DeleteRuntimeEnvIfPossible(
+          serialized_runtime_env,
+          RuntimeEnvSourceProcess(request->language_, request->dynamic_options_));
       state.pending_start_requests.emplace_back(std::move(request));
     } else {
-      DeleteRuntimeEnvIfPossible(serialized_runtime_env);
+      DeleteRuntimeEnvIfPossible(
+          serialized_runtime_env,
+          RuntimeEnvSourceProcess(request->language_, request->dynamic_options_));
       PopWorkerCallbackAsync(std::move(request->callback_), nullptr, status);
     }
   };
@@ -1980,7 +1995,9 @@ void WorkerPool::StartNewWorker(
                 PopWorkerStatus::RuntimeEnvCreationFailed,
                 /*runtime_env_setup_error_message*/ setup_error_message);
           }
-        });
+        },
+        RuntimeEnvSourceProcess(pop_worker_request->language_,
+                                pop_worker_request->dynamic_options_));
   } else {
     start_worker_process_fn(pop_worker_request, "");
   }
@@ -2137,13 +2154,16 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
     // Prestart worker with runtime env. Count it until the agent replies, so that
     // PrestartWorkers doesn't prestart it again for the next lease request.
     GetStateForLanguage(lease_spec.GetLanguage()).num_prestarts_pending_runtime_env++;
+    const std::string source_process =
+        RuntimeEnvSourceProcess(lease_spec.GetLanguage(), /*dynamic_options=*/{});
     GetOrCreateRuntimeEnv(
         lease_spec.SerializedRuntimeEnv(),
         lease_spec.RuntimeEnvConfig(),
         lease_spec.JobId(),
-        [this, lease_spec = lease_spec](bool successful,
-                                        const std::string &serialized_runtime_env_context,
-                                        const std::string &setup_error_message) {
+        [this, lease_spec = lease_spec, source_process](
+            bool successful,
+            const std::string &serialized_runtime_env_context,
+            const std::string &setup_error_message) {
           GetStateForLanguage(lease_spec.GetLanguage())
               .num_prestarts_pending_runtime_env--;
           if (!successful) {
@@ -2161,9 +2181,10 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
                              serialized_runtime_env_context,
                              lease_spec.RuntimeEnvInfo());
           if (status != PopWorkerStatus::OK) {
-            DeleteRuntimeEnvIfPossible(lease_spec.SerializedRuntimeEnv());
+            DeleteRuntimeEnvIfPossible(lease_spec.SerializedRuntimeEnv(), source_process);
           }
-        });
+        },
+        source_process);
   }
 }
 
@@ -2175,6 +2196,9 @@ void WorkerPool::DisconnectWorker(const std::shared_ptr<WorkerInterface> &worker
   if (it != state.worker_processes.end()) {
     const auto serialized_runtime_env =
         it->second.runtime_env_info.serialized_runtime_env();
+    // Compute before TryPendingStartRequests, which may rehash state.worker_processes.
+    const std::string source_process =
+        RuntimeEnvSourceProcess(worker->GetLanguage(), it->second.dynamic_options);
     if (it->second.is_pending_registration) {
       // Worker is either starting or started,
       // if it's not started, we should remove it from starting.
@@ -2187,7 +2211,7 @@ void WorkerPool::DisconnectWorker(const std::shared_ptr<WorkerInterface> &worker
       }
     }
 
-    DeleteRuntimeEnvIfPossible(serialized_runtime_env);
+    DeleteRuntimeEnvIfPossible(serialized_runtime_env, source_process);
     RemoveWorkerProcess(state, worker->WorkerId());
   }
   RAY_CHECK(RemoveWorker(state.registered_workers, worker));
@@ -2430,7 +2454,8 @@ WorkerPool::IOWorkerState &WorkerPool::GetIOWorkerStateFromWorkerType(
 void WorkerPool::GetOrCreateRuntimeEnv(const std::string &serialized_runtime_env,
                                        const rpc::RuntimeEnvConfig &runtime_env_config,
                                        const JobID &job_id,
-                                       const GetOrCreateRuntimeEnvCallback &callback) {
+                                       const GetOrCreateRuntimeEnvCallback &callback,
+                                       const std::string &source_process) {
   RAY_LOG(DEBUG) << "GetOrCreateRuntimeEnv for job " << job_id << " with runtime_env "
                  << serialized_runtime_env;
   runtime_env_agent_client_->GetOrCreateRuntimeEnv(
@@ -2452,19 +2477,23 @@ void WorkerPool::GetOrCreateRuntimeEnv(const std::string &serialized_runtime_env
                    /*serialized_runtime_env_context=*/"",
                    /*setup_error_message=*/setup_error_message);
         }
-      });
+      },
+      source_process);
 }
 
-void WorkerPool::DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env) {
+void WorkerPool::DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                            const std::string &source_process) {
   RAY_LOG(DEBUG) << "DeleteRuntimeEnvIfPossible " << serialized_runtime_env;
   if (!IsRuntimeEnvEmpty(serialized_runtime_env)) {
     runtime_env_agent_client_->DeleteRuntimeEnvIfPossible(
-        serialized_runtime_env, [serialized_runtime_env](bool successful) {
+        serialized_runtime_env,
+        [serialized_runtime_env](bool successful) {
           if (!successful) {
             RAY_LOG(ERROR) << "Delete runtime env failed";
             RAY_LOG(DEBUG) << "Runtime env: " << serialized_runtime_env;
           }
-        });
+        },
+        source_process);
   }
 }
 

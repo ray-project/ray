@@ -39,6 +39,10 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     to_model_metadata,
 )
 from ray.llm._internal.serve.core.engine.protocol import LLMEngine
+from ray.llm._internal.serve.core.ingress.middleware import (
+    CrossOriginGuardMiddleware,
+    get_allowed_origins,
+)
 from ray.llm._internal.serve.core.protocol import LLMServerProtocol, RawRequestInfo
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.observability.usage_telemetry.usage import (
@@ -317,6 +321,11 @@ class LLMServer(LLMServerProtocol):
         # Native vLLM ASGI handlers bypass LLMServer's LoRA-resolving methods.
         _add_middleware_to_built_app(app, _ResolveLoRAMiddleware, server=self)
         _add_middleware_to_built_app(app, _DisconnectOnCancelMiddleware)
+        _add_middleware_to_built_app(
+            app,
+            CrossOriginGuardMiddleware,
+            allowed_origins=get_allowed_origins([self._llm_config]),
+        )
         _add_openai_models_retrieve_route(app, self._llm_config)
         return app
 
