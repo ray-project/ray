@@ -1,5 +1,6 @@
 """Module to write a Ray Dataset into an iceberg table, by using the Ray Datasink API."""
 import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -140,6 +141,17 @@ def _collect_upsert_keys(
     return deduped
 
 
+def _preserved_rows_uuid(commit_uuid: uuid.UUID, file_path: str) -> uuid.UUID:
+    """Return the UUID that names the files a rewrite of ``file_path`` writes.
+
+    A retried rewrite task has to write to the same paths, so that it leaves no orphan
+    files. Another write must not: it can rewrite the same source file, on another
+    branch or because it runs at the same time, and the files of the first write may
+    already be part of a snapshot. So the name depends on the commit as well.
+    """
+    return uuid.uuid5(commit_uuid, file_path)
+
+
 @ray.remote
 def _rewrite_iceberg_file_by_filter(
     file_scan_task: "FileScanTask",
@@ -147,6 +159,7 @@ def _rewrite_iceberg_file_by_filter(
     case_sensitive: bool,
     table_metadata: "TableMetadata",
     io: "FileIO",
+    commit_uuid: uuid.UUID,
 ) -> "tuple[Optional[DataFile], List[DataFile]]":
     """Read one Iceberg file and write back the rows an overwrite filter does not match.
 
@@ -162,9 +175,6 @@ def _rewrite_iceberg_file_by_filter(
     If every row matches, returns (file, []) so the file is deleted outright.
     If no row matches, returns (None, []) and the file is left untouched.
     """
-    import hashlib
-    import uuid as _uuid
-
     import pyarrow as pa
     from pyiceberg.expressions import AlwaysTrue
     from pyiceberg.expressions.visitors import bind
@@ -215,12 +225,6 @@ def _rewrite_iceberg_file_by_filter(
     # the accumulated chunk list every time.
     preserved_rows = pa.concat_tables(preserved_batches, promote_options="permissive")
 
-    # Derive a deterministic write_uuid from the source file path so that task retries
-    # overwrite the same object rather than leaking orphan files, as in
-    # ``_rewrite_iceberg_file``.
-    preserved_write_uuid = _uuid.UUID(
-        hashlib.md5(file_scan_task.file.file_path.encode()).hexdigest()
-    )
     return (
         file_scan_task.file,
         list(
@@ -228,7 +232,9 @@ def _rewrite_iceberg_file_by_filter(
                 table_metadata=table_metadata,
                 df=preserved_rows,
                 io=io,
-                write_uuid=preserved_write_uuid,
+                write_uuid=_preserved_rows_uuid(
+                    commit_uuid, file_scan_task.file.file_path
+                ),
             )
         ),
     )
@@ -241,6 +247,7 @@ def _rewrite_iceberg_file(
     upsert_cols: List[str],
     table_metadata: "TableMetadata",
     io: "FileIO",
+    commit_uuid: uuid.UUID,
 ) -> "tuple[Optional[DataFile], List[DataFile]]":
     """Read one Iceberg file, anti-join against upsert keys, write preserved rows.
 
@@ -257,9 +264,7 @@ def _rewrite_iceberg_file(
     If the entire file is matched (no preserved rows), returns (file, []).
     If the file has no matched rows at all, returns (None, []), leave it untouched.
     """
-    import hashlib
     import time as _time
-    import uuid as _uuid
 
     import numpy as np
     import pyarrow as pa
@@ -337,15 +342,12 @@ def _rewrite_iceberg_file(
     # the accumulated chunk list every time.
     preserved_rows = pa.concat_tables(preserved_batches, promote_options="permissive")
 
-    # Derive a deterministic write_uuid from the source file path so that
-    # task retries overwrite the same object rather than leaking orphan files.
-    preserved_write_uuid = _uuid.UUID(hashlib.md5(file_path.encode()).hexdigest())
     preserved_files = list(
         _dataframe_to_data_files(
             table_metadata=table_metadata,
             df=preserved_rows,
             io=io,
-            write_uuid=preserved_write_uuid,
+            write_uuid=_preserved_rows_uuid(commit_uuid, file_path),
         )
     )
     logger.debug(
@@ -714,6 +716,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         ).remote(data_files, upsert_cols, self._table_metadata, self._io)
 
         t0 = time.perf_counter()
+        commit_uuid = uuid.uuid4()
         refs = [
             _rewrite_iceberg_file.options(
                 memory=int(
@@ -722,7 +725,14 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                     * 3  # Bump memory estimate to account for the anti-join and the preserved rows (also since to_record_batches materializes the entire table in memory, see https://github.com/apache/iceberg-python/issues/3036)
                 ),
                 num_cpus=1,
-            ).remote(task, keys_ref, upsert_cols, self._table_metadata, self._io)
+            ).remote(
+                task,
+                keys_ref,
+                upsert_cols,
+                self._table_metadata,
+                self._io,
+                commit_uuid,
+            )
             for task in file_scan_tasks
         ]
         logger.info("[scan-merge] dispatched %d rewrite task(s)", len(refs))
@@ -1113,6 +1123,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             return
 
         t0 = time.perf_counter()
+        commit_uuid = uuid.uuid4()
         refs = [
             _rewrite_iceberg_file_by_filter.options(
                 memory=int(
@@ -1121,7 +1132,14 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                     * 3  # Bump memory estimate to account for the preserved rows
                 ),
                 num_cpus=1,
-            ).remote(task, pyi_filter, case_sensitive, self._table_metadata, self._io)
+            ).remote(
+                task,
+                pyi_filter,
+                case_sensitive,
+                self._table_metadata,
+                self._io,
+                commit_uuid,
+            )
             for task in file_scan_tasks
         ]
         logger.info("[overwrite] dispatched %d rewrite task(s)", len(refs))
