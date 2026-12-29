@@ -5,7 +5,7 @@ Substrate environments instead of gVisor sandboxes on the Ray node. Select it
 with ``RAY_SANDBOX_BACKEND=substrate`` or ``SandboxRuntime(backend="substrate")``.
 It needs the ``ate-env-rl`` Python package, which Ray does not install::
 
-    pip install ate-env-rl
+    pip install "git+https://github.com/gke-labs/env-rl.git@v0.3.0#subdirectory=clients/python"
 
 The SDK is imported only when the backend first talks to ate-env-api, so
 importing ``ray.experimental.sandbox`` and the default gVisor backend never
@@ -79,11 +79,9 @@ DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_SHELL = "/bin/bash"
 DEFAULT_RPC_TIMEOUT_S = 300.0
-# The ate-env-rl that has Client.fork (ForkEnvironment); the check is on
-# hasattr(Client, "fork"). Name the release here once it exists.
-FORK_SDK_REQUIREMENT = (
-    "an ate-env-rl release newer than 0.2.1 (the first with fork support)"
-)
+# The first ate-env-rl that has Client.fork (ForkEnvironment); the check is on
+# hasattr(Client, "fork").
+FORK_SDK_REQUIREMENT = "ate-env-rl 0.3.0 or later"
 SERVER_FORK_FEATURE = "fork_environment"
 # CreateEnvironment takes egress_policy.
 SERVER_EGRESS_FEATURE = "egress_policy"
@@ -95,7 +93,11 @@ _ID_PREFIX = "rsb"
 # takes the settings and returns a client to use instead of
 # ``ate_env_rl.Client``.
 _CLIENT_FACTORY_ENV = "_RAY_SUBSTRATE_CLIENT_FACTORY"
-SDK_MISSING_MESSAGE = "pip install ate-env-rl to use the Substrate sandbox backend"
+SDK_MISSING_MESSAGE = (
+    "The Substrate sandbox backend needs the ate-env-rl package. Install it with: "
+    'pip install "git+https://github.com/gke-labs/env-rl.git@v0.3.0'
+    '#subdirectory=clients/python"'
+)
 # ate-env-api SuspendMode values.
 _SUSPEND_DURABLE = 1
 _SUSPEND_LOCAL = 2
