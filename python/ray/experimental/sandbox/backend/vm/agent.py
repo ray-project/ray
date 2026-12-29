@@ -160,9 +160,24 @@ class GuestAgent(ABC):
 
     @abstractmethod
     def exec_process(
-        self, container_id: str, exec_id: str, process: Dict[str, Any]
+        self,
+        container_id: str,
+        exec_id: str,
+        process: Dict[str, Any],
+        timeout: Optional[float] = None,
     ) -> None:
-        """Start a process, an OCI ``process`` object, in a container."""
+        """Start a process, an OCI ``process`` object, in a container.
+
+        Args:
+            container_id: The container.
+            exec_id: The new process's ID.
+            process: The OCI process.
+            timeout: Seconds to wait for the agent, or None for its default.
+
+        Raises:
+            TimeoutError: The agent didn't answer in time. It may still start
+                the process.
+        """
 
     @abstractmethod
     def read(self, container_id: str, exec_id: str, stream: str) -> bytes:

@@ -5,7 +5,8 @@ that timed out could leave its children running, and it reports no PID to
 find them by. The system container runs the guest image's own userland (bash,
 coreutils, procps), never anything from the sandbox's image, and shares the
 sandbox container's PID namespace, so it can see and kill the sandbox's
-processes. Its init sleeps; the backend execs into it when it needs it.
+processes. Its init bounds the inodes the guest caches (``INIT_SCRIPT``); the
+backend execs into it when it needs it.
 
 Every command the backend runs in the sandbox carries ``EXEC_ID_ENV`` in its
 environment, which its children inherit, so the system container can find a
@@ -13,6 +14,8 @@ command's processes by it, the way gVisor finds them by their session.
 """
 
 from typing import Any, Dict, List
+
+from ray.experimental.sandbox.backend.vm.vmm import MAX_GUEST_INODES
 
 # The container's ID in the guest.
 CONTAINER_ID = "ray-system"
@@ -25,6 +28,30 @@ _PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # What the container needs, and no more: to signal processes of any user, and
 # to read their /proc entries.
 _CAPABILITIES = ["CAP_KILL", "CAP_SYS_PTRACE", "CAP_DAC_READ_SEARCH"]
+
+# The container's init: twice a second, drops the inodes the guest caches and
+# doesn't use once it holds more than $1. For each one, virtiofsd holds a file
+# open on the node, which pins about 4 KB there, outside the guest's memory
+# and unknown to its kernel, which would cache them until its own memory runs
+# short. If the sandbox uses more than $1 itself, the next drop waits until
+# it holds half as many again, so this doesn't keep dropping for nothing.
+#
+# The read is a sleep: nothing writes to the FIFO, and a sleep process would
+# take a fork each time.
+INIT_SCRIPT = r"""
+mkfifo /tmp/tick && exec 3<> /tmp/tick || exec sleep infinity
+limit=$1
+while true; do
+    read -r -t 0.5 -u 3
+    read -r inodes unused < /proc/sys/fs/inode-nr
+    if [ "$inodes" -gt "$limit" ]; then
+        echo 2 > /proc/sys/vm/drop_caches
+        read -r inodes unused < /proc/sys/fs/inode-nr
+        limit=$((inodes * 3 / 2))
+    fi
+    [ "$inodes" -lt "$1" ] && limit=$1
+done
+"""
 
 # How many times the kill lists and kills a command's processes, as the gVisor
 # backend does: a process can start another between a listing and its kill.
@@ -89,7 +116,13 @@ def spec() -> Dict[str, Any]:
         "ociVersion": "1.0.0",
         "process": {
             "user": {"uid": 0, "gid": 0},
-            "args": ["/usr/bin/sleep", "infinity"],
+            "args": [
+                "/usr/bin/bash",
+                "-c",
+                INIT_SCRIPT,
+                CONTAINER_ID,
+                str(MAX_GUEST_INODES),
+            ],
             "env": [_PATH],
             "cwd": "/",
             "capabilities": caps,
@@ -144,6 +177,14 @@ def sync_process() -> Dict[str, Any]:
     is volatile, so its own sync costs the node nothing.
     """
     return _process(["/usr/bin/sync", "--file-system", "/proc/1/root"])
+
+
+def drop_inodes_process() -> Dict[str, Any]:
+    """The OCI process that drops the inodes the guest caches and doesn't use,
+    which a checkpoint would save, and a restore look up again, one by one."""
+    return _process(
+        ["/usr/bin/bash", "-c", "echo 2 > /proc/sys/vm/drop_caches", "ray-drop"]
+    )
 
 
 def _process(args: List[str]) -> Dict[str, Any]:

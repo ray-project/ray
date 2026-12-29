@@ -52,6 +52,7 @@ whatever else the backend's ``supported_features`` leaves out.
 """
 
 import concurrent.futures
+import contextlib
 import copy
 import fcntl
 import functools
@@ -74,6 +75,7 @@ from typing import (
     Callable,
     ClassVar,
     Dict,
+    Iterator,
     List,
     Optional,
     Set,
@@ -98,8 +100,10 @@ from ray.experimental.sandbox.backend.base import (
     _VM_BUNDLES_DIRNAME,
     BaseSandboxBackend,
     ExecResult,
+    NodeSandboxMixin,
     SandboxStatus,
     _pinned_cpus,
+    _release_cgroup,
     _with_host_mounts,
 )
 from ray.experimental.sandbox.backend.checkpoint_utils import (
@@ -116,7 +120,6 @@ from ray.experimental.sandbox.backend.features import (
     unsupported_message,
 )
 from ray.experimental.sandbox.backend.netns import (
-    _SLIRP4NETNS_FLAGS,
     PublicNetworkMixin,
     _check_public_network_host,
     _holder_namespace_ids,
@@ -188,11 +191,13 @@ _RAY_SANDBOX_DIR = "/tmp/ray/sandbox"
 # VM bundles live apart from gVisor's, so neither backend's reclaim pass
 # takes the other's bundles.
 _VM_DIR = os.path.join(_RAY_SANDBOX_DIR, _VM_BUNDLES_DIRNAME)
+# Checkpoints taken without a checkpoint_path, next to the bundles: on the
+# filesystem a node may mount there for the bundles' overlay layers (see
+# overlayfs._check_upper_filesystem), so writing one copies nothing, and it
+# lasts as long as the bundles. The reclaim passes take only bundles' names.
+_VM_CHECKPOINTS_DIR = os.path.join(_VM_DIR, "checkpoints")
 # Shared with the gVisor backend, which holds it while picking CPUs too.
 _CPUS_LOCK_FILE = os.path.join(_RAY_SANDBOX_DIR, "cpus.lock")
-_RECLAIM_INTERVAL_SECONDS = 60.0
-_reclaim_lock = threading.Lock()
-_last_reclaim = float("-inf")
 
 # The one container in each VM.
 _CONTAINER_ID = "sandbox"
@@ -269,6 +274,8 @@ _ENGINE_READONLY_PATHS = (
 
 # How long kata-agent keeps reading a command's stream after it exits.
 _DRAIN_SECONDS = 0.5
+# How long the agent gets to start a command.
+_EXEC_START_SECONDS = 30.0
 # How long a timed-out command's streams get to end after it's killed.
 _EXEC_KILL_GRACE_SECONDS = 5.0
 # How long an exec's timeout waits for its command's processes to be killed.
@@ -278,6 +285,12 @@ _THAW_RETRY_SECONDS = 0.1
 _THAW_RETRY_MAX_SECONDS = 5.0
 # How long an export waits for the guest to write its cached writes out.
 _SYNC_SECONDS = 60.0
+# A checkpoint first drops the guest's cached inodes if it holds this many.
+# Each cost a checkpoint and its restore about 75 us together; without any, the
+# sandbox's next Python start took 0.3 s longer.
+_DROP_INODES_ABOVE = 5000
+# How long a checkpoint waits for that.
+_DROP_SECONDS = 5.0
 # How many bytes from the host's generator reseed a restored guest's.
 _RESEED_BYTES = 512
 # How long a reclaim pass waits for a dead owner's VM helper to exit.
@@ -297,6 +310,10 @@ _CHECKPOINT_FILES = "files"
 _SERIAL_TAIL_BYTES = 64 * 1024
 # How much of a VM's serial console the bundle keeps (see _SerialLog).
 _SERIAL_LOG_MAX_BYTES = 4 << 20
+# How big the log of a VM's hypervisor and helpers gets, and how often that's
+# checked.
+_VMM_LOG_MAX_BYTES = 4 << 20
+_VMM_LOG_CHECK_SECONDS = 10
 
 
 def _process_start_time(pid: int) -> Optional[str]:
@@ -321,6 +338,28 @@ def _tail(path: str, size: int = _SERIAL_TAIL_BYTES) -> str:
         return ""
 
 
+def _cap_log(path: str, max_bytes: int) -> None:
+    """Drop all but the end of a log over ``max_bytes`` that other processes
+    append to.
+
+    They opened it with O_APPEND, so what they write next lands after the end
+    kept here. What they write while this runs may be lost.
+
+    Args:
+        path: The log.
+        max_bytes: The size it may reach.
+    """
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return
+        end = _tail(path).encode("utf-8")
+        os.truncate(path, 0)
+        with open(path, "ab") as log:
+            log.write(end)
+    except OSError as err:
+        logger.debug("Couldn't cap %s: %s", path, err)
+
+
 def _serial_tail(root_dir: str, size: int = _SERIAL_TAIL_BYTES) -> str:
     """The end of a VM's serial console, across ``_SerialLog``'s rotation."""
     path = os.path.join(root_dir, "serial.log")
@@ -342,11 +381,17 @@ class _SerialLog:
     The guest decides how much it writes, so the log is kept to
     ``_SERIAL_LOG_MAX_BYTES``: past it, ``serial.log`` becomes
     ``serial.log.1``, replacing the one before.
+
+    The same thread keeps ``vmm.log`` within ``_VMM_LOG_MAX_BYTES``. The
+    launch process's children append to that file themselves, so that their
+    last words are in it the moment they exit, and a guest can have virtiofsd
+    warn about its requests as often as it likes.
     """
 
     def __init__(self, root_dir: str):
         self.fifo = VmPaths(root_dir).serial
         self.path = os.path.join(root_dir, "serial.log")
+        self._vmm_log = os.path.join(root_dir, "vmm.log")
         os.mkfifo(self.fifo, 0o600)
         self._fd = os.open(self.fifo, os.O_RDWR | os.O_NONBLOCK)
         # Wakes the copier to stop, so close() doesn't wait out a poll.
@@ -367,7 +412,9 @@ class _SerialLog:
         log = self._write(None, b"")
         try:
             while True:
-                stopping = any(fd == self._wake_read for fd, _ in poller.poll())
+                ready = poller.poll(_VMM_LOG_CHECK_SECONDS * 1000)
+                _cap_log(self._vmm_log, _VMM_LOG_MAX_BYTES)
+                stopping = any(fd == self._wake_read for fd, _ in ready)
                 # Copy what's there before stopping: the last thing a VM
                 # writes may say why it stopped.
                 while True:
@@ -427,6 +474,105 @@ class _SerialLog:
 def _freeze_guard(meta: Dict[str, Any]) -> "threading.RLock":
     """The lock around a sandbox's freezes (``_freeze``) and pause state."""
     return meta.setdefault("freeze_guard", threading.RLock())
+
+
+class _Hold:
+    """Holds ``lock`` from entering the context until ``release()`` or its
+    end, whichever comes first.
+
+    Args:
+        lock: The lock to hold.
+    """
+
+    def __init__(self, lock: Any):
+        self._lock = lock
+        self._held = False
+
+    def __enter__(self) -> "_Hold":
+        self._lock.acquire()
+        self._held = True
+        return self
+
+    def release(self) -> None:
+        """Release the lock early; the context's end then leaves it."""
+        if self._held:
+            self._held = False
+            self._lock.release()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.release()
+
+
+class _ExecStarts:
+    """Keeps commands from starting while a checkpoint has the VM paused.
+
+    A paused VM's agent answers nothing, and a restore in place replaces it,
+    so a command that started then would fail by no fault of its own. It
+    waits instead, and starts once the sandbox runs again.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._held = False
+        self._starting = 0
+
+    def begin(self, deadline: Optional[float]) -> bool:
+        """Wait until commands may start, then count one as starting, until
+        ``end()``.
+
+        Args:
+            deadline: The ``time.monotonic()`` time to wait until, or None for
+                no limit.
+
+        Returns:
+            Whether it may start; False if the deadline passed first.
+        """
+        with self._changed:
+            if not self._changed.wait_for(
+                lambda: not self._held,
+                None if deadline is None else max(0.0, deadline - time.monotonic()),
+            ):
+                return False
+            self._starting += 1
+            return True
+
+    def end(self) -> None:
+        """The agent answered, or didn't in time, for one ``begin()``."""
+        with self._changed:
+            self._starting -= 1
+            self._changed.notify_all()
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        """Let no command start until ``release()`` or the context's end,
+        whichever comes first. Entering it waits until the agent has answered
+        for those that are starting, or their callers gave up."""
+        with self._changed:
+            self._held = True
+            self._changed.wait_for(lambda: not self._starting, _EXEC_START_SECONDS)
+        try:
+            yield
+        finally:
+            self.release()
+
+    def release(self) -> None:
+        """Let commands start again; a no-op if they may already."""
+        with self._changed:
+            self._held = False
+            self._changed.notify_all()
+
+
+def _exec_starts(meta: Dict[str, Any]) -> _ExecStarts:
+    """A sandbox's ``_ExecStarts``."""
+    return meta.setdefault("exec_starts", _ExecStarts())
+
+
+def _start_timeout(deadline: Optional[float]) -> float:
+    """How long a command's start may take, by its ``time.monotonic()``
+    ``deadline``, if any."""
+    if deadline is None:
+        return _EXEC_START_SECONDS
+    return min(_EXEC_START_SECONDS, max(0.0, deadline - time.monotonic()))
 
 
 def _vm_lock(meta: Dict[str, Any]) -> "threading.Lock":
@@ -492,7 +638,7 @@ class _NewSandbox:
     agent: Optional[GuestAgent] = None
 
 
-class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
+class VmSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend):
     """Runs each sandbox as a microVM with a kernel of its own, under the
     hypervisor that ``vmm`` drives.
 
@@ -774,26 +920,6 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         _record_vmm(new.owner_file, new.proc.pid)
         return api, deadline
 
-    def _cgroup_manager_for(
-        self, config: SandboxConfig
-    ) -> Optional[SandboxCgroupManager]:
-        """The cgroup manager for a sandbox with limits, or None without any.
-
-        Limits need the node's delegated cgroup, as for a gVisor sandbox, so
-        a config that a node accepts for one backend it accepts for both.
-        """
-        memory = parse_memory_bytes(config.memory) or 0
-        if config.cpu <= 0 and memory <= 0:
-            return None
-        cgroups = SandboxCgroupManager()
-        try:
-            cgroups.check(config.cpu, memory)
-        except Exception as err:
-            raise SandboxCreationError(
-                f"Cannot enforce sandbox resources: {err}"
-            ) from err
-        return cgroups
-
     def _container_spec(
         self, config: SandboxConfig, root_dir: str, cwd: str
     ) -> Dict[str, Any]:
@@ -860,7 +986,6 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         from it instead, with the vCPUs and RAM it was saved with.
         """
         paths = VmPaths(root_dir)
-        public = config.network == "public"
         fs_socket = rootfs.fs_socket
         if restore is not None:
             argv = self.vmm.restore_command(assets, paths, restore)
@@ -888,7 +1013,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             argv,
             root_dir,
             ignore_interrupts=_IGNORE_INTERRUPTS,
-            slirp4netns_flags=_SLIRP4NETNS_FLAGS if public else None,
+            public_network=config.network == "public",
             virtiofsd=rootfs.helper_command(assets),
             virtiofsd_socket=fs_socket,
         )
@@ -1142,6 +1267,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         stdin: Optional[bytes] = None,
         timeout: Optional[float] = None,
         keep_stdout: bool = True,
+        merge: bool = False,
     ) -> Tuple[int, bytes, bytes]:
         """Run a process in the container to completion.
 
@@ -1152,6 +1278,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             stdin: Bytes to write to its stdin, which is then closed.
             timeout: Seconds before it's killed, or None for no limit.
             keep_stdout: Keep its stdout; False reads and discards it.
+            merge: Return its stderr in its stdout, in the order both arrive.
 
         Returns:
             Its exit status, stdout and stderr.
@@ -1164,8 +1291,14 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 b"",
                 f'cannot execute in sandbox "{sandbox_id}" in state paused\n'.encode(),
             )
-        # The VM's agent, which a restore in place replaces with its new VM's.
-        agent: GuestAgent = meta["agent"]
+        # From before the start, which a busy guest can take long over too.
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def timed_out() -> SandboxTimeoutError:
+            return SandboxTimeoutError(
+                f"{self.name} exec command timed out after {timeout} seconds."
+            )
+
         exec_id = uuid.uuid4().hex
         # What the system container finds the command's processes by.
         process = dict(process)
@@ -1173,8 +1306,19 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             *process.get("env", []),
             f"{system_container.EXEC_ID_ENV}={exec_id}",
         ]
+        starts = _exec_starts(meta)
+        # A checkpoint pauses the VM, whose agent would answer only after it.
+        if not starts.begin(deadline):
+            raise timed_out()
+        # The VM's agent, which a restore in place replaces with its new VM's.
+        agent: GuestAgent = meta["agent"]
         try:
-            agent.exec_process(_CONTAINER_ID, exec_id, process)
+            try:
+                agent.exec_process(
+                    _CONTAINER_ID, exec_id, process, timeout=_start_timeout(deadline)
+                )
+            finally:
+                starts.end()
         except TtrpcError as err:
             # As `runsc exec` reports a command it can't start, such as a
             # missing binary: exit status 128 and the reason on stderr.
@@ -1188,8 +1332,9 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         except TimeoutError as err:
             # The agent may still start it after this gives up: kill whatever
             # of it runs, so nothing is left that no one reads or waits for.
-            self._kill_command(meta, exec_id)
-            self._reap(agent, exec_id)
+            self._stop_command(meta, agent, exec_id)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise timed_out() from err
             raise SandboxExecError(
                 f"{self.name} exec failed: the sandbox VM's agent didn't "
                 f"start the command ({err})"
@@ -1199,6 +1344,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             raise SandboxExecError(f"{self.name} exec failed: {err}") from err
 
         output: Dict[str, List[bytes]] = {STDOUT: [], STDERR: []}
+        sinks = {STDOUT: output[STDOUT], STDERR: output[STDOUT if merge else STDERR]}
         errors: List[BaseException] = []
 
         def pump(stream: str) -> None:
@@ -1214,7 +1360,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                     data = agent.read(_CONTAINER_ID, exec_id, stream)
                     if data:
                         if keep_stdout or stream == STDERR:
-                            output[stream].append(data)
+                            sinks[stream].append(data)
                         continue
                     if ended and time.monotonic() - started < _DRAIN_SECONDS / 2:
                         return
@@ -1251,7 +1397,6 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         threads.append(threading.Thread(target=feed, daemon=True))
         for thread in threads:
             thread.start()
-        deadline = None if timeout is None else time.monotonic() + timeout
 
         def join_all(until: Optional[float]) -> bool:
             for thread in threads[:2]:
@@ -1261,12 +1406,8 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             return not any(thread.is_alive() for thread in threads[:2])
 
         if not join_all(deadline):
-            self._kill_command(meta, exec_id)
-            join_all(time.monotonic() + _EXEC_KILL_GRACE_SECONDS)
-            self._reap(agent, exec_id)
-            raise SandboxTimeoutError(
-                f"{self.name} exec command timed out after {timeout} seconds."
-            )
+            self._stop_command(meta, agent, exec_id, join_all)
+            raise timed_out()
         status = _KILLED_STATUS
         if not errors:
             # After both streams ended: the wait releases them.
@@ -1287,17 +1428,53 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 # Its streams ended, but it still runs.
                 self._kill_command(meta, exec_id)
                 wait_thread.join(_EXEC_KILL_GRACE_SECONDS)
-                raise SandboxTimeoutError(
-                    f"{self.name} exec command timed out after {timeout} seconds."
-                )
+                raise timed_out()
             if waiter:
                 status = waiter[0]
         if errors and not agent.connected:
-            # The VM went away under the command, which was killed with it.
-            self._mark_gone(sandbox_id, agent)
+            if meta.get("restoring"):
+                # A checkpoint's restore in place is replacing the VM: wait
+                # for it, which tells whether the command runs on in the new one.
+                with _vm_lock(meta):
+                    pass
+            if meta["agent"] is not agent and not meta.get("gone"):
+                # It does, with nothing to read it, so it's killed there.
+                self._kill_command(meta, exec_id)
+                self._reap(meta["agent"], exec_id)
+            else:
+                # The VM went away under the command, which was killed with it.
+                self._mark_gone(sandbox_id, agent)
         elif errors:
             raise SandboxExecError(f"{self.name} exec failed: {errors[0]}")
         return status, b"".join(output[STDOUT]), b"".join(output[STDERR])
+
+    def _stop_command(
+        self,
+        meta: Dict[str, Any],
+        agent: GuestAgent,
+        exec_id: str,
+        join_streams: Optional[Callable[[float], bool]] = None,
+    ) -> None:
+        """Kill a command that timed out, and release it in the agent, within
+        ``_EXEC_KILL_SECONDS`` altogether, as each step waits for a guest that
+        may answer none of them.
+
+        Args:
+            meta: The sandbox's metadata.
+            agent: The agent that the command was started through.
+            exec_id: The command.
+            join_streams: Waits, until a ``time.monotonic()`` time, for the
+                command's streams to end.
+        """
+        until = time.monotonic() + _EXEC_KILL_SECONDS
+
+        def left() -> float:
+            return min(_EXEC_KILL_GRACE_SECONDS, max(0.0, until - time.monotonic()))
+
+        self._kill_command(meta, exec_id)
+        if join_streams is not None:
+            join_streams(time.monotonic() + left())
+        self._reap(agent, exec_id, left())
 
     def _kill_command(self, meta: Dict[str, Any], exec_id: str) -> None:
         """SIGKILL a command and every process it started, within
@@ -1327,7 +1504,6 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             )
 
     def _kill_command_now(self, meta: Dict[str, Any], exec_id: str) -> None:
-        agent: GuestAgent = meta["agent"]
         try:
             self._freeze(meta)
             frozen = True
@@ -1335,6 +1511,9 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             frozen = True  # Its hold stays, as the freeze may yet take effect.
         except (TtrpcError, TtrpcConnectionError):
             frozen = False  # Kill without the freeze rather than not at all.
+        # After the freeze, which waits for a checkpoint: its restore in place
+        # may have replaced the VM, and the command runs on in the new one.
+        agent: GuestAgent = meta["agent"]
         try:
             # The command goes with the rest, not first: a child that cleared
             # its environment is found only through its parent, and killing
@@ -1468,14 +1647,17 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             meta["freezes"] = max(0, meta.get("freezes", 0) - 1)
 
     @staticmethod
-    def _reap(agent: GuestAgent, exec_id: str) -> None:
-        """Release a killed command's process in the agent, within a bound."""
+    def _reap(
+        agent: GuestAgent, exec_id: str, timeout: float = _EXEC_KILL_GRACE_SECONDS
+    ) -> None:
+        """Release a killed command's process in the agent, waiting for it at
+        most ``timeout`` seconds."""
         thread = threading.Thread(
             target=lambda: _ignore_errors(agent.wait_process, _CONTAINER_ID, exec_id),
             daemon=True,
         )
         thread.start()
-        thread.join(_EXEC_KILL_GRACE_SECONDS)
+        thread.join(timeout)
 
     def exec_command(
         self,
@@ -1495,23 +1677,39 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             argv = list(command)
         else:
             argv = [shell or config.shell, "-c", command]
-        if combine_output:
-            # Both streams into one pipe in the guest, in write order.
-            argv = ["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", *argv]
         if user is not None:
             user = self._resolve_exec_user(sandbox_id, user)
         process = self._exec_process(meta, argv, cwd=cwd, env=env, user=user)
         start = time.time()
-        status, stdout, stderr = self._run(sandbox_id, meta, process, timeout=timeout)
-        if combine_output and stderr:
-            # The shell sends the command's stderr to its stdout, so only a
-            # command that couldn't start has anything here. Its reason goes
-            # in the output, as runsc's does on gVisor, rather than nowhere.
-            if status == _START_FAILED_STATUS and meta["status"] != (
-                SandboxStatus.PAUSED
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if combine_output:
+            # Both streams into one pipe in the guest, in write order.
+            shell_process = dict(
+                process, args=["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", *argv]
+            )
+            status, stdout, stderr = self._run(
+                sandbox_id, meta, shell_process, timeout=timeout
+            )
+            if (
+                status == _START_FAILED_STATUS
+                and stderr
+                and meta["status"] != SandboxStatus.PAUSED
             ):
-                stderr = b"combine_output runs the command under /bin/sh: " + stderr
+                # The shell never started, so neither did the command: the
+                # image may have no /bin/sh. Without one, the streams arrive
+                # apart, and merge in the order they arrive.
+                if deadline is not None:
+                    timeout = max(0.0, deadline - time.monotonic())
+                status, stdout, stderr = self._run(
+                    sandbox_id, meta, process, timeout=timeout, merge=True
+                )
+            # Why a command couldn't start, which goes in the output, as
+            # runsc's does on gVisor, rather than nowhere.
             stdout += stderr
+        else:
+            status, stdout, stderr = self._run(
+                sandbox_id, meta, process, timeout=timeout
+            )
         return ExecResult(
             exit_code=status,
             stdout="" if combine_output else stdout.decode("utf-8", errors="replace"),
@@ -1603,11 +1801,18 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         meta = self._sandbox_metadata.get(sandbox_id)
         if meta is None or meta.get("gone") or meta.get("restoring"):
             return
-        if agent is not None and meta.get("agent") is not agent:
-            return
-        meta["gone"] = True
-        _stop_vmm(meta["proc"], self.vmm.control(VmPaths(meta["root_dir"])))
-        meta["serial"].close()
+        # Under the lock a restore in place replaces the VM under, so this
+        # never stops the new VM, or closes the serial log it was given.
+        with _vm_lock(meta):
+            if (
+                self._sandbox_metadata.get(sandbox_id) is not meta
+                or meta.get("gone")
+                or (agent is not None and meta.get("agent") is not agent)
+            ):
+                return
+            meta["gone"] = True
+            _stop_vmm(meta["proc"], self.vmm.control(VmPaths(meta["root_dir"])))
+            meta["serial"].close()
 
     def get_status(self, sandbox_id: str) -> SandboxStatus:
         meta = self._sandbox_metadata.get(sandbox_id)
@@ -1616,14 +1821,18 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         if meta.get("restoring"):
             # Its VM is being replaced, and the old one is meant to stop.
             return meta["status"]
+        agent = meta["agent"]
         if (
             meta.get("gone")
             or meta["proc"].poll() is not None
-            or not meta["agent"].connected
+            or not agent.connected
             or self.vmm.guest_reset(VmPaths(meta["root_dir"]))
         ):
-            self._mark_gone(sandbox_id)
-            return SandboxStatus.TERMINATED
+            # The agent seen here: a restore in place may have replaced its
+            # VM since, and the new one stops for nothing seen of the old.
+            self._mark_gone(sandbox_id, agent)
+            if meta.get("gone") or sandbox_id not in self._sandbox_metadata:
+                return SandboxStatus.TERMINATED
         return meta["status"]
 
     def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
@@ -1673,6 +1882,28 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             finally:
                 if not paused:
                     self.resume_sandbox(sandbox_id)
+
+    def _drop_cached_inodes(self, meta: Dict[str, Any]) -> None:
+        """Have the guest drop the inodes it caches and doesn't use, if it has
+        enough of them that saving and restoring them takes longer than
+        looking up again the few that the sandbox still wants.
+
+        Best effort: a guest too busy to do it within ``_DROP_SECONDS`` is
+        checkpointed with them.
+        """
+        if meta["rootfs"].held_inodes() < _DROP_INODES_ABOVE:
+            return
+        thread = threading.Thread(
+            target=lambda: _ignore_errors(
+                self._run_system_process,
+                meta["agent"],
+                system_container.drop_inodes_process(),
+            ),
+            name="vm-drop-inodes",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(_DROP_SECONDS)
 
     def _sync_guest(self, sandbox_id: str, meta: Dict[str, Any]) -> None:
         """Have the guest write the writes it caches for the sandbox's root
@@ -1828,7 +2059,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         Args:
             sandbox_id: Unique string identifier of the sandbox.
             checkpoint_path: The checkpoint's directory; a new one under
-                /tmp/ray/sandbox/checkpoints if None.
+                /tmp/ray/sandbox/vm/checkpoints if None.
             leave_running: Keep the sandbox running afterwards.
             compression: ``"none"``, or ``"flate-best-speed"`` to compress
                 the memory file, which a background restore then refuses,
@@ -1867,14 +2098,10 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 f"Unsupported checkpoint compression {compression!r}; use one of "
                 f"{', '.join(repr(c) for c in self.vmm.compressions)}."
             )
-        check_remote_checkpoint_path(
-            checkpoint_path, remote, os.path.join(_RAY_SANDBOX_DIR, "checkpoints")
-        )
+        check_remote_checkpoint_path(checkpoint_path, remote, _VM_CHECKPOINTS_DIR)
         if not checkpoint_path:
             checkpoint_path = os.path.join(
-                _RAY_SANDBOX_DIR,
-                "checkpoints",
-                f"{sandbox_id}-{uuid.uuid4().hex[:8]}",
+                _VM_CHECKPOINTS_DIR, f"{sandbox_id}-{uuid.uuid4().hex[:8]}"
             )
         checkpoint_path = os.path.abspath(checkpoint_path)
         if os.path.isfile(checkpoint_path):
@@ -1902,8 +2129,15 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         local_staging = _needs_local_staging(checkpoint_path, meta["root_dir"])
         # The freeze guard too, until the VM runs again: a command's kill that
         # froze the container waits to thaw it until then, rather than timing
-        # out on a paused VM's agent, or reaching a replaced one's.
-        with meta.setdefault("freeze_lock", threading.Lock()), _freeze_guard(meta):
+        # out on a paused VM's agent, or reaching a replaced one's. Once it
+        # runs, pauses, kills and commands that wait to start needn't wait for
+        # the rest of the checkpoint, such as compressing the memory file or
+        # copying it to its target.
+        self._drop_cached_inodes(meta)
+        starts = _exec_starts(meta)
+        with meta.setdefault("freeze_lock", threading.Lock()), starts.held(), _Hold(
+            _freeze_guard(meta)
+        ) as guard:
             was_paused = meta["status"] == SandboxStatus.PAUSED
             # A pause or a command's kill may hold the container frozen. The
             # saved VM keeps it frozen, and no kill thaws a restored copy, so
@@ -1955,15 +2189,16 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                                 state_dir,
                             )
                             upper.result()
-                        shutil.copytree(
-                            rootfs.files_dir, os.path.join(fs_dir, _CHECKPOINT_FILES)
-                        )
+                        rootfs.save_files(os.path.join(fs_dir, _CHECKPOINT_FILES))
                         # Everything the saved VM depends on is saved, so it
                         # runs on while the checkpoint is finished. A kernel
                         # that can't resume it restores it once the checkpoint
                         # is done (_resume_after_checkpoint).
                         if leave_running:
                             resumed = _resumed(api)
+                            if resumed:
+                                guard.release()
+                                starts.release()
                         memory_file = self.vmm.finish_snapshot(state_dir, compression)
                         if local_dir is not None:
                             _copy_checkpoint(local_dir, stage)
@@ -1985,6 +2220,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                         image_fingerprint=erofs_superblock_fingerprint(
                             os.path.join(meta["image_dir"], ROOTFS_IMAGE)
                         ),
+                        backend=self.checkpoint_format,
                     )
                     manifest["vm"] = {
                         "memory_file": memory_file,
@@ -1992,6 +2228,8 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                         # Its container was frozen.
                         "frozen": frozen,
                         "assets": self.vmm.fingerprint(meta["assets"]),
+                        # The overlay markers in fs/upper.tar.
+                        "upper_xattrs": self.rootfs_class.upper_xattrs(),
                         **portable,
                     }
                     stage.write_manifest(manifest)
@@ -2032,6 +2270,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 remote=remote,
                 cpu=config.cpu,
                 memory=config.memory,
+                backend=self.checkpoint_format,
             ),
             "sandbox_id": sandbox_id,
             "duration_seconds": duration,
@@ -2173,7 +2412,9 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
 
         Meanwhile the old VM stopping, and calls on it failing, such as a
         command's in another thread, don't stop the sandbox (``_mark_gone``),
-        and a delete waits to stop the new one.
+        and a delete waits to stop the new one. A sandbox they stopped before,
+        such as when its hypervisor died after writing the snapshot, comes
+        back with the new VM.
 
         Args:
             sandbox_id: The sandbox.
@@ -2190,6 +2431,16 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 )
             meta["restoring"] = True
             try:
+                if meta.get("gone"):
+                    # Its serial log was closed, and the new VM waits to open
+                    # the FIFO until it has a reader. Not gone from here on,
+                    # so a failed restore stops the new VM.
+                    try:
+                        os.unlink(VmPaths(meta["root_dir"]).serial)
+                    except FileNotFoundError:
+                        pass
+                    meta["serial"] = _SerialLog(meta["root_dir"])
+                    meta["gone"] = False
                 self._replace_vm(meta, checkpoint)
             finally:
                 meta["restoring"] = False
@@ -2202,15 +2453,8 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         rootfs: RootfsLayout = meta["rootfs"]
         _stop_vmm(meta["proc"], self.vmm.control(paths))
         rootfs.wait_helper_exit()
-        # The old VM's sockets, and its network's files, which the new launch
-        # waits for its own of; the new one makes its own.
-        for path in (
-            paths.api_socket,
-            paths.agent_socket,
-            rootfs.fs_socket,
-            os.path.join(root_dir, "netns.pid"),
-            os.path.join(root_dir, "slirp4netns.ready"),
-        ):
+        # The old VM's sockets, which the new launch waits for its own of.
+        for path in (paths.api_socket, paths.agent_socket, rootfs.fs_socket):
             if path is None:
                 continue
             try:
@@ -2221,26 +2465,23 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         staged = self._stage_snapshot(
             checkpoint, root_dir, meta["assets"], meta["rootfs"]
         )
-        proc, api = self._launch(
-            meta["assets"],
-            config,
-            root_dir,
-            meta["cgroup"],
-            meta["cpus"],
-            meta["rootfs"],
-            restore=staged,
-        )
-        meta["proc"] = proc
-        _record_vmm(meta["owner_file"], proc.pid)
-        deadline = time.monotonic() + config.timeout_seconds
-        meta["agent"] = self._connect_restored(config, root_dir, proc, api, deadline)
-        _drop_staged_snapshot(staged)
-        if config.network == "public":
-            netns_ids = _holder_namespace_ids(root_dir)
-            meta["netns_ids"] = netns_ids
-            meta["enter_userns"] = (
-                netns_ids is None or netns_ids[0] != _namespace_ids(os.getpid())[0]
+        with self._renewed_namespace(meta):
+            proc, api = self._launch(
+                meta["assets"],
+                config,
+                root_dir,
+                meta["cgroup"],
+                meta["cpus"],
+                meta["rootfs"],
+                restore=staged,
             )
+            meta["proc"] = proc
+            _record_vmm(meta["owner_file"], proc.pid)
+            deadline = time.monotonic() + config.timeout_seconds
+            meta["agent"] = self._connect_restored(
+                config, root_dir, proc, api, deadline
+            )
+        _drop_staged_snapshot(staged)
 
     def _stage_snapshot(
         self,
@@ -2321,6 +2562,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             manifest,
             cpu=cpu,
             memory=memory,
+            restored_by=self.name,
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
@@ -2421,6 +2663,22 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                     else ""
                 )
             )
+        # A checkpoint from before it was recorded restores as it did.
+        saved_xattrs = checkpoint.vm.get("upper_xattrs")
+        local_xattrs = self.rootfs_class.upper_xattrs()
+        if saved_xattrs is not None and saved_xattrs != local_xattrs:
+            taken_by, this_one = (
+                ("with", "lacks") if saved_xattrs == "trusted" else ("without", "has")
+            )
+            raise SandboxError(
+                f"Checkpoint at '{path}' can't restore on this worker: it was "
+                f"taken by a worker {taken_by} the host's mount privileges, and "
+                f"this one {this_one} them. The checkpoint marks the sandbox's "
+                f"replaced directories with {saved_xattrs}.overlay xattrs, which "
+                f"this worker's overlay, marked with {local_xattrs}.overlay ones, "
+                "would ignore. Restore it on a worker with the same mount "
+                "privileges."
+            )
         saved_host = checkpoint.vm.get("host")
         if saved_host and other_node:
             reason = cpu_incompatibility(saved_host, host_cpu())
@@ -2442,9 +2700,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         # As a gVisor restore does, keep /etc/hosts, which the sandbox can
         # write. resolv.conf, which it can't, comes from the restored config,
         # whose dns may differ.
-        saved_hosts = os.path.join(checkpoint.saved_files, "hosts")
-        if os.path.isfile(saved_hosts):
-            shutil.copy2(saved_hosts, os.path.join(new.rootfs.files_dir, "hosts"))
+        new.rootfs.restore_files(checkpoint.saved_files)
         staged = self._stage_snapshot(checkpoint, new.root_dir, new.assets, new.rootfs)
         api, deadline = self._launch_vm(new, staged)
         new.agent = self._connect_restored(
@@ -2459,18 +2715,20 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
 
     # --- Reclaim ----------------------------------------------------------
 
-    def _maybe_reclaim_unowned_bundles(self) -> None:
-        """Reclaim, in the background and at most once a minute per process,
-        the bundles of VMs whose owner died."""
-        global _last_reclaim
-        with _reclaim_lock:
-            now = time.monotonic()
-            if now - _last_reclaim < _RECLAIM_INTERVAL_SECONDS:
-                return
-            _last_reclaim = now
-        threading.Thread(
-            target=self._reclaim_unowned_bundles, name="vm-sandbox-reclaim", daemon=True
-        ).start()
+    def _reclaim_other_bundles(self) -> None:
+        """Reclaim the bundles of gVisor sandboxes whose owner died.
+
+        Only where runsc is on PATH: an owner that wasn't a Ray worker may
+        have left its sandbox running, and only runsc can stop it.
+        """
+        from ray.experimental.sandbox.backend import gvisor
+
+        bundles = os.path.join(gvisor._RAY_SANDBOX_DIR, "ray-sandbox-*")
+        if not glob.glob(bundles) or not shutil.which("runsc"):
+            return
+        gvisor.GVisorSandboxBackend(
+            image_manager=self._image_manager
+        )._reclaim_unowned_bundles()
 
     def _reclaim_unowned_bundles(self) -> List[str]:
         reclaimed = []
@@ -2721,22 +2979,6 @@ def _stop_vmm(proc: subprocess.Popen, api: VmmControl) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         logger.warning("VM launch process %d didn't exit after SIGKILL", proc.pid)
-
-
-def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
-    """Remove a sandbox's cgroup, if any; False leaves it to a reclaim pass."""
-    if cgroup is None:
-        return True
-    try:
-        cgroup.release()
-    except Exception as err:
-        logger.warning(
-            "Couldn't remove the cgroup of sandbox %s, so a reclaim pass will: %s",
-            sandbox_id,
-            err,
-        )
-        return False
-    return True
 
 
 def _own_bundle(config: SandboxConfig, root_dir: str, cpus: List[int]) -> IO[str]:

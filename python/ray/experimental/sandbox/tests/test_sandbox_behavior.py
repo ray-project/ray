@@ -5,11 +5,17 @@ Each test takes the ``sandbox_backend`` fixture, so it runs once per backend in
 backend's own machinery stay in that backend's test file.
 """
 
+import gzip
 import io
+import json
 import os
 import sys
 import tarfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -22,7 +28,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     image_cache_name,
 )
 from ray.experimental.sandbox.backend.base import SandboxStatus
-from ray.experimental.sandbox.config import SandboxConfig
+from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES, SandboxConfig
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxExecError,
@@ -778,6 +784,122 @@ def test_reclaim_stops_a_sandbox_whose_owner_died_alone(sandbox_backend):
 
 def test_owner_interrupt_leaves_its_sandbox_running(sandbox_backend):
     check_owner_interrupt(sandbox_backend, "none")
+
+
+def test_combined_output_in_an_image_without_a_shell(sandbox_backend, tmp_path):
+    """combine_output needs no /bin/sh in the image: both streams come back
+    together either way."""
+    bare, tar_path = str(tmp_path / "bare.tar"), str(tmp_path / "no-shell.tar")
+    _bare_busybox_tar(bare)
+    with tarfile.open(bare) as src, tarfile.open(tar_path, "w") as dst:
+        for member in src:
+            if os.path.normpath(member.name).startswith("bin/"):
+                continue
+            dst.addfile(member, src.extractfile(member) if member.isreg() else None)
+        # Each applet is a hard link to one binary, so any holds its bytes.
+        applet = src.getmember("./bin/busybox")
+        data = src.extractfile(applet).read()
+        for name in ("./bin/sleep", "./app/busybox"):
+            info = tarfile.TarInfo(name)
+            info.mode, info.size = 0o755, len(data)
+            dst.addfile(info, io.BytesIO(data))
+    backend = make_backend(sandbox_backend)
+    sb = backend.create_sandbox(
+        SandboxConfig(backend=sandbox_backend, image=tar_path, env={"PATH": "/bin"})
+    )
+    try:
+        script = "echo out; echo err >&2; exit 3"
+        result = backend.exec_command(
+            sb, ["/app/busybox", "sh", "-c", script], timeout=60, combine_output=True
+        )
+        assert result.exit_code == 3
+        assert sorted(result.output.splitlines()) == [b"err", b"out"]
+        missing = backend.exec_command(
+            sb, ["/no/such/app"], timeout=60, combine_output=True
+        )
+        assert missing.exit_code == 128
+        assert b"/no/such/app" in missing.output
+    finally:
+        backend.delete_sandbox(sb)
+
+
+class _FakeRegistry(BaseHTTPRequestHandler):
+    """A registry that already has every base layer, and keeps what's pushed
+    to it in ``server.blobs`` and ``server.manifests``."""
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, status, location=None):
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self._reply(200 if self.path.rsplit("/", 1)[1] in self.server.base else 404)
+
+    def do_POST(self):
+        self._reply(202, location="/v2/target/blobs/uploads/id?state=1")
+
+    def do_PUT(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        parsed = urlparse(self.path)
+        if "/manifests/" in parsed.path:
+            self.server.manifests[parsed.path.rsplit("/", 1)[1]] = data
+        else:
+            self.server.blobs[parse_qs(parsed.query)["digest"][0]] = data
+        self._reply(201)
+
+
+def test_commit_pushes_what_the_sandbox_changed(sandbox_backend, monkeypatch):
+    """A commit pushes one layer over the image, with the sandbox's writes
+    and deletions, and leaves the sandbox running."""
+    runtime = SandboxRuntime(backend=sandbox_backend)
+    sid = runtime.create(
+        "busybox:latest",
+        shell="/bin/sh",
+        timeout_seconds=120,
+        capabilities=list(DOCKER_DEFAULT_CAPABILITIES),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeRegistry)
+    server.blobs, server.manifests = {}, {}
+    base = json.loads(Path(_BUSYBOX_CACHE, ".manifest.json").read_text())
+    server.base = {layer["digest"] for layer in base["layers"]}
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host = f"127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(image_push, "get_registry_auth_headers", lambda *a, **k: {})
+    monkeypatch.setattr(image_push, "registry_base_url", lambda r: f"http://{r}")
+    try:
+        setup = (
+            "mkdir /data && echo new > /data/file && ln -s file /data/link && "
+            "chown 1000:1000 /data/file && rm /etc/group && rm -r /home && "
+            "mkdir /home && echo mine > /home/mine"
+        )
+        assert runtime.exec(sid, setup, timeout=60).exit_code == 0
+        ref = runtime.commit(sid, f"{host}/target:new", env={"ADDED": "1"})
+        assert ref.startswith(f"{host}/target@sha256:")
+        assert runtime.exec(sid, "cat /data/file", timeout=60).stdout == "new\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        runtime.delete(sid)
+    manifest = json.loads(server.manifests["new"])
+    assert manifest["layers"][:-1] == base["layers"]
+    config = json.loads(server.blobs[manifest["config"]["digest"]])
+    assert "ADDED=1" in config["config"]["Env"]
+    layer = gzip.decompress(server.blobs[manifest["layers"][-1]["digest"]])
+    with tarfile.open(fileobj=io.BytesIO(layer)) as tar:
+        members = {os.path.normpath(m.name): m for m in tar}
+        assert tar.extractfile(members["data/file"]).read() == b"new\n"
+    assert (members["data/file"].uid, members["data/file"].gid) == (1000, 1000)
+    assert members["data/link"].linkname == "file"
+    assert "etc/.wh.group" in members and "etc/group" not in members
+    assert {"home/.wh..wh..opq", "home/mine"} <= set(members)
+    assert "etc/hosts" not in members and "proc" not in members
 
 
 if __name__ == "__main__":

@@ -594,7 +594,14 @@ def test_netns_teardown_leaves_no_zombies(sandbox_backend, ensure_slirp4netns):
             assert sorted(helpers.values()) == ["sleep", "slirp4netns", "unshare"]
             backend.delete_sandbox(sb)
             assert all(proc_stat(pid) is None for pid in helpers), helpers
-        assert zombie_children() == before
+        left = {
+            pid: comm
+            for pid, comm in zombie_children().items()
+            # A child of runsc's own that can outlive it when a sandbox is
+            # killed, whatever the network mode. Linux cuts names to 15 bytes.
+            if comm != "runsc-fd-parking"[:15]
+        }
+        assert left == before
 
 
 def test_netns_launch_shell_death_stops_the_sandbox(

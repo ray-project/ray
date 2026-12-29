@@ -193,6 +193,12 @@ def serve_command(
     namespaces of its own (its ``namespace`` sandbox), so it can reach
     nothing else.
 
+    With no ``mounts``, only the guest changes what the share holds, so it
+    caches what it read, and the attributes and names it looked up, for good.
+    Otherwise it drops a file's cached pages at each open, and every command
+    reads its interpreter and libraries again. Changes to a host path must
+    reach the sandbox, so a share with one is cached for a second at a time.
+
     Args:
         virtiofsd: The virtiofsd binary.
         share: The share's directory, from ``prepare_share``.
@@ -216,7 +222,7 @@ def serve_command(
         f"--shared-dir={share}",
         f"--socket-path={socket}",
         "--sandbox=namespace",
-        "--cache=auto",
+        "--cache=auto" if mounts else "--cache=always",
         # The root filesystem's overlay and each bind are mounts of their own
         # in the share; the guest sees each as a submount, so inode numbers
         # from different filesystems never collide.

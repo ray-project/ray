@@ -12,6 +12,7 @@ whatever their disposition, so its process runs in a session of its own.
 
 from typing import Any, Dict, List, Optional
 
+from ray.experimental.sandbox.backend.registry import BACKEND_MEMORY_OVERHEAD_BYTES
 from ray.experimental.sandbox.backend.vm import snapshot
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
 from ray.experimental.sandbox.backend.vm.chv_api import CloudHypervisorAPI
@@ -79,7 +80,11 @@ def build_command(
     if assets.image is not None:
         boot = [
             "--disk",
+            # Read with plain reads: setting up io_uring or AIO took 50 to
+            # 150 ms of every boot and restore, for a disk of 90 MB that the
+            # node has in its page cache.
             f"path={assets.image},readonly=on,image_type=raw,"
+            "_disable_io_uring=on,_disable_aio=on,"
             f"id={GUEST_IMAGE_DISK_ID}",
             "--cmdline",
             kernel_cmdline(GUEST_IMAGE_PARAMS),
@@ -146,6 +151,7 @@ class CloudHypervisorVmm(Vmm):
     binary_env = CLOUD_HYPERVISOR_ENV
     own_session = True
     compressions = snapshot.COMPRESSIONS
+    memory_overhead_bytes = BACKEND_MEMORY_OVERHEAD_BYTES[name]
 
     def boot_command(self, assets: VmAssets, paths: VmPaths, spec: VmSpec) -> List[str]:
         return build_command(
@@ -204,6 +210,7 @@ class CloudHypervisorVmm(Vmm):
             vsock=paths.agent_socket,
             fs_socket=fs_socket,
             kernel=assets.kernel,
+            initramfs=assets.initrd,
         )
 
     def guest_reset(self, paths: VmPaths) -> bool:

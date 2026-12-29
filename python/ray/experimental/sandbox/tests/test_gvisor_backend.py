@@ -28,7 +28,7 @@ from ray.experimental.sandbox._internal.overlayfs import (
     ImageMountMode,
     UserNamespaceType,
 )
-from ray.experimental.sandbox.backend import gvisor, netns
+from ray.experimental.sandbox.backend import base, gvisor, netns
 from ray.experimental.sandbox.backend.base import SandboxStatus
 from ray.experimental.sandbox.backend.gvisor import (
     _RESOLVER_PROBE,
@@ -1962,7 +1962,10 @@ def test_reclaim_runs_in_the_background(monkeypatch):
         return []
 
     monkeypatch.setattr(GVisorSandboxBackend, "_reclaim_unowned_bundles", slow_reclaim)
-    monkeypatch.setattr(gvisor, "_last_reclaim", float("-inf"))
+    monkeypatch.setattr(
+        GVisorSandboxBackend, "_reclaim_other_bundles", lambda self: None
+    )
+    monkeypatch.setattr(base, "_last_reclaim", float("-inf"))
     backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
     start = time.monotonic()
     backend._maybe_reclaim_unowned_bundles()

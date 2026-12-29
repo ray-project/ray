@@ -55,6 +55,10 @@ from typing import (
 import grpc
 from grpc import StatusCode
 
+from ray.experimental.sandbox.backend.registry import (
+    check_config_before_scheduling,
+    schedule_on_backend_nodes,
+)
 from ray.experimental.sandbox.config import INTERNET, normalize_cidr_allowlist
 from ray.experimental.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
@@ -653,12 +657,24 @@ class _ControlServicer(ModalClientServicer):
         )
         memory_request_mb = resources.memory_mb or None
         memory_limit_mb = resources.memory_mb_max or None
+        try:
+            check_config_before_scheduling(
+                settings.default_backend,
+                image=_decode_id("im-", definition.image_id),
+                cpu=cpu_limit,
+                memory=f"{memory_limit_mb}Mi" if memory_limit_mb else None,
+                network=network,
+            )
+        except ValueError as err:
+            raise _RpcError(StatusCode.INVALID_ARGUMENT, str(err))
 
         num_cpus = cpu_request or cpu_limit or settings.default_actor_num_cpus
         actor_options: Dict[str, Any] = {"num_cpus": num_cpus}
         request_mb = memory_request_mb or memory_limit_mb
         if request_mb is not None:
             actor_options["memory"] = request_mb * 1024 * 1024
+        # On a node that can run the server's default backend's sandboxes.
+        schedule_on_backend_nodes(actor_options, settings.default_backend)
 
         ttl = settings.max_ttl_seconds
         if definition.timeout_secs:

@@ -28,6 +28,8 @@ from ray.experimental.sandbox.backend.vm._proto import ttrpc_pb2
 MAX_MESSAGE_BYTES = 4 << 20
 
 _HEADER = struct.Struct(">IIBB")
+# The largest stream ID the header holds; past it, IDs start over at 1.
+_MAX_STREAM_ID = 0xFFFFFFFF
 _TYPE_REQUEST = 1
 _TYPE_RESPONSE = 2
 
@@ -110,7 +112,8 @@ class TtrpcClient:
         Raises:
             TtrpcError: The server answered with a non-OK status.
             TtrpcConnectionError: The connection broke before the response.
-            TimeoutError: No response within ``timeout``.
+            TimeoutError: No response within ``timeout``, or the server gave
+                the call up then.
         """
         envelope = ttrpc_pb2.Request(
             service=service,
@@ -130,8 +133,7 @@ class TtrpcClient:
                 raise TtrpcConnectionError(
                     f"ttRPC connection is closed: {self._closed}"
                 ) from self._closed
-            stream_id = self._next_stream_id
-            self._next_stream_id += 2
+            stream_id = self._take_stream_id()
             self._pending[stream_id] = pending
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
@@ -152,9 +154,27 @@ class TtrpcClient:
         if pending.error is not None:
             raise TtrpcConnectionError(f"{method}: {pending.error}") from pending.error
         status = pending.response.status
+        if status.code == CODE_DEADLINE_EXCEEDED and timeout is not None:
+            # The server gave up at the same deadline, and said so first.
+            raise TimeoutError(f"{method} got no response within {timeout} s")
         if status.code != 0:
             raise TtrpcError(method, status.code, status.message)
         return response_type.FromString(pending.response.payload)
+
+    def _take_stream_id(self) -> int:
+        """The next odd stream ID that no call waits on, under ``_lock``.
+
+        IDs start over at 1 past the header's 32 bits, as a connection that
+        lives for billions of calls, such as a long-lived sandbox's, gets
+        there. The server keys a stream by its ID only while it's open.
+        """
+        while True:
+            stream_id = self._next_stream_id
+            self._next_stream_id += 2
+            if self._next_stream_id > _MAX_STREAM_ID:
+                self._next_stream_id = 1
+            if stream_id not in self._pending:
+                return stream_id
 
     def _send(self, method: str, frame: bytes, deadline: Optional[float]) -> None:
         """Send one frame whole, by ``deadline`` (``time.monotonic()``).
@@ -267,3 +287,8 @@ class TtrpcClient:
                 pending.done.set()
         except (OSError, TtrpcConnectionError, struct.error) as err:
             self._fail(err)
+        except BaseException as err:
+            # Whatever ends the reader fails every call waiting on it, which
+            # would otherwise wait for good, as calls without a timeout do.
+            self._fail(err)
+            raise

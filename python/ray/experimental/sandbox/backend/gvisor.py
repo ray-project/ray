@@ -1,4 +1,3 @@
-import collections
 import fcntl
 import functools
 import glob
@@ -43,8 +42,10 @@ from ray.experimental.sandbox.backend.base import (
     _VM_BUNDLES_DIRNAME,
     BaseSandboxBackend,
     ExecResult,
+    NodeSandboxMixin,
     SandboxStatus,
     _pinned_cpus,
+    _release_cgroup,
     _with_host_mounts,
 )
 from ray.experimental.sandbox.backend.checkpoint_utils import (
@@ -60,6 +61,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
 from ray.experimental.sandbox.backend.features import ALL_FEATURES
 from ray.experimental.sandbox.backend.netns import (  # noqa: F401
     _EGRESS_RULES_FILE,
+    _KILL_NAMESPACE_HELPERS,
     _RESOLVER_PROBE,
     _RESOLVER_UNREACHABLE,
     _SLIRP4NETNS_FLAGS,
@@ -67,6 +69,7 @@ from ray.experimental.sandbox.backend.netns import (  # noqa: F401
     _check_public_network_host,
     _holder_namespace_ids,
     _namespace_ids,
+    _namespace_script,
     _render_egress_ruleset,
     _write_egress_ruleset,
 )
@@ -99,10 +102,6 @@ _TREE_EXIT_GRACE_SECONDS = 2.0
 # locked while the sandbox lives. The kernel drops the lock when the owner
 # exits or crashes, so a backend in any process can find the bundles that
 # nobody owns anymore.
-# How often a process looks for bundles nobody owns.
-_RECLAIM_INTERVAL_SECONDS = 60.0
-_reclaim_lock = threading.Lock()
-_last_reclaim = float("-inf")
 # A backend holds this lock in _RAY_SANDBOX_DIR while it picks the CPUs of a
 # sandbox with a CPU limit and records them in the sandbox's owner file, so
 # that sandboxes created at the same time spread over the node's CPUs too.
@@ -198,9 +197,9 @@ _STATE_POLL_SECONDS = 0.05
 # The output hook is interface-independent, so added routes or addresses do
 # not bypass it either.
 #
-# slirp4netns's flags, the egress ruleset, and the operations on a running
-# sandbox's namespace live in backend/netns.py, which the cloud-hypervisor
-# backend shares.
+# slirp4netns's flags, the launch script's part that makes the namespace, the
+# egress ruleset, and the operations on a running sandbox's namespace live in
+# backend/netns.py, which the cloud-hypervisor backend shares.
 
 # The launch process stays in its owner's process group (see create_sandbox),
 # so a Ctrl-C in a driver's terminal, or a Jupyter kernel interrupt, signals
@@ -303,28 +302,7 @@ def _exec_processes(procfs_dump: str, root_pid: int) -> List[int]:
     return sorted(found)
 
 
-def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
-    """Remove a sandbox's cgroup, if it has one, and return whether that worked.
-
-    A cgroup that can't be removed may still hold processes. Then the caller
-    leaves the bundle, owner file and image pin included, to the reclaim
-    pass, which removes the cgroup before it deletes the rest.
-    """
-    if cgroup is None:
-        return True
-    try:
-        cgroup.release()
-    except Exception as err:
-        logger.warning(
-            "Couldn't remove the cgroup of sandbox %s, so a reclaim pass will: %s",
-            sandbox_id,
-            err,
-        )
-        return False
-    return True
-
-
-class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
+class GVisorSandboxBackend(NodeSandboxMixin, PublicNetworkMixin, BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
 
     checkpoint_format = "gvisor"
@@ -366,22 +344,6 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 "Please install gVisor (runsc) on the node."
             )
         _check_public_network_host(config)
-
-    def _cgroup_manager_for(
-        self, config: SandboxConfig
-    ) -> Optional[SandboxCgroupManager]:
-        """Return the cgroup manager for a sandbox with limits, or None."""
-        memory = parse_memory_bytes(config.memory) or 0
-        if config.cpu <= 0 and memory <= 0:
-            return None
-        cgroups = SandboxCgroupManager()
-        try:
-            cgroups.check(config.cpu, memory)
-        except Exception as err:
-            raise SandboxCreationError(
-                f"Cannot enforce sandbox resources: {err}"
-            ) from err
-        return cgroups
 
     def _provision(
         self,
@@ -1337,6 +1299,7 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                         # set_egress_allowlist may have changed it since.
                         cidr_allowlist=meta.get("egress_allowlist"),
                         image_fingerprint=self._image_fingerprint(meta),
+                        backend=self.checkpoint_format,
                     )
                     stage.write_manifest(manifest)
                     stage.harden_permissions(rootless=config.rootless)
@@ -1380,6 +1343,7 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             remote=remote,
             cpu=config.cpu,
             memory=config.memory,
+            backend=self.checkpoint_format,
         )
 
         return {
@@ -1447,29 +1411,25 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         """
         config: SandboxConfig = meta["config"]
         root_dir = meta["root_dir"]
-        # The launch script waits for these to be written, and the start loop
-        # for the pid file; stale copies from the previous launch would let
-        # them go on before the new holder, slirp4netns and container are up.
-        for name in ("netns.pid", "slirp4netns.ready", _PID_FILE):
-            try:
-                os.remove(os.path.join(root_dir, name))
-            except FileNotFoundError:
-                pass
-        if config.network == "public" and meta.get("egress_allowlist") is not None:
-            _write_egress_ruleset(root_dir, meta["egress_allowlist"], config.dns)
-        proc, stderr_file = self._run_until_running(
-            config,
-            sandbox_id,
-            root_dir,
-            meta.get("cgroup"),
-            restore=restore,
-            rootfs_overlay=meta.get("rootfs_overlay"),
-        )
+        # The start loop waits for the pid file to be written; a stale copy
+        # from the previous launch would let it go on before the new container
+        # is up.
+        try:
+            os.remove(os.path.join(root_dir, _PID_FILE))
+        except FileNotFoundError:
+            pass
+        with self._renewed_namespace(meta):
+            proc, stderr_file = self._run_until_running(
+                config,
+                sandbox_id,
+                root_dir,
+                meta.get("cgroup"),
+                restore=restore,
+                rootfs_overlay=meta.get("rootfs_overlay"),
+            )
         meta["proc"] = proc
         meta["stderr_file"] = stderr_file
         meta["status"] = SandboxStatus.RUNNING
-        if config.network == "public":
-            meta["netns_ids"] = _holder_namespace_ids(root_dir)
         if pause:
             self.pause_sandbox(sandbox_id)
 
@@ -1849,88 +1809,23 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             # over the network namespace. For an EROFS sandbox, which has no
             # overlay, runsc enters it too. For an overlayfs sandbox, runsc
             # stays in the user namespace its overlay is mounted in, and joins
-            # only the network namespace. Commands that need different flags
-            # depending on which of these cases is true are built below using
-            # extra_args, which encodes those flags for each command, and gives
-            # an empty list for a command that needs none.
-            extra_args = collections.defaultdict(list)
-            if not create_userns_with_overlay:
-                extra_args["unshare"] = ["--user", "--map-root-user"]
-                extra_args["slirp4netns"] = ["--userns-path", "/proc/$NSPID/ns/user"]
-                extra_args["nsenter_nft"] = ["-U"]
-            if create_userns_with_netns:
-                extra_args["nsenter_runsc"] = ["-U"]
-
-            unshare = " ".join(
-                ["unshare", *extra_args["unshare"], "--net --fork --kill-child"]
+            # only the network namespace.
+            script, enter = _namespace_script(
+                root_dir, new_userns=not create_userns_with_overlay
             )
-            slirp = " ".join(
-                [
-                    "slirp4netns",
-                    *_SLIRP4NETNS_FLAGS,
-                    "--ready-fd=3 --netns-type=path /proc/$NSPID/ns/net tap0",
-                    *extra_args["slirp4netns"],
-                ]
-            )
-            nsenter_nft = " ".join(
-                [
-                    "nsenter --preserve-credentials",
-                    *extra_args["nsenter_nft"],
-                    "-n -t $NSPID --",
-                ]
-            )
-            nsenter_runsc = " ".join(
-                [
-                    "nsenter --preserve-credentials",
-                    *extra_args["nsenter_runsc"],
-                    "-n -t $NSPID --",
-                ]
-            )
-            netns_pidfile = shlex.quote(os.path.join(root_dir, "netns.pid"))
-            ready_file = shlex.quote(os.path.join(root_dir, "slirp4netns.ready"))
+            if not create_userns_with_netns:
+                enter = "nsenter --preserve-credentials -n -t $NSPID -- "
             runsc = " ".join(shlex.quote(a) for a in args)
-            rules_file = shlex.quote(os.path.join(root_dir, _EGRESS_RULES_FILE))
-            egress = (
-                f"{nsenter_nft} nft -f {rules_file} || "
-                '{ echo "egress ruleset install failed" >&2; exit 1; }; '
-            )
             script = (
                 _IGNORE_INTERRUPTS
                 # This shell stays the parent of the holder, slirp4netns and
                 # runsc, and its exit trap kills and reaps the helpers. When it
                 # exec'd runsc instead, the helpers outlived their parent and
                 # became zombies of the pod's init, which often never reaps
-                # them. Killing the holder's sleep (NSPID) lets unshare reap it.
-                + "trap 'kill -KILL ${NSPID:-$HOLDER} $SLIRP 2>/dev/null; wait' EXIT; "
-                # setpriv --pdeathsig kills each child with this shell, which
-                # is what Ray kills when the owning worker exits.
-                # The holder pins the namespaces for the sandbox's lifetime;
-                # --kill-child ties its sleep to it.
-                "setpriv --pdeathsig KILL -- "
-                f"{unshare} bash -c 'echo $$ > {netns_pidfile}; exec sleep infinity' & "
-                "HOLDER=$!; "
-                # Stop waiting as soon as the holder dies, and refuse an
-                # empty NSPID (which would resolve to /proc//ns/net). Both
-                # waits check every 10 ms for up to 10 s: the holder and
-                # slirp4netns are up within tens of milliseconds.
-                f"for i in $(seq 1 1000); do [ -s {netns_pidfile} ] && break; "
-                "kill -0 $HOLDER 2>/dev/null || break; sleep 0.01; done; "
-                f"NSPID=$(cat {netns_pidfile} 2>/dev/null); "
-                '[ -n "$NSPID" ] || { echo "netns holder failed to start" >&2; exit 1; }; '
-                # slirp4netns attaches from the pod side and stays in the
-                # foreground, so it lives and dies with this shell.
-                # It writes "1" to --ready-fd once the tap is configured:
-                # that is the go signal.
-                f"setpriv --pdeathsig KILL -- {slirp} 3>{ready_file} & "
-                "SLIRP=$!; "
-                f"for i in $(seq 1 1000); do [ -s {ready_file} ] && break; "
-                "kill -0 $SLIRP 2>/dev/null || break; sleep 0.01; done; "
-                f'[ -s {ready_file} ] || {{ echo "slirp4netns failed to start" >&2; exit 1; }}; '
-                # The egress ruleset goes in after the tap exists and
-                # before anything runs behind it; a failed install aborts
-                # the start rather than leaving egress open.
-                f"{egress}"
-                f"{nsenter_runsc} setpriv --pdeathsig KILL -- {runsc} & "
+                # them.
+                + f"trap '{_KILL_NAMESPACE_HELPERS}; wait' EXIT; "
+                + script
+                + f"{enter}setpriv --pdeathsig KILL -- {runsc} & "
                 "wait $!"
             )
             args = ["bash", "-c", script]
@@ -2006,28 +1901,21 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             [_RAY_SANDBOX_DIR, os.path.join(_RAY_SANDBOX_DIR, _VM_BUNDLES_DIRNAME)]
         )
 
-    def _maybe_reclaim_unowned_bundles(self) -> None:
-        """Start ``_reclaim_unowned_bundles`` in the background, at most once a
-        minute per process.
+    def _reclaim_other_bundles(self) -> None:
+        """Reclaim the bundles of VM sandboxes whose owner died.
 
-        A create never waits for it: with many dead owners, or a wedged runsc,
-        a pass can take a while.
+        The VM backend is loaded only for a node that has them. Reclaiming one needs nothing but its owner file (the VM dies
+        with its launch process, which the file records), and the file's
+        lock keeps a VM backend's own pass from taking it at the same time.
         """
-        global _last_reclaim
-        with _reclaim_lock:
-            now = time.monotonic()
-            if now - _last_reclaim < _RECLAIM_INTERVAL_SECONDS:
-                return
-            _last_reclaim = now
-        threading.Thread(
-            target=self._reclaim_in_background, name="sandbox-reclaim", daemon=True
-        ).start()
+        vm_dir = os.path.join(_RAY_SANDBOX_DIR, _VM_BUNDLES_DIRNAME)
+        if not glob.glob(os.path.join(vm_dir, "ray-sandbox-*")):
+            return
+        from ray.experimental.sandbox.backend.registry import resolve_backend_factory
 
-    def _reclaim_in_background(self) -> None:
-        try:
-            self._reclaim_unowned_bundles()
-        except Exception:
-            logger.exception("Failed to reclaim sandboxes whose owner is gone")
+        resolve_backend_factory("cloud-hypervisor")(
+            image_manager=self._image_manager
+        )._reclaim_unowned_bundles()
 
     def _reclaim_unowned_bundles(self) -> List[str]:
         """Delete what sandboxes whose owner is gone left on this node.

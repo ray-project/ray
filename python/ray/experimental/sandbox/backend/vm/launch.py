@@ -16,6 +16,10 @@ import os
 import shlex
 from typing import List, Optional, Sequence
 
+from ray.experimental.sandbox.backend.netns import (
+    _KILL_NAMESPACE_HELPERS,
+    _namespace_script,
+)
 from ray.experimental.sandbox.backend.vm import network
 
 # The guest's vsock context ID, for a hypervisor whose host side of the
@@ -83,7 +87,7 @@ def launch_script(
     root_dir: str,
     *,
     ignore_interrupts: str,
-    slirp4netns_flags: Optional[List[str]] = None,
+    public_network: bool = False,
     virtiofsd: Optional[List[str]] = None,
     virtiofsd_socket: Optional[str] = None,
 ) -> List[str]:
@@ -99,8 +103,8 @@ def launch_script(
         vmm_argv: The VM's command.
         root_dir: The sandbox's bundle directory.
         ignore_interrupts: The shell prefix that ignores SIGINT and SIGQUIT.
-        slirp4netns_flags: For network="public", slirp4netns's flags; the
-            VM then runs in the sandbox's network namespace.
+        public_network: For network="public": make the sandbox's network
+            namespace, with the VM's TAP in it, and run the VM there.
         virtiofsd: The command that serves the sandbox's host paths, if it
             mounts any.
         virtiofsd_socket: virtiofsd's socket, with ``virtiofsd``; the VM
@@ -109,7 +113,7 @@ def launch_script(
     Returns:
         The argv.
     """
-    if slirp4netns_flags is None and virtiofsd is None:
+    if not public_network and virtiofsd is None:
         return ["sh", "-c", ignore_interrupts + 'exec "$@"', "sh", *vmm_argv]
     q = shlex.quote
     # virtiofsd exits by itself once the VM is gone, which its parent then
@@ -117,25 +121,30 @@ def launch_script(
     # subreaper, such as a pod's init, as a zombie that nobody reaps; so it
     # gets a second, then is killed.
     script = (
-        ignore_interrupts
-        + "trap 'kill -KILL ${NSPID:-$HOLDER} $SLIRP 2>/dev/null; i=0; "
+        ignore_interrupts + f"trap '{_KILL_NAMESPACE_HELPERS}; i=0; "
         'while [ -n "$VIRTIOFSD" ] && kill -0 $VIRTIOFSD 2>/dev/null '
         "&& [ $i -lt 100 ]; do sleep 0.01; i=$((i+1)); done; "
         "kill -KILL $VIRTIOFSD 2>/dev/null; wait' EXIT; "
     )
     if virtiofsd is not None:
-        socket = q(virtiofsd_socket)
+        # Waited for after the network, which is set up meanwhile.
         script += (
             f"setpriv --pdeathsig KILL -- {' '.join(q(a) for a in virtiofsd)} & "
             "VIRTIOFSD=$!; "
+        )
+    enter = ""
+    if public_network:
+        part, enter = _namespace_script(
+            root_dir, new_userns=True, setup=network.tap_setup()
+        )
+        script += part
+    if virtiofsd is not None:
+        socket = q(virtiofsd_socket)
+        script += (
             f"for i in $(seq 1 1000); do [ -S {socket} ] && break; "
             "kill -0 $VIRTIOFSD 2>/dev/null || break; sleep 0.01; done; "
             f'[ -S {socket} ] || {{ echo "virtiofsd failed to start" >&2; exit 1; }}; '
         )
-    enter = ""
-    if slirp4netns_flags is not None:
-        part, enter = network.namespace_script(root_dir, slirp4netns_flags)
-        script += part
     script += (
         f"{enter}setpriv --pdeathsig KILL -- {' '.join(q(a) for a in vmm_argv)} & "
         "wait $!"

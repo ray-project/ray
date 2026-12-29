@@ -4,20 +4,23 @@ Shared by every backend whose sandboxes get network="public" from the host
 side: a holder process pins a private user and network namespace,
 slirp4netns gives it internet egress through its ``tap0``, and an nftables
 ruleset loaded there filters what leaves (see the gVisor backend for the
-whole design). ``PublicNetworkMixin`` gives a backend the operations on a
-running sandbox's namespace: replacing its egress allowlist, and checking
-that its resolvers are reachable.
+whole design). ``_namespace_script`` is the part of a launch script that sets
+all of that up. ``PublicNetworkMixin`` gives a backend the operations on a
+running sandbox's namespace: replacing its egress allowlist, checking that
+its resolvers are reachable, and renewing it for a restore in place.
 """
 
+import contextlib
 import ipaddress
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from ray.experimental.sandbox._internal import egress_guard
 from ray.experimental.sandbox.config import (
@@ -108,6 +111,96 @@ def _check_public_network_host(
 _EGRESS_RULES_FILE = "egress.nft"
 _EGRESS_TABLE = "ray_sandbox_egress"
 
+# slirp4netns's TAP in a sandbox's network namespace: its way out.
+_UPLINK = "tap0"
+
+# Files in the sandbox's root_dir that its launch script writes, and waits
+# for: the namespace holder's pid, and slirp4netns's ready signal.
+_HOLDER_PID_FILE = "netns.pid"
+_SLIRP4NETNS_READY_FILE = "slirp4netns.ready"
+
+# For the exit trap of a launch script with a ``_namespace_script`` in it: it
+# kills the processes that started. Killing the holder's sleep (NSPID) lets
+# unshare reap it.
+_KILL_NAMESPACE_HELPERS = "kill -KILL ${NSPID:-$HOLDER} $SLIRP 2>/dev/null"
+
+
+def _namespace_script(
+    root_dir: str, *, new_userns: bool, setup: Optional[str] = None
+) -> Tuple[str, str]:
+    """The part of a launch script that makes a sandbox's network namespace.
+
+    It starts the namespace holder and slirp4netns, runs ``setup``, and loads
+    the egress ruleset from ``root_dir``. The sandbox itself starts after it,
+    in the namespace. The ruleset goes in after the TAP exists and before
+    anything runs behind it; if any step fails, the script exits rather than
+    leaving egress open.
+
+    The script's shell stays the parent of the helpers, and has to kill them
+    with ``_KILL_NAMESPACE_HELPERS`` and reap them when it exits.
+
+    Args:
+        root_dir: The sandbox's per-instance directory.
+        new_userns: Make a user namespace to own the network namespace too,
+            which gives slirp4netns and nft CAP_NET_ADMIN over it. False when
+            the script already runs in a user namespace made for the sandbox.
+        setup: Shell commands to run in the namespace, before the ruleset.
+
+    Returns:
+        The script text, and the prefix that runs a command in the
+        namespace, as root of its user namespace.
+    """
+    pid_file = shlex.quote(os.path.join(root_dir, _HOLDER_PID_FILE))
+    ready_file = shlex.quote(os.path.join(root_dir, _SLIRP4NETNS_READY_FILE))
+    rules_file = shlex.quote(os.path.join(root_dir, _EGRESS_RULES_FILE))
+    unshare = "unshare --net --fork --kill-child"
+    enter = "nsenter --preserve-credentials -n -t $NSPID -- "
+    slirp = [
+        "slirp4netns",
+        *_SLIRP4NETNS_FLAGS,
+        f"--ready-fd=3 --netns-type=path /proc/$NSPID/ns/net {_UPLINK}",
+    ]
+    if new_userns:
+        unshare = "unshare --user --map-root-user --net --fork --kill-child"
+        enter = "nsenter --preserve-credentials -U -n -t $NSPID -- "
+        slirp.append("--userns-path /proc/$NSPID/ns/user")
+    script = (
+        # setpriv --pdeathsig kills each child with this shell, which is what
+        # Ray kills when the owning worker exits. The holder pins the
+        # namespaces for the sandbox's lifetime; --kill-child ties its sleep
+        # to it.
+        "setpriv --pdeathsig KILL -- "
+        f"{unshare} bash -c 'echo $$ > {pid_file}; exec sleep infinity' & "
+        "HOLDER=$!; "
+        # Stop waiting as soon as the holder dies, and refuse an empty NSPID
+        # (which would resolve to /proc//ns/net). Both waits check every
+        # 10 ms for up to 10 s: the holder and slirp4netns are up within tens
+        # of milliseconds.
+        f"for i in $(seq 1 1000); do [ -s {pid_file} ] && break; "
+        "kill -0 $HOLDER 2>/dev/null || break; sleep 0.01; done; "
+        f"NSPID=$(cat {pid_file} 2>/dev/null); "
+        '[ -n "$NSPID" ] || { echo "netns holder failed to start" >&2; exit 1; }; '
+        # slirp4netns attaches from the pod side and stays in the foreground,
+        # so it lives and dies with this shell. It writes "1" to --ready-fd
+        # once the tap is configured: that is the go signal.
+        f"setpriv --pdeathsig KILL -- {' '.join(slirp)} 3>{ready_file} & "
+        "SLIRP=$!; "
+        f"for i in $(seq 1 1000); do [ -s {ready_file} ] && break; "
+        "kill -0 $SLIRP 2>/dev/null || break; sleep 0.01; done; "
+        f'[ -s {ready_file} ] || {{ echo "slirp4netns failed to start" >&2; exit 1; }}; '
+    )
+    if setup is not None:
+        script += (
+            f"{enter}sh -c {shlex.quote(setup)} || "
+            '{ echo "network namespace setup failed" >&2; exit 1; }; '
+        )
+    script += (
+        f"{enter}nft -f {rules_file} || "
+        '{ echo "egress ruleset install failed" >&2; exit 1; }; '
+    )
+    return script, enter
+
+
 # The namespaces set_egress_allowlist enters to reload the ruleset.
 _EGRESS_NAMESPACES = ("user", "net")
 
@@ -166,7 +259,7 @@ def _holder_namespace_ids(root_dir: str) -> Optional[List[Tuple[int, int]]]:
         The holder's namespaces, as ``_namespace_ids`` gives them, or None.
     """
     try:
-        with open(os.path.join(root_dir, "netns.pid"), encoding="utf-8") as f:
+        with open(os.path.join(root_dir, _HOLDER_PID_FILE), encoding="utf-8") as f:
             pid = f.read().strip()
     except OSError:
         return None
@@ -197,7 +290,7 @@ def _open_holder_namespaces(
     """
     fds: List[int] = []
     try:
-        with open(os.path.join(root_dir, "netns.pid"), encoding="utf-8") as f:
+        with open(os.path.join(root_dir, _HOLDER_PID_FILE), encoding="utf-8") as f:
             pid = f.read().strip()
         if pid.isdigit() and expected is not None:
             for ns in _EGRESS_NAMESPACES:
@@ -217,7 +310,7 @@ def _render_egress_ruleset(
     *,
     denied: List[str],
     device: Optional[str] = None,
-    uplink: str = "tap0",
+    uplink: str = _UPLINK,
 ) -> str:
     """Render the nftables ruleset that restricts a sandbox's egress to ``cidrs``.
 
@@ -533,6 +626,47 @@ class PublicNetworkMixin:
                     f"'{sandbox_id}': {failure}"
                 )
             meta["egress_allowlist"] = normalized
+
+    @contextlib.contextmanager
+    def _renewed_namespace(self, meta: Dict) -> Iterator[None]:
+        """Relaunch a stopped sandbox, in the ``with`` body, in a new namespace.
+
+        For a restore in place, which launches the sandbox again from its own
+        bundle: the new namespace gets the allowlist in force, with the
+        denylist read afresh, and is the one later updates must find. An
+        allowlist update waits until the relaunch is done, so it can't load
+        its list in the old namespace while the new one starts with another.
+        If the body raises, the old namespace's identity stays recorded, so
+        updates are refused.
+
+        Does nothing for a sandbox that isn't network="public".
+
+        Args:
+            meta: The sandbox's metadata.
+        """
+        config: SandboxConfig = meta["config"]
+        if config.network != "public":
+            yield
+            return
+        root_dir = meta["root_dir"]
+        with meta.setdefault("egress_lock", threading.Lock()):
+            # The launch script waits for these to be written; copies from
+            # the previous launch would let it go on before the new holder
+            # and slirp4netns are up.
+            for name in (_HOLDER_PID_FILE, _SLIRP4NETNS_READY_FILE):
+                try:
+                    os.remove(os.path.join(root_dir, name))
+                except FileNotFoundError:
+                    pass
+            if meta.get("egress_allowlist") is not None:
+                _write_egress_ruleset(
+                    root_dir,
+                    meta["egress_allowlist"],
+                    config.dns,
+                    meta.get("egress_device"),
+                )
+            yield
+            meta["netns_ids"] = _holder_namespace_ids(root_dir)
 
     def _unreachable_resolver(
         self, sandbox_id: str, resolvers: List[str]

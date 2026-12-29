@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
 
@@ -24,7 +24,9 @@ _CHUNK = 1 << 20
 # guest detects once and then uses: a host without one of them can't run a
 # guest saved on a host with it. The other flags /proc/cpuinfo shows, such as
 # the kernel's own and its speculation mitigations', vary with the host's
-# kernel and boot options, and say nothing about the guest.
+# kernel and boot options, and say nothing about the guest. The guest's own
+# kernel uses some too, such as invpcid to flush its TLB and rdpid in its
+# entry code, so one restored without them crashes rather than just a program.
 _ISA_FLAG_PREFIXES = ("sse", "ssse", "avx", "amx")
 _ISA_FLAGS = frozenset(
     {
@@ -35,20 +37,33 @@ _ISA_FLAGS = frozenset(
         "bmi2",
         "clflushopt",
         "clwb",
+        "cx16",
         "erms",
         "f16c",
         "fma",
         "fma4",
+        "fsgsbase",
         "fsrm",
         "gfni",
+        "invpcid",
+        "la57",
         "lzcnt",
         "movbe",
+        "movdir64b",
+        "movdiri",
         "pclmulqdq",
+        "pcid",
         "pku",
         "popcnt",
+        "rdpid",
         "rdrand",
         "rdseed",
+        "rdtscp",
+        "serialize",
         "sha_ni",
+        "smap",
+        "smep",
+        "umip",
         "vaes",
         "vpclmulqdq",
         "xsave",
@@ -221,25 +236,46 @@ def copy_sparse(source: str, target: str) -> None:
     try:
         dst = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            size = os.fstat(src).st_size
-            offset = 0
-            while offset < size:
-                try:
-                    data = os.lseek(src, offset, os.SEEK_DATA)
-                except OSError as err:
-                    if err.errno == errno.ENXIO:
-                        break  # Only a hole is left.
-                    raise
-                hole = os.lseek(src, data, os.SEEK_HOLE)
-                while data < hole:
-                    block = os.pread(src, min(_CHUNK, hole - data), data)
-                    if not block:
-                        break
-                    os.pwrite(dst, block, data)
-                    data += len(block)
-                offset = hole
-            os.ftruncate(dst, size)
+            copy_sparse_fd(src, dst)
         finally:
             os.close(dst)
     finally:
         os.close(src)
+
+
+def copy_sparse_fd(src: int, dst: int) -> None:
+    """``copy_sparse`` between open files, ``dst`` an empty one."""
+    size = os.fstat(src).st_size
+    for data, hole in data_extents(src, size):
+        while data < hole:
+            block = os.pread(src, min(_CHUNK, hole - data), data)
+            if not block:
+                break
+            os.pwrite(dst, block, data)
+            data += len(block)
+    os.ftruncate(dst, size)
+
+
+def data_extents(fd: int, size: int) -> Iterator[Tuple[int, int]]:
+    """The parts of an open file that aren't holes.
+
+    Args:
+        fd: The file.
+        size: The file's size.
+
+    Yields:
+        Tuple[int, int]: Each part's start and end offset, in order. A filesystem that doesn't
+        track holes has one part, the whole file.
+    """
+    offset = 0
+    while offset < size:
+        try:
+            data = os.lseek(fd, offset, os.SEEK_DATA)
+        except OSError as err:
+            if err.errno == errno.ENXIO:
+                return  # Only a hole is left.
+            raise
+        offset = min(os.lseek(fd, data, os.SEEK_HOLE), size)
+        if data >= offset:
+            return
+        yield data, offset

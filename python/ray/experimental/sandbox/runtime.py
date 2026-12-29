@@ -39,9 +39,36 @@ def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
         with open(
             os.path.join(checkpoint_path, "manifest.json"), encoding="utf-8"
         ) as f:
-            return json.load(f).get("backend", "gvisor")
+            name = json.load(f).get("backend", DEFAULT_BACKEND)
+        return name if name is None else str(name)
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def restoring_backend(checkpoint_path: str) -> Optional[str]:
+    """The backend to restore a checkpoint with, for a caller that names none.
+
+    It's the one this process is configured for (``RAY_SANDBOX_BACKEND``, or
+    gVisor) if that one can read the checkpoint, such as an operator's
+    subclass of a built-in backend. Otherwise it's the built-in backend that
+    took the checkpoint. A checkpoint never selects a backend by import path:
+    it may be on shared storage, and the path would run as this process.
+
+    Args:
+        checkpoint_path: A checkpoint path or handle.
+
+    Returns:
+        A backend name, or None for the configured backend.
+    """
+    found = _checkpoint_format(checkpoint_path)
+    if found is None:
+        return None
+    reads = getattr(resolve_backend_factory(), "checkpoint_format", None)
+    # A backend that declares no format may write gVisor's: a manifest without
+    # a backend, or one of a gVisor backend it wraps, is left to it.
+    if reads == found or (reads is None and found == DEFAULT_BACKEND):
+        return None
+    return found if found in BUILTIN_BACKENDS else None
 
 
 @PublicAPI(stability="alpha")
@@ -283,7 +310,9 @@ class SandboxRuntime:
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
-                the order written, in ``ExecResult.output``.
+                the order written, in ``ExecResult.output``. In a
+                "cloud-hypervisor" sandbox whose image has no ``/bin/sh``,
+                in the order that the two streams arrive, which can differ.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
@@ -325,7 +354,9 @@ class SandboxRuntime:
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
-                the order written, in ``ExecResult.output``.
+                the order written, in ``ExecResult.output``. In a
+                "cloud-hypervisor" sandbox whose image has no ``/bin/sh``,
+                in the order that the two streams arrive, which can differ.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.

@@ -29,6 +29,10 @@ from typing import Any, Awaitable, Dict, List, Optional
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 
+from ray.experimental.sandbox.backend.registry import (
+    check_config_before_scheduling,
+    schedule_on_backend_nodes,
+)
 from ray.experimental.sandbox.config import DEFAULT_PUBLIC_ALLOWLIST
 from ray.experimental.sandbox.http.host import HostSettings, SandboxSpec
 from ray.experimental.sandbox.http.resolver import (
@@ -328,6 +332,18 @@ def create_app(
             cpu_request = cpu_limit
         if memory_request_mb is None:
             memory_request_mb = memory_limit_mb
+        disk_limit_mb = resources.disk_limit_mb if resources else None
+        try:
+            check_config_before_scheduling(
+                backend,
+                image=request.image,
+                cpu=cpu_limit,
+                memory=f"{memory_limit_mb}Mi" if memory_limit_mb else None,
+                disk=f"{disk_limit_mb}Mi" if disk_limit_mb else None,
+                network=request.network,
+            )
+        except ValueError as err:
+            raise _ApiError(400, "invalid_request", str(err))
 
         actor_options: Dict[str, Any] = {
             "num_cpus": (
@@ -340,6 +356,9 @@ def create_app(
             actor_options["memory"] = memory_request_mb * 1024 * 1024
         if resources is not None and resources.custom:
             actor_options["resources"] = dict(resources.custom)
+        # On a node that can run the backend's sandboxes, as sandbox.create()
+        # places its actor; None leaves the backend to the worker, anywhere.
+        schedule_on_backend_nodes(actor_options, backend)
 
         capabilities = (
             request.capabilities
@@ -360,7 +379,7 @@ def create_app(
             "capabilities": capabilities,
             "cpu_limit": cpu_limit,
             "memory_limit_mb": memory_limit_mb,
-            "disk_limit_mb": resources.disk_limit_mb if resources else None,
+            "disk_limit_mb": disk_limit_mb,
             "image_pull_timeout_seconds": request.image_pull_timeout_seconds,
             "start_timeout_seconds": request.start_timeout_seconds,
             "labels": request.labels,

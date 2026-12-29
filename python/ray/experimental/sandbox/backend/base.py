@@ -1,9 +1,12 @@
 import fcntl
 import glob
 import json
+import logging
 import os
 import re
 import shutil
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -19,15 +22,25 @@ from typing import (
     Union,
 )
 
+from ray.experimental.sandbox._internal.cgroup import (
+    SandboxCgroup,
+    SandboxCgroupManager,
+)
 from ray.experimental.sandbox.backend.features import (
     ALL_FEATURES,
     SandboxFeature,
     config_features,
     unsupported_message,
 )
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError, SandboxExecError
+from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
+from ray.experimental.sandbox.exceptions import (
+    SandboxCreationError,
+    SandboxError,
+    SandboxExecError,
+)
 from ray.util.annotations import PublicAPI
+
+logger = logging.getLogger(__name__)
 
 
 @PublicAPI(stability="alpha")
@@ -191,6 +204,89 @@ def _lookup_db_entry(text: str, name: str) -> Optional[List[str]]:
         if len(fields) >= 3 and fields[0] == name:
             return fields
     return None
+
+
+# How often a process looks for bundles nobody owns, of either kind.
+_RECLAIM_INTERVAL_SECONDS = 60.0
+_reclaim_lock = threading.Lock()
+_last_reclaim = float("-inf")
+
+
+def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
+    """Remove a sandbox's cgroup, if it has one, and return whether that worked.
+
+    A cgroup that can't be removed may still hold processes. Then the caller
+    leaves the bundle, owner file and image pin included, to the reclaim
+    pass, which removes the cgroup before it deletes the rest.
+    """
+    if cgroup is None:
+        return True
+    try:
+        cgroup.release()
+    except Exception as err:
+        logger.warning(
+            "Couldn't remove the cgroup of sandbox %s, so a reclaim pass will: %s",
+            sandbox_id,
+            err,
+        )
+        return False
+    return True
+
+
+class NodeSandboxMixin:
+    """What the backends that run sandboxes on this node share: the cgroups
+    that enforce their limits, and cleaning up after owners that died.
+
+    A backend keeps each sandbox in a bundle directory with an owner file
+    (``_OWNER_FILE``), and defines ``_reclaim_unowned_bundles`` for its own
+    bundles and ``_reclaim_other_bundles`` for the other backends'.
+    """
+
+    def _cgroup_manager_for(
+        self, config: SandboxConfig
+    ) -> Optional[SandboxCgroupManager]:
+        """Return the cgroup manager for a sandbox with limits, or None."""
+        memory = parse_memory_bytes(config.memory) or 0
+        if config.cpu <= 0 and memory <= 0:
+            return None
+        cgroups = SandboxCgroupManager()
+        try:
+            cgroups.check(config.cpu, memory)
+        except Exception as err:
+            raise SandboxCreationError(
+                f"Cannot enforce sandbox resources: {err}"
+            ) from err
+        return cgroups
+
+    def _maybe_reclaim_unowned_bundles(self) -> None:
+        """Start ``_reclaim_in_background``, at most once a minute per process.
+
+        A create never waits for it: with many dead owners, or a wedged runsc,
+        a pass can take a while.
+        """
+        global _last_reclaim
+        with _reclaim_lock:
+            now = time.monotonic()
+            if now - _last_reclaim < _RECLAIM_INTERVAL_SECONDS:
+                return
+            _last_reclaim = now
+        threading.Thread(
+            target=self._reclaim_in_background, name="sandbox-reclaim", daemon=True
+        ).start()
+
+    def _reclaim_in_background(self) -> None:
+        """Reclaim the bundles of every backend's sandboxes whose owner died.
+
+        A backend reclaims only when it creates a sandbox, and a node that ran
+        one kind of sandbox may run only the other afterwards. Without this,
+        the first kind's bundles would stay, with their image pins, which keep
+        the images from being evicted.
+        """
+        for reclaim in (self._reclaim_unowned_bundles, self._reclaim_other_bundles):
+            try:
+                reclaim()
+            except Exception:
+                logger.exception("Failed to reclaim sandboxes whose owner is gone")
 
 
 class BaseSandboxBackend(ABC):
@@ -526,9 +622,6 @@ class BaseSandboxBackend(ABC):
             cpu: CPU limit to enforce. Zero means no limit.
             memory: Memory limit to enforce, such as "512Mi". Zero means none.
         """
-        from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
-        from ray.experimental.sandbox.config import parse_memory_bytes
-
         config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
         memory_bytes = parse_memory_bytes(config.memory) or 0
         if config.cpu > 0 or memory_bytes > 0:

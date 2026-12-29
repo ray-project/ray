@@ -12,6 +12,7 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 
+from ray.experimental.sandbox.backend.registry import BACKEND_MEMORY_OVERHEAD_BYTES
 from ray.experimental.sandbox.exceptions import SandboxExecError
 from ray.experimental.sandbox.http.app import (
     RayActorHandleResolver,
@@ -803,6 +804,7 @@ def test_backends_need_server_opt_in(fake_resolver: FakeResolver) -> None:
         info = _create_sandbox(client)
         _wait_running(client, info["sandbox_id"])
     assert fake_resolver.runtimes[-1].create_calls[-1]["backend"] is None
+    assert "label_selector" not in fake_resolver.create_options[-1]
 
     settings = SandboxAPISettings(
         default_backend="cloud-hypervisor",
@@ -813,9 +815,55 @@ def test_backends_need_server_opt_in(fake_resolver: FakeResolver) -> None:
             ({}, "cloud-hypervisor"),
             ({"backend": "gvisor"}, "gvisor"),
         ):
-            info = _create_sandbox(client, **request)
+            info = _create_sandbox(
+                client, resources={"memory_limit_mb": 512}, **request
+            )
             _wait_running(client, info["sandbox_id"])
-            assert fake_resolver.runtimes[-1].create_calls[-1]["backend"] == expected
+            create_call = fake_resolver.runtimes[-1].create_calls[-1]
+            assert create_call["backend"] == expected
+            # The host reserves what a VM uses beyond the sandbox's memory.
+            assert create_call["memory"] == "512Mi"
+            overhead = BACKEND_MEMORY_OVERHEAD_BYTES.get(expected, 0)
+            assert fake_resolver.create_options[-1]["memory"] == (512 << 20) + overhead
+            # A VM sandbox's host runs only on a node that can run VMs, as
+            # sandbox.create() places its actor.
+            assert fake_resolver.create_options[-1].get("label_selector") == (
+                {"sandbox.ray.io/cloud-hypervisor": "true"}
+                if expected == "cloud-hypervisor"
+                else None
+            )
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"resources": {"disk_limit_mb": 1024}},
+        {"resources": {"memory_limit_mb": 128}},
+        {"network": "host"},
+    ],
+)
+def test_what_a_vm_cant_have_is_refused_at_once(
+    fake_resolver: FakeResolver, refused: dict
+) -> None:
+    """The client learns it from the request, not from a sandbox that never
+    boots. gVisor takes the same request."""
+    settings = SandboxAPISettings(
+        allowed_backends=["gvisor", "cloud-hypervisor"],
+        allowed_network_modes=["none", "host"],
+    )
+    with _client(fake_resolver, settings) as client:
+        request = {"image": "python:3.12", **refused}
+        response = client.post(
+            f"{BASE}/sandboxes", json={**request, "backend": "cloud-hypervisor"}
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_request"
+        assert "cloud-hypervisor" in response.json()["error"]["message"]
+        assert fake_resolver.runtimes == []
+        response = client.post(
+            f"{BASE}/sandboxes", json={**request, "backend": "gvisor"}
+        )
+        assert response.status_code == 202, response.text
 
 
 def test_default_backend_must_be_allowed() -> None:

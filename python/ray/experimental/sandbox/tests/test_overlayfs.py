@@ -379,6 +379,20 @@ def test_remove_layers_removes_them_with_the_overlays_ids(
     assert len(ran) == 1
 
 
+def test_remove_layers_survives_a_privilege_check_that_times_out(tmp_path, monkeypatch):
+    """A pull that evicts images and a delete both end with it, and neither
+    fails, or skips what comes after, because the check timed out."""
+    layers = tmp_path / "rootfs-layers"
+    (layers / "upper").mkdir(parents=True)
+
+    def timed_out():
+        raise overlayfs._ProbeTimeoutError("checking mount privileges timed out")
+
+    monkeypatch.setattr(overlayfs.UserNamespaceType, "detect", timed_out)
+    overlayfs.remove_layers(str(layers))
+    assert not layers.exists()  # These files were the worker's own.
+
+
 def test_wrap_in_private_userns_without_subordinate_ids_maps_only_root(monkeypatch):
     monkeypatch.setattr(os, "getuid", lambda: 1000)
     overlay = _overlay(UserNamespaceType.PRIVATE, ImageMountMode.FUSE)

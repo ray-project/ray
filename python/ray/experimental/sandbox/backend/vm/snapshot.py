@@ -14,19 +14,24 @@ checked by its superblock, as for a gVisor checkpoint, and the guest image,
 kernel and Cloud Hypervisor by ``asset_fingerprint``.
 """
 
+import errno
 import gzip
 import json
 import os
-import shutil
 from typing import Any, Dict, List, Optional
 
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
+from ray.experimental.sandbox.backend.vm.portability import data_extents
 from ray.experimental.sandbox.backend.vm.vmm import SnapshotFormatError
 
 CONFIG = "config.json"
 STATE = "state.json"
 MEMORY = "memory-ranges"
-COMPRESSED_MEMORY = MEMORY + ".gz"
+# A compressed memory file: a gzip stream of one line of JSON, its ``size`` and
+# the ``extents`` of its data, each an offset and a length, then that data. The
+# rest is holes: guest memory that was never populated, which is most of a big
+# VM's, and which neither end then reads, compresses or writes.
+COMPRESSED_MEMORY = "memory-extents.gz"
 
 # The compressions a checkpoint's memory file can have, by the names
 # ``runsc checkpoint --compression`` uses.
@@ -87,10 +92,7 @@ def finish_memory(state_dir: str, compression: str) -> str:
     if compression == "none":
         return MEMORY
     path = os.path.join(state_dir, MEMORY)
-    with open(path, "rb") as src, gzip.open(
-        os.path.join(state_dir, COMPRESSED_MEMORY), "wb", compresslevel=1
-    ) as dst:
-        shutil.copyfileobj(src, dst, _BLOCK)
+    _compress_sparse(path, os.path.join(state_dir, COMPRESSED_MEMORY))
     os.unlink(path)
     return COMPRESSED_MEMORY
 
@@ -105,6 +107,7 @@ def stage_restore(
     vsock: str,
     fs_socket: Optional[str],
     kernel: str,
+    initramfs: Optional[str] = None,
 ) -> None:
     """Stage a snapshot in ``target`` for a VM restored into a new bundle.
 
@@ -117,6 +120,7 @@ def stage_restore(
         vsock: The new vsock socket's path.
         fs_socket: The new virtiofsd socket, for a VM with a share.
         kernel: The node's guest kernel.
+        initramfs: The node's initrd, for a VM booted from one.
 
     Raises:
         SnapshotFormatError: If the snapshot doesn't look like one this
@@ -137,6 +141,12 @@ def stage_restore(
                 raise SnapshotFormatError("the snapshot has a share, the sandbox none")
             fs["socket"] = fs_socket
         config["payload"]["kernel"] = kernel
+        if config["payload"].get("initramfs"):
+            if initramfs is None:
+                raise SnapshotFormatError(
+                    "the snapshot's VM booted from an initrd, and this node has none"
+                )
+            config["payload"]["initramfs"] = initramfs
     except (KeyError, TypeError) as err:
         raise SnapshotFormatError(f"unexpected VM configuration: {err!r}") from None
     with open(os.path.join(target, CONFIG), "w", encoding="utf-8") as f:
@@ -173,19 +183,55 @@ def _clear_clock_flags(state: Dict[str, Any]) -> None:
     state["snapshot_data"]["state"] = json.dumps(vm_state, separators=(",", ":"))
 
 
+def _compress_sparse(source: str, target: str) -> None:
+    """Compress a memory file's data as ``COMPRESSED_MEMORY`` lays it out."""
+    with open(source, "rb") as src, gzip.open(target, "wb", compresslevel=1) as dst:
+        size = os.fstat(src.fileno()).st_size
+        extents = [
+            (start, end - start) for start, end in data_extents(src.fileno(), size)
+        ]
+        header = {"size": size, "extents": extents}
+        dst.write(json.dumps(header, separators=(",", ":")).encode() + b"\n")
+        for start, length in extents:
+            src.seek(start)
+            while length:
+                block = src.read(min(_BLOCK, length))
+                if not block:
+                    raise OSError(errno.EIO, "the memory file shrank", source)
+                dst.write(block)
+                length -= len(block)
+
+
 def _decompress_sparse(source: str, target: str) -> None:
-    """Decompress a memory file, leaving its zero blocks as holes."""
+    """Decompress ``_compress_sparse``'s file, leaving its holes, and its
+    data's zero blocks, as holes.
+
+    Args:
+        source: The compressed file.
+        target: The memory file to write.
+
+    Raises:
+        SnapshotFormatError: If it isn't such a file.
+    """
     zero = bytes(_BLOCK)
     with gzip.open(source, "rb") as src, open(target, "wb") as dst:
-        while True:
-            block = src.read(_BLOCK)
-            if not block:
-                break
-            if block == zero[: len(block)]:
-                dst.seek(len(block), os.SEEK_CUR)
-            else:
-                dst.write(block)
-        dst.truncate()
+        try:
+            header = json.loads(src.readline())
+            size, extents = header["size"], header["extents"]
+        except (KeyError, TypeError, ValueError) as err:
+            raise SnapshotFormatError(f"unexpected memory file: {err!r}") from None
+        for start, length in extents:
+            dst.seek(start)
+            while length:
+                block = src.read(min(_BLOCK, length))
+                if not block:
+                    raise SnapshotFormatError("the memory file is cut short")
+                if block == zero[: len(block)]:
+                    dst.seek(len(block), os.SEEK_CUR)
+                else:
+                    dst.write(block)
+                length -= len(block)
+        dst.truncate(size)
 
 
 def restore_command(

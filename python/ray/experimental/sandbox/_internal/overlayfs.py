@@ -775,6 +775,7 @@ def _extract_image_rootfs(
     with open(f"{directory}.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.isdir(directory):
+            image_utils.record_tree_size(directory)
             return directory
         if not shutil.which("fsck.erofs"):
             raise SandboxCreationError(
@@ -833,6 +834,7 @@ def _extract_image_rootfs(
                 )
             if id_maps is None:
                 os.rename(extracted, directory)
+            image_utils.record_tree_size(directory)
         finally:
             _remove_tree(temporary, id_maps)
     return directory
@@ -900,7 +902,7 @@ def prepare(
     os.makedirs(tmpfs_dir, exist_ok=True)
     os.makedirs(mountpoint, exist_ok=True)
     if layers_dir is not None:
-        _check_upper_filesystem(layers_dir)
+        _check_upper_filesystem(layers_dir, bundle_dir)
 
     return RootfsOverlay(
         image=image,
@@ -919,12 +921,15 @@ def prepare(
 _NO_UPPER_FILESYSTEMS = frozenset({"overlay"})
 
 
-def _filesystem_type(path: str) -> Optional[str]:
-    """The type of the filesystem ``path`` is on, from /proc/self/mountinfo."""
+def _filesystem_type(
+    path: str, mountinfo: str = "/proc/self/mountinfo"
+) -> Optional[str]:
+    """The type of the filesystem ``path`` is on: that of the mount, in the
+    ``mountinfo`` table, whose mount point is the longest that holds it."""
     path = os.path.realpath(path)
     found, found_len = None, -1
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8") as f:
+        with open(mountinfo, encoding="utf-8") as f:
             for line in f:
                 fields, _, rest = line.partition(" - ")
                 parts = fields.split()
@@ -947,24 +952,30 @@ def _unescape_mount_point(field: str) -> str:
     return field.replace("\\134", "\\")
 
 
-def _check_upper_filesystem(layers_dir: str) -> None:
+def _check_upper_filesystem(layers_dir: str, bundle_dir: str) -> None:
     """Refuse a layers directory on a filesystem that can't hold an upper
     layer, before a mount fails with only "wrong fs type".
 
+    Only the layers' own filesystem counts: a volume mounted on the directory
+    that holds the sandboxes' bundles satisfies it, wherever the rest of
+    /tmp/ray is.
+
     Args:
         layers_dir: The directory that holds the overlay's layers.
+        bundle_dir: The sandbox's bundle, which holds ``layers_dir``.
 
     Raises:
         SandboxCreationError: If it's on such a filesystem.
     """
     fstype = _filesystem_type(layers_dir)
     if fstype in _NO_UPPER_FILESYSTEMS:
+        bundles = os.path.dirname(os.path.abspath(bundle_dir))
         raise SandboxCreationError(
             f"The sandbox's root filesystem writes go to {layers_dir!r}, which "
             f"is on an {fstype} filesystem, such as a container's root "
             "filesystem, and the kernel can't keep an overlay's writable layer "
-            "there. Put /tmp/ray on a local filesystem such as ext4 or xfs, "
-            "for example with a Kubernetes emptyDir volume at /tmp/ray."
+            f"there. Mount a local filesystem such as ext4 or xfs at "
+            f"{bundles}, for example a Kubernetes emptyDir volume."
         )
 
 
@@ -985,11 +996,15 @@ def remove_layers(layers_dir: str, timeout_seconds: float = 600) -> None:
     if not os.path.lexists(layers_dir):
         return
     command = ["rm", "-rf", "--", layers_dir]
-    if UserNamespaceType.detect() is UserNamespaceType.PRIVATE:
-        command = _in_private_userns(command, IdMaps.detect(), _ready_file(layers_dir))
     try:
+        if UserNamespaceType.detect() is UserNamespaceType.PRIVATE:
+            command = _in_private_userns(
+                command, IdMaps.detect(), _ready_file(layers_dir)
+            )
         subprocess.run(command, capture_output=True, timeout=timeout_seconds)
-    except (OSError, subprocess.TimeoutExpired) as err:
+    except (OSError, subprocess.TimeoutExpired, SandboxCreationError) as err:
+        # Best effort, such as when checking for mount privileges times out:
+        # a pull or a delete that calls this goes on, and a later pass retries.
         logger.warning("Couldn't remove %s: %s", layers_dir, err)
     shutil.rmtree(layers_dir, ignore_errors=True)
 

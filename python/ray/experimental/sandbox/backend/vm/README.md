@@ -36,7 +36,7 @@ The backend never calls a hypervisor directly. It goes through:
 3. **Register it.** Add it to `registry.BUILTIN_BACKENDS`. Add its node label to `registry.BACKEND_NODE_LABELS`; operators set that label on the nodes that can run it, and `sandbox.create()` and `sandbox.restore()` schedule onto them. Document both in `doc/source/core/sandboxes.md`.
 4. **Test it.** Add it to `conftest.SANDBOX_BACKENDS` and `conftest.sandbox_backend_unavailable`, so every parity suite (`test_sandbox_*.py`) runs on it. `tests/_backends.py` already handles any `VmSandboxBackend`.
 
-Every VM backend's bundles share `/tmp/ray/sandbox/vm`. The owner file records the backend, so a reclaim pass by any VM backend finishes a dead owner's sandbox, and CPU pins are counted across all of them.
+Every VM backend's bundles share `/tmp/ray/sandbox/vm`. The owner file records the backend, so a reclaim pass by any VM backend, or by the gVisor backend, finishes a dead owner's sandbox, and CPU pins are counted across all of them.
 
 ## What other hypervisors need beyond a driver
 

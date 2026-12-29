@@ -20,8 +20,7 @@ lack, while routing needs only the inet family gVisor's rules already use,
 plus NAT.
 """
 
-import shlex
-from typing import List, Tuple
+from ray.experimental.sandbox.backend.netns import _UPLINK
 
 # The VM's TAP in the sandbox's network namespace, and the link it carries:
 # the RFC 2544 range slirp4netns's own 198.18.0.0/24 is in, never routed on
@@ -36,68 +35,41 @@ GUEST_MAC = "02:00:c6:12:01:02"
 GATEWAY_MAC = "02:00:c6:12:01:01"
 # The guest's interface name, under net.ifnames=0.
 GUEST_INTERFACE = "eth0"
-# What the guest's interface carries; the TAP's default.
-MTU = 1500
+# What the guest's interface carries: slirp4netns's own MTU, and its largest.
+# With a smaller one, the namespace's kernel cuts what the guest sends into
+# packets of that size before slirp4netns, which handles them one by one, gets
+# them (measured: uploads at 38 MB/s with 1500, 167 MB/s with 65520).
+MTU = 65520
 
 # Binaries the host needs, beyond the gVisor backend's for network="public".
 HOST_BINARIES = ("ip",)
 
 
-def namespace_script(root_dir: str, slirp4netns_flags: List[str]) -> Tuple[str, str]:
-    """The launch script's part that makes the sandbox's network namespace.
+def tap_setup() -> str:
+    """The shell commands that give the sandbox's network namespace the VM's
+    TAP, and forward between it and slirp4netns's.
 
-    It starts the namespace holder and slirp4netns, as the gVisor launch
-    script does, then gives the namespace the VM's TAP, forwarding, and the
-    egress rules, before anything runs behind them; a failure aborts the
-    start rather than leaving egress open. It sets ``HOLDER``, ``NSPID``
-    and ``SLIRP`` for the script's exit trap.
-
-    Args:
-        root_dir: The sandbox's bundle directory.
-        slirp4netns_flags: slirp4netns's flags (the gVisor backend's).
-
-    Returns:
-        The script text, and the prefix that runs a command in the
-        namespace, as root of its user namespace.
+    For ``netns._namespace_script``'s ``setup``, which loads the egress rules
+    after it, all before the VM starts.
     """
-    q = shlex.quote
-    netns_pidfile = q(f"{root_dir}/netns.pid")
-    ready_file = q(f"{root_dir}/slirp4netns.ready")
-    rules_file = q(f"{root_dir}/egress.nft")
-    slirp = " ".join(
-        [
-            "slirp4netns",
-            *slirp4netns_flags,
-            "--ready-fd=3 --netns-type=path /proc/$NSPID/ns/net tap0",
-            "--userns-path /proc/$NSPID/ns/user",
-        ]
+    # Only these two interfaces forward. A new namespace's interfaces start
+    # with the node's own setting, which Kubernetes nodes and Docker hosts
+    # normally have on. A pod that isn't privileged can't write it, since its
+    # /proc/sys is mounted read-only, so write it only if it's off.
+    forwarding = (
+        f"for i in {_UPLINK} {TAP}; do "
+        "f=/proc/sys/net/ipv4/conf/$i/forwarding; "
+        'read -r on < $f; [ "$on" = 1 ] || { echo 1 > $f; } 2>/dev/null || '
+        '{ echo "IPv4 forwarding is off on this node, and /proc/sys is '
+        "read-only here, so a VM sandbox cannot turn it on for itself; set "
+        'net.ipv4.ip_forward=1 on the node" >&2; exit 1; }; done'
     )
-    enter = "nsenter --preserve-credentials -U -n -t $NSPID -- "
-    setup = " && ".join(
+    return " && ".join(
         [
             f"ip tuntap add {TAP} mode tap",
             f"ip link set {TAP} address {GATEWAY_MAC}",
             f"ip addr add {GATEWAY}/{PREFIX} dev {TAP}",
-            f"ip link set {TAP} up",
-            "echo 1 > /proc/sys/net/ipv4/ip_forward",
-            f"nft -f {rules_file}",
+            f"ip link set {TAP} mtu {MTU} up",
+            forwarding,
         ]
     )
-    script = (
-        "setpriv --pdeathsig KILL -- "
-        "unshare --user --map-root-user --net --fork --kill-child "
-        f"bash -c 'echo $$ > {netns_pidfile}; exec sleep infinity' & "
-        "HOLDER=$!; "
-        f"for i in $(seq 1 1000); do [ -s {netns_pidfile} ] && break; "
-        "kill -0 $HOLDER 2>/dev/null || break; sleep 0.01; done; "
-        f"NSPID=$(cat {netns_pidfile} 2>/dev/null); "
-        '[ -n "$NSPID" ] || { echo "netns holder failed to start" >&2; exit 1; }; '
-        f"setpriv --pdeathsig KILL -- {slirp} 3>{ready_file} & "
-        "SLIRP=$!; "
-        f"for i in $(seq 1 1000); do [ -s {ready_file} ] && break; "
-        "kill -0 $SLIRP 2>/dev/null || break; sleep 0.01; done; "
-        f'[ -s {ready_file} ] || {{ echo "slirp4netns failed to start" >&2; exit 1; }}; '
-        f"{enter}sh -c {q(setup)} || "
-        '{ echo "VM network setup failed" >&2; exit 1; }; '
-    )
-    return script, enter

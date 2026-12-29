@@ -1789,6 +1789,56 @@ def test_dir_size_counts_hard_links_once(tmp_path):
     assert image_utils._dir_size_bytes(str(tree)) == 1010
 
 
+def test_an_extracted_trees_size_is_recorded(tmp_path, monkeypatch):
+    """Every pull sizes the whole cache to bound it, and a tree extracted next
+    to an image, where the node can't mount it, holds all its files. Its size
+    is recorded once, so that later pulls don't walk it."""
+    image_dir = tmp_path / "images" / "img"
+    tree = image_dir / "rootfs.erofs.rootfs"
+    (tree / "usr").mkdir(parents=True)
+    (tree / "usr" / "lib").write_bytes(b"x" * 1000)
+    (image_dir / "rootfs.erofs").write_bytes(b"y" * 100)
+    # While it's extracted, or from an earlier version, its files count.
+    assert image_utils._image_size_bytes(str(image_dir)) == 1100
+    image_utils.record_tree_size(str(tree))
+    recorded = (image_dir / "rootfs.erofs.rootfs.lock").stat().st_size
+    walk = MagicMock(side_effect=AssertionError("walked the tree"))
+    monkeypatch.setattr(image_utils, "_dir_size_bytes", walk)
+    assert image_utils._image_size_bytes(str(image_dir)) == 1100 + recorded
+    image_utils.record_tree_size(str(tree))  # Once is enough.
+    # A record cut short isn't a size.
+    (image_dir / "rootfs.erofs.rootfs.lock").write_text("10")
+    with pytest.raises(AssertionError, match="walked"):
+        image_utils._image_size_bytes(str(image_dir))
+
+
+def test_image_size_skips_only_a_file_that_vanishes(tmp_path, monkeypatch):
+    """A file deleted while the image is sized, such as a pin's temporary
+    file, doesn't hide the size of the rest from eviction."""
+    image_dir = tmp_path / "img"
+    image_dir.mkdir()
+    for name in ("a", "b", "c"):
+        (image_dir / name).write_bytes(b"x" * 100)
+    real_scandir = os.scandir
+
+    class _Vanished:
+        name, path = "gone", str(image_dir / "gone")
+
+        def is_dir(self, follow_symlinks=True):
+            return False
+
+        def stat(self, follow_symlinks=True):
+            raise FileNotFoundError(self.path)
+
+    @contextlib.contextmanager
+    def scandir(path):
+        with real_scandir(path) as entries:
+            yield iter([_Vanished(), *entries])
+
+    monkeypatch.setattr(image_utils.os, "scandir", scandir)
+    assert image_utils._image_size_bytes(str(image_dir)) == 300
+
+
 def _gz_layer(*files) -> bytes:
     """A gzipped layer holding ``(name, data)`` files."""
     buf = io.BytesIO()

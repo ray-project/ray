@@ -23,6 +23,7 @@ import fcntl
 import functools
 import logging
 import os
+import stat
 import subprocess
 import time
 from abc import ABC, abstractmethod
@@ -32,12 +33,17 @@ from ray.experimental.sandbox._internal import overlayfs
 from ray.experimental.sandbox.backend.vm import virtiofs
 from ray.experimental.sandbox.backend.vm.agent import GuestStorage
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
+from ray.experimental.sandbox.backend.vm.portability import copy_sparse_fd
 from ray.experimental.sandbox.exceptions import SandboxError
 
 logger = logging.getLogger(__name__)
 
 # Where the guest mounts the share: where Kata's runtime mounts its own.
 GUEST_SHARE_DIR = "/run/kata-containers/shared/containers"
+
+# The bundle files a sandbox can write, which a checkpoint saves. The others,
+# such as resolv.conf, come from the restored sandbox's own config.
+WRITABLE_FILES = ("hosts",)
 
 
 class RootfsLayout(ABC):
@@ -60,6 +66,12 @@ class RootfsLayout(ABC):
     def helper_command(self, assets: VmAssets) -> Optional[List[str]]:
         """The command the launch script starts before the VM, which serves
         ``fs_socket``, or None for a layout without one."""
+
+    def held_inodes(self) -> int:
+        """About how many inodes the running guest has its helper hold, which
+        a checkpoint saves one by one; 0 for a layout without a helper, or if
+        that can't be told."""
+        return 0
 
     @abstractmethod
     def wait_helper_exit(self, timeout: float = 10.0) -> None:
@@ -98,7 +110,26 @@ class RootfsLayout(ABC):
     @abstractmethod
     def files_dir(self) -> str:
         """The host directory of the bundle files the sandbox can write, such
-        as /etc/hosts, which a checkpoint saves."""
+        as /etc/hosts, which a checkpoint saves (``save_files``). A
+        compromised guest can put anything there, such as symlinks to the
+        host's files, so the host never follows a path in it."""
+
+    def save_files(self, target_dir: str) -> None:
+        """Save the bundle files the sandbox can write to a checkpoint.
+
+        Args:
+            target_dir: The checkpoint's directory for them, which this makes.
+        """
+        os.mkdir(target_dir, mode=0o700)
+        _copy_bundle_files(self.files_dir, target_dir)
+
+    def restore_files(self, saved_dir: str) -> None:
+        """Put ``save_files``'s files back, before the VM launches.
+
+        Args:
+            saved_dir: The checkpoint's directory of them.
+        """
+        _copy_bundle_files(saved_dir, self.files_dir)
 
     @abstractmethod
     def export_upper(
@@ -131,6 +162,14 @@ class RootfsLayout(ABC):
     @abstractmethod
     def remove(self) -> None:
         """Remove the layers, once nothing uses them."""
+
+    @classmethod
+    def upper_xattrs(cls) -> Optional[str]:
+        """The xattr namespace of the overlay markers in this node's
+        ``export_upper`` tars, such as an opaque directory's, which only a
+        layout that reads the same one restores; None for a layout without
+        overlay markers."""
+        return None
 
 
 class VirtioFsRootfs(RootfsLayout):
@@ -182,6 +221,18 @@ class VirtioFsRootfs(RootfsLayout):
         a new mount of the same layers can't share.
         """
         wait_for_helper(self.root_dir, timeout)
+
+    def held_inodes(self) -> int:
+        """The files virtiofsd has open, one for each inode the guest caches.
+        The process that serves the share is the child of the one its pid file
+        names, which made its namespaces."""
+        try:
+            with open(f"{self.socket}.pid", encoding="ascii") as f:
+                pid = int(f.read())
+            with open(f"/proc/{pid}/task/{pid}/children", encoding="ascii") as f:
+                return sum(len(os.listdir(f"/proc/{c}/fd")) for c in f.read().split())
+        except (OSError, ValueError):
+            return 0
 
     def guest_storages(self) -> List[GuestStorage]:
         # As Kata's runtime mounts its kataShared share.
@@ -248,6 +299,83 @@ class VirtioFsRootfs(RootfsLayout):
     def remove(self) -> None:
         """Remove the layers, once nothing has the overlay mounted."""
         overlayfs.remove_layers(self.layers)
+
+    @classmethod
+    def upper_xattrs(cls) -> str:
+        """``trusted`` for an overlay mounted with the host's mount
+        privileges, ``user`` for one mounted in a user namespace of its own
+        (``userxattr``), which ignores the other's markers."""
+        if overlayfs.UserNamespaceType.detect() is overlayfs.UserNamespaceType.PRIVATE:
+            return "user"
+        return "trusted"
+
+
+def _copy_bundle_files(source_dir: str, target_dir: str) -> None:
+    """Copy ``WRITABLE_FILES``, and nothing else, between directories.
+
+    A guest may have written ``source_dir``, so this opens each file without
+    following a symlink there, or waiting on a FIFO, and copies only regular
+    files. One it can't copy is left out, and the restored sandbox gets a new
+    one.
+    """
+    try:
+        source_fd = os.open(source_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as err:
+        logger.warning("Not copying the sandbox's files in %s: %s", source_dir, err)
+        return
+    try:
+        for name in WRITABLE_FILES:
+            try:
+                _copy_regular_file(source_fd, name, os.path.join(target_dir, name))
+            except FileNotFoundError:
+                continue  # The sandbox deleted it, or its bundle had none.
+            except _UnsafeFileError as err:
+                logger.warning(
+                    "Not copying the sandbox's %s from %s: %s", name, source_dir, err
+                )
+    finally:
+        os.close(source_fd)
+
+
+class _UnsafeFileError(Exception):
+    """A file in a directory the guest can write isn't one to read."""
+
+
+def _copy_regular_file(source_dir_fd: int, name: str, target: str) -> None:
+    """Copy the regular file ``name``, its mode and its times to ``target``.
+
+    Args:
+        source_dir_fd: The directory that holds it.
+        name: Its name there.
+        target: The path to write, replacing a file that's there.
+
+    Raises:
+        FileNotFoundError: If there's no such file.
+        _UnsafeFileError: If it isn't a regular file the worker can read.
+    """
+    try:
+        source = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_dir_fd
+        )
+    except FileNotFoundError:
+        raise
+    except OSError as err:  # Such as ELOOP, for a symlink.
+        raise _UnsafeFileError(str(err)) from None
+    try:
+        st = os.fstat(source)
+        if not stat.S_ISREG(st.st_mode):
+            raise _UnsafeFileError("it isn't a regular file")
+        out = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            copy_sparse_fd(source, out)
+            os.fchmod(out, stat.S_IMODE(st.st_mode) & 0o777)
+            os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns))
+        finally:
+            os.close(out)
+    finally:
+        os.close(source)
 
 
 def wait_for_helper(root_dir: str, timeout: float = 10.0) -> None:

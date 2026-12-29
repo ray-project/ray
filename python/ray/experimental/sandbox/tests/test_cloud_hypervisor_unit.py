@@ -29,11 +29,17 @@ from ray.experimental.sandbox.backend.vm import (
     kata_agent,
     launch,
     network,
+    vmm,
     vsock,
 )
 from ray.experimental.sandbox.backend.vm._proto import kata_agent_pb2, ttrpc_pb2
-from ray.experimental.sandbox.backend.vm.agent import merged_env
+from ray.experimental.sandbox.backend.vm.agent import (
+    STDERR,
+    STDOUT,
+    merged_env,
+)
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
+from ray.experimental.sandbox.backend.vm.rootfs import RootfsLayout
 from ray.experimental.sandbox.backend.vm.ttrpc import (
     MAX_MESSAGE_BYTES,
     TtrpcClient,
@@ -116,7 +122,7 @@ def test_ttrpc_call_round_trips_request_and_response():
             timeout=5,
         )
         assert response.status == 3
-    # Client stream IDs are odd and never reused.
+    # Client stream IDs are odd, and not reused until they wrap past 32 bits.
     assert seen == [
         (1, "grpc.AgentService", "ExecProcess"),
         (3, "grpc.AgentService", "ExecProcess"),
@@ -257,6 +263,74 @@ def _echo(server, stream_id, request):
     )
 
 
+def test_ttrpc_stream_ids_start_over_past_32_bits():
+    """A connection that lives for billions of calls runs out of 32-bit
+    stream IDs. They start over at 1, past any call still waiting."""
+    from ray.experimental.sandbox.backend.vm import ttrpc
+
+    gate = threading.Event()
+    seen = []
+
+    def handler(server, stream_id, request):
+        seen.append(stream_id)
+        if request.method == "Slow":
+            gate.wait(5)
+        _echo(server, stream_id, request)
+
+    client, _ = _client(handler)
+    slow = threading.Thread(
+        target=client.call,
+        args=("s", "Slow", ttrpc_pb2.KeyValue(), ttrpc_pb2.KeyValue),
+        kwargs={"timeout": 5},
+    )
+    slow.start()
+    deadline = time.monotonic() + 5
+    while seen != [1]:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    client._next_stream_id = ttrpc._MAX_STREAM_ID - 2
+    for method in ("A", "B", "C"):
+        response = client.call(
+            "s", method, ttrpc_pb2.KeyValue(), ttrpc_pb2.KeyValue, timeout=5
+        )
+        assert response.value == method
+    gate.set()
+    slow.join(5)
+    # Stream 1 was still Slow's when the IDs started over.
+    assert seen == [1, ttrpc._MAX_STREAM_ID - 2, ttrpc._MAX_STREAM_ID, 3]
+    client.close()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_ttrpc_reader_failure_fails_waiting_calls():
+    """Whatever ends the reader fails the calls waiting on it, even ones
+    without a timeout, which would otherwise wait for good."""
+    client, _ = _client(_echo)
+    receive = client._recv_exactly
+
+    def broken_payload(size):
+        if size == _HEADER.size:
+            return receive(size)
+        raise RuntimeError("reader broke")
+
+    client._recv_exactly = broken_payload
+    errors = []
+
+    def call():
+        try:
+            client.call("s", "M", ttrpc_pb2.KeyValue(), ttrpc_pb2.KeyValue)
+        except BaseException as err:
+            errors.append(err)
+
+    # A daemon, so a call left waiting fails the test rather than hanging it.
+    caller = threading.Thread(target=call, daemon=True)
+    caller.start()
+    caller.join(5)
+    assert not caller.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], TtrpcConnectionError)
+    assert client.closed
+
+
 def test_ttrpc_call_timeout_leaves_the_connection_up():
     """A guest too busy to answer one call in time, such as a kill's signal
     in a fork bomb, times out that call alone: the sandbox's connection,
@@ -364,7 +438,8 @@ def test_launch_command_is_pinned(boot):
         assets = VmAssets("/k/cloud-hypervisor", "/k/vmlinux", image="/k/guest.img")
         boot_args = [
             "--disk",
-            "path=/k/guest.img,readonly=on,image_type=raw,id=guestos",
+            "path=/k/guest.img,readonly=on,image_type=raw,"
+            "_disable_io_uring=on,_disable_aio=on,id=guestos",
             "--cmdline",
             launch.kernel_cmdline(launch.GUEST_IMAGE_PARAMS),
         ]
@@ -551,7 +626,7 @@ def test_launch_script_starts_the_helpers_before_the_vm(tmp_path):
         vm,
         "/b",
         ignore_interrupts="trap '' INT; ",
-        slirp4netns_flags=["--configure"],
+        public_network=True,
         virtiofsd=["unshare", "--user", "virtiofsd"],
         virtiofsd_socket="/b/virtiofs.sock",
     )
@@ -561,12 +636,14 @@ def test_launch_script_starts_the_helpers_before_the_vm(tmp_path):
     order = [
         "trap 'kill -KILL ${NSPID:-$HOLDER} $SLIRP 2>/dev/null",
         "setpriv --pdeathsig KILL -- unshare --user virtiofsd & VIRTIOFSD=$!",
-        "[ -S /b/virtiofs.sock ]",
+        # Set up while virtiofsd starts, which is waited for after it.
         "unshare --user --map-root-user --net --fork --kill-child",
         "slirp4netns --configure",
         f"ip tuntap add {network.TAP} mode tap",
         f"ip link set {network.TAP} address {network.GATEWAY_MAC}",
+        f"ip link set {network.TAP} mtu {network.MTU} up",
         "nft -f /b/egress.nft",
+        "[ -S /b/virtiofs.sock ]",
         "nsenter --preserve-credentials -U -n -t $NSPID -- setpriv --pdeathsig "
         "KILL -- setsid --fork --wait /k/cloud-hypervisor",
     ]
@@ -679,8 +756,13 @@ def test_virtiofs_share_carries_the_rootfs_mounts_and_bundle_files(tmp_path):
         "--migration-mode=find-paths",
         "--thread-pool-size=0",
         "--xattr",
+        # Files added under a host path must appear in the sandbox.
+        "--cache=auto",
     ):
         assert flag in serve
+    # With none, only the guest changes the share, so it can cache for good.
+    alone = virtiofs.serve_command("/k/virtiofsd", share, "/b/fs.sock", [])
+    assert "--cache=always" in alone and "--cache=auto" not in alone
     # The root filesystem is writable.
     assert "--readonly" not in serve
     with pytest.raises(FileNotFoundError):
@@ -949,7 +1031,8 @@ def test_snapshot_staged_for_a_restore_points_at_the_new_bundle(tmp_path):
 @pytest.mark.parametrize("disks", ["missing", None])
 def test_snapshot_of_a_vm_without_disks_stages_for_a_restore(tmp_path, disks):
     """A VM booted from an initrd has no disks, which Cloud Hypervisor's
-    snapshot leaves out, or writes as null."""
+    snapshot leaves out, or writes as null. Its initrd is the node's, as its
+    kernel is, which a node without one can't restore."""
     from ray.experimental.sandbox.backend.vm import snapshot
 
     state_dir = str(tmp_path / "state")
@@ -961,23 +1044,28 @@ def test_snapshot_of_a_vm_without_disks_stages_for_a_restore(tmp_path, disks):
         del config["disks"]
     else:
         config["disks"] = disks
+    config["payload"]["initramfs"] = "/old/initrd.img"
     with open(config_path, "w") as f:
         json.dump(config, f)
-    target = str(tmp_path / "snapshot")
-    snapshot.stage_restore(
+    staged_with = functools.partial(
+        snapshot.stage_restore,
         state_dir,
         snapshot.MEMORY,
-        target,
         disks={},
         serial="/new/serial.fifo",
         vsock="/new/vsock.sock",
         fs_socket="/new/virtiofs.sock",
         kernel="/k/vmlinux",
     )
+    target = str(tmp_path / "snapshot")
+    staged_with(target, initramfs="/k/initrd.img")
     with open(os.path.join(target, "config.json")) as f:
         staged = json.load(f)
     assert not staged.get("disks")
     assert staged["vsock"]["socket"] == "/new/vsock.sock"
+    assert staged["payload"] == {"kernel": "/k/vmlinux", "initramfs": "/k/initrd.img"}
+    with pytest.raises(snapshot.SnapshotFormatError, match="initrd"):
+        staged_with(str(tmp_path / "other"), initramfs=None)
 
 
 def test_compressed_memory_restores_sparse(tmp_path):
@@ -1327,7 +1415,14 @@ def test_system_container_spec_is_the_guest_root_read_only():
 
     spec = system_container.spec()
     assert spec["root"] == {"path": "/", "readonly": True}
-    assert spec["process"]["args"] == ["/usr/bin/sleep", "infinity"]
+    # Its init bounds the inodes the guest caches.
+    assert spec["process"]["args"] == [
+        "/usr/bin/bash",
+        "-c",
+        system_container.INIT_SCRIPT,
+        "ray-system",
+        str(vmm.MAX_GUEST_INODES),
+    ]
     assert spec["process"]["capabilities"]["bounding"] == [
         "CAP_KILL",
         "CAP_SYS_PTRACE",
@@ -1406,6 +1501,9 @@ def _checkpointable(tmp_path, monkeypatch, api):
     class _Rootfs:
         def __init__(self):
             self.files_dir = str(share / "files")
+
+        save_files = RootfsLayout.save_files
+        held_inodes = RootfsLayout.held_inodes
 
         def export_upper(self, out, timeout, sparse=False):
             out.write(b"")
@@ -1594,6 +1692,9 @@ def test_cpu_incompatibility_compares_instruction_set_extensions():
     )
     assert "avx2" in cpu_incompatibility(saved, {**saved, "flags": ["fpu", "sse4_2"]})
     assert "vendor" in cpu_incompatibility(saved, {**saved, "vendor": "AuthenticAMD"})
+    # The guest's kernel uses some itself, such as to flush its TLB.
+    kernel_used = {**saved, "flags": saved["flags"] + ["invpcid", "fsgsbase"]}
+    assert cpu_incompatibility(kernel_used, saved) == "its CPU lacks fsgsbase, invpcid"
 
 
 def test_copy_sparse_keeps_content_and_holes(tmp_path):
@@ -1632,6 +1733,8 @@ def test_a_remote_checkpoint_records_what_another_node_checks(tmp_path, monkeypa
     path = str(tmp_path / "remote")
     result = backend.checkpoint_sandbox(sid, checkpoint_path=path, remote=True)
     assert result["remote"] and result["checkpoint_path"].remote
+    # What sandbox.restore() schedules by when it can't read the manifest.
+    assert result["checkpoint_path"].backend == "cloud-hypervisor"
     with open(os.path.join(path, "manifest.json")) as f:
         manifest = json.load(f)
     assert manifest["remote"] is True
@@ -1737,6 +1840,47 @@ def test_a_remote_checkpoint_restores_on_another_node(tmp_path, monkeypatch):
     )
     backend = _restoring_on_node_b(monkeypatch)
     assert backend.restore_sandbox(path) == "ray-sandbox-restored"
+
+
+@pytest.mark.parametrize("saved", ["trusted", "user", None])
+def test_a_checkpoint_restores_only_with_its_overlay_markers(
+    tmp_path, monkeypatch, saved
+):
+    """A worker with the host's mount privileges marks the overlay's replaced
+    directories with trusted xattrs, one without them with user xattrs, and
+    each one's overlay ignores the other's. So another node restores a
+    checkpoint only with the same kind of worker. One from before the markers
+    were recorded restores as it did."""
+    from ray.experimental.sandbox.backend.vm.rootfs import VirtioFsRootfs
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    path = _vm_checkpoint(
+        tmp_path,
+        remote=True,
+        asset_digests={"kernel": "sha256:k"},
+        host=_CPU,
+        **({"upper_xattrs": saved} if saved else {}),
+    )
+    backend = _restoring_on_node_b(monkeypatch)
+    monkeypatch.setattr(VirtioFsRootfs, "upper_xattrs", classmethod(lambda c: "user"))
+    if saved == "trusted":
+        with pytest.raises(SandboxError, match="with the host's mount privileges"):
+            backend.restore_sandbox(path)
+    else:
+        assert backend.restore_sandbox(path) == "ray-sandbox-restored"
+
+
+def test_a_checkpoint_records_its_overlay_markers(tmp_path, monkeypatch):
+    from ray.experimental.sandbox.backend.vm.rootfs import VirtioFsRootfs
+
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, _FakeAPI())
+    monkeypatch.setattr(
+        VirtioFsRootfs, "upper_xattrs", classmethod(lambda c: "trusted")
+    )
+    path = str(tmp_path / "ckpt")
+    backend.checkpoint_sandbox(sid, checkpoint_path=path)
+    with open(os.path.join(path, "manifest.json")) as f:
+        assert json.load(f)["vm"]["upper_xattrs"] == "trusted"
 
 
 @pytest.mark.parametrize("case", ["assets", "cpu", "node-local", "node-local override"])
@@ -2008,6 +2152,72 @@ def test_reclaim_takes_only_bundles_whose_owner_is_gone(vm_bundles, monkeypatch)
         vm.wait()
 
 
+def test_gvisor_reclaims_vm_bundles_whose_owner_is_gone(vm_bundles, monkeypatch):
+    """A node that ran VM sandboxes may run only gVisor ones afterwards, and
+    a VM backend reclaims only when it creates a sandbox. gVisor's pass takes
+    the VM bundles whose owner died too, with their image pins, and leaves a
+    live owner's."""
+    from ray.experimental.sandbox.backend import gvisor
+
+    monkeypatch.setattr(gvisor, "_RAY_SANDBOX_DIR", str(vm_bundles.parent))
+    images = _RecordingImageManager()
+    backend = GVisorSandboxBackend(image_manager=images)
+    live = _bundle(vm_bundles, "ray-sandbox-00000000000a", "busybox:latest")
+    _bundle(vm_bundles, "ray-sandbox-00000000000b", "python:3.12-slim").close()
+    try:
+        backend._reclaim_in_background()
+        assert os.listdir(vm_bundles) == ["ray-sandbox-00000000000a"]
+        assert images.released == [("python:3.12-slim", "ray-sandbox-00000000000b")]
+    finally:
+        live.close()
+
+
+@pytest.mark.parametrize("has_runsc", [True, False])
+def test_vm_backend_reclaims_gvisor_bundles_whose_owner_is_gone(
+    vm_bundles, tmp_path, monkeypatch, has_runsc
+):
+    """And the other way around: a node that now runs only VMs reclaims what
+    dead owners' gVisor sandboxes left. Without runsc, which alone can stop
+    one that still runs, it leaves them."""
+    from ray.experimental.sandbox.backend import gvisor
+
+    sandboxes = vm_bundles.parent
+    monkeypatch.setattr(gvisor, "_RAY_SANDBOX_DIR", str(sandboxes))
+    monkeypatch.delenv("RAY_SANDBOX_CGROUP_PATH", raising=False)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    if has_runsc:
+        (tools / "runsc").write_text(f'#!/bin/sh\necho "$@" >> {tools}/log\n')
+        (tools / "runsc").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    assert bool(shutil.which("runsc")) == has_runsc
+
+    images = _RecordingImageManager()
+    backend = CloudHypervisorSandboxBackend(image_manager=images)
+    owner = GVisorSandboxBackend(image_manager=images)
+
+    def bundle(name, image):
+        (sandboxes / name).mkdir()
+        return owner._own_bundle(SandboxConfig(image=image), str(sandboxes / name))
+
+    live = bundle("ray-sandbox-00000000000a", "busybox:latest")
+    bundle("ray-sandbox-00000000000b", "python:3.12-slim").close()
+    try:
+        backend._reclaim_in_background()
+        left = {name for name in os.listdir(sandboxes) if name.startswith("ray-")}
+        if has_runsc:
+            assert left == {"ray-sandbox-00000000000a"}
+            assert images.released == [("python:3.12-slim", "ray-sandbox-00000000000b")]
+            assert (
+                "kill ray-sandbox-00000000000b SIGKILL" in (tools / "log").read_text()
+            )
+        else:
+            assert left == {"ray-sandbox-00000000000a", "ray-sandbox-00000000000b"}
+            assert images.released == []
+    finally:
+        live.close()
+
+
 def test_reclaim_deletes_the_owner_file_last(vm_bundles, monkeypatch):
     """A reclaim pass can be cut short, say with the process that runs it.
     Everything but the owner file goes first, so a later pass still finds
@@ -2126,7 +2336,7 @@ def test_failed_create_leaves_no_bundle(vm_bundles, monkeypatch, failure):
 def test_reclaim_runs_in_the_background(monkeypatch):
     """A create starts a reclaim pass without waiting for it, at most once a
     minute per process."""
-    from ray.experimental.sandbox.backend.vm import backend as vmb
+    from ray.experimental.sandbox.backend import base
 
     started, release = threading.Event(), threading.Event()
     passes = []
@@ -2140,7 +2350,10 @@ def test_reclaim_runs_in_the_background(monkeypatch):
     monkeypatch.setattr(
         CloudHypervisorSandboxBackend, "_reclaim_unowned_bundles", slow_reclaim
     )
-    monkeypatch.setattr(vmb, "_last_reclaim", float("-inf"))
+    monkeypatch.setattr(
+        CloudHypervisorSandboxBackend, "_reclaim_other_bundles", lambda self: None
+    )
+    monkeypatch.setattr(base, "_last_reclaim", float("-inf"))
     backend = CloudHypervisorSandboxBackend(image_manager=_RecordingImageManager())
     start = time.monotonic()
     backend._maybe_reclaim_unowned_bundles()
@@ -2347,7 +2560,7 @@ class _FakeAgent:
     def resume_container(self, container_id, timeout=None):
         self.calls.append(("resume", container_id))
 
-    def exec_process(self, container_id, exec_id, process):
+    def exec_process(self, container_id, exec_id, process, timeout=None):
         self.calls.append(("exec", container_id, process["args"][0]))
 
     def close_stdin(self, container_id, exec_id):
@@ -2409,7 +2622,7 @@ def test_an_exec_too_big_for_the_agent_is_an_exec_error():
     from ray.experimental.sandbox.exceptions import SandboxExecError
 
     class _Agent(_FakeAgent):
-        def exec_process(self, container_id, exec_id, process):
+        def exec_process(self, container_id, exec_id, process, timeout=None):
             raise ValueError("ExecProcess request is over ttRPC's limit")
 
     backend, sid, meta = _running(_Agent())
@@ -2424,8 +2637,8 @@ def test_a_command_whose_start_timed_out_is_killed():
     from ray.experimental.sandbox.exceptions import SandboxExecError
 
     class _Agent(_FakeAgent):
-        def exec_process(self, container_id, exec_id, process):
-            super().exec_process(container_id, exec_id, process)
+        def exec_process(self, container_id, exec_id, process, timeout=None):
+            super().exec_process(container_id, exec_id, process, timeout)
             if container_id == "sandbox":
                 raise TimeoutError("ttRPC call ExecProcess timed out")
 
@@ -2457,6 +2670,69 @@ def test_a_pause_during_a_kill_outlasts_the_kill():
     assert meta["status"] == SandboxStatus.PAUSED
     backend.resume_sandbox(sid)
     assert agent.calls[-1] == ("resume", "sandbox")
+
+
+def test_a_kill_behind_a_restore_in_place_reaches_the_new_vm():
+    """A command's kill waits for a checkpoint, which holds the sandbox's
+    freezes, and kills the command in the VM the checkpoint leaves, which its
+    restore in place may have replaced."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    old, new = _FakeAgent(), _FakeAgent()
+    backend, _, meta = _running(old)
+    with vmb._freeze_guard(meta):  # The checkpoint's.
+        kill = threading.Thread(target=backend._kill_command_now, args=(meta, "e1"))
+        kill.start()
+        time.sleep(0.2)
+        meta["agent"] = new
+    kill.join(5)
+    assert not old.calls
+    assert new.calls == [
+        ("pause", "sandbox"),
+        ("exec", "ray-system", "/usr/bin/bash"),
+        ("signal", "sandbox"),
+        ("resume", "sandbox"),
+    ]
+
+
+def test_a_command_across_a_restore_in_place_is_killed_in_the_new_vm():
+    """A restore in place drops the connection a command's output comes
+    over, while the command runs on in the restored VM with nothing to read
+    it. The command is reported killed, and is: in the new VM."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    dropped = threading.Event()
+
+    class _Old(_FakeAgent):
+        def read(self, container_id, exec_id, stream):
+            dropped.wait(5)
+            raise ConnectionError("ttRPC connection closed")
+
+    old, new = _Old(), _FakeAgent()
+    backend, sid, meta = _running(old)
+    result = []
+    run = threading.Thread(
+        target=lambda: result.append(
+            backend._run(sid, meta, {"args": ["sleep"], "env": []})
+        )
+    )
+    run.start()
+    deadline = time.monotonic() + 5
+    while not old.calls:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    with vmb._vm_lock(meta):  # As _restore_in_place does.
+        meta["restoring"] = True
+        old.close()
+        dropped.set()
+        time.sleep(0.2)
+        meta["agent"] = new
+        meta["restoring"] = False
+    run.join(5)
+    assert result[0][0] == vmb._KILLED_STATUS
+    assert ("exec", "ray-system", "/usr/bin/bash") in new.calls
+    assert ("signal", "sandbox") in new.calls
+    assert not meta.get("gone")
 
 
 def test_a_kill_in_a_busy_guest_doesnt_hold_up_the_timeout(monkeypatch):
@@ -2658,6 +2934,53 @@ def test_a_restore_in_place_after_a_delete_starts_no_vm(tmp_path, monkeypatch):
         backend._restore_in_place(sid, meta, None)
 
 
+def test_a_restore_in_place_brings_back_a_sandbox_stopped_meanwhile(
+    tmp_path, monkeypatch
+):
+    """A hypervisor that dies after writing its snapshot stops the sandbox
+    as soon as anything looks (``_mark_gone``), before the checkpoint is done
+    and restores it. The restore brings it back, with a serial log for the
+    new VM, whose FIFO the old one's closing left without a reader."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    monkeypatch.setattr(vmb, "_stop_vmm", lambda proc, api: None)
+    monkeypatch.setattr(
+        CloudHypervisorSandboxBackend.vmm, "guest_reset", lambda paths: False
+    )
+    old, new = _FakeAgent(), _FakeAgent()
+    backend, sid, meta = _running(old)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    old_serial = vmb._SerialLog(str(bundle))
+    alive = types.SimpleNamespace(poll=lambda: None)
+    meta.update(proc=alive, root_dir=str(bundle), serial=old_serial)
+    backend._mark_gone(sid, old)
+    assert meta["gone"] and backend.get_status(sid) == SandboxStatus.TERMINATED
+    assert not old_serial._thread.is_alive()
+    seen = []
+
+    def replace(meta, checkpoint):
+        seen.append((meta.get("gone"), meta["serial"]))
+        meta["agent"] = new
+
+    monkeypatch.setattr(backend, "_replace_vm", replace)
+    backend._restore_in_place(sid, meta, None)
+    try:
+        [(gone, serial)] = seen
+        assert not gone and serial is meta["serial"] is not old_serial
+        assert serial._thread.is_alive()
+        assert backend.get_status(sid) == SandboxStatus.RUNNING
+        # The new VM's serial output reaches the log.
+        with open(vmb.VmPaths(str(bundle)).serial, "wb", buffering=0) as fifo:
+            fifo.write(b"restored\n")
+        deadline = time.monotonic() + 5
+        while b"restored" not in (bundle / "serial.log").read_bytes():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        meta["serial"].close()
+
+
 def test_a_commands_result_stands_whatever_feeding_its_stdin_did():
     """A close of a command's stdin that times out isn't the command failing:
     it's retried, as the command may wait for its input to end, and the
@@ -2698,10 +3021,12 @@ def test_combined_output_keeps_why_a_command_couldnt_start(paused):
     with the empty stderr."""
 
     class _Agent(_FakeAgent):
-        def exec_process(self, container_id, exec_id, process):
+        def exec_process(self, container_id, exec_id, process, timeout=None):
+            self.calls.append(process["args"][0])
             raise TtrpcError("ExecProcess", 2, "No such file or directory")
 
-    backend, sid, meta = _running(_Agent())
+    agent = _Agent()
+    backend, sid, meta = _running(agent)
     meta.update(
         config=SandboxConfig(image="x", backend="cloud-hypervisor"),
         spec={"process": {"env": []}},
@@ -2713,11 +3038,45 @@ def test_combined_output_keeps_why_a_command_couldnt_start(paused):
     assert result.exit_code == 128
     if paused:
         assert b"in state paused" in result.output
+        assert agent.calls == []
     else:
-        assert result.output == (
-            b"combine_output runs the command under /bin/sh: "
-            b"No such file or directory\n"
-        )
+        assert result.output == b"No such file or directory\n"
+        assert agent.calls == ["/bin/sh", "true"]
+
+
+def test_combined_output_without_a_shell_merges_the_streams():
+    """An image needn't have /bin/sh, as on gVisor: the command then runs on
+    its own, with its environment and directory, and its streams merge."""
+
+    class _Agent(_FakeAgent):
+        def exec_process(self, container_id, exec_id, process, timeout=None):
+            if process["args"][0] == "/bin/sh":
+                raise TtrpcError("ExecProcess", 2, "No such file or directory")
+            self.process = process
+            self.streams = {STDOUT: [b"out"], STDERR: [b"err"]}
+
+        def read(self, container_id, exec_id, stream):
+            return self.streams[stream].pop() if self.streams[stream] else b""
+
+        def wait_process(self, container_id, exec_id):
+            return 7
+
+    agent = _Agent()
+    backend, sid, meta = _running(agent)
+    meta.update(
+        config=SandboxConfig(image="x", backend="cloud-hypervisor"),
+        spec={"process": {"env": []}},
+        cwd="/work",
+    )
+    result = backend.exec_command(
+        sid, ["/app", "x"], env={"A": "1"}, timeout=10, combine_output=True
+    )
+    assert result.exit_code == 7
+    assert result.output in (b"outerr", b"errout")
+    assert (result.stdout, result.stderr) == ("", "")
+    assert agent.process["args"] == ["/app", "x"]
+    assert agent.process["cwd"] == "/work"
+    assert "A=1" in agent.process["env"]
 
 
 def test_starting_the_container_is_bounded_by_the_creates_timeout(tmp_path):
@@ -2823,6 +3182,46 @@ def test_a_checkpoint_resumes_the_vm_before_finishing_its_memory_file(
     assert api.calls == ["pause", "snapshot", "resume"]
 
 
+@pytest.mark.parametrize("leave_running", [True, False])
+def test_a_checkpoint_holds_up_pauses_only_while_its_vm_is_paused(
+    tmp_path, monkeypatch, leave_running
+):
+    """Once a checkpoint's VM runs again, a pause, or a timed-out command's
+    kill, doesn't wait for the rest of the checkpoint, such as compressing
+    its memory file. A VM left paused for the sandbox's delete still holds
+    them up."""
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    meta = backend._sandbox_metadata[sid]
+    meta["agent"] = _FakeAgent()
+    monkeypatch.setattr(backend, "delete_sandbox", lambda sandbox_id: None)
+    finishing, finish = threading.Event(), threading.Event()
+    finish_snapshot = backend.vmm.finish_snapshot
+
+    def finish_later(*args):
+        finishing.set()
+        finish.wait(5)
+        return finish_snapshot(*args)
+
+    monkeypatch.setattr(backend.vmm, "finish_snapshot", finish_later)
+    checkpoint = threading.Thread(
+        target=backend.checkpoint_sandbox,
+        args=(sid, str(tmp_path / "ckpt")),
+        kwargs={"leave_running": leave_running},
+    )
+    checkpoint.start()
+    assert finishing.wait(5)
+    pause = threading.Thread(target=backend.pause_sandbox, args=(sid,))
+    pause.start()
+    pause.join(0.5)
+    assert pause.is_alive() is not leave_running
+    finish.set()
+    checkpoint.join(5)
+    pause.join(5)
+    assert not checkpoint.is_alive() and not pause.is_alive()
+    assert meta["status"] == SandboxStatus.PAUSED
+
+
 def test_a_checkpoint_during_a_kill_is_restored_thawed(tmp_path, monkeypatch):
     """A command's kill can outlast its exec's timeout, holding the container
     frozen while the next call checkpoints the sandbox. The kill's thaw waits
@@ -2870,6 +3269,8 @@ def test_a_checkpoint_during_a_kill_is_restored_thawed(tmp_path, monkeypatch):
         def __init__(self, root_dir, image, spec):
             self.files_dir = os.path.join(root_dir, "share", "files")
             os.makedirs(self.files_dir)
+
+        restore_files = RootfsLayout.restore_files
 
         def restore_upper(self, archive):
             pass
@@ -3027,16 +3428,456 @@ def test_write_file_goes_through_a_shell_then_tee(monkeypatch, shell):
 
 
 def test_vm_layers_on_an_overlay_are_refused_up_front(tmp_path, monkeypatch):
+    """The error names the directory to mount a local filesystem on: the one
+    that holds the VM bundles, not all of /tmp/ray."""
     from ray.experimental.sandbox._internal import overlayfs
     from ray.experimental.sandbox.exceptions import SandboxCreationError
 
     assert overlayfs._unescape_mount_point(r"/a\040b\134c") == "/a b\\c"
+    bundles = tmp_path / "vm"
+    bundle = bundles / "ray-sandbox-000000000001"
+    layers = bundle / "rootfs-layers"
     monkeypatch.setattr(overlayfs, "_filesystem_type", lambda path: "overlay")
-    with pytest.raises(SandboxCreationError, match="emptyDir"):
-        overlayfs._check_upper_filesystem(str(tmp_path))
+    with pytest.raises(SandboxCreationError) as refused:
+        overlayfs._check_upper_filesystem(str(layers), str(bundle))
+    assert f"at {bundles}," in str(refused.value)
+    assert "emptyDir" in str(refused.value)
     monkeypatch.setattr(overlayfs, "_filesystem_type", lambda path: "ext4")
-    overlayfs._check_upper_filesystem(str(tmp_path))
+    overlayfs._check_upper_filesystem(str(layers), str(bundle))
+
+
+def test_a_volume_on_the_vm_bundles_is_enough_on_an_overlay_root(tmp_path, monkeypatch):
+    """In a container whose root, /tmp/ray included, is an overlay, a local
+    filesystem mounted on /tmp/ray/sandbox/vm alone holds the VM layers: the
+    check reads the mount that holds the layers themselves."""
+    import functools
+
+    from ray.experimental.sandbox._internal import overlayfs
+    from ray.experimental.sandbox.exceptions import SandboxCreationError
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 0:20 / / rw,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u\n"
+        "30 22 8:1 /var/lib/kubelet/pods/p/volumes/kubernetes.io~empty-dir/vm "
+        "/tmp/ray/sandbox/vm rw,relatime - ext4 /dev/sda1 rw\n"
+    )
+    fstype = functools.partial(overlayfs._filesystem_type, mountinfo=str(mountinfo))
+    bundle = "/tmp/ray/sandbox/vm/ray-sandbox-000000000001"
+    assert fstype(bundle + "/rootfs-layers") == "ext4"
+    assert fstype("/tmp/ray/sandbox/images/busybox") == "overlay"
+    # A mount point holds only the paths below it, not its namesakes.
+    assert fstype("/tmp/ray/sandbox/vmx/rootfs-layers") == "overlay"
+    monkeypatch.setattr(overlayfs, "_filesystem_type", fstype)
+    overlayfs._check_upper_filesystem(bundle + "/rootfs-layers", bundle)
+    with pytest.raises(SandboxCreationError, match="/tmp/ray/sandbox/elsewhere,"):
+        overlayfs._check_upper_filesystem(
+            "/tmp/ray/sandbox/elsewhere/ray-sandbox-000000000001/rootfs-layers",
+            "/tmp/ray/sandbox/elsewhere/ray-sandbox-000000000001",
+        )
+
+
+def test_a_default_vm_checkpoint_goes_next_to_the_bundles(tmp_path, monkeypatch):
+    """Without a path, a VM checkpoint goes under the bundles' directory, on
+    the filesystem a node mounts there, so it's written in place rather than
+    copied; and reclaim passes, which take only bundles, leave it alone."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    vm_dir = tmp_path / "vm"
+    vm_dir.mkdir()
+    monkeypatch.setattr(vmb, "_VM_DIR", str(vm_dir))
+    monkeypatch.setattr(vmb, "_VM_CHECKPOINTS_DIR", str(vm_dir / "checkpoints"))
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, _FakeAPI())
+
+    def copied(*args):
+        raise AssertionError("a default checkpoint shouldn't be staged and copied")
+
+    monkeypatch.setattr(vmb, "_copy_checkpoint", copied)
+    path = str(backend.checkpoint_sandbox(sid)["checkpoint_path"])
+    assert os.path.dirname(path) == str(vm_dir / "checkpoints")
+    assert os.path.basename(path).startswith(sid + "-")
+    assert os.path.isfile(os.path.join(path, "manifest.json"))
+    assert backend._reclaim_unowned_bundles() == []
+    assert os.path.isfile(os.path.join(path, "manifest.json"))
 
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
+
+
+# --- Review fixes (2026-12-26): bundle files, exec starts, logs ---------------
+
+
+def _layout_with(files_dir):
+    """A rootfs layout, of which only the bundle files matter."""
+    return types.SimpleNamespace(files_dir=str(files_dir))
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "directory", "missing"])
+def test_a_checkpoint_never_follows_the_guests_files(tmp_path, kind):
+    """A compromised guest can put anything in the share's files directory. A
+    symlink there names a file of the host's, whose contents would reach the
+    checkpoint and the sandboxes restored from it."""
+    secret = tmp_path / "host-secret"
+    secret.write_text("the host's")
+    files = tmp_path / "files"
+    files.mkdir()
+    hosts = files / "hosts"
+    if kind == "symlink":
+        hosts.symlink_to(secret)
+    elif kind == "fifo":
+        os.mkfifo(hosts)  # Opened to read, it would wait for a writer.
+    elif kind == "directory":
+        hosts.mkdir()
+    (files / "planted").symlink_to(tmp_path)
+    saved = tmp_path / "saved"
+    RootfsLayout.save_files(_layout_with(files), str(saved))
+    assert os.listdir(saved) == []
+    # Nor does a restore, of a checkpoint that holds one.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (fresh / "hosts").write_text("new")
+    RootfsLayout.restore_files(_layout_with(fresh), str(files))
+    assert (fresh / "hosts").read_text() == "new"
+
+
+def test_a_checkpoint_never_follows_the_files_directory_itself(tmp_path):
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "hosts").write_text("the host's")
+    (tmp_path / "files").symlink_to(host)
+    saved = tmp_path / "saved"
+    RootfsLayout.save_files(_layout_with(tmp_path / "files"), str(saved))
+    assert os.listdir(saved) == []
+
+
+def test_a_checkpoint_keeps_the_sandboxs_hosts_file(tmp_path):
+    files, saved, fresh = (tmp_path / name for name in ("files", "saved", "fresh"))
+    files.mkdir()
+    fresh.mkdir()
+    (files / "hosts").write_text("10.0.0.1 db\n")
+    (files / "hosts").chmod(0o640)
+    (files / "resolv.conf").write_text("nameserver 1.1.1.1\n")
+    (fresh / "hosts").write_text("a longer file that it replaces\n")
+    RootfsLayout.save_files(_layout_with(files), str(saved))
+    RootfsLayout.restore_files(_layout_with(fresh), str(saved))
+    assert (fresh / "hosts").read_text() == "10.0.0.1 db\n"
+    assert (fresh / "hosts").stat().st_mode & 0o777 == 0o640
+    # Which comes from the restored sandbox's own dns.
+    assert os.listdir(saved) == ["hosts"]
+
+
+class _StuckAgent(_FakeAgent):
+    """A guest too busy to answer anything within its caller's timeout."""
+
+    def __init__(self):
+        super().__init__(block=threading.Event())
+        self.start_timeouts = []
+
+    def exec_process(self, container_id, exec_id, process, timeout=None):
+        if container_id != "sandbox":
+            threading.Event().wait()
+        self.start_timeouts.append(timeout)
+        time.sleep(timeout)
+        raise TimeoutError("ExecProcess got no response")
+
+
+def test_an_execs_timeout_covers_its_start(monkeypatch):
+    """The caller's timeout counts from the call, not from when a busy guest
+    gets to start the command, and cleaning up after it is bounded once, not
+    once per step."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+    from ray.experimental.sandbox.exceptions import SandboxTimeoutError
+
+    monkeypatch.setattr(vmb, "_EXEC_KILL_SECONDS", 0.5)
+    agent = _StuckAgent()
+    backend, sid, meta = _running(agent)
+    start = time.monotonic()
+    with pytest.raises(SandboxTimeoutError, match="timed out after 0.3 seconds"):
+        backend._run(sid, meta, {"args": ["sleep"], "env": []}, timeout=0.3)
+    assert time.monotonic() - start < 2
+    assert agent.start_timeouts[0] <= 0.3
+
+
+def test_a_server_side_deadline_is_a_timeout():
+    """The agent's ttRPC server gives a call up at the deadline sent with it,
+    and its answer may come before the client's own clock runs out. It isn't
+    a command that couldn't start."""
+
+    def handler(server, stream_id, request):
+        server.send(stream_id, ttrpc_pb2.Response(status=ttrpc_pb2.Status(code=4)))
+
+    client, _ = _client(handler)
+    try:
+        with pytest.raises(TimeoutError):
+            client.call(
+                "s", "ExecProcess", ttrpc_pb2.Request(), ttrpc_pb2.Request, timeout=30
+            )
+    finally:
+        client.close()
+
+
+def _exec_during_checkpoint(tmp_path, monkeypatch, api, timeout=None):
+    """Start a command while the checkpointed VM is paused, and return what
+    ran, in order, and the command's outcome or error."""
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    meta = backend._sandbox_metadata[sid]
+    events, outcome = [], []
+
+    class _Agent(_FakeAgent):
+        def exec_process(self, container_id, exec_id, process, timeout=None):
+            events.append("exec")
+            super().exec_process(container_id, exec_id, process, timeout)
+
+    meta["agent"] = _Agent()
+
+    def execute():
+        try:
+            outcome.append(
+                backend._run(sid, meta, {"args": ["true"], "env": []}, timeout=timeout)
+            )
+        except Exception as err:
+            outcome.append(err)
+
+    command = threading.Thread(target=execute)
+    snapshot, resume = api.snapshot, api.resume
+
+    def slow_snapshot(directory, timeout=30.0):
+        command.start()
+        time.sleep(0.4)
+        events.append("saved")
+        snapshot(directory, timeout)
+
+    def recorded_resume(timeout=10.0):
+        events.append("resumed")
+        resume(timeout)
+
+    api.snapshot, api.resume = slow_snapshot, recorded_resume
+    try:
+        backend.checkpoint_sandbox(sid, checkpoint_path=str(tmp_path / "ckpt"))
+    except Exception as err:
+        events.append(type(err).__name__)
+    command.join(5)
+    assert not command.is_alive()
+    return events, outcome[0]
+
+
+def test_an_exec_during_a_checkpoint_waits_for_the_vm_to_run(tmp_path, monkeypatch):
+    events, outcome = _exec_during_checkpoint(tmp_path, monkeypatch, _FakeAPI())
+    assert events == ["saved", "resumed", "exec"]
+    assert outcome[0] == 0
+
+
+def test_an_exec_after_a_failed_checkpoint_still_starts(tmp_path, monkeypatch):
+    api = _FakeAPI(snapshot_error=OSError("no space left"))
+    events, outcome = _exec_during_checkpoint(tmp_path, monkeypatch, api)
+    assert sorted(events) == ["SandboxError", "exec", "resumed", "saved"]
+    assert events.index("exec") > events.index("resumed")
+    assert outcome[0] == 0
+
+
+def test_an_exec_times_out_while_it_waits_for_a_checkpoint(tmp_path, monkeypatch):
+    from ray.experimental.sandbox.exceptions import SandboxTimeoutError
+
+    events, outcome = _exec_during_checkpoint(
+        tmp_path, monkeypatch, _FakeAPI(), timeout=0.1
+    )
+    assert events == ["saved", "resumed"]  # It never reached the guest.
+    assert isinstance(outcome, SandboxTimeoutError)
+
+
+def test_an_exec_waits_out_a_restore_in_place(tmp_path, monkeypatch):
+    """Where a paused VM can't resume, the command starts in the VM that
+    replaces it, not in the one that's gone."""
+    api = _FakeAPI(resume_error=OSError("clock"))
+    new = _FakeAgent()
+
+    def restore(self, sandbox_id, meta, checkpoint):
+        time.sleep(0.2)
+        meta["agent"].close()
+        meta["agent"] = new
+
+    monkeypatch.setattr(CloudHypervisorSandboxBackend, "_restore_in_place", restore)
+    events, outcome = _exec_during_checkpoint(tmp_path, monkeypatch, api)
+    assert "exec" not in events
+    assert ("exec", "sandbox", "true") in new.calls
+    assert outcome[0] == 0
+
+
+def test_a_checkpoint_waits_for_a_command_that_is_starting(tmp_path, monkeypatch):
+    """Pausing the VM under a start would time it out."""
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    meta = backend._sandbox_metadata[sid]
+    events, starting = [], threading.Event()
+
+    class _Agent(_FakeAgent):
+        def exec_process(self, container_id, exec_id, process, timeout=None):
+            starting.set()
+            time.sleep(0.3)
+            events.append("started")
+
+    pause = api.pause
+    api.pause = lambda timeout=10.0: (events.append("paused"), pause(timeout))
+    meta["agent"] = _Agent()
+    command = threading.Thread(
+        target=backend._run, args=(sid, meta, {"args": ["true"], "env": []})
+    )
+    command.start()
+    assert starting.wait(5)
+    backend.checkpoint_sandbox(sid, checkpoint_path=str(tmp_path / "ckpt"))
+    command.join(5)
+    assert events == ["started", "paused"]
+
+
+def test_the_vmm_log_is_capped(tmp_path):
+    """A guest can have virtiofsd warn as often as it likes. The writers keep
+    their append-only file, which keeps its end."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    path = tmp_path / "vmm.log"
+    with open(path, "ab", buffering=0) as writer:
+        writer.write(b"x" * 300_000 + b"why it failed\n")
+        vmb._cap_log(str(path), 1 << 20)
+        assert path.stat().st_size > 300_000  # Under its cap, it's left alone.
+        vmb._cap_log(str(path), 200_000)
+        assert path.stat().st_size <= vmb._SERIAL_TAIL_BYTES
+        writer.write(b"and after\n")
+    assert path.read_bytes().endswith(b"why it failed\nand after\n")
+    vmb._cap_log(str(tmp_path / "missing"), 1)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        [],
+        [(0, b"start")],
+        [(5 << 20, b"a" * (3 << 19)), (40 << 20, b"end")],
+    ],
+    ids=["all holes", "start", "scattered"],
+)
+def test_compressed_memory_skips_holes(tmp_path, layout):
+    """A VM's RAM is mostly never populated, so neither the compressing nor
+    the restore goes through all of it."""
+    from ray.experimental.sandbox.backend.vm import snapshot
+
+    size = 64 << 20
+    state = tmp_path / "state"
+    state.mkdir()
+    with open(state / snapshot.MEMORY, "wb") as f:
+        for offset, data in layout:
+            f.seek(offset)
+            f.write(data)
+        f.truncate(size)
+    original = (state / snapshot.MEMORY).read_bytes()
+    name = snapshot.finish_memory(str(state), "flate-best-speed")
+    # Compressed zeros alone would take over 60 KB.
+    assert (state / name).stat().st_size < 20_000
+    restored = tmp_path / "restored"
+    snapshot._decompress_sparse(str(state / name), str(restored))
+    assert restored.read_bytes() == original
+    assert restored.stat().st_blocks * 512 <= 4 << 20
+
+
+def test_a_damaged_compressed_memory_file_is_refused(tmp_path):
+    import gzip
+
+    from ray.experimental.sandbox.backend.vm import snapshot
+
+    for content in (b"not json\n", b"{}\n", b'{"size": 9, "extents": [[0, 9]]}\nabc'):
+        path = tmp_path / "memory.gz"
+        path.write_bytes(gzip.compress(content))
+        with pytest.raises(snapshot.SnapshotFormatError):
+            snapshot._decompress_sparse(str(path), str(tmp_path / "out"))
+
+
+def test_the_hypervisors_memory_overhead_is_what_ray_reserves():
+    assert (
+        cloud_hypervisor_vmm.CloudHypervisorVmm.memory_overhead_bytes
+        == registry.BACKEND_MEMORY_OVERHEAD_BYTES["cloud-hypervisor"]
+    )
+
+
+def test_the_guest_drops_its_cached_inodes_past_a_bound(tmp_path):
+    """The system container's init, on files that stand in for the kernel's:
+    each inode the guest caches pins memory on the node, outside its own."""
+    from ray.experimental.sandbox.backend.vm import system_container
+
+    inodes, drops = tmp_path / "inode-nr", tmp_path / "drop_caches"
+    inodes.write_text("150\t10\n")
+    script = system_container.INIT_SCRIPT
+    for path, stand_in in (
+        ("/tmp/tick", tmp_path / "tick"),
+        ("/proc/sys/fs/inode-nr", inodes),
+        ("> /proc/sys/vm/drop_caches", f">> {drops}"),
+        ("-t 0.5", "-t 0.02"),
+    ):
+        assert path in script
+        script = script.replace(path, str(stand_in))
+
+    def dropped():
+        return len(drops.read_text().split()) if drops.exists() else 0
+
+    def wait_for_drops(count):
+        deadline = time.monotonic() + 10
+        while dropped() < count:
+            assert time.monotonic() < deadline, dropped()
+            time.sleep(0.01)
+        time.sleep(0.2)
+        assert dropped() == count
+
+    init = subprocess.Popen(["bash", "-c", script, "ray-system", "200"])
+    try:
+        time.sleep(0.3)
+        assert dropped() == 0
+        # All in use, so a drop frees none of them: it isn't repeated until
+        # there are half as many again.
+        inodes.write_text("300\t0\n")
+        wait_for_drops(1)
+        inodes.write_text("440\t0\n")
+        time.sleep(0.2)
+        assert dropped() == 1
+        inodes.write_text("460\t0\n")
+        wait_for_drops(2)
+        # Back under the bound, the bound holds again.
+        inodes.write_text("100\t0\n")
+        time.sleep(0.2)
+        inodes.write_text("210\t0\n")
+        wait_for_drops(3)
+    finally:
+        init.kill()
+        init.wait()
+
+
+@pytest.mark.parametrize("held, drops", [(100, False), (50_000, True)])
+def test_a_checkpoint_drops_many_cached_inodes_first(
+    tmp_path, monkeypatch, held, drops
+):
+    """A checkpoint and its restore go through them one by one. A few cost
+    less than the next commands would lose with them."""
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    meta = backend._sandbox_metadata[sid]
+    meta["agent"] = agent = _FakeAgent()
+    monkeypatch.setattr(meta["rootfs"], "held_inodes", lambda: held, raising=False)
+    pause = api.pause
+    before_pause = []
+    api.pause = lambda timeout=10.0: (before_pause.extend(agent.calls), pause(timeout))
+    backend.checkpoint_sandbox(sid, checkpoint_path=str(tmp_path / "ckpt"))
+    assert (("exec", "ray-system", "/usr/bin/bash") in before_pause) == drops
+
+
+def test_a_guest_too_busy_to_drop_its_inodes_is_checkpointed(tmp_path, monkeypatch):
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    monkeypatch.setattr(vmb, "_DROP_SECONDS", 0.2)
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    meta = backend._sandbox_metadata[sid]
+    release = threading.Event()
+    meta["agent"] = _FakeAgent(block=release)
+    monkeypatch.setattr(meta["rootfs"], "held_inodes", lambda: 10**6, raising=False)
+    try:
+        backend.checkpoint_sandbox(sid, checkpoint_path=str(tmp_path / "ckpt"))
+    finally:
+        release.set()
+    assert api.calls == ["pause", "snapshot", "resume"]

@@ -154,6 +154,17 @@ class TestCheckpointUtils(unittest.TestCase):
         with pytest.raises(SandboxError, match="Cannot restore with backend="):
             build_restored_config(manifest, backend="cloud-hypervisor")
 
+    def test_build_restored_config_never_imports_what_a_manifest_names(self):
+        # A manifest may be on shared storage, and a backend name can be an
+        # import path: the restoring backend names itself instead.
+        manifest = {
+            "backend": "no.such.module:Backend",
+            "config": {"image": "x", "backend": "no.such.module:Backend"},
+        }
+        assert build_restored_config(manifest).backend == "gvisor"
+        restored = build_restored_config(manifest, restored_by="cloud-hypervisor")
+        assert restored.backend == "cloud-hypervisor"
+
     def test_build_restored_config_restores_a_writable_checkpoint(self):
         # Checkpoints from before the readonly option was removed record
         # readonly=False for a writable sandbox, and still restore.
@@ -376,6 +387,7 @@ class TestCheckpointUtils(unittest.TestCase):
             remote=True,
             cpu=2.5,
             memory="4Gi",
+            backend="cloud-hypervisor",
         )
         assert isinstance(cp, str)
         assert cp == raw_path
@@ -383,6 +395,7 @@ class TestCheckpointUtils(unittest.TestCase):
         assert cp.remote is True
         assert cp.cpu == 2.5
         assert cp.memory == "4Gi"
+        assert cp.backend == "cloud-hypervisor"
         assert os.path.join(cp, "manifest.json") == f"{raw_path}/manifest.json"
 
         # Verify pickle roundtrip (simulating Ray Actor serialization)
@@ -394,6 +407,20 @@ class TestCheckpointUtils(unittest.TestCase):
         assert restored.remote is True
         assert restored.cpu == 2.5
         assert restored.memory == "4Gi"
+        assert restored.backend == "cloud-hypervisor"
+
+        # One pickled before CheckpointPath carried its backend reads None.
+        reduce = CheckpointPath.__reduce__
+        try:
+            CheckpointPath.__reduce__ = lambda self: (
+                CheckpointPath,
+                (str(self),),
+                {"node_id": "n", "remote": False, "cpu": 1.0, "memory": "1Gi"},
+            )
+            old = pickle.dumps(cp)
+        finally:
+            CheckpointPath.__reduce__ = reduce
+        assert pickle.loads(old).backend is None
 
     def test_create_manifest_with_remote_and_node_id(self):
         config = SandboxConfig(image="busybox:latest", cpu=1.0, memory="512Mi")

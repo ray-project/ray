@@ -162,7 +162,7 @@ class _FakeAgent(GuestAgent):
     def start_container(self, container_id):
         self.calls.append(("start_container", container_id))
 
-    def exec_process(self, container_id, exec_id, process):
+    def exec_process(self, container_id, exec_id, process, timeout=None):
         self.output[exec_id] = [" ".join(process["args"]).encode()]
 
     def read(self, container_id, exec_id, stream):

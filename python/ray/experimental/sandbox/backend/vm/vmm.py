@@ -18,6 +18,11 @@ from typing import Any, ClassVar, Dict, List, Optional, Tuple
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
 from ray.experimental.sandbox.backend.vm.transport import AgentTransport
 
+# How many inodes a guest may cache, about, before it drops those it doesn't use
+# (``system_container.INIT_SCRIPT``). Each pins about 4 KB on the node: a fixed
+# ``Vmm.memory_overhead_bytes`` needs a bound on them.
+MAX_GUEST_INODES = 20_000
+
 
 class VmmError(Exception):
     """The hypervisor refused a request, or reported that the VM failed."""
@@ -184,9 +189,11 @@ class Vmm(ABC):
     #: The compressions its snapshots' memory files can have, by the names
     #: ``runsc checkpoint --compression`` uses.
     compressions: ClassVar[Tuple[str, ...]] = ("none",)
-    #: Room in the sandbox's cgroup for the hypervisor's own memory beyond
-    #: the guest's RAM, so the guest's own OOM handling acts first.
-    memory_overhead_bytes: ClassVar[int] = 128 << 20
+    #: Room in the sandbox's cgroup for what the VM takes beyond the guest's
+    #: RAM, so the guest's own OOM handling acts first: the hypervisor, and
+    #: virtiofsd with the files it holds open for the inodes the guest caches
+    #: (``MAX_GUEST_INODES``).
+    memory_overhead_bytes: ClassVar[int] = 192 << 20
 
     @abstractmethod
     def boot_command(self, assets: VmAssets, paths: VmPaths, spec: VmSpec) -> List[str]:

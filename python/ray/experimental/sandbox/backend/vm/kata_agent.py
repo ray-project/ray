@@ -53,6 +53,8 @@ _ALREADY_PAUSED = "current status is: Paused"
 _NOT_PAUSED = "not paused"
 # How long a freeze or thaw waits for the agent by default.
 _PAUSE_TIMEOUT_SECONDS = 30.0
+# How long starting a process waits for the agent by default.
+_EXEC_TIMEOUT_SECONDS = 30.0
 
 
 def process_to_proto(process: Dict[str, Any]) -> pb.Process:
@@ -358,7 +360,11 @@ class KataAgentClient(GuestAgent):
         )
 
     def exec_process(
-        self, container_id: str, exec_id: str, process: Dict[str, Any]
+        self,
+        container_id: str,
+        exec_id: str,
+        process: Dict[str, Any],
+        timeout: Optional[float] = None,
     ) -> None:
         self._call(
             "ExecProcess",
@@ -367,7 +373,7 @@ class KataAgentClient(GuestAgent):
                 exec_id=exec_id,
                 process=process_to_proto(process),
             ),
-            timeout=30,
+            timeout=_EXEC_TIMEOUT_SECONDS if timeout is None else timeout,
         )
 
     def read(self, container_id: str, exec_id: str, stream: str) -> bytes:

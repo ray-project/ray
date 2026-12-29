@@ -305,16 +305,29 @@ def test_compressed_checkpoint(checkpoint_backend, tmp_path):
         runtime.delete(restored)
 
 
+def _connects(runtime, sid, host: str) -> bool:
+    """Whether the sandbox can open a TCP connection to ``host``'s port 80."""
+    probe = f"nc -w 5 {host} 80 </dev/null"
+    return runtime.exec(sid, probe, timeout=30).exit_code == 0
+
+
 def test_restore_keeps_the_egress_allowlist_in_force(
     checkpoint_backend, ensure_slirp4netns, tmp_path
 ):
-    """An allowlist changed after creation is the one a restored copy runs
-    under."""
+    """An allowlist changed after creation is the one that a restored copy
+    runs under, and the sandbox itself after its checkpoint, which may have
+    restored it in place. Both have a working network, whose allowlist can
+    still change."""
     runtime = SandboxRuntime(backend=checkpoint_backend)
     sid = _create(runtime, checkpoint_backend, network="public")
     try:
         runtime.set_egress_allowlist(sid, ["1.1.1.1/32"])
         path = runtime.checkpoint(sid, checkpoint_path=str(tmp_path / "ckpt"))
+        assert _connects(runtime, sid, "1.1.1.1")
+        assert not _connects(runtime, sid, "1.0.0.1")
+        runtime.set_egress_allowlist(sid, ["1.0.0.1/32"])
+        assert _connects(runtime, sid, "1.0.0.1")
+        assert not _connects(runtime, sid, "1.1.1.1")
     finally:
         runtime.delete(sid)
     assert _manifest(str(path))["config"]["cidr_allowlist"] == ["1.1.1.1/32"]
@@ -322,6 +335,10 @@ def test_restore_keeps_the_egress_allowlist_in_force(
     try:
         meta = runtime.backend._sandbox_metadata[restored]
         assert meta["egress_allowlist"] == ["1.1.1.1/32"]
+        assert _connects(runtime, restored, "1.1.1.1")
+        assert not _connects(runtime, restored, "1.0.0.1")
+        runtime.set_egress_allowlist(restored, [])
+        assert not _connects(runtime, restored, "1.1.1.1")
     finally:
         runtime.delete(restored)
 
