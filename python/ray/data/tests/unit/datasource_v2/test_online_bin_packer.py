@@ -8,6 +8,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
+from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
 from ray.data.block import BlockAccessor
 
 
@@ -106,51 +107,53 @@ def test_packer_placement(
     assert _pack(files, max_bin) == expected_bins
 
 
-def test_open_cost_is_charged_once_per_file_per_bin() -> None:
-    # Two units of a fit exactly with one open. The next bin can fit b
-    # alongside the last unit of a, but only if we forget to charge a again.
-    files = [_units("a", [4, 4, 4]), _units("b", [3])]
-    assert _pack(files, 10, file_open_cost_bytes=2) == [
-        {"a": [0, 1]},
-        {"a": [2]},
-        {"b": [0]},
+def test_single_bin_split_keeps_file_runs_and_memory_together() -> None:
+    files = [
+        _file("a", 10, [_run((0,), 4, memory=8)]),
+        _file("b", 8, [_run((0,), 8, memory=16)]),
+        _file("a", 10, [_run((1,), 6, memory=12)]),
+        _file("c", 1, [_run((0,), 1, memory=2)]),
+    ]
+    assert _pack(
+        files,
+        100,
+        hints=PartitionHints(min_bucket_size=8, max_bucket_size=100, num_buckets=2),
+        per_bin=lambda m: (_manifest_map(m), _consumer_memory_bytes(m)),
+    ) == [({"a": [0, 1], "c": [0]}, 22), ({"b": [0]}, 16)]
+
+
+def test_single_bin_split_respects_minimum_size_and_duplicate_paths() -> None:
+    files = [_units("a", [2]), _units("b", [1]), _units("a", [2]), _units("c", [2])]
+    hints = PartitionHints(min_bucket_size=5, max_bucket_size=10, num_buckets=3)
+    assert _pack(files, 10, hints=hints, per_bin=_rows) == [
+        [("a", [0]), ("a", [0]), ("b", [0])],
+        [("c", [0])],
     ]
 
 
 @pytest.mark.parametrize(
-    "isolate_heavy_files",
-    [pytest.param(True, id="heavy"), pytest.param(False, id="shared")],
+    "files, expected",
+    [
+        pytest.param(
+            [_units("a", [10]), _units("b", [2]), _units("c", [2])],
+            [{"a": [0]}, {"b": [0], "c": [0]}],
+            id="already-emitted",
+        ),
+        pytest.param(
+            [_units("a", [6]), _units("b", [6]), _units("c", [2])],
+            [{"a": [0], "c": [0]}, {"b": [0]}],
+            id="multiple-open-bins",
+        ),
+        pytest.param(
+            [_file("a", 2, [_run((0,), 2, matched_rows=5)]), _units("b", [2])],
+            [{"a": [0], "b": [0]}],
+            id="footer-answer",
+        ),
+    ],
 )
-def test_open_cost_splits_coalesced_runs(isolate_heavy_files: bool) -> None:
-    # The first run makes the file heavy when isolation is enabled.
-    run = _run((1, 2, 3), 9, rows=3, unit_sizes=(3, 3, 3), unit_rows=(1, 1, 1))
-    bins = _pack(
-        [_file("a", 19, [_run((0,), 10), run])],
-        10,
-        file_open_cost_bytes=4,
-        split_coalesced=True,
-        isolate_heavy_files=isolate_heavy_files,
-    )
-    assert bins == [{"a": [0]}, {"a": [1, 2]}, {"a": [3]}]
-
-
-def test_open_cost_skips_metadata_only_runs() -> None:
-    metadata = _file("a", 10, [_run((0,), 1, matched_rows=5)])
-    assert _pack([metadata, _units("b", [5])], 10, file_open_cost_bytes=4) == [
-        {"a": [0], "b": [0]}
-    ]
-
-
-def test_open_cost_larger_than_capacity_still_emits_each_unit() -> None:
-    assert _pack([_units("a", [1, 1])], 2, file_open_cost_bytes=3) == [
-        {"a": [0]},
-        {"a": [1]},
-    ]
-
-
-def test_negative_open_cost_is_rejected() -> None:
-    with pytest.raises(ValueError, match="file_open_cost_bytes"):
-        OnlineBinPacker(10, file_open_cost_bytes=-1)
+def test_hints_leave_existing_groups_intact(files, expected) -> None:
+    hints = PartitionHints(min_bucket_size=1, max_bucket_size=10, num_buckets=3)
+    assert _pack(files, 10, hints=hints) == expected
 
 
 def test_packer_heavy_colour_spans_multiple_bins() -> None:

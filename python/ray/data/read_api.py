@@ -1891,10 +1891,11 @@ def read_parquet(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Override the number of output blocks from all read tasks.
-            By default, the number of output blocks is dynamically decided based on
-            input data size and available resources. You shouldn't manually set this
-            value in most cases.
+        override_num_blocks: Target number of output blocks. For a small multi-file
+            read that fits in one buffered bin, V2 uses this as a hint for splitting
+            files across tasks, subject to block size targets. It defaults to
+            ``DataContext.read_op_min_num_blocks``. Reads that preserve order or
+            shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
@@ -7086,10 +7087,11 @@ def read_delta(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Override the number of output blocks from all read tasks.
-            By default, the number of output blocks is dynamically decided based on
-            input data size and available resources. You shouldn't manually set this
-            value in most cases.
+        override_num_blocks: Target number of output blocks. For a small multi-file
+            read that fits in one buffered bin, V2 uses this as a hint for splitting
+            files across tasks, subject to block size targets. It defaults to
+            ``DataContext.read_op_min_num_blocks``. Reads that preserve order or
+            shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.

@@ -974,9 +974,7 @@ def test_read_parquet_v2_reads_duplicated_paths(tmp_path, restore_ctx):
 def test_read_parquet_v2_uses_footer_indexer_with_bin_packer(tmp_path, restore_ctx):
     """With the footer indexer on, ``ListFiles`` pairs it with the bin packer.
 
-    The packer sizes read units from footer stats, so ``override_num_blocks``
-    no longer drives a partitioner bucket count for Parquet. The global
-    ``DataContext`` must still not be mutated.
+    A per-read ``override_num_blocks`` must not mutate the global ``DataContext``.
     """
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
         OnlineBinPacker,
@@ -999,29 +997,42 @@ def test_read_parquet_v2_uses_footer_indexer_with_bin_packer(tmp_path, restore_c
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 @pytest.mark.parametrize(
-    "open_cost, expected_blocks",
+    "target, shuffle, expected_tasks",
     [
-        pytest.param(0, 1, id="size-only"),
-        pytest.param(256 * 1024**2, 2, id="half-bin-per-file"),
+        pytest.param(None, None, 3, id="context"),
+        pytest.param(2, None, 2, id="override"),
+        pytest.param(1, None, 1, id="single-task"),
+        pytest.param(
+            2, FileShuffleConfig(seed=1, small_chunks_shuffle=True), 1, id="row-groups"
+        ),
     ],
 )
-def test_file_open_cost_splits_small_parquet_reads(
-    tmp_path,
-    datasource_v2,
-    restore_data_context,
-    open_cost,
-    expected_blocks,
-    monkeypatch,
+def test_small_file_read_tasks(
+    tmp_path, datasource_v2, restore_data_context, target, shuffle, expected_tasks
 ):
-    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", str(512 * 1024**2))
-    for i in range(2):
+    restore_data_context.target_min_block_size = 1
+    restore_data_context.read_op_min_num_blocks = 3
+    for i in range(4):
         _write(tmp_path / f"f{i}.parquet", pa.table({"a": [i]}))
+    ds = ray.data.read_parquet(
+        str(tmp_path), override_num_blocks=target, shuffle=shuffle
+    ).materialize()
+    (read_op,) = ds.get_stats_summary().operators_stats
+    assert read_op.task_rows is not None and read_op.task_rows.count == expected_tasks
+    assert sorted(row["a"] for row in ds.take_all()) == list(range(4))
 
-    restore_data_context.file_open_cost_bytes = open_cost
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_ordered_small_files_keep_listing_order(
+    tmp_path, datasource_v2, restore_data_context
+):
+    restore_data_context.target_min_block_size = 1
     restore_data_context.execution_options.preserve_order = True
-    ds = ray.data.read_parquet(str(tmp_path)).materialize()
-    assert ds.num_blocks() == expected_blocks
-    assert ds.take_all() == [{"a": 0}, {"a": 1}]
+    _write(tmp_path / "a.parquet", pa.table({"id": range(16)}))
+    _write(tmp_path / "b.parquet", pa.table({"id": range(16, 80)}))
+    ds = ray.data.read_parquet(str(tmp_path), override_num_blocks=2).materialize()
+    assert ds.num_blocks() == 1
+    assert [row["id"] for row in ds.take_all()] == list(range(80))
 
 
 def _physical_row_groups(directory):

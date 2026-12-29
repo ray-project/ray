@@ -8,8 +8,8 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 class PartitionHints:
     """Sizing hints ``read_api`` derives for ``DataSourceV2.get_file_partitioner``.
 
-    They are hints: a partitioner that sizes read units from its own metadata
-    may ignore them, as Parquet's ``OnlineBinPacker`` does.
+    Partitioners may use these selectively. Parquet and Delta use them to
+    split a single buffered bin of files when the read allows reordering.
 
     Attributes:
         min_bucket_size: Lower bound on estimated bytes per read unit, from
