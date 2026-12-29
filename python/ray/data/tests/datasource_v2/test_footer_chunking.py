@@ -17,7 +17,7 @@ _N_PER_FILE = 400
 _N_FILES = 3
 
 
-@pytest.fixture(params=["0", "100"], ids=["actors", "inline"])
+@pytest.fixture(params=["0", "1", "100"], ids=["actors", "both", "inline"])
 def footer_parquet(request, tmp_path, monkeypatch):
     """Write a small multi-row-group Parquet dataset."""
     import pyarrow as pa
@@ -89,7 +89,7 @@ _NULL_ROWS_PER_FILE = 100
 _NULL_TOTAL_SURVIVORS = _NULL_FILES * 10
 
 
-@pytest.fixture(params=["0", "100"], ids=["actors", "inline"])
+@pytest.fixture(params=["0", "1", "100"], ids=["actors", "both", "inline"])
 def nullable_parquet(request, tmp_path, monkeypatch):
     """Multi-file, multi-row-group data whose filtered column holds nulls."""
     import pyarrow as pa

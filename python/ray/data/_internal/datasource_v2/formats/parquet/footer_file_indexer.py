@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import copy
-import functools
 import itertools
 import logging
+from concurrent.futures import Future
 from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
@@ -16,7 +16,6 @@ from typing import (
     List,
     Mapping,
     Optional,
-    Union,
 )
 
 import numpy as np
@@ -83,11 +82,16 @@ _DEFAULT_RESULT_BATCH_SIZE = env_integer("RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_S
 _DEFAULT_MAX_INFLIGHT_BATCHES: Optional[int] = env_integer(
     "RAY_DATA_PARQUET_FOOTER_MAX_INFLIGHT_BATCHES", None
 )
-# A listing of at most this many files reads its footers in the listing task: starting
-# the actors takes longer than reading so few. ``0`` always uses the actors.
+# A listing of at most this many files reads its footers in the listing task and starts
+# no actors. A longer one starts them, and reads in the listing task until they are up.
+# ``0`` reads only on the actors.
 _DEFAULT_MAX_INLINE_FILES = env_integer("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", 50)
-# Bounds the listing task's memory: each thread holds one file's footer.
+# Footers read at a time in the listing task. A wide file's footer takes long to size,
+# which holds the GIL, so more threads only slow it down and hold more footers in memory.
+# So the threads times the dataset's columns stay under a budget, down to a minimum.
 _MAX_INLINE_IO_CONCURRENCY = 32
+_MIN_INLINE_IO_CONCURRENCY = 8
+_INLINE_COLUMN_BUDGET = 8000
 # Bin sizing now belongs to ``OnlineBinPacker``, which the datasource supplies
 # as a ``FilePartitioner``; see ``ParquetDatasourceV2.get_file_partitioner``.
 
@@ -155,15 +159,18 @@ def _shuffle_row_group_runs(
 
 @contextmanager
 def _inline_footer_reader(
-    *, io_concurrency: int, **reader_kwargs: Any
-) -> Iterator[FooterReader]:
-    """Yield a ``FooterReader`` that runs in this process."""
+    enabled: bool, io_concurrency: int, **reader_kwargs: Any
+) -> Iterator[Optional[FooterReader]]:
+    """Yield a ``FooterReader`` that runs in this process, or ``None``."""
+    if not enabled:
+        yield None
+        return
     # The reader resizes Arrow's process-wide IO pool, and this worker goes on to
     # run other tasks.
     io_thread_count = pa.io_thread_count()
     try:
         reader = FooterReader(
-            io_concurrency=min(io_concurrency, _MAX_INLINE_IO_CONCURRENCY),
+            io_concurrency=io_concurrency,
             **reader_kwargs,
         )
         try:
@@ -409,15 +416,8 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         file_infos = iter(file_infos)
         # One more than the cutoff tells whether the listing goes past it.
         first_files = list(itertools.islice(file_infos, self._max_inline_files + 1))
-        if len(first_files) <= self._max_inline_files:
-            open_reader = _inline_footer_reader
-        else:
-            open_reader = functools.partial(
-                reader_actor_pool, FooterReaderActor, num_actors=self._num_actors
-            )
-        with open_reader(
+        reader_kwargs = dict(
             filesystem=filesystem,
-            io_concurrency=self._io_concurrency,
             filter_expr=predicate,
             projected_cols=projected_columns,
             coalesce_bytes=coalesce_bytes,
@@ -432,9 +432,20 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
             footer_answer_columns=footer_answer_columns,
+        )
+        inline = self._max_inline_files > 0
+        with _inline_footer_reader(
+            inline, self._inline_io_concurrency(), **reader_kwargs
+        ) as reader, reader_actor_pool(
+            FooterReaderActor,
+            num_actors=self._num_actors,
+            io_concurrency=self._io_concurrency,
+            **reader_kwargs,
         ) as pool:
+            if inline and len(first_files) > self._max_inline_files:
+                pool.start()
             manifests = self._read_footers(
-                pool, itertools.chain(first_files, file_infos), limit
+                pool, reader, itertools.chain(first_files, file_infos), limit
             )
             if shuffle_row_groups:
                 assert shuffle_config is not None
@@ -445,19 +456,28 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                 )
             yield from manifests
 
+    def _inline_io_concurrency(self) -> int:
+        columns = len(self._read_schema) if self._read_schema is not None else 0
+        threads = _INLINE_COLUMN_BUDGET // max(1, columns)
+        threads = max(_MIN_INLINE_IO_CONCURRENCY, threads)
+        return min(self._io_concurrency, _MAX_INLINE_IO_CONCURRENCY, threads)
+
     def _read_footers(
         self,
-        pool: Union[LazyActorPool, FooterReader],
+        pool: LazyActorPool,
+        inline_reader: Optional[FooterReader],
         file_infos: "Iterable[FileInfo]",
         limit: Optional[int],
     ) -> Iterator[FileManifest]:
-        inline = isinstance(pool, FooterReader)
-
-        def submit(pool: Any, batch: List[FileInfo]) -> Any:
-            if inline:
-                return pool.read_footers(
-                    batch, partition_values=self._listed_partition_values(batch)
-                )
+        def submit(pool: LazyActorPool, batch: List[FileInfo]) -> Any:
+            if inline_reader is not None and not pool.ready():
+                values = self._listed_partition_values(batch) or {}
+                return [
+                    inline_reader.pool.submit(
+                        inline_reader._read_and_chunk, file, values.get(file.path)
+                    )
+                    for file in batch
+                ]
             # Streaming ``@ray.method``; stub types ``.remote`` as ``ObjectRef``
             # and don't preserve the method's keyword args.
             return pool.next_actor().read_footers.remote(
@@ -471,18 +491,33 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         delivered_fully_matched_rows = 0
         # A bounded window keeps listing roughly demand-driven (matters under a
         # limit) and memory flat; the pool is killed even on an early return.
-        window = max(1, self._max_inflight_batches)
-        # The inline reader takes all the files at once, to read them concurrently.
-        batches = [list(file_infos)] if inline else self._batches(file_infos)
-        # Only ``submit`` uses ``pool``, so the inline reader can stand in for one.
-        # pyrefly: ignore[bad-argument-type]
-        for _batch, gen in dispatch_batches(pool, batches, submit, window=window):
+        actor_window = max(1, self._max_inflight_batches)
+        # Enough files to keep the inline threads busy, and few enough that little is
+        # left to them once the actors are up.
+        inline_window = min(
+            actor_window,
+            -(-2 * self._inline_io_concurrency() // self._footer_batch_size),
+        )
+
+        def window() -> int:
+            if inline_reader is not None and not pool.ready():
+                return inline_window
+            return actor_window
+
+        for _batch, gen in dispatch_batches(
+            pool, self._batches(file_infos), submit, window=window
+        ):
             for ref in gen:  # blocks until this generator's next result lands
-                # Actor results, so they may be unpickled inside the guard. Fetch
-                # before yielding so the consumer doesn't run with the flag lifted.
-                with allow_unsafe_unpickling():
-                    chunked_files = ref if inline else ray.get(ref)
+                if isinstance(ref, Future):
+                    chunked_files = [ref.result()]
+                else:
+                    # Actor results, so they may be unpickled inside the guard. Fetch
+                    # before yielding so the consumer doesn't run with the flag lifted.
+                    with allow_unsafe_unpickling():
+                        chunked_files = ray.get(ref)
                 for chunked_file in chunked_files:
+                    if not chunked_file.row_groups:
+                        continue  # The file is empty or every row group was pruned.
                     yield _chunked_file_to_manifest(chunked_file)
                     if limit is not None:
                         # Count only fully-matched (exact-survivor) rows so
