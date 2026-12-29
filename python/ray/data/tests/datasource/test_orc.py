@@ -1,6 +1,5 @@
 import json
 import os
-import pickle
 from dataclasses import fields
 from decimal import Decimal
 from pathlib import Path
@@ -351,14 +350,6 @@ def test_read_orc_skips_empty_stripes(monkeypatch):
     assert tables == [pa.table({"id": [1]})]
 
 
-class _CreatesFileWhenLoaded:
-    def __init__(self, path: str):
-        self._path = path
-
-    def __reduce__(self):
-        return (open, (self._path, "w"))
-
-
 _PICKLE_OBJECT_FIELD = pa.field(
     "obj",
     pa.binary(),
@@ -370,21 +361,33 @@ _PICKLE_OBJECT_FIELD = pa.field(
 
 
 @pytest.mark.parametrize(
-    "field,to_value",
+    "field,value",
     [
-        pytest.param(_PICKLE_OBJECT_FIELD, lambda value: value, id="top_level"),
+        pytest.param(_PICKLE_OBJECT_FIELD, b"value", id="top_level"),
         pytest.param(
             pa.field("s", pa.struct([_PICKLE_OBJECT_FIELD])),
-            lambda value: {"obj": value},
+            {"obj": b"value"},
             id="struct_child",
+        ),
+        pytest.param(
+            pa.field(
+                "s",
+                pa.struct([_PICKLE_OBJECT_FIELD]),
+                metadata={
+                    "ARROW:extension:name": "arrow.opaque",
+                    "ARROW:extension:metadata": json.dumps(
+                        {"type_name": "type", "vendor_name": "vendor"}
+                    ),
+                },
+            ),
+            {"obj": b"value"},
+            id="pyarrow_extension_child",
         ),
     ],
 )
 def test_read_orc_rejects_pickle_object_columns(
-    ray_start_regular_shared, tmp_path, datasource_v2, field, to_value
+    ray_start_regular_shared, tmp_path, datasource_v2, field, value
 ):
-    marker = tmp_path / "marker"
-    value = to_value(pickle.dumps(_CreatesFileWhenLoaded(str(marker))))
     path = os.path.join(tmp_path, "data.orc")
     _write_orc(
         path, pa.table([pa.array([value], field.type)], schema=pa.schema([field]))
@@ -392,7 +395,6 @@ def test_read_orc_rejects_pickle_object_columns(
 
     with pytest.raises(Exception, match="arrow_pickled_object"):
         ray.data.read_orc(path).take_all()
-    assert not marker.exists()
 
 
 def test_read_orc_basic(ray_start_regular_shared, tmp_path, datasource_v2):

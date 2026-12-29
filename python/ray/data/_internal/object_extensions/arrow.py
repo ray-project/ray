@@ -66,7 +66,9 @@ def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
 
     Nested fields are checked with ``_field_contains_pickle_object``.
     """
-    if isinstance(dtype, pa.ExtensionType):
+    # ``BaseExtensionType`` also covers the types PyArrow defines in C++, which
+    # aren't ``ExtensionType`` subclasses.
+    if isinstance(dtype, pa.BaseExtensionType):
         if dtype.extension_name == ARROW_PYTHON_OBJECT_EXTENSION_NAME:
             return True
         return _contains_pickle_object_type(dtype.storage_type)
