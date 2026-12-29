@@ -1,6 +1,6 @@
 """Translate a SQL query into Ray Data Dataset operations."""
 
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Type
 
 import sqlglot
 from sqlglot import exp
@@ -35,7 +35,7 @@ _CLAUSES = {
 }
 
 # SQL aggregate functions. Like SQL's, Ray Data's aggregations skip nulls.
-_AGGREGATES = {
+_AGGREGATES: Dict[Type[exp.Expr], Callable[..., AggregateFn]] = {
     exp.Sum: Sum,
     exp.Avg: Mean,
     exp.Min: Min,
@@ -173,7 +173,7 @@ def _table(
     return ds, _Relation(node.alias_or_name, ds)
 
 
-def _aggregate_calls(select: exp.Select) -> List[exp.AggFunc]:
+def _aggregate_calls(select: exp.Select) -> List[exp.Expr]:
     """Return the aggregate calls in the SELECT list, HAVING and ORDER BY."""
     trees = list(select.expressions)
     for key in ("having", "order"):
@@ -182,14 +182,14 @@ def _aggregate_calls(select: exp.Select) -> List[exp.AggFunc]:
     return [call for tree in trees for call in tree.find_all(exp.AggFunc)]
 
 
-def _canonical(node: exp.Expression, resolve: Resolver) -> str:
+def _canonical(node: exp.Expr, resolve: Resolver) -> str:
     """Return SQL text for ``node`` that's the same for equal expressions.
 
     Column references become the names they resolve to, so ``age`` and
     ``people.age`` match.
     """
 
-    def column(n: exp.Expression) -> exp.Expression:
+    def column(n: exp.Expr) -> exp.Expr:
         resolved = resolve(n) if isinstance(n, exp.Column) else None
         if isinstance(resolved, ColumnExpr):
             return exp.column(resolved.name, quoted=True)
@@ -292,7 +292,7 @@ def _group_key(
 
 
 def _aggregate_fn(
-    call: exp.AggFunc, name: str, column_for: Callable[[exp.Expression, str], str]
+    call: exp.Expr, name: str, column_for: Callable[[exp.Expression, str], str]
 ) -> AggregateFn:
     """Return the Ray Data aggregation for a SQL aggregate call."""
     if isinstance(call, exp.Count):
