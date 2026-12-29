@@ -34,9 +34,8 @@ from ray.data.dataset.api_groups import BT_API_GROUP
 from ray.data.dataset.base import _DatasetBase
 from ray.util.annotations import DeveloperAPI, PublicAPI
 
-# ray.data.dataset builds Dataset and MaterializedDataset from the mixins in this
-# package, then binds them into this module so that methods can use them.
 if TYPE_CHECKING:
+    # Methods use these at runtime: __init__.py binds them here. See README.md.
     from ray.data.dataset import Dataset
 
 

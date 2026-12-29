@@ -21,10 +21,6 @@ from ray.util.annotations import Deprecated, DeveloperAPI
 if TYPE_CHECKING:
     from ray.data._internal.execution.interfaces import Executor
     from ray.data._internal.logical.interfaces.logical_operator import LogicalOperator
-
-# ray.data.dataset builds Dataset and MaterializedDataset from the mixins in this
-# package, then binds them into this module so that methods can use them.
-if TYPE_CHECKING:
     from ray.data.dataset import Dataset
 
 

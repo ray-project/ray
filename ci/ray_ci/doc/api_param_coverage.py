@@ -212,10 +212,12 @@ class ClassIndex:
         default_factory=lambda: defaultdict(dict)
     )
     class_doc: Dict[str, Set[str]] = field(default_factory=lambda: defaultdict(set))
-    # Private classes that an @PublicAPI class inherits, directly or through other
-    # private classes, like the mixins that make up ``ray.data.Dataset``. Users
-    # reach their methods only through the public class, so they're public too.
-    public_mixins: Set[str] = field(default_factory=set)
+    # Private classes that an @PublicAPI class anywhere under python/ray inherits,
+    # directly or through other private classes: the mixins that make up
+    # ``ray.data.Dataset``, and private bases in Serve, LLM, Train and elsewhere,
+    # such as ``_DeploymentHandleBase`` and ``_StageConfigBase``. Users reach their
+    # methods only through the public class, so they're public too.
+    private_bases_of_public_classes: Set[str] = field(default_factory=set)
 
     def inherited_method_params(
         self, class_name: str, method_name: str, _seen=None
@@ -286,8 +288,11 @@ def build_class_index(files: Iterable[Tuple[str, str]]) -> ClassIndex:
     to_visit = list(public_classes)
     while to_visit:
         for base in index.bases.get(to_visit.pop(), []):
-            if base.startswith("_") and base not in index.public_mixins:
-                index.public_mixins.add(base)
+            if (
+                base.startswith("_")
+                and base not in index.private_bases_of_public_classes
+            ):
+                index.private_bases_of_public_classes.add(base)
                 to_visit.append(base)
     return index
 
@@ -349,10 +354,10 @@ def public_callables(source: str, index: ClassIndex) -> Dict[str, Callable_]:
 
     Public callables are module-level functions decorated ``@PublicAPI`` and the
     methods of ``@PublicAPI`` classes and of the private classes they inherit
-    (``ClassIndex.public_mixins``), excluding methods that carry their own
-    ``@DeveloperAPI`` or ``@Deprecated`` annotation. ``qualname`` is ``func`` for
-    a module-level function and ``Class.method`` for a method, which is a stable
-    key across revisions of the same file.
+    (``ClassIndex.private_bases_of_public_classes``), excluding methods that carry
+    their own ``@DeveloperAPI`` or ``@Deprecated`` annotation. ``qualname`` is
+    ``func`` for a module-level function and ``Class.method`` for a method, which
+    is a stable key across revisions of the same file.
     """
     out: Dict[str, Callable_] = {}
     try:
@@ -367,7 +372,8 @@ def public_callables(source: str, index: ClassIndex) -> Dict[str, Callable_]:
                 if c is not None:
                     out[c.qualname] = c
         elif isinstance(node, ast.ClassDef) and (
-            has_publicapi_decorator(node) or node.name in index.public_mixins
+            has_publicapi_decorator(node)
+            or node.name in index.private_bases_of_public_classes
         ):
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):

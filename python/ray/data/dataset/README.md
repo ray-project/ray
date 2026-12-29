@@ -83,38 +83,26 @@ aren't public API: users only see their methods, through `Dataset`.
   Import them under `TYPE_CHECKING` for type checkers. Only the modules of
   `Dataset`'s bases get this binding: a helper module imports `Dataset` inside
   the function that uses it.
-- CI type-checks this package with pyrefly, except the modules listed in
-  `ci/lint/pyrefly-excluded-files.txt`. The modules split from `dataset.py`
-  are excluded for now, as `dataset.py` was, but a new module isn't. A mixin's
-  `self` only has the methods of its own class and its bases, so annotate
-  `self: "Dataset"` on a method that calls another family's methods.
+- A mixin's `self` only has the methods of its own class and its bases, so
+  annotate `self: "Dataset"` on a method that calls another family's methods.
 - A helper that only one family uses goes in that family's module. A helper
   that several families use goes in a private module of this package, like
   `_remote_args.py`.
 
 ## Adding an operation end to end
 
-The `Dataset` method is only the entry point. A new operation usually touches
-these places, in order:
+The `Dataset` method is only the entry point: it validates its arguments and
+returns `Dataset._from_parent(self, LogicalPlan(op, self.context))` for a new
+logical operator `op`.
+[Ray Data internals](../../../../doc/source/data/internals.md#how-does-ray-data-plan-execution)
+explains logical and physical operators, the planner and plan optimization.
+Their code lives in:
 
-1. **API method**, in the module of this package that the table names. It
-   validates arguments and appends a logical operator:
-   `Dataset._from_parent(self, LogicalPlan(op, self.context))`.
-2. **Logical operator**, in `_internal/logical/operators/`. The file is chosen
-   by the operator's shape: `map_operator.py` for row and batch transforms
-   (including `Filter` and `Project`), `one_to_one_operator.py` (`Limit`),
-   `all_to_all_operator.py` (sorts, shuffles, repartitions, aggregates),
-   `n_ary_operator.py` (`Union`, `Zip`, `Mix`), `join_operator.py`,
-   `streaming_split_operator.py`, `count_operator.py`, `read_operator.py` and
-   `write_operator.py`.
-3. **Optimizer rules**, if the operator can be pushed down, fused or
-   eliminated, in `_internal/logical/rules/`.
-4. **Physical planning**: a `plan_*` function in `_internal/planner/`, registered
-   for the logical operator in `_DEFAULT_PLAN_FNS` in `planner.py`.
-5. **Physical operator**, in `_internal/execution/operators/`, if no existing
-   one can run it. Most transformations reuse `MapOperator`.
-6. **Tests**, in `python/ray/data/tests/`. Tests that don't need a Ray cluster
-   go in `tests/unit/`.
-7. **Docs**: annotated methods appear in the `Dataset` API reference under
-   their `api_group` automatically. Writers and converters are also listed by
-   format in `doc/source/data/api/saving_data.rst`.
+- logical operators: `_internal/logical/operators/`;
+- optimizer rules: `_internal/logical/rules/`;
+- physical planning: `_internal/planner/`, with a translation registered in
+  `_DEFAULT_PLAN_FNS` in `planner.py`;
+- physical operators: `_internal/execution/operators/`.
+
+Writers and converters are also listed by format in
+`doc/source/data/api/saving_data.rst`.

@@ -197,9 +197,9 @@ def _bind_into_mixin_modules() -> None:
     # it, matches no mixin module and binds nothing.
     for cls in Dataset.__mro__:
         if cls.__module__.startswith(__name__ + "."):
-            module = sys.modules[cls.__module__]
-            module.Dataset = Dataset
-            module.MaterializedDataset = MaterializedDataset
+            vars(sys.modules[cls.__module__]).update(
+                Dataset=Dataset, MaterializedDataset=MaterializedDataset
+            )
 
 
 _bind_into_mixin_modules()

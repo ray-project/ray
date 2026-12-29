@@ -32,9 +32,7 @@ if TYPE_CHECKING:
     from ray.data._internal.execution.streaming_executor import StreamingExecutor
     from ray.data._internal.execution.streaming_executor_state import Topology
 
-# ray.data.dataset builds Dataset and MaterializedDataset from the mixins in this
-# package, then binds them into this module so that methods can use them.
-if TYPE_CHECKING:
+    # Methods use these at runtime: __init__.py binds them here. See README.md.
     from ray.data.dataset import Dataset, MaterializedDataset
 
 

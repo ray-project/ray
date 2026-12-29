@@ -430,7 +430,7 @@ class API:
 
         allowed = set()
         for name in intentional_duplicate_apis:
-            obj = API(name, AnnotationType.PUBLIC_API, CodeType.FUNCTION).resolve()
+            obj = API(name, AnnotationType.UNKNOWN, CodeType.FUNCTION).resolve()
             allowed.add(name if obj is None else API.canonical_name_of(obj, name))
 
         return sorted(

@@ -19,9 +19,8 @@ from ray.data.datasource.datasink import WriteResult, _gen_datasink_write_result
 from ray.data.datasource.file_datasink import _FileDatasink
 from ray.data.datasource.util import _validate_head_node_resources_for_local_scheduling
 
-# ray.data.dataset builds Dataset and MaterializedDataset from the mixins in this
-# package, then binds them into this module so that methods can use them.
 if TYPE_CHECKING:
+    # Methods use these at runtime: __init__.py binds them here. See README.md.
     from ray.data.dataset import Dataset
 
 
