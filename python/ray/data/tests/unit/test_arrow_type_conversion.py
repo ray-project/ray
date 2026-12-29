@@ -280,6 +280,14 @@ def test_arrow_conversion_error_pickle():
     assert str(restored) == str(error)
 
 
+def test_arrow_conversion_error_pickle_args():
+    class Column(list):
+        pass
+
+    error = ArrowConversionError(Column([1]), "c")
+    assert pickle.loads(pickle.dumps(error.args)) == ("[1]",)
+
+
 def test_arrow_conversion_error_pickle_when_formatting_fails():
     class Column(list):
         def __str__(self):

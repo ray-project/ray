@@ -225,6 +225,10 @@ class _LazyMessage:
             self.values = None
         return self._message
 
+    def __reduce__(self):
+        # Serialize only the data description, even when pickling error.args alone.
+        return str, (str(self),)
+
 
 @DeveloperAPI
 class ArrowConversionError(Exception):
@@ -263,10 +267,6 @@ class ArrowConversionError(Exception):
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({str(self)!r})"
-
-    def __reduce__(self):
-        # Serialize the truncated data without the column prefix or raw values.
-        return type(self), (super().__str__(),), self.__dict__
 
 
 @DeveloperAPI
