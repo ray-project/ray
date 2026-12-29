@@ -172,18 +172,22 @@ class FileStreamDatasourceV2(FileDataSourceV2):
         return True
 
     @abstractmethod
-    def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
+    def _infer_file_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
         """Return the schema of the columns the reader decodes from a file.
 
         Partition and synthesized columns are appended by :meth:`infer_schema`.
         A fixed schema needs no file opened; a format whose types depend on the
-        data may read from ``sample``, which lists up to 16 files.
+        data may read from ``sample``, which lists up to 16 files. ``None``
+        plans no schema, for a format whose types are known only after
+        decoding; the dataset's schema then comes from the first block read.
         """
         ...
 
     @override
-    def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
+    def infer_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
         schema = self._infer_file_schema(sample)
+        if schema is None:
+            return None
         sample_paths: List[str] = sample.paths.tolist() if sample is not None else []
 
         resolved_partitioning = self.resolve_partitioning(sample)
