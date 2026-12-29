@@ -224,6 +224,8 @@ class ArrowConversionError(Exception):
     """Error raised when there is an issue converting data to Arrow.
 
     The data is formatted on first use and only the truncated text is cached.
+    Use ``str(error)`` for the full message. ``error.args`` holds the lazy data
+    description.
 
     Args:
         data_str: Data to display, or an already formatted description.
@@ -243,16 +245,8 @@ class ArrowConversionError(Exception):
         self.column_name = column_name
         self.pa_type = pa_type
 
-    @property
-    def _has_lazy_message(self) -> bool:
-        # Unpickling and explicit args assignments provide the final arguments.
-        args = super().args
-        return len(args) == 1 and isinstance(args[0], _LazyMessage)
-
     def __str__(self) -> str:
         data_str = super().__str__()
-        if not self._has_lazy_message:
-            return data_str
         if self.column_name is None:
             return f"Error converting data to Arrow: {data_str}"
         type_info = (
@@ -261,27 +255,15 @@ class ArrowConversionError(Exception):
         return f"Error converting column '{self.column_name}'{type_info} to Arrow: {data_str}"
 
     def __repr__(self) -> str:
-        if not self._has_lazy_message:
-            return super().__repr__()
         return f"{type(self).__name__}({str(self)!r})"
 
-    @property
-    def args(self):
-        if self._has_lazy_message:
-            return (str(self),)
-        return super().args
-
-    @args.setter
-    def args(self, value):
-        Exception.args.__set__(self, value)
-
     def __reduce__(self):
-        return type(self)._from_message, self.args, self.__dict__
-
-    @classmethod
-    def _from_message(cls, *args):
-        # The message already includes the column prefix and truncation.
-        return cls.__new__(cls, *args)
+        # Serialize the truncated data without the column prefix or raw values.
+        return (
+            type(self),
+            (super().__str__(), self.column_name, self.pa_type),
+            self.__dict__,
+        )
 
 
 @DeveloperAPI

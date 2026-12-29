@@ -2,7 +2,6 @@ import gc
 import pickle
 import weakref
 from dataclasses import dataclass, field
-from operator import attrgetter
 
 import numpy as np
 import pyarrow as pa
@@ -242,9 +241,7 @@ def test_pa_infer_type_failing_to_infer():
     assert pa.string().equals(inferred_dtype)
 
 
-@pytest.mark.parametrize(
-    "first_read", [str, repr, attrgetter("args")], ids=["str", "repr", "args"]
-)
+@pytest.mark.parametrize("first_read", [str, repr])
 def test_arrow_conversion_error_renders_once(first_read):
     class Values(list):
         calls = 0
@@ -263,7 +260,6 @@ def test_arrow_conversion_error_renders_once(first_read):
     message = (
         f"Error converting column 'c' (target type: string) to Arrow: {'x' * 200}..."
     )
-    assert error.args == (message,)
     assert str(error) == message
     assert repr(error) == f"ArrowConversionError({message!r})"
     assert result == first_read(error)
@@ -277,11 +273,11 @@ def test_arrow_conversion_error_pickle():
     class Column(list):
         pass
 
-    error = ArrowConversionError(Column([1]), "c", pa.string())
+    error = ArrowConversionError(Column([1] * 100), "c", pa.string())
     restored = pickle.loads(pickle.dumps(error))
 
     assert type(restored) is ArrowConversionError
-    assert restored.args == error.args
+    assert str(restored) == str(error)
 
 
 def test_object_fallback_skips_column_formatting(restore_data_context):
