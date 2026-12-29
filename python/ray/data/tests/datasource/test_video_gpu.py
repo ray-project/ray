@@ -135,7 +135,7 @@ def test_read_videos_on_gpu_rejects_unsupported_video(
 def test_read_videos_on_gpu_rejects_unknown_columns(ray_start_regular_shared, videos):
     ds = ray.data.read_videos(videos["h264"], decode_device="cuda", num_gpus=0.25)
 
-    with pytest.raises(ValueError, match="doesn't produce column 'frames'"):
+    with pytest.raises(ValueError, match="Column 'frames' isn't in the data read"):
         ds.select_columns(["frames"]).take(1)
 
 

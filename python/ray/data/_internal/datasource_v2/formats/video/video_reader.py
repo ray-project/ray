@@ -7,9 +7,9 @@ with ``include_timestamps``, ``frame_timestamp`` (``[start, end]`` seconds).
 V1 built one block per frame; this reader collects frames into tables of about
 ``DataContext.target_max_block_size`` bytes, or of the per-task row limit, so
 ``take(1)`` stops decoding early. A frame the projection drops is decoded, to
-keep the frame count, but not converted or copied. A projected column this read
-doesn't produce raises, as in V1, since no schema is planned to check it
-against::
+keep the frame count, but not converted or copied. With no planned schema to
+check a projection against, ``FileStreamReader`` raises for a projected
+column the read doesn't produce, as V1 does::
 
     file --open stream--> decord.VideoReader on the CPU --every stride-th
         frame--> rows --batched to the target block size--> Arrow tables
@@ -74,7 +74,6 @@ class VideoReader(FileStreamReader):
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
-        self._raise_on_unknown_columns(path)
         if self._decode_device == "cuda":
             yield from self._read_on_gpu(stream)
             return
@@ -122,23 +121,6 @@ class VideoReader(FileStreamReader):
                 rows, num_bytes = {}, 0
         if rows:
             yield _to_table(rows)
-
-    def _raise_on_unknown_columns(self, path: str) -> None:
-        """Raise for a projected column this read doesn't produce, as V1 does."""
-        if not self._columns:
-            return
-        known = {"frame", "frame_index"}
-        if self._include_timestamps:
-            known.add("frame_timestamp")
-        known.update(column.name for column in self._synthesized_columns)
-        if self._partition_parser is not None:
-            known.update(self._partition_parser(path))
-        unknown = [name for name in self._columns if name not in known]
-        if unknown:
-            raise ValueError(
-                f"`read_videos` doesn't produce column {unknown[0]!r} for "
-                f"{path!r}; its columns are {sorted(known)}."
-            )
 
     def _read_on_gpu(self, stream: pa.NativeFile) -> Iterator[pa.Table]:
         # decord reads a file object whole too.

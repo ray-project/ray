@@ -2,6 +2,7 @@
 
 import gzip
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pyarrow as pa
@@ -334,7 +335,8 @@ def test_read_audio_routes_to_v2_and_forwards_read_options(
     assert datasource._dtype == "int16"
     assert datasource._open_stream_args == {"compression": "gzip"}
     assert datasource._ignore_missing_paths is True
-    assert datasource.infer_schema(None).names == ["amplitude", "sample_rate", "path"]
+    schema = cast(pa.Schema, datasource.infer_schema(None))
+    assert schema.names == ["amplitude", "sample_rate", "path"]
     assert captured["kwargs"]["concurrency"] == 4
     assert captured["kwargs"]["partition_filter"] is partition_filter
 

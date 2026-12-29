@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
 
-import pyarrow as pa
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.file_stream_scanner import (
@@ -24,16 +23,10 @@ class VideoScanner(FileStreamScanner):
     comes from the first block read.
     """
 
-    # Overrides the base field: a frame's shape is known only after decoding.
-    schema: Optional[pa.Schema] = None
     include_timestamps: bool = False
     fps: Optional[int] = None
     resize: Optional[Tuple[int, int]] = None
     decode_device: Literal["cpu", "cuda"] = "cpu"
-
-    @override
-    def read_schema(self) -> Optional[pa.Schema]:
-        return self.schema
 
     @override
     def create_reader(self) -> VideoReader:
