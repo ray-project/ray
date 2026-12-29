@@ -57,5 +57,22 @@ def test_frame_period(num_frames, end, header_fps, expected):
     assert period == (None if expected is None else pytest.approx(expected, rel=1e-9))
 
 
+@pytest.mark.parametrize(
+    "decode_device, max_calls, ray_remote_args, expected",
+    [
+        pytest.param("cuda", None, None, 0, id="cuda_reuses_workers"),
+        pytest.param("cuda", 1, None, 1, id="cuda_named"),
+        pytest.param("cuda", None, {"max_calls": 1}, None, id="cuda_remote_args"),
+        pytest.param("cpu", None, None, None, id="cpu"),
+    ],
+)
+def test_default_max_calls(decode_device, max_calls, ray_remote_args, expected):
+    actual = video_decode.default_max_calls(
+        decode_device, max_calls=max_calls, ray_remote_args=ray_remote_args
+    )
+
+    assert actual == expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
