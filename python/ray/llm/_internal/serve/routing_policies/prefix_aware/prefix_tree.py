@@ -586,9 +586,10 @@ class PrefixTree:
             matched_text, matched_tenants = self.prefix_match(
                 key_prefix + text, available_tenants
             )
-            # Count only text matched under the key prefix: key prefixes can share a
-            # prefix with each other.
-            matched_chars = max(len(matched_text) - len(key_prefix), 0)
+            # A partial namespace match is a miss even at a zero threshold.
+            if len(matched_text) < len(key_prefix):
+                return self.get_smallest_tenants(available_tenants)
+            matched_chars = len(matched_text) - len(key_prefix)
             # Empty text (e.g. image-only messages) has no prefix to match.
             match_rate = matched_chars / len(text) if text else 0.0
             if match_rate < match_rate_threshold:

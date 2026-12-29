@@ -1,5 +1,7 @@
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -459,6 +461,77 @@ class TestMultiplexedRouting:
 
         req = fake_pending_request(prompt="hello world", multiplexed_model_id="m1")
         assert await prefix_request_router._choose_replica_for_request(req) == r2
+
+
+class TestCacheSaltRouting:
+    @pytest.mark.parametrize(
+        "stored_salt, request_salt, stored_model, request_model, expect_hit",
+        [
+            ("a", "a", "", "", True),
+            ("a", "b", "", "", False),
+            ("a", None, "", "", False),
+            (None, "a", "", "", False),
+            ("a", "a", "m1", "m1", True),
+            ("a", "a", "m1", "m2", False),
+            ("a", "b", "m1", "m1", False),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cache_salt_affinity(
+        self,
+        prefix_request_router,
+        stored_salt,
+        request_salt,
+        stored_model,
+        request_model,
+        expect_hit,
+    ):
+        r1, r2 = FakeRunningReplica("r1"), FakeRunningReplica("r2")
+        r1.set_queue_len_response(0)
+        r2.set_queue_len_response(0)
+        prefix_request_router.update_replicas([r1, r2])
+
+        stored = fake_pending_request(
+            prompt="hello world", multiplexed_model_id=stored_model
+        )
+        stored.args[0].cache_salt = stored_salt
+        prefix_request_router.on_request_routed(stored, r1.replica_id, result=None)
+
+        req = fake_pending_request(
+            messages=[{"role": "user", "content": "hello world"}],
+            multiplexed_model_id=request_model,
+        )
+        req.args[0].cache_salt = request_salt
+        # Only r1 has seen the text. A miss should prefer the empty tree on r2.
+        chosen = await prefix_request_router._prefix_match_best_replicas(req, [r1, r2])
+        assert chosen == [[r1 if expect_hit else r2]]
+
+    @pytest.mark.asyncio
+    async def test_salt_comes_from_prompt_argument(self):
+        router = make_router(tree_actor=Mock())
+        req = fake_pending_request(prompt="hello")
+        req.args[0].cache_salt = "tenant-a"
+        prefix = router._prefix_tree_key_prefix(req)
+        assert prefix and "tenant-a" not in prefix
+        req.args.insert(0, SimpleNamespace(cache_salt="unrelated"))
+        assert router._prefix_tree_key_prefix(req) == prefix
+
+    @pytest.mark.asyncio
+    async def test_partial_salt_match_at_zero_threshold(self):
+        router = make_router(tree_actor=Mock())
+        req = fake_pending_request(prompt="hello", multiplexed_model_id="m1")
+        req.args[0].cache_salt = "tenant-a"
+        prefix = router._prefix_tree_key_prefix(req)
+        tree = PrefixTree()
+        tree.add_tenants(["r1", "r2"], 0)
+        tree.insert(prefix + "hello", "r1", 1)
+
+        req.args[0].cache_salt = "tenant-b"
+        assert tree.prefix_match_or_smallest_tenants(
+            "hello",
+            match_rate_threshold=0,
+            key_prefix=router._prefix_tree_key_prefix(req),
+        ) == ["r2"]
 
 
 class TestNonBlockingTreeCalls:
