@@ -135,13 +135,11 @@ def get_read_fn(args: argparse.Namespace) -> Callable[[List[str]], ray.data.Data
         assert False, f"Invalid data format argument: {args}"
 
     if args.decode_device == "cuda":
-        # Workers are reused, so each read task doesn't initialize CUDA again.
         return functools.partial(
             read_fn,
             memory=args.memory,
             decode_device="cuda",
             num_gpus=GPUS_PER_DECODE_TASK,
-            max_calls=0,
         )
     return functools.partial(read_fn, memory=args.memory)
 
