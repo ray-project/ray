@@ -1657,6 +1657,255 @@ def test_failed_recompute_keeps_the_cache_and_stops_pending(monkeypatch):
     assert coordinator.get_reserved_resources() == cached
 
 
+def test_refresh_resource_reservations_avoids_quadratic_oversubscribed_scan(
+    monkeypatch,
+):
+    """Oversubscribed multi-requester refresh must not scan O(R * B * N) pairs."""
+    import ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator as mod
+
+    n_nodes = 200
+    n_requesters = 5
+    nodes = [
+        {
+            "NodeID": f"n{i}",
+            "Resources": {"CPU": 8, "GPU": 1, "object_store_memory": 1000},
+            "Alive": True,
+        }
+        for i in range(n_nodes)
+    ]
+    coordinator = _AutoscalingCoordinatorActor(
+        get_current_time=lambda: 0.0,
+        send_resources_request=Mock(),
+        get_cluster_nodes=lambda: nodes,
+    )
+    coordinator._update_cluster_node_resources()
+
+    bundles = [{"CPU": 8, "GPU": 1, "object_store_memory": 1000}] * n_nodes
+    for r in range(n_requesters):
+        coordinator._ongoing_reqs[f"req_{r}"] = mod.OngoingRequest(
+            first_request_time=float(r),
+            requested_resources=bundles,
+            requested_label_selectors=[{} for _ in bundles],
+            request_remaining=STANDARD_RESOURCE_TYPES,
+            priority=ResourceRequestPriority.MEDIUM.value,
+            expiration_time=100.0,
+            reserved_resources={},
+            strategy=ResourceRequestStrategy.PACK,
+        )
+
+    orig_can_fit = mod._bundle_can_fit_on_node
+    call_count = 0
+
+    def counting_can_fit(bundle, node):
+        nonlocal call_count
+        call_count += 1
+        return orig_can_fit(bundle, node)
+
+    monkeypatch.setattr(mod, "_bundle_can_fit_on_node", counting_can_fit)
+
+    coordinator._refresh_resource_reservations()
+
+    # Naive triple loop performs ~4 * 200 * 200 = 160,000+ checks.
+    assert call_count < 5 * n_nodes, f"Expected linear scan, got {call_count} checks"
+    assert len(coordinator._ongoing_reqs["req_0"].reserved_resources) == n_nodes
+    for r in range(1, n_requesters):
+        assert coordinator._ongoing_reqs[f"req_{r}"].reserved_resources == {}
+
+
+def test_refresh_resource_reservations_avoids_quadratic_unplaceable_partial_leftover(
+    monkeypatch,
+):
+    """Unplaceable bundles on partially-filled or split-resource nodes stay linear."""
+    import ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator as mod
+
+    n_nodes = 200
+    n_requesters = 5
+
+    # Case 1: every node has partial leftover smaller than each bundle.
+    partial_nodes = [
+        {"NodeID": f"n{i}", "Resources": {"CPU": 2}, "Alive": True}
+        for i in range(n_nodes)
+    ]
+    # Case 2: CPU and GPU exist on disjoint nodes, so max per key suffices
+    # individually but no single node satisfies {CPU: 4, GPU: 1}.
+    split_nodes = [
+        {
+            "NodeID": f"n{i}",
+            "Resources": {"CPU": 4, "GPU": 0} if i % 2 == 0 else {"CPU": 0, "GPU": 1},
+            "Alive": True,
+        }
+        for i in range(n_nodes)
+    ]
+
+    orig_can_fit = mod._bundle_can_fit_on_node
+    for nodes, bundle in (
+        (partial_nodes, {"CPU": 4}),
+        (split_nodes, {"CPU": 4, "GPU": 1}),
+    ):
+        coordinator = _AutoscalingCoordinatorActor(
+            get_current_time=lambda: 0.0,
+            send_resources_request=Mock(),
+            get_cluster_nodes=lambda: nodes,
+        )
+        coordinator._update_cluster_node_resources()
+        bundles = [bundle] * n_nodes
+        for r in range(n_requesters):
+            coordinator._ongoing_reqs[f"req_{r}"] = mod.OngoingRequest(
+                first_request_time=float(r),
+                requested_resources=bundles,
+                requested_label_selectors=[{} for _ in bundles],
+                request_remaining=frozenset(),
+                priority=ResourceRequestPriority.MEDIUM.value,
+                expiration_time=100.0,
+                reserved_resources={},
+                strategy=ResourceRequestStrategy.PACK,
+            )
+
+        call_count = 0
+
+        def counting_can_fit(bundle, node):
+            nonlocal call_count
+            call_count += 1
+            return orig_can_fit(bundle, node)
+
+        monkeypatch.setattr(mod, "_bundle_can_fit_on_node", counting_can_fit)
+
+        coordinator._refresh_resource_reservations()
+
+        # At most one scan per requester (actually 0 for case 1, 1*N per requester for case 2).
+        assert call_count <= n_requesters * n_nodes
+        for r in range(n_requesters):
+            assert coordinator._ongoing_reqs[f"req_{r}"].reserved_resources == {}
+
+
+def test_strict_pack_computes_request_sum_once(monkeypatch):
+    """STRICT_PACK must not recompute requested_resources_sum on every node."""
+    import ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator as mod
+
+    n_nodes = 100
+    node_resources = {f"n{i}": {"CPU": 2} for i in range(n_nodes)}
+    req = mod.OngoingRequest(
+        first_request_time=0.0,
+        requested_resources=[{"CPU": 1}] * 50,
+        requested_label_selectors=[{}] * 50,
+        request_remaining=frozenset(),
+        priority=ResourceRequestPriority.MEDIUM.value,
+        expiration_time=100.0,
+        reserved_resources={},
+        strategy=ResourceRequestStrategy.STRICT_PACK,
+    )
+
+    orig_sum = mod.OngoingRequest.requested_resources_sum
+    sum_calls = 0
+
+    def counting_sum(self):
+        nonlocal sum_calls
+        sum_calls += 1
+        return orig_sum(self)
+
+    monkeypatch.setattr(mod.OngoingRequest, "requested_resources_sum", counting_sum)
+
+    assert mod._compute_reservations(req, node_resources) == {}
+    assert sum_calls == 1
+
+
+def test_compute_reservations_exact_equivalence_all_strategies():
+    """Optimized _compute_reservations matches the naive reference scan identically."""
+    import random
+    import ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator as mod
+
+    def naive_compute_reservations(ongoing_request, node_resources):
+        available = {
+            node_id: dict(resources) for node_id, resources in node_resources.items()
+        }
+        node_items = list(available.items())
+        if not node_items or not ongoing_request.requested_resources:
+            return {}
+        strategy = ongoing_request.strategy
+        reservations = {}
+        if strategy is ResourceRequestStrategy.STRICT_PACK:
+            bundle = ongoing_request.requested_resources_sum()
+            for node_id, node_resource in node_items:
+                if not any(node_resource.get(k, 0) < v for k, v in bundle.items()):
+                    mod._subtract_bundle_in_place(node_resource, bundle)
+                    mod._add_bundle_in_place(
+                        reservations.setdefault(node_id, {}), bundle
+                    )
+                    return reservations
+            return {}
+        used_node_ids = set()
+        scan_start = 0
+        for bundle in ongoing_request.requested_resources:
+            for offset in range(len(node_items)):
+                idx = (scan_start + offset) % len(node_items)
+                node_id, node_resource = node_items[idx]
+                if (
+                    strategy is ResourceRequestStrategy.STRICT_SPREAD
+                    and node_id in used_node_ids
+                ):
+                    continue
+                if not any(node_resource.get(k, 0) < v for k, v in bundle.items()):
+                    mod._subtract_bundle_in_place(node_resource, bundle)
+                    mod._add_bundle_in_place(
+                        reservations.setdefault(node_id, {}), bundle
+                    )
+                    used_node_ids.add(node_id)
+                    scan_start = idx
+                    if strategy.is_spread_like():
+                        scan_start += 1
+                    break
+        return reservations
+
+    rng = random.Random(42)
+    strategies = list(ResourceRequestStrategy)
+    cpu_choices = [-1, 0, 0.5, 1, 2, 4, 8]
+    gpu_choices = [0, 0.5, 1, 2]
+    bundle_cpu_choices = [0, 0.5, 1, 2, 4, 6]
+    bundle_gpu_choices = [0, 0.5, 1, 2]
+
+    for trial in range(200):
+        n_nodes = rng.randint(0, 12)
+        node_resources = {}
+        for i in range(n_nodes):
+            res = {"CPU": rng.choice(cpu_choices)}
+            if rng.random() < 0.7:
+                res["GPU"] = rng.choice(gpu_choices)
+            if rng.random() < 0.3:
+                res["custom"] = rng.choice([0, 1, 3])
+            node_resources[f"n{i}"] = res
+
+        n_bundles = rng.randint(0, 18)
+        bundles = []
+        for _ in range(n_bundles):
+            if rng.random() < 0.1:
+                bundles.append({})
+                continue
+            b = {"CPU": rng.choice(bundle_cpu_choices)}
+            if rng.random() < 0.5:
+                b["GPU"] = rng.choice(bundle_gpu_choices)
+            if rng.random() < 0.2:
+                b["custom"] = rng.choice([0, 1, 2])
+            bundles.append(b)
+
+        strategy = strategies[trial % len(strategies)]
+        req = mod.OngoingRequest(
+            first_request_time=0.0,
+            requested_resources=bundles,
+            requested_label_selectors=[{} for _ in bundles],
+            request_remaining=frozenset(),
+            priority=ResourceRequestPriority.MEDIUM.value,
+            expiration_time=100.0,
+            reserved_resources={},
+            strategy=strategy,
+        )
+        node_resources_snapshot = copy.deepcopy(node_resources)
+        expected = naive_compute_reservations(req, node_resources)
+        actual = mod._compute_reservations(req, node_resources)
+        assert actual == expected, f"Mismatch on trial {trial} ({strategy})"
+        # Input node_resources must not be mutated.
+        assert node_resources == node_resources_snapshot
+
+
 if __name__ == "__main__":
     import sys
 

@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 import ray
 import ray.exceptions
@@ -924,7 +924,6 @@ class _AutoscalingCoordinatorActor:
                     if node_id in node_resources:
                         _subtract_bundle_in_place(node_resources[node_id], bundle)
 
-        # TODO(hchen): Optimize the following triple loop.
         for requester_id, ongoing_req in live_items:
             ongoing_req.reserved_resources = {}
             ongoing_req.placement_group_reserved_resources = {}
@@ -1033,21 +1032,22 @@ def _compute_reservations(
     Returns:
         Resources to reserve, keyed by node id.
     """
+    if not node_resources or not ongoing_request.requested_resources:
+        return {}
+
     # Working copy so placement can account for earlier bundles in this request
     # without mutating the caller's remaining capacity.
     available = {
         node_id: dict(resources) for node_id, resources in node_resources.items()
     }
     node_items = list(available.items())
-    if not node_items or not ongoing_request.requested_resources:
-        return {}
 
     strategy = ongoing_request.strategy
     reservations: ReservedResources = {}
 
     if strategy is ResourceRequestStrategy.STRICT_PACK:
+        bundle = ongoing_request.requested_resources_sum()
         for node_id, node_resource in node_items:
-            bundle = ongoing_request.requested_resources_sum()
             if _bundle_can_fit_on_node(bundle=bundle, node=node_resource):
                 _subtract_bundle_in_place(node_resource, bundle)
                 _add_bundle_in_place(
@@ -1058,11 +1058,47 @@ def _compute_reservations(
         # No node could hold the full request.
         return {}
 
+    # Track per-resource upper bounds across all nodes so bundles that cannot
+    # fit on any node are skipped in O(len(bundle)) instead of rescanning all
+    # N nodes. Remaining node capacities only decrease monotonically here.
+    max_available: Dict[str, float] = {}
+    nodes_with_positive: Dict[str, int] = {}
+    for _, node_resource in node_items:
+        for key, amount in node_resource.items():
+            if amount > 0:
+                nodes_with_positive[key] = nodes_with_positive.get(key, 0) + 1
+                if amount > max_available.get(key, 0):
+                    max_available[key] = amount
+
+    failed_bundles: Set[Tuple[Tuple[str, float], ...]] = set()
     used_node_ids: Set[NodeIdStr] = set()
     scan_start: int = 0
+    num_nodes = len(node_items)
     for bundle in ongoing_request.requested_resources:
-        for offset in range(len(node_items)):
-            idx = (scan_start + offset) % len(node_items)
+        if (
+            strategy is ResourceRequestStrategy.STRICT_SPREAD
+            and len(used_node_ids) == num_nodes
+        ):
+            break
+
+        cannot_fit = False
+        for key, amount in bundle.items():
+            if amount > 0 and (
+                nodes_with_positive.get(key, 0) == 0
+                or amount > max_available.get(key, 0)
+            ):
+                cannot_fit = True
+                break
+        if cannot_fit:
+            continue
+
+        bundle_key = tuple(sorted(bundle.items()))
+        if bundle_key in failed_bundles:
+            continue
+
+        placed = False
+        for offset in range(num_nodes):
+            idx = (scan_start + offset) % num_nodes
             node_id, node_resource = node_items[idx]
             if (
                 strategy is ResourceRequestStrategy.STRICT_SPREAD
@@ -1071,7 +1107,12 @@ def _compute_reservations(
                 # NOTE: since strict_spread, we cannot reuse this node_id
                 continue
             if _bundle_can_fit_on_node(bundle=bundle, node=node_resource):
-                _subtract_bundle_in_place(node_resource, bundle)
+                for key, amount in bundle.items():
+                    if key in node_resource:
+                        was_positive = node_resource[key] > 0
+                        node_resource[key] -= amount
+                        if was_positive and node_resource[key] <= 0:
+                            nodes_with_positive[key] -= 1
                 _add_bundle_in_place(
                     reservations.setdefault(node_id, {}),
                     bundle,
@@ -1080,7 +1121,11 @@ def _compute_reservations(
                 scan_start = idx
                 if strategy.is_spread_like():
                     scan_start += 1
+                placed = True
                 break
+
+        if not placed:
+            failed_bundles.add(bundle_key)
 
     return reservations
 
@@ -1108,7 +1153,10 @@ def _num_bundles_covered(
 
 
 def _bundle_can_fit_on_node(bundle: ResourceDict, node: ResourceDict) -> bool:
-    return not any(node.get(key, 0) < bundle[key] for key in bundle)
+    for key, amount in bundle.items():
+        if node.get(key, 0) < amount:
+            return False
+    return True
 
 
 def _subtract_bundle_in_place(target: ResourceDict, bundle: ResourceDict) -> None:
