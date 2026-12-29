@@ -215,14 +215,23 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
 
         vLLM only reuses KV within the same LoRA adapter and cache salt.
         """
+        # The model id and cache salt don't change for a pending request,
+        # so cache the prefix on it instead of re-extracting and re-hashing
+        # the salt on every routing attempt.
+        cached = getattr(pending_request, "_cached_prefix_tree_key_prefix", None)
+        if cached is not None:
+            return cached
         model_id = pending_request.metadata.multiplexed_model_id
         _, cache_salt = self._get_prompt_and_salt(pending_request)
         if isinstance(cache_salt, str) and cache_salt:
             # A second NUL distinguishes salted keys from model-only keys.
             # Keep the raw salt out of the shared tree.
             digest = hashlib.sha256(cache_salt.encode()).hexdigest()
-            return f"\0\0{digest}\0{model_id or ''}\0"
-        return f"\0{model_id}\0" if model_id else ""
+            key_prefix = f"\0\0{digest}\0{model_id or ''}\0"
+        else:
+            key_prefix = f"\0{model_id}\0" if model_id else ""
+        setattr(pending_request, "_cached_prefix_tree_key_prefix", key_prefix)
+        return key_prefix
 
     def _send_tree_lookup(
         self,
