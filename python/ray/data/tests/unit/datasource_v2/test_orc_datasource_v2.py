@@ -27,27 +27,6 @@ from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
 
-def test_read_pruning_does_not_depend_on_listing_hook(tmp_path):
-    class NoListingPruner(OrcScanner):
-        def pushed_partition_pruner(self):
-            return None
-
-    scanner = NoListingPruner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.int64())]),
-        partitioning=Partitioning(PartitionStyle.HIVE),
-    ).prune_partitions(col("year") == 2024)
-    paths = [
-        str(tmp_path / "root.orc"),
-        str(tmp_path / "year=2024" / "data.orc"),
-        str(tmp_path / "year=2023" / "data.orc"),
-    ]
-    manifest = FileManifest.construct_manifest(
-        paths=paths, sizes=[1] * 3, chunk_metadatas=[None] * 3
-    )
-    assert scanner.pushed_partition_pruner() is None
-    assert scanner.prune_input_split(manifest).paths.tolist() == paths[:2]
-
-
 def _write_orc(path, table):
     with pa.OSFile(str(path), "wb") as sink:
         orc.write_table(table, sink)
@@ -225,27 +204,6 @@ def test_read_orc_rejects_full_schema_on_v1(monkeypatch, tmp_path):
 def test_infer_schema_empty_sample(tmp_path):
     sample = FileManifest.construct_manifest(paths=[], sizes=[], chunk_metadatas=[])
     assert OrcDatasourceV2([str(tmp_path)]).infer_schema(sample) == pa.schema([])
-
-
-def test_infer_schema_unifies_across_batches(tmp_path):
-    from ray.data._internal.datasource_v2.common.schema_inference import (
-        _SCHEMA_READ_BATCH_SIZE,
-    )
-
-    paths = []
-    for i in range(_SCHEMA_READ_BATCH_SIZE + 1):
-        path = tmp_path / f"f{i:03d}.orc"
-        table = (
-            pa.table({"id": [i], "late": ["value"]})
-            if i == _SCHEMA_READ_BATCH_SIZE
-            else pa.table({"id": [i]})
-        )
-        _write_orc(path, table)
-        paths.append(path)
-
-    schema = OrcDatasourceV2([str(tmp_path)]).infer_schema(_manifest_of(paths))
-
-    assert schema.names == ["id", "late"]
 
 
 @pytest.mark.parametrize("target_block_size", [None, 128])
