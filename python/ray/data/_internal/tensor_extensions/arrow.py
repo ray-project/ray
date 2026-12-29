@@ -7,7 +7,6 @@ import sys
 import threading
 import warnings
 from abc import abstractmethod
-from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple, Union
@@ -203,11 +202,13 @@ class ArrowExtensionSerializeDeserializeCache(abc.ABC):
         )
 
 
-@dataclass(slots=True, repr=False)
 class _LazyMessage:
-    values: object
-    max_len: float
-    _message: Optional[str] = field(default=None, init=False)
+    __slots__ = ("values", "max_len", "_message")
+
+    def __init__(self, values: object, max_len: float):
+        self.values = values
+        self.max_len = max_len
+        self._message: Optional[str] = None
 
     def __str__(self) -> str:
         if self._message is None:
