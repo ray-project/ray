@@ -33,13 +33,13 @@ _CAST_TYPES = {
 _EXTRACT_PARTS = {"year", "month", "day", "hour", "minute", "second"}
 
 
-def unsupported(node: exp.Expression) -> NotImplementedError:
+def unsupported(node: exp.Expr) -> NotImplementedError:
     return NotImplementedError(
         f"Ray Data SQL doesn't support `{node.sql(dialect=DIALECT)}`."
     )
 
 
-def check_args(node: exp.Expression, allowed: Iterable[str]) -> None:
+def check_args(node: exp.Expr, allowed: Iterable[str]) -> None:
     """Raise if ``node`` sets an argument other than ``allowed``."""
     if any(value and key not in allowed for key, value in node.args.items()):
         raise unsupported(node)
