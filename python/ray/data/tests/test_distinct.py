@@ -56,13 +56,13 @@ def test_distinct_nulls_and_nans(ray_start_regular_shared, keys):
     # A NaN with its sign and a payload bit set, unlike np.nan.
     other_nan = np.array([0xFFF8000000000001], dtype=np.uint64).view(np.float64)[0]
     x = pa.array(
-        np.array([1.0, np.nan, other_nan, 0.0, 1.0, 0.0]),
-        mask=np.array([False, False, False, True, False, True]),
+        np.array([1.0, np.nan, other_nan, 0.0, -0.0, 0.0, 1.0]),
+        mask=np.array([False, False, False, True, False, False, False]),
     )
-    block = pa.table({"x": x, "y": [0] * 6})
+    block = pa.table({"x": x, "y": [0] * 7})
     ds = ray.data.from_arrow([block, block])
     out = ds.distinct(keys=keys).take_all()
-    assert sorted(str(row["x"]) for row in out) == ["1.0", "None", "nan"]
+    assert sorted(str(row["x"]) for row in out) == ["0.0", "1.0", "None", "nan"]
 
 
 @pytest.mark.parametrize("keys", [ALL_COLUMNS, pytest.param(["k"], id="key_subset")])

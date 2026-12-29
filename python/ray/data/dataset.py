@@ -4034,8 +4034,8 @@ class Dataset:
         By default, rows are duplicates when all their columns match. With
         ``keys``, rows are duplicates when those columns match, and the result
         keeps every column of one arbitrary row from each set of duplicates.
-        Nulls match nulls and NaN matches NaN. The output row order isn't
-        defined.
+        Nulls match nulls, NaN matches NaN, and -0.0 matches 0.0. The output
+        row order isn't defined.
 
         This method drops duplicates within each block, hash-shuffles the
         remaining rows on ``keys``, and then drops duplicates within each

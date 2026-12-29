@@ -467,9 +467,10 @@ def take_table(
 def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     """Keep the first row of each distinct combination of ``keys`` values.
 
-    Arrow's group-by decides which values are equal: nulls match nulls, and
-    every NaN in a floating-point key column is rewritten to one NaN, so NaNs
-    match each other. Rows keep their input order.
+    Arrow's group-by decides which values are equal: nulls match nulls. In
+    floating-point key columns, every NaN is rewritten to one NaN and -0.0 to
+    0.0, so NaNs match each other and -0.0 matches 0.0. Rows keep their input
+    order.
 
     Args:
         table: The rows to deduplicate.
@@ -480,15 +481,14 @@ def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     """
     import pyarrow.compute as pac
 
-    # Arrow's group-by and the shuffle's hash compare floats bit by bit, and
-    # NaNs can differ in sign and payload bits.
+    # Arrow's group-by and the shuffle's hash compare floats bit by bit, but
+    # NaNs can differ in sign and payload bits, and -0.0 equals 0.0.
     for i, field in enumerate(table.schema):
         if field.name in keys and pyarrow.types.is_floating(field.type):
-            column = table.column(i)
-            nan = pyarrow.scalar(float("nan"), field.type)
-            table = table.set_column(
-                i, field, pac.if_else(pac.is_nan(column), nan, column)
-            )
+            # -0.0 + 0.0 is 0.0. Float16 has no add kernel, hence the casts.
+            column = pac.add(pac.cast(table.column(i), pyarrow.float64()), 0.0)
+            column = pac.if_else(pac.is_nan(column), float("nan"), column)
+            table = table.set_column(i, field, pac.cast(column, field.type))
     # Positional names keep the row index from colliding with a key column.
     names = [f"key_{i}" for i in range(len(keys))]
     indexed = pyarrow.Table.from_arrays(
