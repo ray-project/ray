@@ -7,19 +7,10 @@ import sys
 import threading
 import warnings
 from abc import abstractmethod
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import (
-    Any,
-    Collection,
-    Dict,
-    Iterable,
-    List,
-    NamedTuple,
-    Optional,
-    Tuple,
-    Union,
-)
+from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -212,87 +203,84 @@ class ArrowExtensionSerializeDeserializeCache(abc.ABC):
         )
 
 
+@dataclass(slots=True, repr=False)
+class _LazyMessage:
+    values: object
+    max_len: float
+    _message: Optional[str] = field(default=None, init=False)
+
+    def __str__(self) -> str:
+        if self._message is None:
+            message = str(self.values)
+            if len(message) > self.max_len:
+                message = message[: int(self.max_len)] + "..."
+            self._message = message
+            self.values = None
+        return self._message
+
+
 @DeveloperAPI
 class ArrowConversionError(Exception):
     """Error raised when there is an issue converting data to Arrow.
 
-    Native conversion errors keep a reference to the column until first
-    inspection or pickling. The cached message reflects its values at that time.
+    The data is formatted on first use and only the truncated text is cached.
+
+    Args:
+        data_str: Data to display, or an already formatted description.
+        column_name: Name of the column being converted.
+        pa_type: Target Arrow type, if known.
     """
 
     MAX_DATA_STR_LEN = 200
 
-    class _PendingMessage(NamedTuple):
-        values: Union[List[Any], np.ndarray]
-        column_name: str
-        pa_type: Optional[pa.DataType]
-
-    _pending: Optional[_PendingMessage] = None
-
     def __init__(
         self,
-        data_str: str,
+        data_str: object,
         column_name: Optional[str] = None,
         pa_type: Optional["pa.DataType"] = None,
     ):
-        super().__init__(self._format_message(data_str, column_name, pa_type))
+        super().__init__(_LazyMessage(data_str, self.MAX_DATA_STR_LEN))
+        self.column_name = column_name
+        self.pa_type = pa_type
 
     @classmethod
-    def _from_column_values(
-        cls,
-        values: Union[List[Any], np.ndarray],
-        column_name: str,
-        pa_type: Optional[pa.DataType],
-    ) -> "ArrowConversionError":
-        # Skip __init__ so a successful fallback can avoid formatting the column.
-        error = cls.__new__(cls)
-        error._pending = cls._PendingMessage(values, column_name, pa_type)
-        return error
+    def _from_column_values(cls, values, column_name, pa_type):
+        return cls(values, column_name, pa_type)
 
-    def _format_message(
-        self, data_str: str, column_name: Optional[str], pa_type: Optional[pa.DataType]
-    ) -> str:
-        if len(data_str) > self.MAX_DATA_STR_LEN:
-            data_str = data_str[: self.MAX_DATA_STR_LEN] + "..."
-        if column_name is None:
-            return f"Error converting data to Arrow: {data_str}"
-        type_info = f" (target type: {pa_type})" if pa_type is not None else ""
-        return (
-            f"Error converting column '{column_name}'{type_info} to Arrow: {data_str}"
-        )
-
-    def _ensure_rendered(self) -> None:
-        pending = self._pending
-        if pending is None:
-            return
-
-        message = self._format_message(
-            str(pending.values), pending.column_name, pending.pa_type
-        )
-        super().__init__(message)
-        self._pending = None
+    @property
+    def _has_lazy_message(self) -> bool:
+        # Unpickling and explicit args assignments provide the final arguments.
+        args = super().args
+        return len(args) == 1 and isinstance(args[0], _LazyMessage)
 
     def __str__(self) -> str:
-        self._ensure_rendered()
-        return super().__str__()
+        data_str = super().__str__()
+        if not self._has_lazy_message:
+            return data_str
+        if self.column_name is None:
+            return f"Error converting data to Arrow: {data_str}"
+        type_info = (
+            f" (target type: {self.pa_type})" if self.pa_type is not None else ""
+        )
+        return f"Error converting column '{self.column_name}'{type_info} to Arrow: {data_str}"
 
     def __repr__(self) -> str:
-        self._ensure_rendered()
-        return super().__repr__()
+        if not self._has_lazy_message:
+            return super().__repr__()
+        return f"{type(self).__name__}({str(self)!r})"
 
     @property
     def args(self):
-        self._ensure_rendered()
+        if self._has_lazy_message:
+            return (str(self),)
         return super().args
 
     @args.setter
     def args(self, value):
         Exception.args.__set__(self, value)
-        self._pending = None
 
     def __reduce__(self):
-        self._ensure_rendered()
-        return type(self)._from_message, super().args, self.__dict__
+        return type(self)._from_message, self.args, self.__dict__
 
     @classmethod
     def _from_message(cls, *args):
