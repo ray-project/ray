@@ -6,13 +6,10 @@ never finish, so the plan is rejected before it runs. A ``Limit`` makes the
 data after it finite again.
 """
 
-from typing import Dict
-
 from ray.data._internal.datasource.kafka_datasink import KafkaDatasink
 from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
 from ray.data._internal.logical.operators import (
-    AbstractMap,
-    Download,
+    AbstractOneToOne,
     Limit,
     PollFiles,
     StreamingSplit,
@@ -21,7 +18,7 @@ from ray.data._internal.logical.operators import (
 from ray.data.datasource.file_datasink import _FileDatasink
 
 # Operations that handle each block on its own, so they keep streaming.
-_STREAMING_OPS = (AbstractMap, Download, Limit, StreamingSplit)
+_STREAMING_OPS = (AbstractOneToOne, StreamingSplit)
 # Sinks whose write tasks each leave final output, with nothing to commit at
 # the end.
 _STREAMING_SINKS = (_FileDatasink, KafkaDatasink)
@@ -43,38 +40,37 @@ def check_unbounded_plan(plan: LogicalPlan) -> None:
         plan: The plan to run.
 
     Raises:
-        ValueError: If an operation needs all the data of a continuous read, a
-            sink commits only once every write is done, or job-level
-            checkpointing is on.
+        ValueError: If an operation other than a per-block one reads a
+            continuous read, a sink commits only once every write is done, or
+            job-level checkpointing is on.
     """
-    unbounded: Dict[LogicalOperator, bool] = {}
-    for op in plan.dag.post_order_iter():
-        if isinstance(op, PollFiles):
-            unbounded[op] = True
+    ops = list(plan.dag.post_order_iter())
+    for op in ops:
+        if not any(is_unbounded(dep) for dep in op.input_dependencies):
             continue
-        reads_unbounded = any(unbounded[dep] for dep in op.input_dependencies)
-        if reads_unbounded:
-            _check_streams(op)
-        unbounded[op] = reads_unbounded and not isinstance(op, Limit)
+        if not isinstance(op, _STREAMING_OPS):
+            raise ValueError(
+                f"{op.name} isn't supported on a continuous read, which never "
+                "ends. Only per-block operations, limit() and streaming_split() "
+                "are. Call limit() before it."
+            )
+        if isinstance(op, Write) and not isinstance(
+            op.datasink_or_legacy_datasource, _STREAMING_SINKS
+        ):
+            raise ValueError(
+                f"{type(op.datasink_or_legacy_datasource).__name__} commits once "
+                "all data is written, which never happens on a continuous read. "
+                "Write to files or Kafka, or call limit() first."
+            )
 
-    if any(unbounded.values()) and plan.context.checkpoint_config is not None:
+    # The planner would enable checkpointing for a continuous write, since
+    # ReadFiles supports it, but restoring never-ending reads isn't supported
+    # yet. Raise instead of the planner's warn-and-disable: a job that never
+    # ends would otherwise run without the checkpointing the user asked for.
+    if plan.context.checkpoint_config is not None and any(
+        isinstance(op, PollFiles) for op in ops
+    ):
         raise ValueError(
             "Job-level checkpointing doesn't support continuous reads. Unset "
             "DataContext.checkpoint_config."
-        )
-
-
-def _check_streams(op: LogicalOperator) -> None:
-    if isinstance(op, Write):
-        sink = op.datasink_or_legacy_datasource
-        if not isinstance(sink, _STREAMING_SINKS):
-            raise ValueError(
-                f"{type(sink).__name__} commits once all data is written, which "
-                "never happens on a continuous read. Write to files or Kafka, or "
-                "call limit() first."
-            )
-    elif not isinstance(op, _STREAMING_OPS):
-        raise ValueError(
-            f"{op.name} needs all of its input, which never ends on a continuous "
-            "read. Call limit() before it."
         )

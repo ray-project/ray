@@ -1520,16 +1520,19 @@ class _CommitAtEndDatasink(Datasink):
 @pytest.mark.parametrize(
     "consume,match",
     [
-        pytest.param(
-            lambda ds: ds.sort("offset").take(1), "needs all of its input", id="sort"
-        ),
-        pytest.param(
-            lambda ds: ds.union(ds).take(1), "needs all of its input", id="union"
-        ),
-        pytest.param(lambda ds: ds.count(), "needs all of its input", id="count"),
+        pytest.param(lambda ds: ds.sort("offset").take(1), "Sort isn't", id="sort"),
+        # Union streams its inputs, but it isn't a per-block operation.
+        pytest.param(lambda ds: ds.union(ds).take(1), "Union isn't", id="union"),
+        pytest.param(lambda ds: ds.count(), "Count isn't", id="count"),
         pytest.param(lambda ds: ds.materialize(), "needs every row", id="materialize"),
         pytest.param(lambda ds: ds.take_all(), "needs every row", id="take_all"),
         pytest.param(lambda ds: ds.to_pandas(), "needs every row", id="to_pandas"),
+        pytest.param(
+            lambda ds: ds.to_pandas_refs(), "needs every row", id="to_pandas_refs"
+        ),
+        pytest.param(
+            lambda ds: ds.to_numpy_refs(), "needs every row", id="to_numpy_refs"
+        ),
         pytest.param(
             lambda ds: ds.write_datasink(_CommitAtEndDatasink()),
             "commits once all data is written",

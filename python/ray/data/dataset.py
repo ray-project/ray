@@ -7693,6 +7693,7 @@ class Dataset:
         .. _pandas DataFrame: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html
         .. _Series: https://pandas.pydata.org/docs/reference/api/pandas.Series.html
         """  # noqa: E501
+        self._raise_if_unbounded("to_dask()")
         import dask
         import dask.dataframe as dd
         import pandas as pd
@@ -7843,6 +7844,7 @@ class Dataset:
 
         .. _SparkSession: https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html
         """  # noqa: E501
+        self._raise_if_unbounded("to_spark()")
         import raydp
 
         schema = self.schema()
@@ -7974,6 +7976,7 @@ class Dataset:
         Returns:
             A list of remote pandas DataFrames created from this dataset.
         """
+        self._raise_if_unbounded("to_pandas_refs()")
 
         block_to_df = cached_remote_fn(_block_to_df)
         label_selector = self.context.execution_options.label_selector
@@ -8014,6 +8017,7 @@ class Dataset:
         Returns:
             A list of remote NumPy ndarrays created from this dataset.
         """
+        self._raise_if_unbounded("to_numpy_refs()")
         block_to_ndarray = cached_remote_fn(_block_to_ndarray)
         label_selector = self.context.execution_options.label_selector
         if label_selector:

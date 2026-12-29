@@ -6,15 +6,14 @@ non-empty range is one manifest row and one read task, which reads the range
 with confluent-kafka.
 
 A continuous read (``read_kafka(trigger="continuous")``) calls
-``KafkaIndexer.list_new`` in a task every poll interval instead. It lists each
-partition from the offset the previous poll ended at to the current high
+``KafkaIndexer.list_new`` in a task every poll interval instead. It resolves
+each partition from the offset the previous poll ended at to the current high
 watermark, so a backlog stays in Kafka until the read catches up.
 
 Pushdowns: none. ``KafkaScanner`` implements no column pruning, filter,
 partition or limit pushdown, so Ray applies them after the read.
 """
 
-import logging
 from datetime import datetime
 from typing import (
     TYPE_CHECKING,
@@ -34,7 +33,6 @@ import pyarrow as pa
 
 from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
     KAFKA_MSG_SCHEMA,
-    KAFKA_QUERY_OFFSET_TIMEOUT_S,
     KafkaAuthConfig,
     KafkaConnection,
     PerPartitionOffsets,
@@ -65,8 +63,6 @@ from ray.data._internal.util import _check_import
 if TYPE_CHECKING:
     from confluent_kafka import Consumer
 
-logger = logging.getLogger(__name__)
-
 # Manifest columns that carry one partition's offset range to its read task.
 _TOPIC_COLUMN = "__kafka_topic"
 _PARTITION_COLUMN = "__kafka_partition"
@@ -83,8 +79,6 @@ _OFFSET_RANGE_SCHEMA = pa.schema(
 
 # ``(topic, partition, start, end)``: offsets ``[start, end)`` of one partition.
 OffsetRange = Tuple[str, int, int, int]
-# Each partition's next offset to read, as a continuous read polls.
-Positions = Dict[Tuple[str, int], int]
 
 
 def offset_range_manifest(offset_range: OffsetRange) -> FileManifest:
@@ -147,51 +141,6 @@ def resolve_offset_ranges(
     return offset_ranges
 
 
-def new_offset_ranges(
-    consumer: "Consumer", topics: List[str], positions: Positions
-) -> List[OffsetRange]:
-    """List each partition from its position to its high watermark.
-
-    A partition without a position appeared after the read started and is read
-    from its earliest offset.
-
-    Args:
-        consumer: Consumer to ask for partitions and watermarks.
-        topics: Topic names.
-        positions: Each partition's next offset to read.
-
-    Returns:
-        One offset range per partition, in listing order, empty ones included.
-
-    Raises:
-        ValueError: If a partition's high watermark is below its position,
-            which happens when a topic is deleted and created again.
-    """
-    from confluent_kafka import TopicPartition
-
-    offset_ranges = []
-    for topic, partition in _list_topic_partitions(consumer, topics):
-        low, high = consumer.get_watermark_offsets(
-            TopicPartition(topic, partition), timeout=KAFKA_QUERY_OFFSET_TIMEOUT_S
-        )
-        start = positions.get((topic, partition), low)
-        if start > high:
-            raise ValueError(
-                f"Partition {partition} of topic {topic} ends at offset {high}, "
-                f"but this read already reached offset {start}. Was the topic "
-                "deleted and created again?"
-            )
-        if start < low:
-            logger.warning(
-                f"Offsets {start} to {low - 1} of partition {partition} in topic "
-                f"{topic} were deleted, probably by Kafka retention, before this "
-                f"read got to them. Reading from offset {low}."
-            )
-            start = low
-        offset_ranges.append((topic, partition, start, high))
-    return offset_ranges
-
-
 class KafkaIndexer(FileIndexer, SupportsContinuousListing):
     """Emit one manifest per partition with messages to read.
 
@@ -239,27 +188,38 @@ class KafkaIndexer(FileIndexer, SupportsContinuousListing):
                 yield offset_range_manifest(offset_range)
 
     def list_new(
-        self, positions: Optional[Positions]
-    ) -> Tuple[List[FileManifest], Positions]:
+        self, positions: Optional[PerPartitionOffsets]
+    ) -> Tuple[List[FileManifest], PerPartitionOffsets]:
+        """List each partition from its position to its high watermark.
+
+        Args:
+            positions: Each partition's next offset, shaped like a per-partition
+                ``start_offset``, or ``None`` on the first poll, which starts at
+                ``start_offset``. A partition it leaves out appeared after the
+                read started and is read from its earliest offset.
+
+        Returns:
+            One manifest per partition with new messages, and the positions for
+            the next poll.
+        """
         consumer = self._connection.consumer()
         try:
-            if positions is None:
-                offset_ranges = resolve_offset_ranges(
-                    consumer, self._topics, self._start_offset, "latest"
-                )
-            else:
-                offset_ranges = new_offset_ranges(consumer, self._topics, positions)
+            offset_ranges = resolve_offset_ranges(
+                consumer,
+                self._topics,
+                self._start_offset if positions is None else positions,
+                "latest",
+            )
         finally:
             consumer.close()
 
-        manifests = [
-            offset_range_manifest(offset_range)
-            for offset_range in offset_ranges
-            if offset_range[2] < offset_range[3]
-        ]
-        new_positions = {
-            (topic, partition): end for topic, partition, _, end in offset_ranges
-        }
+        manifests = []
+        new_positions: PerPartitionOffsets = {}
+        for offset_range in offset_ranges:
+            topic, partition, start, end = offset_range
+            if start < end:
+                manifests.append(offset_range_manifest(offset_range))
+            new_positions.setdefault(topic, {})[partition] = end
         return manifests, new_positions
 
     def list_file_infos(

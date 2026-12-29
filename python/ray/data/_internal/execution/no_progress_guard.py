@@ -73,14 +73,15 @@ class NoProgressGuard:
         # implement a no-progress check. Since we're deprecating both of them in favor
         # of the V2 hash shuffle implementation around Ray 2.60, we don't bother
         # supporting them.
+        #
+        # A continuous read (PollFilesOperator) waits for new data for as long as
+        # its source is quiet, which isn't a hang.
         if any(
-            isinstance(op, (AllToAllOperator, HashShufflingOperatorBase))
+            isinstance(
+                op, (AllToAllOperator, HashShufflingOperatorBase, PollFilesOperator)
+            )
             for op in self._topology
         ):
-            return False
-        # A continuous read waits for new data for as long as the source is
-        # quiet, which isn't a hang.
-        if any(isinstance(op, PollFilesOperator) for op in self._topology):
             return False
 
         return self._timeout_s > 0

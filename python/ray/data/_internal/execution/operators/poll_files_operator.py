@@ -65,7 +65,6 @@ class PollFilesOperator(PhysicalOperator):
         self._poll_task: Optional[MetadataOpTask] = None
         self._num_polls = 0
         self._next_poll_time = 0.0
-        self._num_bundles_emitted = 0
         self._output: Deque[RefBundle] = deque()
 
     def start(
@@ -82,9 +81,15 @@ class PollFilesOperator(PhysicalOperator):
         self._maybe_poll()
 
     def _downstream_backlog(self) -> int:
-        """Emitted bundles the downstream read hasn't started yet."""
+        """Emitted bundles the downstream read hasn't started yet.
+
+        Called only while this op's own output queue is empty, so every bundle
+        it emitted has been taken.
+        """
         downstream = self.output_dependencies[0]
-        backlog = self._num_bundles_emitted - downstream.metrics.num_inputs_received
+        backlog = (
+            self.metrics.num_outputs_taken - downstream.metrics.num_inputs_received
+        )
         if isinstance(downstream, InternalQueueOperatorMixin):
             backlog += downstream.internal_input_queue_num_blocks()
         return backlog
@@ -123,21 +128,22 @@ class PollFilesOperator(PhysicalOperator):
             self._block_ref_counter.on_block_produced(
                 block_ref, metadata.size_bytes or 0, self.id
             )
-            self._output.append(
-                RefBundle(
-                    # pyrefly: ignore[bad-argument-type]
-                    (BlockEntry(block_ref, metadata),),
-                    owns_blocks=True,
-                    schema=accessor.schema(),
-                )
+            bundle = RefBundle(
+                # pyrefly: ignore[bad-argument-type]
+                (BlockEntry(block_ref, metadata),),
+                owns_blocks=True,
+                schema=accessor.schema(),
             )
-            self._num_bundles_emitted += 1
+            self._output.append(bundle)
+            self._metrics.on_output_queued(bundle)
 
     def has_next(self) -> bool:
         return bool(self._output)
 
     def _get_next_inner(self) -> RefBundle:
-        return self._output.popleft()
+        bundle = self._output.popleft()
+        self._metrics.on_output_dequeued(bundle)
+        return bundle
 
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
         raise ValueError("PollFiles takes no inputs.")
@@ -147,15 +153,13 @@ class PollFilesOperator(PhysicalOperator):
 
     def mark_execution_finished(self):
         super().mark_execution_finished()
-        # Nothing reads past this point: drop what's queued and stop tracking an
-        # in-flight poll, which only lists offsets and ends on its own.
-        self._output.clear()
+        # Stop tracking an in-flight poll, which only lists offsets and ends on
+        # its own.
         self._poll_task = None
 
     def will_launch_no_more_tasks(self) -> bool:
-        return self._is_execution_marked_finished
-
-    def has_execution_finished(self) -> bool:
+        # A source op starts with its inputs complete; only a downstream Limit
+        # or the consumer finishes this one.
         return self._is_execution_marked_finished
 
     def throttling_disabled(self) -> bool:

@@ -1272,7 +1272,7 @@ ds = ds.map(lambda row: json.loads(row["value"]))
 ds.write_parquet("s3://my-bucket/events")
 ```
 
-A continuous read supports operations that handle each block on its own, such as {meth}`~ray.data.Dataset.map_batches` and {meth}`~ray.data.Dataset.filter`, and writes to files or to Kafka. Operations that need the whole dataset, such as {meth}`~ray.data.Dataset.sort`, {meth}`~ray.data.Dataset.groupby`, {meth}`~ray.data.Dataset.count`, and {meth}`~ray.data.Dataset.materialize`, raise an error unless a {meth}`~ray.data.Dataset.limit` comes before them. So do sinks that commit once all data is written, such as Iceberg and Delta Lake.
+A continuous read supports operations that handle each block on its own, such as {meth}`~ray.data.Dataset.map_batches` and {meth}`~ray.data.Dataset.filter`, and writes to files or to Kafka. Other operations raise an error unless a {meth}`~ray.data.Dataset.limit` comes before them. That includes every operation that needs the whole dataset, such as {meth}`~ray.data.Dataset.sort`, {meth}`~ray.data.Dataset.groupby`, {meth}`~ray.data.Dataset.count`, and {meth}`~ray.data.Dataset.materialize`. So do sinks that commit once all data is written, such as Iceberg and Delta Lake.
 
 To get each block as soon as Ray Data reads it, iterate with `iter_batches(batch_size=None, prefetch_batches=0)`. With prefetching on, the iterator holds the newest block back until the next one arrives, which can take as long as the topic stays quiet.
 
