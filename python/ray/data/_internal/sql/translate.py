@@ -91,7 +91,7 @@ def translate(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     return _query(statements[0], tables)
 
 
-def _query(node: exp.Expression, tables: Mapping[str, Dataset]) -> Dataset:
+def _query(node: exp.Expr, tables: Mapping[str, Dataset]) -> Dataset:
     """Translate a SELECT or UNION query, with its WITH clause."""
     with_ = node.args.get("with_")
     if with_ is not None:
