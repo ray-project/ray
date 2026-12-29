@@ -38,7 +38,8 @@ class _CountingStream:
         self.num_bytes = 0
 
     def read(self, size: int = -1) -> bytes:
-        data = self._stream.read(size)
+        # A negative size reads to the end, as for a Python file.
+        data = self._stream.read(size if size >= 0 else None)
         # A stream can return fewer bytes than asked, such as an HTTP body.
         while 0 < len(data) < size:
             more = self._stream.read(size - len(data))
@@ -138,9 +139,9 @@ class XMLReader(FileStreamReader):
     ``DataContext.target_max_block_size`` bytes of the file. Its columns and
     their types come from its records: a tag that occurs more than once under
     one parent in any of them makes its columns lists in every row of the
-    table. A row limit doesn't end a table early, so that it doesn't change
-    the types either, as ``Dataset.schema()``, which reads with a limit of one
-    row, would show.
+    table. A row limit doesn't end a table early, so it can't change the
+    types: ``Dataset.schema()`` reads with a limit of one row and must show
+    the types a full read gives.
     """
 
     def __init__(self, *, record_tag: str, **kwargs: Any):
