@@ -273,6 +273,9 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         changes no rows, but an overwrite or delete can change rows the range
         appended, so the scan would return rows the end snapshot doesn't have.
 
+        Args:
+            start: ``start_snapshot_id``, which the read excludes.
+
         Raises:
             ValueError: If the end snapshot doesn't exist, the start isn't an
                 ancestor of it, or a commit in between isn't an append or a
