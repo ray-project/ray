@@ -20,6 +20,7 @@ from ray.data.block import Block, BlockAccessor, BlockColumn, BlockType
 from ray.data.expressions import (
     AliasExpr,
     BinaryExpr,
+    CaseExpr,
     ColumnExpr,
     DownloadExpr,
     Expr,
@@ -31,6 +32,7 @@ from ray.data.expressions import (
     UDFExpr,
     UnaryExpr,
     UUIDExpr,
+    _create_pyarrow_wrapper,
     _ExprVisitor,
     col,
     is_rename_expr,
@@ -270,6 +272,32 @@ def _pa_subtract(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
 
 def _pa_multiply(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
     return pc.multiply(left, right)
+
+
+def _pa_case_when(*operands: Any) -> Any:
+    """SQL ``CASE`` on Arrow data, with ``pc.case_when``.
+
+    ``operands`` holds each WHEN clause's condition, then each clause's value,
+    then the ELSE value. ``pc.case_when`` already treats a null condition as
+    false and casts the values to their common type, but has no kernel for a
+    null-typed operand, so those are cast first: a condition to bool and a value
+    to the type of the first value that has one.
+    """
+    num_clauses = len(operands) // 2
+    conditions = [_to_arrow(x) for x in operands[:num_clauses]]
+    values = [_to_arrow(x) for x in operands[num_clauses:]]
+    conditions = [
+        c.cast(pa.bool_()) if pa.types.is_null(c.type) else c for c in conditions
+    ]
+    value_type = next(
+        (v.type for v in values if not pa.types.is_null(v.type)), pa.null()
+    )
+    values = [v.cast(value_type) if pa.types.is_null(v.type) else v for v in values]
+    return pc.case_when(pc.make_struct(*conditions), *values)
+
+
+# On a pandas block, the operands are converted to Arrow and the result back.
+_case_when = _create_pyarrow_wrapper(_pa_case_when)
 
 
 _ARROW_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
@@ -836,6 +864,23 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         """
         # Evaluate the inner expression
         return self.visit(expr.expr)
+
+    def visit_case(self, expr: CaseExpr) -> Union[BlockColumn, ScalarType]:
+        """Visit a CASE expression and return the value each row selects.
+
+        Args:
+            expr: The CASE expression.
+
+        Returns:
+            The selected values as a BlockColumn, or a scalar if every
+            condition and value is one.
+        """
+        conditions = [self.visit(condition) for condition, _ in expr.when_clauses]
+        values = [self.visit(value) for value in expr._values()]
+        result = _case_when(*conditions, *values)
+        # A CASE of constants gives a ``pa.Scalar``. Return its Python value, as
+        # ``visit_literal`` does, because a pandas block can't take a ``pa.Scalar``.
+        return result.as_py() if isinstance(result, pa.Scalar) else result
 
     def visit_star(self, expr: StarExpr) -> Union[BlockColumn, ScalarType]:
         """Visit a star expression.

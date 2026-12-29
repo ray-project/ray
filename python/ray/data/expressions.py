@@ -114,6 +114,8 @@ class _ExprVisitor(ABC, Generic[T]):
             return self.visit_unary(expr)
         elif isinstance(expr, AliasExpr):
             return self.visit_alias(expr)
+        elif isinstance(expr, CaseExpr):
+            return self.visit_case(expr)
         elif isinstance(expr, UDFExpr):
             return self.visit_udf(expr)
         elif isinstance(expr, DownloadExpr):
@@ -149,6 +151,10 @@ class _ExprVisitor(ABC, Generic[T]):
 
     @abstractmethod
     def visit_alias(self, expr: "AliasExpr") -> T:
+        pass
+
+    @abstractmethod
+    def visit_case(self, expr: "CaseExpr") -> T:
         pass
 
     @abstractmethod
@@ -364,6 +370,9 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
     def visit_alias(self, expr: "AliasExpr") -> "pyarrow.compute.Expression":
         return self.visit(expr.expr)
 
+    def visit_case(self, expr: "CaseExpr") -> "pyarrow.compute.Expression":
+        raise TypeError("CASE expressions cannot be converted to PyArrow expressions")
+
     def visit_udf(self, expr: "UDFExpr") -> "pyarrow.compute.Expression":
         if isinstance(expr, PyArrowComputeUDFExpr):
             args = [self.visit(a) for a in expr.args]
@@ -415,6 +424,9 @@ class _PyArrowConvertibilityVisitor(_ExprVisitor[bool]):
 
     def visit_alias(self, expr: "AliasExpr") -> bool:
         return self.visit(expr.expr)
+
+    def visit_case(self, expr: "CaseExpr") -> bool:
+        return False
 
     def visit_binary(self, expr: "BinaryExpr") -> bool:
         # ``is_in``/``not_in`` are convertible only when the right operand is a
@@ -489,10 +501,17 @@ def _eval_kernel_type(
 
     op_fn = _ARROW_EXPR_OPS_MAP.get(op)
     assert op_fn is not None, f"Operation not supported: {op}"
+    return _kernel_result_type(op_fn, operand_types)
 
+
+def _kernel_result_type(
+    kernel: Callable[..., Any], operand_types: List["pyarrow.DataType"]
+) -> Optional["pyarrow.DataType"]:
+    """Run ``kernel`` on empty arrays of the given types and return the result
+    type, or ``None`` if the kernel rejects them."""
     try:
         empty_arrays = [pyarrow.array([], type=t) for t in operand_types]
-        result = op_fn(*empty_arrays)
+        result = kernel(*empty_arrays)
     except Exception:
         return None
 
@@ -1403,6 +1422,110 @@ class UnaryExpr(Expr):
         if self.op in (Operation.IS_NULL, Operation.IS_NOT_NULL):
             return False
         return self.operand.nullable(input_schema)
+
+
+@DeveloperAPI(stability="alpha")
+@dataclass(frozen=True, eq=False, repr=False)
+class CaseExpr(Expr):
+    """Expression for a SQL ``CASE``: the value of the first WHEN clause whose
+    condition is true, or ``default`` where none is.
+
+    Build one with :func:`when`, which describes the semantics.
+
+    Args:
+        when_clauses: ``(condition, value)`` pairs, checked in order.
+        default: The value where no condition is true.
+    """
+
+    when_clauses: Tuple[Tuple[Expr, Expr], ...]
+    default: Expr
+
+    data_type: DataType = field(default_factory=lambda: DataType(object), init=False)
+
+    def _values(self) -> List[Expr]:
+        return [value for _, value in self.when_clauses] + [self.default]
+
+    def structurally_equals(self, other: Any) -> bool:
+        return (
+            isinstance(other, CaseExpr)
+            and len(self.when_clauses) == len(other.when_clauses)
+            and all(
+                condition.structurally_equals(other_condition)
+                and value.structurally_equals(other_value)
+                for (condition, value), (other_condition, other_value) in zip(
+                    self.when_clauses, other.when_clauses
+                )
+            )
+            and self.default.structurally_equals(other.default)
+        )
+
+    def get_type(self, input_schema: "pyarrow.Schema") -> Optional["pyarrow.DataType"]:
+        from ray.data._internal.planner.plan_expression.expression_evaluator import (
+            _pa_case_when,
+        )
+
+        conditions = [condition for condition, _ in self.when_clauses]
+        types = [e.get_type(input_schema) for e in conditions + self._values()]
+        if any(t is None for t in types):
+            return None
+        return _kernel_result_type(_pa_case_when, types)
+
+    def nullable(self, input_schema: "pyarrow.Schema") -> bool:
+        # A null condition only moves a row to a later value.
+        return any(value.nullable(input_schema) for value in self._values())
+
+
+@PublicAPI(stability="alpha")
+@dataclass(frozen=True, eq=False)
+class CaseBuilder:
+    """The WHEN clauses of a CASE expression started by :func:`when`.
+
+    It isn't an expression: finish it with :meth:`otherwise` to get one.
+
+    Args:
+        when_clauses: ``(condition, value)`` pairs, checked in order.
+    """
+
+    when_clauses: Tuple[Tuple[Expr, Expr], ...]
+
+    def when(self, condition: Expr, value: Any) -> "CaseBuilder":
+        """Add a WHEN clause, checked after the ones before it.
+
+        Args:
+            condition: A boolean expression.
+            value: The result where ``condition`` is the first true condition.
+                A plain Python value becomes a literal.
+
+        Returns:
+            A new builder with the clause added.
+        """
+        if not isinstance(condition, Expr):
+            raise TypeError(
+                "The condition of when() must be an expression, got "
+                f"{type(condition).__name__}."
+            )
+        return CaseBuilder((*self.when_clauses, (condition, _case_value(value))))
+
+    def otherwise(self, value: Any) -> CaseExpr:
+        """Finish the CASE expression with the value where no condition is true.
+
+        Args:
+            value: The result where no condition is true. A plain Python value
+                becomes a literal, so ``None`` gives null, like a SQL CASE
+                without ELSE.
+
+        Returns:
+            The CASE expression.
+        """
+        return CaseExpr(self.when_clauses, _case_value(value))
+
+
+def _case_value(value: Any) -> Expr:
+    if isinstance(value, CaseBuilder):
+        raise TypeError(
+            "A when(...) used as a value needs .otherwise(...) to finish it."
+        )
+    return value if isinstance(value, Expr) else LiteralExpr(value)
 
 
 @dataclass(frozen=True)
@@ -2486,6 +2609,40 @@ def lit(value: Any) -> LiteralExpr:
     return LiteralExpr(value)
 
 
+@PublicAPI(stability="alpha")
+def when(condition: Expr, value: Any) -> CaseBuilder:
+    """Start a CASE expression that gives ``value`` where ``condition`` is true.
+
+    Add clauses with :meth:`CaseBuilder.when` and finish with
+    :meth:`CaseBuilder.otherwise`, which is required: pass ``None`` to it for a
+    SQL CASE without ELSE. As in SQL, the first true condition wins, and a null
+    condition counts as false. Plain Python values become literals.
+
+    The result type is the type PyArrow's ``case_when`` gives the values, so
+    int64 and float64 give float64. A null value, such as ``None``, takes the
+    type of the others. Every condition and value is computed for every row,
+    so a value that fails on some row, such as an integer division by zero,
+    raises even where another clause gives that row's result.
+
+    Args:
+        condition: A boolean expression.
+        value: The result where ``condition`` is true.
+
+    Returns:
+        A :class:`CaseBuilder`, which becomes an expression once you call
+        ``otherwise``.
+
+    Example:
+        >>> import ray
+        >>> from ray.data.expressions import col, when
+        >>> ds = ray.data.from_items([{"score": 95}, {"score": 72}, {"score": 40}])
+        >>> grade = when(col("score") >= 90, "A").when(col("score") >= 70, "B")
+        >>> ds.with_column("grade", grade.otherwise("F")).sort("score").take_all()
+        [{'score': 40, 'grade': 'F'}, {'score': 72, 'grade': 'B'}, {'score': 95, 'grade': 'A'}]
+    """
+    return CaseBuilder(()).when(condition, value)
+
+
 # TODO remove
 @DeveloperAPI(stability="alpha")
 def star() -> StarExpr:
@@ -2762,6 +2919,8 @@ __all__ = [
     "UDFExpr",
     "DownloadExpr",
     "AliasExpr",
+    "CaseExpr",
+    "CaseBuilder",
     "StarExpr",
     "UnnestExpr",
     "MonotonicallyIncreasingIdExpr",
@@ -2769,6 +2928,7 @@ __all__ = [
     "udf",
     "col",
     "lit",
+    "when",
     "download",
     "monotonically_increasing_id",
     "random",

@@ -31,6 +31,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import _Expr
 from ray.data.expressions import (
     AliasExpr,
     BinaryExpr,
+    CaseExpr,
     ColumnExpr,
     DownloadExpr,
     LiteralExpr,
@@ -277,6 +278,14 @@ class _IcebergExpressionVisitor(
     ) -> "BooleanExpression | UnboundTerm | Literal":
         """Convert an aliased expression (just unwrap the alias)."""
         return self.visit(expr.expr)
+
+    def visit_case(
+        self, expr: "CaseExpr"
+    ) -> "BooleanExpression | UnboundTerm | Literal":
+        """CASE expressions cannot be converted to Iceberg expressions."""
+        raise TypeError(
+            "CASE expressions cannot be converted to Iceberg filter expressions."
+        )
 
     def visit_udf(self, expr: "UDFExpr") -> "BooleanExpression | UnboundTerm | Literal":
         """UDF expressions cannot be converted to Iceberg expressions."""

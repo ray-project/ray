@@ -239,6 +239,12 @@ def _alias_fingerprint_key(expr: "AliasExpr", child_key: Hashable) -> Hashable:
     )
 
 
+def _case_fingerprint_key(
+    clause_keys: tuple[tuple[Hashable, Hashable], ...], default_key: Hashable
+) -> Hashable:
+    return ("case", clause_keys, default_key)
+
+
 def _download_fingerprint_key(expr: "DownloadExpr") -> Hashable:
     return ("download", expr.uri_column_name)
 
