@@ -1,12 +1,14 @@
 """Translate a SQL query into Ray Data Dataset operations."""
 
-from typing import Dict, List, Mapping, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import sqlglot
 from sqlglot import exp
 
 from ray.data._internal.sql.expressions import (
     DIALECT,
+    Resolver,
     check_args,
     literal_value,
     to_expr,
@@ -15,34 +17,19 @@ from ray.data._internal.sql.expressions import (
 from ray.data.dataset import Dataset
 from ray.data.expressions import ColumnExpr, Expr, col
 
+# Clause names for error messages, where they aren't the argument's name in
+# capitals.
 _CLAUSES = {
     "distinct": "SELECT DISTINCT",
     "group": "GROUP BY",
-    "having": "HAVING",
     "joins": "JOIN",
-    "offset": "OFFSET",
-    "qualify": "QUALIFY",
     "windows": "WINDOW",
     "with_": "WITH",
 }
 
 
 def translate(query: str, tables: Mapping[str, Dataset]) -> Dataset:
-    """Translate a SQL query into operations on the given Datasets.
-
-    Args:
-        query: A single SQL ``SELECT`` statement.
-        tables: The Datasets the query can read, keyed by table name.
-
-    Returns:
-        A Dataset that computes the query's result.
-
-    Raises:
-        ValueError: If the query can't be parsed or names a table or column that
-            doesn't exist.
-        NotImplementedError: If the query uses SQL that Ray Data can't
-            translate.
-    """
+    """Translate a SQL query into operations on ``tables``; see ``ray.data.sql``."""
     try:
         statements = [s for s in sqlglot.parse(query, read=DIALECT) if s is not None]
     except sqlglot.errors.SqlglotError as e:
@@ -58,45 +45,83 @@ def translate(query: str, tables: Mapping[str, Dataset]) -> Dataset:
     return _select(statement, tables)
 
 
-class _Relation:
-    """The table that a query reads, for resolving its column references."""
+@dataclass
+class _Table:
+    """A table in the FROM clause."""
 
-    def __init__(self, name: str, ds: Dataset):
-        self.name = name
+    # The table's alias, or its name.
+    name: str
+    # The table's column names, if known.
+    columns: Optional[List[str]]
+    # The prefix of the table's columns in the Dataset.
+    prefix: str
+
+
+class _Scope:
+    """The tables of a query's FROM clause, for resolving column references."""
+
+    def __init__(self):
+        self.tables: List[_Table] = []
+
+    @property
+    def columns(self) -> Optional[List[str]]:
+        """The names of the columns in the Dataset, if known."""
+        if any(table.columns is None for table in self.tables):
+            return None
+        return [t.prefix + c for t in self.tables for c in t.columns or []]
+
+    def add(self, ds: Dataset, name: str) -> Dataset:
+        """Add a table, and return its Dataset."""
         schema = ds.schema(fetch_if_missing=False)
-        self.columns = None if schema is None else list(schema.names)
+        columns = None if schema is None else list(schema.names)
+        self.tables.append(_Table(name, columns, ""))
+        return ds
 
-    def resolve(self, node: exp.Expression) -> Optional[Expr]:
+    def _table(self, node: exp.Column) -> _Table:
+        for table in self.tables:
+            if table.name == node.table:
+                return table
+        raise ValueError(
+            f"`{node.sql(dialect=DIALECT)}` doesn't refer to a table in the FROM "
+            f"clause, which has {[t.name for t in self.tables]}."
+        )
+
+    def resolve(self, node: exp.Expr) -> Optional[Expr]:
         if not isinstance(node, exp.Column):
             return None
         check_args(node, ("this", "table"))
-        if node.table and node.table != self.name:
+        if node.table:
+            tables = [self._table(node)]
+        else:
+            tables = [
+                t for t in self.tables if t.columns is None or node.name in t.columns
+            ]
+            if len(tables) > 1:
+                raise ValueError(
+                    f"Column `{node.name}` is in more than one table. Qualify it "
+                    "with the table's name or alias."
+                )
+        if not tables or (
+            tables[0].columns is not None and node.name not in tables[0].columns
+        ):
             raise ValueError(
-                f"`{node.sql(dialect=DIALECT)}` doesn't refer to the table "
-                f"`{self.name}`."
+                f"Column `{node.name}` doesn't exist. The columns are "
+                f"{ {t.name: t.columns for t in (tables or self.tables)} }."
             )
-        if self.columns is not None and node.name not in self.columns:
-            raise ValueError(
-                f"Column `{node.name}` doesn't exist. The columns of "
-                f"`{self.name}` are {self.columns}."
-            )
-        return col(node.name)
+        return col(tables[0].prefix + node.name)
 
-    def is_star(self, node: exp.Expression) -> bool:
-        """Whether ``node`` is ``*`` or ``<table>.*``."""
+    def star(self, node: exp.Expr) -> Optional[List[_Table]]:
+        """Return the tables that ``*`` or ``<table>.*`` expands, or None."""
         if isinstance(node, exp.Column) and isinstance(node.this, exp.Star):
             check_args(node, ("this", "table"))
-            if node.table != self.name:
-                raise ValueError(
-                    f"`{node.sql(dialect=DIALECT)}` doesn't refer to the table "
-                    f"`{self.name}`."
-                )
-            node = node.this
-        if not isinstance(node, exp.Star):
-            return False
+            tables, node = [self._table(node)], node.this
+        elif isinstance(node, exp.Star):
+            tables = self.tables
+        else:
+            return None
         # `* EXCLUDE (...)`, `* REPLACE (...)` and the like.
         check_args(node, ())
-        return True
+        return tables
 
 
 def _select(select: exp.Select, tables: Mapping[str, Dataset]) -> Dataset:
@@ -108,16 +133,17 @@ def _select(select: exp.Select, tables: Mapping[str, Dataset]) -> Dataset:
     from_ = select.args.get("from_")
     if from_ is None:
         raise NotImplementedError("Ray Data SQL doesn't support SELECT without FROM.")
-    ds, relation = _table(from_.this, tables)
+    scope = _Scope()
+    ds, name = _table(from_.this, tables)
+    ds = scope.add(ds, name)
     where = select.args.get("where")
     if where is not None:
-        ds = ds.filter(expr=to_expr(where.this, relation.resolve))
-    return _project(ds, select, relation)
+        ds = ds.filter(expr=to_expr(where.this, scope.resolve))
+    return _project(ds, select, scope, scope.resolve)
 
 
-def _table(
-    node: exp.Expression, tables: Mapping[str, Dataset]
-) -> Tuple[Dataset, _Relation]:
+def _table(node: exp.Expr, tables: Mapping[str, Dataset]) -> Tuple[Dataset, str]:
+    """Return a FROM clause table's Dataset, and its alias or name."""
     if not isinstance(node, exp.Table):
         raise unsupported(node)
     check_args(node, ("this", "alias"))
@@ -133,48 +159,48 @@ def _table(
         raise TypeError(
             f"`tables[{node.name!r}]` must be a Dataset, got {type(ds).__name__}."
         )
-    return ds, _Relation(node.alias_or_name, ds)
+    return ds, node.alias_or_name
 
 
-def _project(ds: Dataset, select: exp.Select, relation: _Relation) -> Dataset:
+def _project(
+    ds: Dataset, select: exp.Select, scope: _Scope, resolve: Resolver
+) -> Dataset:
     """Apply the SELECT list, ORDER BY and LIMIT."""
     items = select.expressions
-    # `SELECT *` alone keeps the input as it is, so it needs no schema.
-    star_only = len(items) == 1 and relation.is_star(items[0])
+    # `SELECT *` alone keeps a single table's input as it is, so it needs no
+    # schema.
+    star_only = (
+        len(items) == 1 and scope.star(items[0]) is not None and len(scope.tables) == 1
+    )
     outputs: Dict[str, Expr] = {}
     if not star_only:
         for item in items:
-            if relation.is_star(item):
-                _add_star(ds, outputs)
+            star_tables = scope.star(item)
+            if star_tables is not None:
+                _add_star(ds, outputs, star_tables)
                 continue
             if isinstance(item, (exp.Alias, exp.Column)):
                 name = item.alias_or_name
             else:
                 name = item.sql(dialect=DIALECT)
-            _add_output(outputs, name, to_expr(item.unalias(), relation.resolve))
+            _add_output(outputs, name, to_expr(item.unalias(), resolve))
+    # Names that hidden columns must avoid: the outputs and the input columns.
+    taken = [*outputs, *(scope.columns or [])]
 
-    # Each ORDER BY key sorts after a hidden flag that's true for nulls, so
-    # nulls go first or last as the query says, whatever Ray Data's sort does
-    # with them.
+    # An ORDER BY key is an output column, or a hidden column computed with
+    # the outputs and dropped at the end.
     hidden: Dict[str, Expr] = {}
-    sort_keys: List[str] = []
-    descending: List[bool] = []
+    order_keys: List[Tuple[str, exp.Ordered]] = []
     order = select.args.get("order")
     if order is not None:
         check_args(order, ("expressions",))
     for ordered in order.expressions if order else []:
         check_args(ordered, ("this", "desc", "nulls_first"))
-        name, expr = _sort_key(ordered.this, outputs, star_only, relation)
+        name, expr = _sort_key(ordered.this, outputs, star_only, resolve)
         if name is None:
-            name = _hidden_name(hidden, outputs, relation)
+            name = _unused("__sql_sort_", [*hidden, *taken])
             hidden[name] = expr
-        nulls = _hidden_name(hidden, outputs, relation)
-        hidden[nulls] = expr.is_null()
-        sort_keys += [nulls, name]
-        descending += [
-            bool(ordered.args.get("nulls_first")),
-            bool(ordered.args.get("desc")),
-        ]
+        order_keys.append((name, ordered))
 
     if star_only:
         if hidden:
@@ -187,8 +213,27 @@ def _project(ds: Dataset, select: exp.Select, relation: _Relation) -> Dataset:
         ds = ds.select_columns([*outputs, *hidden])
     else:
         ds = ds.select_columns(list(outputs))
-    if sort_keys:
-        ds = ds.sort(sort_keys, descending=descending)
+    if order_keys:
+        # Each key sorts after a hidden flag that's true for nulls, so nulls go
+        # first or last as the query says, whatever Ray Data's sort does with
+        # them.
+        flags = {}
+        for name, _ in order_keys:
+            flag = _unused("__sql_nulls_", [*flags, *hidden, *taken])
+            flags[flag] = col(name).is_null()
+        ds = ds.with_columns(flags)
+        hidden.update(flags)
+        ds = ds.sort(
+            [key for flag, (name, _) in zip(flags, order_keys) for key in (flag, name)],
+            descending=[
+                value
+                for _, ordered in order_keys
+                for value in (
+                    bool(ordered.args.get("nulls_first")),
+                    bool(ordered.args.get("desc")),
+                )
+            ],
+        )
     limit = select.args.get("limit")
     if limit is not None:
         ds = ds.limit(_limit_value(limit))
@@ -197,14 +242,25 @@ def _project(ds: Dataset, select: exp.Select, relation: _Relation) -> Dataset:
     return ds
 
 
-def _add_star(ds: Dataset, outputs: Dict[str, Expr]) -> None:
-    # Placing `*` among other items needs the input's columns, which can run
-    # part of the input when its schema isn't known up front.
+def _columns(ds: Dataset, known: Optional[List[str]], what: str) -> List[str]:
+    """Return ``known``, or else ``ds``'s column names.
+
+    Getting the column names of a Dataset whose schema isn't known up front runs
+    it until its first row.
+    """
+    if known is not None:
+        return known
     columns = ds.columns()
     if columns is None:
-        raise ValueError("Couldn't expand `*` because the table's schema is unknown.")
-    for name in columns:
-        _add_output(outputs, name, col(name))
+        raise ValueError(f"Couldn't get the columns of {what}.")
+    return columns
+
+
+def _add_star(ds: Dataset, outputs: Dict[str, Expr], tables: List[_Table]) -> None:
+    for table in tables:
+        # Only a single table's columns can be unknown, so `ds` has them.
+        for name in _columns(ds, table.columns, f"`{table.name}`"):
+            _add_output(outputs, name, col(table.prefix + name))
 
 
 def _add_output(outputs: Dict[str, Expr], name: str, expr: Expr) -> None:
@@ -217,10 +273,10 @@ def _add_output(outputs: Dict[str, Expr], name: str, expr: Expr) -> None:
 
 
 def _sort_key(
-    node: exp.Expression,
+    node: exp.Expr,
     outputs: Dict[str, Expr],
     star_only: bool,
-    relation: _Relation,
+    resolve: Resolver,
 ) -> Tuple[Optional[str], Expr]:
     """Return the output column that an ORDER BY key names, if any, and its value.
 
@@ -239,23 +295,22 @@ def _sort_key(
         return name, outputs[name]
     if isinstance(node, exp.Column) and not node.table and node.name in outputs:
         return node.name, outputs[node.name]
-    expr = to_expr(node, relation.resolve)
+    expr = to_expr(node, resolve)
     if star_only and isinstance(expr, ColumnExpr):
         return expr.name, expr
     return None, expr
 
 
-def _hidden_name(
-    hidden: Dict[str, Expr], outputs: Dict[str, Expr], relation: _Relation
-) -> str:
-    taken = {*hidden, *outputs, *(relation.columns or [])}
-    i = len(hidden)
-    while f"__sql_sort_{i}" in taken:
+def _unused(prefix: str, taken: Iterable[str]) -> str:
+    """Return a column name that starts with ``prefix`` and isn't in ``taken``."""
+    taken = set(taken)
+    i = 0
+    while f"{prefix}{i}" in taken:
         i += 1
-    return f"__sql_sort_{i}"
+    return f"{prefix}{i}"
 
 
-def _limit_value(limit: exp.Expression) -> int:
+def _limit_value(limit: exp.Expr) -> int:
     if not isinstance(limit, exp.Limit):
         raise unsupported(limit)
     check_args(limit, ("expression",))

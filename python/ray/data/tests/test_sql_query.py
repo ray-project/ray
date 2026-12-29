@@ -9,6 +9,7 @@ import pytest
 
 import ray
 from ray.data._internal.util import rows_same
+from ray.data.context import DataContext
 from ray.exceptions import UserCodeException
 from ray.tests.conftest import *  # noqa
 
@@ -22,12 +23,28 @@ PEOPLE = pa.table(
 
 
 @pytest.fixture(scope="module")
-def people(ray_start_regular_shared, tmp_path_factory):
+def tables(ray_start_regular_shared, tmp_path_factory):
+    # Like conftest's configure_shuffle_method, shuffle these few rows into a
+    # few partitions instead of the default 200. Each Dataset keeps a copy of
+    # the context it's created with.
+    ctx = DataContext.get_current()
+    parallelism = ctx.default_hash_shuffle_parallelism
+    ctx.default_hash_shuffle_parallelism = 8
     # Two files, so that sorts span blocks and filters can push into the read.
     path = tmp_path_factory.mktemp("people")
     pq.write_table(PEOPLE.slice(0, 2), path / "0.parquet")
     pq.write_table(PEOPLE.slice(2), path / "1.parquet")
-    return ray.data.read_parquet(str(path))
+    yield {
+        "people": ray.data.read_parquet(str(path)),
+        # Columns named like the translator's hidden columns.
+        "reserved": ray.data.from_items(
+            [
+                {"__sql_nulls_0": 2, "__sql_agg_0": "b"},
+                {"__sql_nulls_0": 1, "__sql_agg_0": "a"},
+            ]
+        ),
+    }
+    ctx.default_hash_shuffle_parallelism = parallelism
 
 
 @pytest.mark.parametrize(
@@ -88,8 +105,8 @@ def people(ray_start_regular_shared, tmp_path_factory):
         ),
     ],
 )
-def test_query(people, query, expected):
-    actual = ray.data.sql(query, {"people": people}).to_pandas()
+def test_query(tables, query, expected):
+    actual = ray.data.sql(query, tables).to_pandas()
     assert rows_same(actual, pd.DataFrame(expected))
 
 
@@ -149,16 +166,26 @@ def _rows(names, **columns):
             _rows(["Dan"]),
             id="top_one",
         ),
+        # The hidden null flag of the sort key doesn't replace the input column
+        # that has its name.
+        pytest.param(
+            "SELECT * FROM reserved ORDER BY __sql_nulls_0",
+            [
+                {"__sql_nulls_0": 1, "__sql_agg_0": "a"},
+                {"__sql_nulls_0": 2, "__sql_agg_0": "b"},
+            ],
+            id="hidden_column_name",
+        ),
     ],
 )
-def test_ordered_query(people, query, expected):
-    assert ray.data.sql(query, {"people": people}).take_all() == expected
+def test_ordered_query(tables, query, expected):
+    assert ray.data.sql(query, tables).take_all() == expected
 
 
 @pytest.mark.parametrize("limit", [0, 2])
-def test_limit(people, limit):
+def test_limit(tables, limit):
     query = f"SELECT name FROM people LIMIT {limit}"
-    assert ray.data.sql(query, {"people": people}).count() == limit
+    assert ray.data.sql(query, tables).count() == limit
 
 
 @pytest.mark.parametrize(
@@ -179,7 +206,7 @@ def test_limit(people, limit):
         pytest.param(
             "SELECT people.name FROM people AS p",
             ValueError,
-            "doesn't refer to the table `p`",
+            "doesn't refer to a table",
             id="aliased_table_name",
         ),
         pytest.param(
@@ -214,18 +241,23 @@ def test_limit(people, limit):
         ),
     ],
 )
-def test_invalid_query(people, query, error, match):
+def test_invalid_query(tables, query, error, match):
     with pytest.raises(error, match=match):
-        ray.data.sql(query, {"people": people})
+        ray.data.sql(query, tables)
 
 
-def test_query_is_lazy(ray_start_regular_shared):
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1", id="select"),
+    ],
+)
+def test_query_is_lazy(ray_start_regular_shared, query):
     def fail(row):
         raise RuntimeError("the input ran")
 
-    ds = ray.data.range(3).map(fail)
-    query = "SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1"
-    result = ray.data.sql(query, {"t": ds})
+    # The schema of `t` is unknown until it runs.
+    result = ray.data.sql(query, {"t": ray.data.range(3).map(fail)})
     with pytest.raises(UserCodeException, match="the input ran"):
         result.take_all()
 
