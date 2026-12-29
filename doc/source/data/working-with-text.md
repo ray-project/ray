@@ -19,7 +19,7 @@ This guide shows you how to do the following:
 
 ## Read text files
 
-Ray Data reads lines of text and JSON Lines files. For other text formats, read the raw binary files and decode the data yourself.
+Ray Data reads lines of text, JSON Lines files, and the text of HTML pages. For other text formats, read the raw binary files and decode the data yourself.
 
 ::::{tab-set}
 
@@ -62,6 +62,26 @@ ds.show(3)
 {'timestamp': datetime.datetime(2011, 12, 29, 0, 19, 10), 'size': 519523}
 {'timestamp': datetime.datetime(2028, 9, 9, 5, 6, 7), 'size': 2163626}
 ```
+
+:::
+
+:::{tab-item} HTML
+
+To read the text of HTML pages, call {func}`~ray.data.read_html`. Ray Data creates a row for each file, with the columns `text`, `title`, and `description`. The `text` column holds the page's text outside `<script>`, `<style>`, and `<title>` elements, with each block of text on its own line. `title` and `description` come from the page's `<title>` and `<meta name="description">` elements, and are `None` when the page doesn't have them.
+
+```{testcode}
+import ray
+
+ds = ray.data.read_html("s3://anonymous@ray-example-data/index.html")
+
+ds.show()
+```
+
+```{testoutput}
+{'text': 'Batoidea\nBatoidea is a superorder of cartilaginous fishes...', 'title': None, 'description': None}
+```
+
+To parse HTML some other way, such as with BeautifulSoup, read the files as binary data, as the next tab shows.
 
 :::
 

@@ -136,6 +136,15 @@ Delta Sharing
 
    read_delta_sharing_tables
 
+HTML
+^^^^
+
+.. autosummary::
+   :nosignatures:
+   :toctree: doc/
+
+   read_html
+
 Hudi
 ^^^^
 
