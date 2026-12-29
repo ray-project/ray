@@ -42,7 +42,7 @@ print(ds.take_all())
 
 `ray.data.sql` parses the query as DuckDB SQL. It checks table and column names when you call it, if Ray Data knows the input's schema without running it. Otherwise, a misspelled column fails when the query runs.
 
-A join, a `UNION`, and `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, need the column names of what they read when you call `ray.data.sql`. If Ray Data doesn't know their column names without running them, `ray.data.sql` runs them until their first row to find them.
+A join, a `UNION`, and `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, need the column names of what they read when you call `ray.data.sql`. A subquery's or `WITH` query's column names come from its `SELECT` list, unless it selects only `*`. If Ray Data doesn't know a table's column names without running it, `ray.data.sql` runs the table until its first row to find them.
 
 ## Supported SQL
 

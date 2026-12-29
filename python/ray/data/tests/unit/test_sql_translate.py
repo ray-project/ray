@@ -189,6 +189,18 @@ def test_unsupported_expression(sql):
             id="recursive_with",
         ),
         pytest.param(
+            "SELECT a FROM t UNION BY NAME SELECT a FROM t",
+            NotImplementedError,
+            "doesn't support",
+            id="union_by_name",
+        ),
+        pytest.param(
+            "WITH c(x) AS (SELECT a FROM t) SELECT x FROM c",
+            NotImplementedError,
+            "doesn't support",
+            id="with_column_names",
+        ),
+        pytest.param(
             "SELECT a FROM t WINDOW w AS (ORDER BY a)",
             NotImplementedError,
             "WINDOW",

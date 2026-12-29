@@ -631,30 +631,6 @@ def test_limit(tables, limit):
             "different numbers of columns",
             id="union_column_count",
         ),
-        pytest.param(
-            "SELECT name FROM people INTERSECT SELECT name FROM people",
-            NotImplementedError,
-            "only SELECT and UNION",
-            id="intersect",
-        ),
-        pytest.param(
-            "SELECT name FROM people UNION BY NAME SELECT name FROM people",
-            NotImplementedError,
-            "doesn't support",
-            id="union_by_name",
-        ),
-        pytest.param(
-            "WITH RECURSIVE r AS (SELECT name FROM people) SELECT name FROM r",
-            NotImplementedError,
-            "doesn't support",
-            id="recursive",
-        ),
-        pytest.param(
-            "WITH c(x) AS (SELECT name FROM people) SELECT x FROM c",
-            NotImplementedError,
-            "doesn't support",
-            id="with_column_names",
-        ),
     ],
 )
 def test_invalid_query(tables, query, error, match):
@@ -667,6 +643,18 @@ def test_invalid_query(tables, query, error, match):
     [
         pytest.param("SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1", id="select"),
         pytest.param("SELECT id, COUNT(*) AS n FROM t GROUP BY id", id="group_by"),
+        # A join or UNION needs the columns of what it reads. A subquery's are
+        # known without running it.
+        pytest.param(
+            "SELECT a.id FROM (SELECT id FROM t) AS a "
+            "JOIN (SELECT id, COUNT(*) AS n FROM t GROUP BY id) AS b ON a.id = b.id",
+            id="join_subqueries",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT id, COUNT(*) AS n FROM t GROUP BY id) "
+            "SELECT id FROM c UNION ALL SELECT n FROM c",
+            id="union_with",
+        ),
     ],
 )
 def test_query_is_lazy(ray_start_regular_shared, query):
