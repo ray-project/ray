@@ -46,6 +46,7 @@ class FakeTaskManagerInterface : public TaskManagerInterface {
                            const rpc::Address &actor_addr,
                            bool is_application_error) override {
     complete_pending_task_calls.push_back(task_id);
+    complete_pending_task_replies.push_back(reply);
   }
 
   bool RetryTaskIfPossible(const TaskID &task_id,
@@ -121,6 +122,7 @@ class FakeTaskManagerInterface : public TaskManagerInterface {
   // Recorded calls (salient arg per invocation).
   std::vector<TaskID> add_pending_task_calls;
   std::vector<TaskID> complete_pending_task_calls;
+  std::vector<rpc::PushTaskReply> complete_pending_task_replies;
   std::vector<TaskID> retry_task_if_possible_calls;
   std::vector<TaskID> fail_pending_task_calls;
   std::vector<rpc::ErrorType> fail_pending_task_error_types;

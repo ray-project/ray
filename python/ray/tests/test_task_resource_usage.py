@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import subprocess
@@ -282,11 +283,6 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
         started.touch()
         time.sleep(60)
 
-    @ray.remote
-    class Actor:
-        def method(self):
-            time.sleep(0.3)
-
     first_workers = set(ray.get([short.remote() for _ in range(20)]))
     with pytest.raises(ValueError):
         ray.get(fails.remote())
@@ -297,12 +293,10 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
     ray.cancel(ref)
     with pytest.raises(ray.exceptions.TaskCancelledError):
         ray.get(ref)
-    ray.get(Actor.options(name="actor").remote().method.remote())
 
     _wait_until_exported()
     names = set(_samples("count")["count"]["task_cpu_cores_avg"])
-    assert not {name for name in names if "Actor" in name}
-    assert not names & {"fails", "canceled", "method"}
+    assert not names & {"fails", "canceled"}
     # Ray's own work for the first task in a worker can make even an empty task last
     # 100 ms. In a second round, only a worker that the first round didn't use, which
     # Ray may have started since, can report one.
@@ -313,6 +307,102 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
         _samples("count")["count"]["task_cpu_cores_avg"].get("short", 0) - first_round
     )
     assert second_round <= len(second_workers - first_workers)
+
+
+def test_actor(ray_with_usage):
+    @ray.remote
+    class Model:
+        def __init__(self):
+            # Loading a model leaves memory that every method starts with.
+            self.weights = np.ones(200 * MB, dtype=np.uint8)
+            _use_cpu(1)
+
+        def predict(self):
+            _use_cpu(1)
+
+        def predict_large_batch(self):
+            batch = np.ones(100 * MB, dtype=np.uint8)
+            time.sleep(0.5)
+            return batch.size
+
+    model = Model.remote()
+    ray.get(model.predict.remote())
+    ray.get(model.predict_large_batch.remote())
+
+    init = _usage("Model.__init__")
+    assert 0.7 < init["task_cpu_cores_avg"] < 1.3
+    assert init["task_memory_growth_bytes"] > 190 * MB
+    predict = _usage("Model.predict")
+    assert 0.7 < predict["task_cpu_cores_avg"] < 1.3
+    assert predict["task_memory_growth_bytes"] < 20 * MB
+    assert predict["task_memory_peak_bytes"] > 200 * MB
+    large_batch = _usage("Model.predict_large_batch")
+    assert large_batch["task_memory_growth_bytes"] > 90 * MB
+    # The state API has each call's usage too.
+    for name in ("Model.__init__", "Model.predict"):
+        (usage,) = _task_usage(name)
+        assert 0.7 < usage["avg_cpu_cores"] < 1.3
+
+
+def test_actor_methods_that_run_at_the_same_time(ray_with_usage):
+    @ray.remote(max_concurrency=2)
+    class Threaded:
+        def busy(self):
+            _use_cpu(1)
+
+    @ray.remote
+    class Async:
+        async def wait(self):
+            await asyncio.sleep(1)
+
+    threaded = Threaded.remote()
+    ray.get([threaded.busy.remote() for _ in range(2)])
+    async_actor = Async.remote()
+    ray.get([async_actor.wait.remote() for _ in range(2)])
+
+    _wait_until_exported()
+    names = set(_samples("count")["count"]["task_cpu_cores_avg"])
+    # Each call overlapped the other, so neither knows what it used.
+    assert not names & {"Threaded.busy", "Async.wait"}
+    assert _task_usage("Threaded.busy", num_tasks=2) == [None, None]
+
+
+def test_actor_with_a_background_thread(ray_with_usage):
+    @ray.remote
+    class Trainer:
+        def start(self):
+            data = b"x" * MB
+            self.stop_event = threading.Event()
+
+            def train():
+                while not self.stop_event.is_set():
+                    hashlib.sha256(data)
+
+            self.thread = threading.Thread(target=train)
+            self.thread.start()
+
+        def stop(self):
+            self.stop_event.set()
+            self.thread.join()
+
+        def poll(self):
+            time.sleep(0.3)
+
+    def poll(trainer):
+        time.sleep(0.3)
+        ray.get(trainer.poll.remote())
+
+    trainer = Trainer.remote()
+    ray.get(trainer.start.remote())
+    # Training runs between the calls, so it would be counted in them.
+    poll(trainer)
+    poll(trainer)
+    ray.get(trainer.stop.remote())
+    poll(trainer)
+    poll(trainer)
+
+    _wait_until_exported()
+    assert _samples("count")["count"]["task_cpu_cores_avg"]["Trainer.poll"] == 2
 
 
 def test_generator_and_single_use_worker(ray_with_usage):

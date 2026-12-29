@@ -62,7 +62,11 @@ class TaskResourceUsageTrackerTest : public ::testing::Test {
       /*has_unaccounted_children=*/false,
       /*memory_bytes=*/100,
   };
-  TaskResourceUsageTracker tracker_{[this] { return usage_; }};
+  int64_t num_reads_ = 0;
+  TaskResourceUsageTracker tracker_{[this] {
+    num_reads_++;
+    return usage_;
+  }};
 };
 
 TEST_F(TaskResourceUsageTrackerTest, ReportsCpuAndMemory) {
@@ -212,7 +216,7 @@ TEST_F(TaskResourceUsageTrackerTest, SamplesBetweenTasksDoNotCount) {
   RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/900);
   ASSERT_TRUE(tracker_.FinishTask().has_value());
   // The worker is idle.
-  RunFor(absl::Milliseconds(100), /*cores=*/4, /*memory_bytes=*/900);
+  RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/900);
 
   tracker_.StartTask();
   Advance(absl::Milliseconds(50), /*cores=*/1, /*memory_bytes=*/200);
@@ -226,6 +230,90 @@ TEST_F(TaskResourceUsageTrackerTest, SamplesBetweenTasksDoNotCount) {
   EXPECT_DOUBLE_EQ(usage->peak_cpu_cores(), 1);
   EXPECT_EQ(usage->start_memory_bytes(), 200);
   EXPECT_EQ(usage->peak_memory_bytes(), 250);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, ReportsNothingForTasksThatOverlap) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  // An actor that runs methods concurrently starts another.
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/2, /*memory_bytes=*/100);
+  tracker_.SetGpuUsage(/*utilization_percent=*/75,
+                       /*start_memory_bytes=*/1000,
+                       /*peak_memory_bytes=*/3000);
+  EXPECT_FALSE(tracker_.FinishTask().has_value());
+  // The other one now runs alone, but ran with the first for part of its time.
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_FALSE(tracker_.FinishTask().has_value());
+
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1);
+  EXPECT_FALSE(usage->has_gpu_utilization_percent());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, ReportsNothingWhileTheProcessIsBusyBetweenTasks) {
+  auto run_task = [this] {
+    tracker_.StartTask();
+    RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+    return tracker_.FinishTask();
+  };
+  ASSERT_TRUE(run_task().has_value());
+  // A background thread uses the CPU between tasks.
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_FALSE(run_task().has_value());
+  // A pause too short to check keeps the last verdict.
+  RunFor(absl::Milliseconds(40), /*cores=*/0, /*memory_bytes=*/100);
+  EXPECT_FALSE(run_task().has_value());
+  // A child process that runs between tasks counts too.
+  RunChild(/*cpu=*/absl::Milliseconds(100));
+  RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  EXPECT_FALSE(run_task().has_value());
+  // The thread stopped.
+  RunFor(absl::Milliseconds(100), /*cores=*/0.05, /*memory_bytes=*/100);
+  const auto usage = run_task();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, ChecksThePauseAfterATaskTooShortToMeasure) {
+  // The task starts a thread that keeps using the CPU.
+  tracker_.StartTask();
+  Advance(absl::Milliseconds(50), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_FALSE(tracker_.FinishTask().has_value());
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/2, /*memory_bytes=*/100);
+  EXPECT_FALSE(tracker_.FinishTask().has_value());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, IgnoresShortPausesBetweenTasks) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  ASSERT_TRUE(tracker_.FinishTask().has_value());
+  // Ray sends the reply and starts the next task.
+  RunFor(absl::Milliseconds(40), /*cores=*/1, /*memory_bytes=*/100);
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_TRUE(tracker_.FinishTask().has_value());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, ReadsBetweenTasksOnlyUntilThePauseIsChecked) {
+  // No reads before the first task either.
+  RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  EXPECT_EQ(num_reads_, 0);
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  ASSERT_TRUE(tracker_.FinishTask().has_value());
+  RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  const int64_t num_reads = num_reads_;
+  for (int i = 0; i < 10; i++) {
+    RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  }
+  EXPECT_EQ(num_reads_, num_reads);
 }
 
 TEST_F(TaskResourceUsageTrackerTest, RestartLeavesOutWhatTheTaskUsedSoFar) {
@@ -419,14 +507,20 @@ TEST(TaskResourceUsageTrackerThreadTest, SamplesWhileTasksStartAndFinish) {
       tracker.Sample();
     }
   });
-  for (int i = 0; i < 10'000; i++) {
-    tracker.StartTask();
-    const auto usage = tracker.FinishTask();
-    if (usage.has_value()) {
-      EXPECT_EQ(usage->avg_cpu_cores(), 0);
-      EXPECT_EQ(usage->peak_memory_bytes(), 100);
+  // Two threads, like an actor that runs methods concurrently, so tasks overlap.
+  auto run_tasks = [&tracker] {
+    for (int i = 0; i < 10'000; i++) {
+      tracker.StartTask();
+      const auto usage = tracker.FinishTask();
+      if (usage.has_value()) {
+        EXPECT_EQ(usage->avg_cpu_cores(), 0);
+        EXPECT_EQ(usage->peak_memory_bytes(), 100);
+      }
     }
-  }
+  };
+  std::thread other_tasks(run_tasks);
+  run_tasks();
+  other_tasks.join();
   stop = true;
   sampler.join();
 }

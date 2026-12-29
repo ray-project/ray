@@ -842,12 +842,14 @@ class TaskState(StateSchema):
     #: process. The keys are ``avg_cpu_cores`` and ``peak_cpu_cores``, the average
     #: number of cores over the whole task and over its busiest second, as floats, and
     #: ``start_memory_bytes``, ``peak_memory_bytes``, ``disk_read_bytes`` and
-    #: ``disk_write_bytes``, as ints. For a Python task that requested whole NVIDIA GPUs
-    #: and ran for at least a second, also ``gpu_utilization_percent``, as a float, and
+    #: ``disk_write_bytes``, as ints. For a Python task, not an actor's, that requested
+    #: whole NVIDIA GPUs and ran for at least a second, also
+    #: ``gpu_utilization_percent``, as a float, and
     #: ``start_gpu_memory_bytes`` and ``peak_gpu_memory_bytes``, as ints, measured for
     #: the whole devices. A missing key means that the value couldn't be measured. Only
-    #: available with ``detail=True``, for normal tasks that ran on Linux for at least
-    #: 100 ms, and only if ``RAY_enable_task_resource_usage=1`` is set on every node.
+    #: available with ``detail=True``, for tasks and actor methods that ran on Linux for
+    #: at least 100 ms without another running in the same worker, and only if
+    #: ``RAY_enable_task_resource_usage=1`` is set on every node.
     #: Not available for an attempt that Ray retried or killed.
     resource_usage: Optional[dict] = state_column(detail=True, filterable=False)
     #: Task error detail info.

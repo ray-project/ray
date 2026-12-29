@@ -2682,6 +2682,9 @@ cdef execute_task_with_cancellation_handler(
             # that it can't measure them. Leave both out of what the task used, so that
             # the first run in a worker isn't measured differently from the others.
             CCoreWorkerProcess.GetCoreWorker().RestartTaskResourceUsage()
+    elif <int>task_type == <int>TASK_TYPE_ACTOR_CREATION_TASK:
+        # Likewise for loading the actor's class above.
+        CCoreWorkerProcess.GetCoreWorker().RestartTaskResourceUsage()
 
     try:
         task_id = (ray._private.worker.

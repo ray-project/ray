@@ -48,6 +48,10 @@ constexpr absl::Duration kMaxSampleGap = absl::Seconds(1);
 /// guess too rough.
 constexpr absl::Duration kMaxCpuWindowGap = absl::Milliseconds(250);
 
+/// Between tasks, the stretch of time over which Sample checks whether the process uses
+/// the CPU. Ray's own work to finish the last task takes up a small part of it.
+constexpr absl::Duration kMinPause = absl::Milliseconds(50);
+
 }  // namespace
 
 #ifdef __linux__
@@ -128,16 +132,21 @@ std::optional<ProcessUsage> ReadProcessUsage() { return std::nullopt; }
 #endif
 
 void TaskResourceUsageTracker::StartTask() {
-  const auto usage = read_usage_();
   absl::MutexLock lock(&mutex_);
-  Reset(usage);
+  if (num_running_++ > 0) {
+    // Neither task reports anything, and nothing is sampled until both have finished.
+    start_.reset();
+    return;
+  }
+  checking_pause_ = false;
+  pause_start_.reset();
+  Reset(read_usage_());
 }
 
 void TaskResourceUsageTracker::RestartTask() {
-  const auto usage = read_usage_();
   absl::MutexLock lock(&mutex_);
   if (start_.has_value()) {
-    Reset(usage);
+    Reset(read_usage_());
   }
 }
 
@@ -157,6 +166,10 @@ void TaskResourceUsageTracker::Reset(const std::optional<ProcessUsage> &start) {
 
 void TaskResourceUsageTracker::Sample() {
   absl::MutexLock lock(&mutex_);
+  if (num_running_ == 0) {
+    CheckPause();
+    return;
+  }
   if (!start_.has_value()) {
     return;
   }
@@ -181,6 +194,11 @@ void TaskResourceUsageTracker::SetGpuUsage(double utilization_percent,
 
 std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   absl::MutexLock lock(&mutex_);
+  if (num_running_ == 0) {
+    return std::nullopt;
+  }
+  num_running_--;
+  checking_pause_ = num_running_ == 0;
   const auto start = std::exchange(start_, std::nullopt);
   // Starts with the GPU usage, if SetGpuUsage was called.
   rpc::TaskResourceUsage result = std::exchange(gpu_usage_, rpc::TaskResourceUsage());
@@ -188,6 +206,10 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
     return std::nullopt;
   }
   const auto end = read_usage_();
+  pause_start_ = end;
+  if (busy_between_tasks_) {
+    return std::nullopt;
+  }
   if (!end.has_value() || start->has_unaccounted_children ||
       end->has_unaccounted_children) {
     // The GPU readings cover whole devices, so child processes don't affect them.
@@ -228,6 +250,30 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
     result.set_peak_memory_bytes(peak_memory_bytes_);
   }
   return result;
+}
+
+void TaskResourceUsageTracker::CheckPause() {
+  if (!checking_pause_) {
+    return;
+  }
+  const auto usage = read_usage_();
+  if (!usage.has_value()) {
+    return;
+  }
+  if (!pause_start_.has_value()) {
+    // The last task was too short to read its end.
+    pause_start_ = usage;
+    return;
+  }
+  const absl::Duration duration = usage->time - pause_start_->time;
+  if (duration < kMinPause) {
+    return;
+  }
+  const absl::Duration cpu = usage->cpu - pause_start_->cpu + usage->exited_children_cpu -
+                             pause_start_->exited_children_cpu;
+  busy_between_tasks_ = absl::FDivDuration(cpu, duration) > kMaxCoresBetweenTasks;
+  checking_pause_ = false;
+  pause_start_.reset();
 }
 
 void TaskResourceUsageTracker::AddReading(const ProcessUsage &usage) {

@@ -260,10 +260,8 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
 
 void TaskReceiver::ExecuteTask(TaskToExecute &task) {
   TaskExecutionResult result;
-  // Actors are left out because an actor's process does more than run the current method,
-  // so its usage can't be attributed to that method.
-  const bool track_usage =
-      resource_usage_tracker_ != nullptr && task.TaskSpec().IsNormalTask();
+  // The tracker leaves out the methods that an actor runs at the same time.
+  const bool track_usage = resource_usage_tracker_ != nullptr;
   if (track_usage) {
     resource_usage_tracker_->StartTask();
   }

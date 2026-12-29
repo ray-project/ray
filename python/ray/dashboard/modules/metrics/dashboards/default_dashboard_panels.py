@@ -866,8 +866,8 @@ NODE_TPU_UTILIZATION_PANELS = [
 ]
 
 _TASK_RESOURCE_USAGE_NOTE = (
-    "Covers the successful normal tasks, not actor methods, that the cluster's nodes "
-    "submitted so far. Only available if RAY_enable_task_resource_usage=1 is set on every "
+    "Covers the successful tasks and actor methods that the cluster's nodes submitted "
+    "so far, except actor methods that ran at the same time as another. Only available if RAY_enable_task_resource_usage=1 is set on every "
     "node, and for drivers that you start yourself. "
     "https://docs.ray.io/en/master/ray-observability/user-guides/task-resource-usage.html"
 )

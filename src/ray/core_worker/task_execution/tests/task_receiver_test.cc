@@ -180,7 +180,7 @@ class TaskReceiverTest : public ::testing::Test {
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
 };
 
-TEST_F(TaskReceiverTest, TestReportsResourceUsageOfNormalTasksOnly) {
+TEST_F(TaskReceiverTest, TestReportsResourceUsageOfNormalAndActorTasks) {
   ProcessUsage usage;
   TaskResourceUsageTracker tracker([&usage] { return usage; });
   bool did_run = false;
@@ -218,7 +218,7 @@ TEST_F(TaskReceiverTest, TestReportsResourceUsageOfNormalTasksOnly) {
   receiver->QueueTaskForExecution(actor_task, &actor_reply, reply_callback);
   task_execution_service_.poll();
   ASSERT_TRUE(did_run);
-  EXPECT_FALSE(actor_reply.has_resource_usage());
+  EXPECT_DOUBLE_EQ(actor_reply.resource_usage().avg_cpu_cores(), 2);
 }
 
 TEST_F(TaskReceiverTest, TestNewTaskFromDifferentWorker) {

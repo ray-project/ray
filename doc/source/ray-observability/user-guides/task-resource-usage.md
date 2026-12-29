@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "Measure the CPU cores, memory, and disk that Ray tasks use, and use the results to set num_cpus and memory. Covers how to turn on the metrics, how to read them, and what they leave out."
+    description: "Measure the CPU cores, memory, and disk that Ray tasks and actors use, and use the results to set num_cpus and memory. Covers how to turn on the metrics, how to read them, and what they leave out."
 ---
 
 (task-resource-usage)=
@@ -10,7 +10,7 @@ myst:
 
 Ray schedules a task by the `num_cpus`, `num_gpus`, and `memory` that you request, not by what the task uses. Request too much and the cluster sits partly idle. Request too little and tasks slow each other down or run out of memory. To choose these values from data, have Ray measure each task.
 
-Ray measures normal tasks on Linux. It doesn't measure actor methods, because an actor's process can do other work while a method runs. For actors, use the `ray_component_*` metrics in {ref}`system-metrics`, which report the usage of each process.
+Ray measures tasks and actor methods on Linux. It measures an actor's method only when the method runs alone in the actor's process, as {ref}`task-resource-usage-actors` describes.
 
 ## Turn on the measurement
 
@@ -25,7 +25,7 @@ Workers inherit the variable from their node, and so do drivers that `ray job su
 
 Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard, which starts collapsed, shows them by task name.
 
-Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it. That grows with the worker's threads, because Linux adds up the CPU time of every thread: about 13 µs with 100 threads, and about 90 µs with 1,000, which matters only for tasks that take a millisecond or less. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time. A task with GPUs spends about 2 ms more at its start and 2 ms at its end to read them. The first such task in a worker also spends about 30 ms starting NVML, which Ray doesn't count toward the task. If you set `num_gpus` in `@ray.remote`, every such task runs in a new worker by default, so every one of them spends it.
+Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it. That grows with the worker's threads, because Linux adds up the CPU time of every thread: about 13 µs with 100 threads, and about 90 µs with 1,000, which matters only for tasks that take a millisecond or less. An actor runs such short calls one after another, so the cost lowers how many it can take: in a benchmark of an empty method, a sync actor took 7% fewer calls a second when called one at a time, and 11% fewer when called 1,000 at a time, while an async actor's rate didn't change. In a pause between tasks, the worker reads its usage once or twice more, to check that nothing else in it uses the CPU. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time. A task with GPUs spends about 2 ms more at its start and 2 ms at its end to read them. The first such task in a worker also spends about 30 ms starting NVML, which Ray doesn't count toward the task. If you set `num_gpus` in `@ray.remote`, every such task runs in a new worker by default, so every one of them spends it.
 
 ## Choose resource requests
 
@@ -70,12 +70,26 @@ Ray doesn't measure the GPUs of the following tasks:
 - A task that runs for less than about a second, because Ray needs a reading from while it ran.
 - A task that requests part of a GPU, because other tasks share the device.
 - A task on a GPU in MIG mode or on a GPU that isn't NVIDIA's, and a Java or C++ task.
+- An actor's creation task or methods.
 - A task on a node with more than one model of GPU, unless `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set there, because Ray can't tell which device CUDA gave the task.
 - A task during which Ray couldn't read the GPUs for more than 5 seconds, for example because the task held Python's global interpreter lock, or during which the GPU driver dropped utilization samples, because it keeps them only for several seconds, or a GPU took none.
 - A task in a worker started with `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1`, because it can use other GPUs than the ones it got.
 - A task on a device whose name Ray knows to crash on some NVML calls, such as the devices that `RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES` lists, and any task if `RAY_SKIP_PROCESS_UTIL_API` is set.
 
 Ray reads GPU memory about once a second, so a spike that's shorter can be missed. PyTorch usually keeps the memory of a spike in its cache, where Ray still sees it.
+
+(task-resource-usage-actors)=
+
+## Measure actors
+
+Ray measures an actor's creation task, named `<Class>.__init__`, and each call of its methods, named `<Class>.<method>`. Ray can read only the usage of the whole worker process, so a call has values only if it ran alone in the actor's process:
+
+- A call that runs at the same time as another call of the same actor has no values. That covers overlapping calls of an async actor, and of an actor with `max_concurrency` above 1 or with concurrency groups. A default actor runs one call at a time, and so does each actor in a Ray Data actor pool, unless you raise `max_concurrent_calls_per_actor`.
+- A background thread that keeps using the CPU between calls would count toward them. So once nothing has run in the worker for 50 to 200 ms, depending on when Ray's next sample falls, Ray checks how much CPU the process used in that time. If it used more than 0.1 cores, the calls that follow have no values, until a later pause shows the process idle. For example, a Ray Train worker trains on a thread while Ray calls its methods. Calls with shorter pauses between them give Ray nothing to check, so a background thread counts toward them.
+
+Ray doesn't read an actor's GPUs.
+
+An actor holds its `num_cpus` and `memory` for its whole life, so size it by its calls. Their peak memory includes what `__init__` loaded, such as a model, because each call starts with that memory. Their growth shows what each call adds.
 
 ## Look at a single task
 
@@ -164,7 +178,7 @@ Keep the following in mind:
 - Memory is sampled every 100 ms. Shorter spikes can be missed.
 - The CPU metrics include Ray's work for the task. Besides the function itself, they count reading its arguments and storing its results. Storing a large result uses several threads for a moment, and more on the first run in a worker. For example, a task that keeps one core busy for a second and returns 256 MiB can show about 1.2 cores on average, and 3 cores on average with 5 in its busiest second on its first run in a worker.
 - Loading the function doesn't count. A worker loads a function once, which runs the imports at the top of its module, so Ray starts measuring after that. The memory that those imports use still counts toward the peak. Imports inside the function run while Ray measures, on the first run in each worker, so put large imports at the top of the module. Ray's own work for the first task in a worker still counts: in a test, a task that sleeps for a second used about 0.1 s of CPU and 6 MiB of memory more on its first run in a new worker than on its second.
-- Background threads count. If a task leaves a thread running, Ray counts that thread's usage toward the next task in the same worker.
+- Background threads count while a task runs. Ray doesn't report a task that follows a pause in which a thread kept the worker busy, as {ref}`task-resource-usage-actors` describes, but it can't see a thread that runs only while tasks run, or beside tasks that run back to back.
 - Detached processes don't count. Ray can't see the usage of a process that a task detaches from the worker, such as a daemon.
 
 Ray reports nothing when it can't measure a task correctly:
@@ -175,6 +189,7 @@ Ray reports nothing when it can't measure a task correctly:
 - A task that starts child processes and waits for them has no memory or busiest-second values, because Ray doesn't sample child processes. Libraries can start them too: importing PyTorch 2.16 runs `ldconfig`. Ray starts measuring after it loads the task's function, so this only matters if the task imports such a library inside the function.
 - A task longer than a second has no busiest-second value if Ray's samples were more than 250 ms apart, and no memory values if they were more than a second apart, because a peak could fall between them.
 - A task that starts or ends while child processes are running has no CPU, memory, or disk values. Its GPU values, which cover whole devices anyway, remain.
+- A task or actor method that ran at the same time as another in the same worker has no values, and neither does one that followed a pause in which the worker used more than 0.1 cores. See {ref}`task-resource-usage-actors`.
 - If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has CPU, memory, or disk values, because Ray can't tell whether child processes are running. GPU values remain.
 
 To see how many tasks each value is based on, see the **Tasks Measured** panel, or query `ray_task_cpu_cores_avg_count`, and `ray_task_gpu_utilization_percent_count` for GPUs.
