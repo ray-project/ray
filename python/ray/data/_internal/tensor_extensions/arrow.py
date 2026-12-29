@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import threading
+import traceback
 import warnings
 from abc import abstractmethod
 from datetime import datetime
@@ -212,7 +213,12 @@ class _LazyMessage:
 
     def __str__(self) -> str:
         if self._message is None:
-            message = str(self.values)
+            try:
+                message = str(self.values)
+            except Exception as exc:
+                # A broken data repr must not prevent Ray from pickling the error.
+                detail = "".join(traceback.format_exception_only(exc)).strip()
+                message = f"<failed to format data: {detail}>"
             if len(message) > self.max_len:
                 message = message[: int(self.max_len)] + "..."
             self._message = message

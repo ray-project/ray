@@ -280,6 +280,19 @@ def test_arrow_conversion_error_pickle():
     assert str(restored) == str(error)
 
 
+def test_arrow_conversion_error_pickle_when_formatting_fails():
+    class Column(list):
+        def __str__(self):
+            raise ValueError("bad column")
+
+    error = ArrowConversionError(Column(), "c")
+    restored = pickle.loads(pickle.dumps(error))
+    assert str(restored) == (
+        "Error converting column 'c' to Arrow: "
+        "<failed to format data: ValueError: bad column>"
+    )
+
+
 def test_object_fallback_skips_column_formatting(restore_data_context):
     class Column(list):
         def __str__(self):
