@@ -1,8 +1,8 @@
 import asyncio
 import logging
 import os
+import posixpath
 import shlex
-import tempfile
 from typing import List, Optional
 
 from ray._private.authentication.authentication_token_setup import (
@@ -18,57 +18,81 @@ from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 default_logger = logging.getLogger(__name__)
 
 
+# Marks the line with the worker path, so other output from the image is ignored.
+_WORKER_PATH_MARKER = "RAY_DEFAULT_WORKER_PATH="
+
+
+def _parse_worker_path(stdout: str, image_uri: str) -> str:
+    """Finds the worker path in the output of the podman command.
+
+    Args:
+        stdout: The decoded stdout of the podman command.
+        image_uri: The image, for error messages.
+
+    Returns:
+        The absolute path to default_worker.py inside the image.
+
+    Raises:
+        ValueError: if no line carries the path, or the path isn't an absolute
+            path to a .py file.
+    """
+    lines = [
+        line[len(_WORKER_PATH_MARKER) :]
+        for line in stdout.splitlines()
+        if line.startswith(_WORKER_PATH_MARKER)
+    ]
+    if not lines:
+        raise ValueError(
+            f"Couldn't find the path to default_worker.py in image {image_uri}. "
+            f"Output: {stdout}"
+        )
+    worker_path = lines[-1].strip()
+    if (
+        not posixpath.isabs(worker_path)
+        or not worker_path.endswith(".py")
+        or any(not c.isprintable() for c in worker_path)
+    ):
+        raise ValueError(
+            f"Invalid worker path inferred in image {image_uri}: {worker_path!r}"
+        )
+    return worker_path
+
+
 async def _create_impl(image_uri: str, logger: logging.Logger):
     # Pull image if it doesn't exist
     # Also get path to `default_worker.py` inside the image.
-    with tempfile.TemporaryDirectory() as tmpdir:
-        os.chmod(tmpdir, 0o777)
-        result_file = os.path.join(tmpdir, "worker_path.txt")
-        get_worker_path_script = """
-import ray._private.workers.default_worker as dw
-with open('/shared/worker_path.txt', 'w') as f:
-    f.write(dw.__file__)
-"""
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "-v",
-            f"{tmpdir}:/shared:Z",
-            image_uri,
-            "python",
-            "-c",
-            get_worker_path_script,
-        ]
+    get_worker_path_script = (
+        "import ray._private.workers.default_worker as dw; "
+        f"print({_WORKER_PATH_MARKER!r} + dw.__file__)"
+    )
+    cmd = [
+        "podman",
+        "run",
+        "--rm",
+        image_uri,
+        "python",
+        "-c",
+        get_worker_path_script,
+    ]
 
-        logger.info("Pulling image %s", image_uri)
+    logger.info("Pulling image %s", image_uri)
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    # Separate pipes, so podman's pull progress on stderr can't mix into stdout.
+    process = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+
+    stdout, stderr = await process.communicate()
+    stdout = stdout.decode(errors="replace")
+
+    if process.returncode != 0:
+        raise RuntimeError(
+            f"Podman command failed: cmd={cmd}, returncode={process.returncode}, stdout={stdout}, stderr={stderr.decode(errors='replace')}"
         )
 
-        stdout, stderr = await process.communicate()
-
-        if process.returncode != 0:
-            raise RuntimeError(
-                f"Podman command failed: cmd={cmd}, returncode={process.returncode}, stdout={stdout.decode()}, stderr={stderr.decode()}"
-            )
-
-        if not os.path.exists(result_file):
-            raise FileNotFoundError(
-                f"Worker path file not created when getting worker path for image {image_uri}"
-            )
-
-        with open(result_file, "r") as f:
-            worker_path = f.read().strip()
-
-        if not worker_path.endswith(".py"):
-            raise ValueError(
-                f"Invalid worker path inferred in image {image_uri}: {worker_path}"
-            )
-
-        logger.info(f"Inferred worker path in image {image_uri}: {worker_path}")
-        return worker_path
+    worker_path = _parse_worker_path(stdout, image_uri)
+    logger.info(f"Inferred worker path in image {image_uri}: {worker_path}")
+    return worker_path
 
 
 def _modify_context_impl(
