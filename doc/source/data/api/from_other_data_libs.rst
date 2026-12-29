@@ -41,6 +41,8 @@ For Pandas Users
      - :meth:`ds.drop_columns() <ray.data.Dataset.drop_columns>`
    * - df.dropna()
      - :meth:`ds.dropna() <ray.data.Dataset.dropna>`
+   * - df.fillna()
+     - :meth:`ds.fillna() <ray.data.Dataset.fillna>`
    * - df.transform()
      - :meth:`ds.map_batches() <ray.data.Dataset.map_batches>` or :meth:`ds.map() <ray.data.Dataset.map>`
    * - df.groupby()

@@ -103,6 +103,99 @@ def test_dropna_invalid_arguments(ray_start_regular_shared, kwargs, match):
         ds.dropna(**kwargs)
 
 
+def _filled(fills):
+    rows = []
+    for row in ROWS:
+        row = dict(row)
+        for column, value in fills.items():
+            if row[column] is None or row[column] != row[column]:  # null or NaN
+                row[column] = value
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+@pytest.mark.parametrize(
+    "args,kwargs,fills",
+    [
+        pytest.param([{"x": 0.0, "s": "?"}], {}, {"x": 0.0, "s": "?"}, id="dict"),
+        pytest.param([-1.0], {"subset": ["x"]}, {"x": -1.0}, id="subset"),
+        pytest.param(["?"], {"subset": "s"}, {"s": "?"}, id="subset_str"),
+    ],
+)
+def test_fillna(ray_start_regular_shared, args, kwargs, fills):
+    ds = ray.data.from_items(ROWS, override_num_blocks=3)
+
+    assert rows_same(ds.fillna(*args, **kwargs).to_pandas(), _filled(fills))
+
+
+def test_fillna_all_columns(ray_start_regular_shared):
+    ds = ray.data.from_items(ROWS, override_num_blocks=3).drop_columns(["s"])
+
+    expected = _filled({"x": 0}).drop(columns=["s"])
+    assert rows_same(ds.fillna(0).to_pandas(), expected)
+
+
+def test_fillna_pandas_blocks(pandas_ds):
+    filled = pandas_ds.fillna({"x": 0.0, "s": "?"})
+    assert rows_same(filled.to_pandas(), _filled({"x": 0.0, "s": "?"}))
+
+
+@pytest.mark.parametrize(
+    "column,value,expected_type,expected",
+    [
+        pytest.param(
+            pa.array([1, None], pa.int32()), 0, pa.int32(), [1, 0], id="int_kept"
+        ),
+        pytest.param(
+            pa.array([1, None], pa.int32()),
+            0.5,
+            pa.float64(),
+            [1.0, 0.5],
+            id="int_widened",
+        ),
+        pytest.param(
+            pa.array([NAN, 1.5], pa.float32()),
+            0.5,
+            pa.float32(),
+            [0.5, 1.5],
+            id="float32_nan",
+        ),
+        pytest.param(
+            pa.array([None, None]), "x", pa.string(), ["x", "x"], id="null_type"
+        ),
+    ],
+)
+def test_fillna_type(ray_start_regular_shared, column, value, expected_type, expected):
+    ds = ray.data.from_arrow([pa.table({"c": column}), pa.table({"c": column})])
+
+    filled = ds.fillna(value).materialize()
+    assert filled.schema().types == [expected_type]
+    assert rows_same(filled.to_pandas(), pd.DataFrame({"c": expected * 2}))
+
+
+def test_fillna_without_blocks(ray_start_regular_shared):
+    assert ray.data.from_items([]).fillna(0).take_all() == []
+
+
+@pytest.mark.parametrize(
+    "args,kwargs,match",
+    [
+        pytest.param([0], {}, "Can't fill column 's' of type string", id="type"),
+        pytest.param([None], {"subset": "x"}, "non-null fill value", id="none"),
+        pytest.param([{"x": 0}], {"subset": "x"}, "Pass subset only", id="dict_subset"),
+        pytest.param(
+            [{"missing": 0}], {}, "'missing', but there's no such", id="unknown"
+        ),
+        pytest.param([{}], {}, "value must name at least", id="empty_dict"),
+    ],
+)
+def test_fillna_invalid_arguments(ray_start_regular_shared, args, kwargs, match):
+    ds = ray.data.from_items(ROWS)
+
+    with pytest.raises(ValueError, match=match):
+        ds.fillna(*args, **kwargs)
+
+
 if __name__ == "__main__":
     import sys
 
