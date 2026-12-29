@@ -104,6 +104,17 @@ def video_decode_skip_reason(
     return None
 
 
+class CountingBytesIO(io.BytesIO):
+    """A file object that counts the bytes read from it."""
+
+    bytes_read = 0
+
+    def read(self, size=-1):
+        data = super().read(size)
+        self.bytes_read += len(data)
+        return data
+
+
 def write_video(
     path: str,
     frames: np.ndarray,

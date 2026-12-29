@@ -5,9 +5,14 @@ import pandas as pd
 import pytest
 
 import ray
+from ray.data._internal import video_decode
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
-from ray.data.tests.util import video_decode_skip_reason, write_video
+from ray.data.tests.util import (
+    CountingBytesIO,
+    video_decode_skip_reason,
+    write_video,
+)
 from ray.data.util.video import decode_video
 from ray.tests.conftest import *  # noqa
 
@@ -130,8 +135,28 @@ def test_decode_video_on_gpu_samples_open_gop_keyframes(open_gop_path):
     _assert_matches_cpu(gpu, cpu)
 
 
+def test_decode_video_on_gpu_window_reads_part_of_the_video(video_dir):
+    # On NVDEC too, a window of constant frame rate H.264 keeps approximate
+    # seek mode and reads only the frames near it.
+    path = video_dir / "noise.mp4"
+    rng = np.random.default_rng(0)
+    frames = rng.integers(0, 256, (10 * FPS, HEIGHT, WIDTH, 3), np.uint8)
+    write_video(str(path), frames, fps=FPS, options={"g": str(FPS)})
+    source = CountingBytesIO(path.read_bytes())
+
+    out = decode_video(source, start_seconds=9.0)
+
+    assert out["frame_index"].tolist() == list(range(9 * FPS, 10 * FPS))
+    assert source.bytes_read < len(source.getvalue()) / 2
+
+
 @pytest.mark.parametrize("fps", [None, 10])
 def test_decode_video_on_gpu_windows_tile_open_gop_video(open_gop_path, fps):
+    # Windows of this video open in approximate seek mode, whose seeks NVDEC
+    # takes differently from exact mode's.
+    assert video_decode.seeks_like_exact_mode(
+        video_decode.open_decoder(open_gop_path, device="cuda", seek_mode="approximate")
+    )
     # The windows start on keyframe 30, and just after keyframe 60 running to
     # the end. Edges fall between frames.
     edges = np.array([0, 29.5, 60.5, 3 * NUM_FRAMES]) / FPS

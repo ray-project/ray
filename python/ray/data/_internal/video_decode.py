@@ -12,11 +12,13 @@ in a batch is on the decoder's device::
                          to DataContext.target_max_block_size
         --_columns-----> resized on the device, as the columns above
 
-Decoders open in exact seek mode, so frame counts and indices are exact.
-Batches bound memory, so a long video never holds all its full-size frames at
-once. NVDEC can lose an open-GOP keyframe that a seek lands on;
-``_iter_window`` and ``_redecode_lost_frames`` work around it, so CUDA returns
-the frames CPU decoding does.
+Decoders open in exact seek mode, so frame counts and indices are exact. A
+caller that needs only part of a video can open it in approximate mode, which
+reads only the header and the frames it decodes, once ``seeks_like_exact_mode``
+shows it finds the same frames. Batches bound memory, so a long video never
+holds all its full-size frames at once. NVDEC can lose an open-GOP keyframe
+that a seek lands on; ``_iter_window`` and ``_redecode_lost_frames`` work
+around it, so CUDA returns the frames CPU decoding does.
 """
 
 import math
@@ -28,6 +30,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -98,6 +101,7 @@ def open_decoder(
     source: Union[bytes, str, os.PathLike, BinaryIO],
     *,
     device: Union[str, "torch.device"],
+    seek_mode: Literal["exact", "approximate"] = "exact",
 ) -> "VideoDecoder":
     """Open a torchcodec decoder that returns NHWC uint8 frames on ``device``.
 
@@ -105,12 +109,13 @@ def open_decoder(
     torchcodec falls back to CPU decoding silently when NVDEC can't decode a
     video; this raises instead, with the cause and the fix.
 
-    The decoder scans the stream once when it opens ("exact" seek mode), so
-    frame counts, indices and stream bounds are exact.
-
     Args:
         source: Encoded video: bytes, a local path, or a seekable binary file.
         device: ``"cpu"`` or a CUDA device.
+        seek_mode: ``"exact"`` scans the whole stream when the decoder opens,
+            so frame counts, indices and stream bounds are exact.
+            ``"approximate"`` reads only the header and the frames decoded,
+            and estimates them from the average frame rate.
 
     Returns:
         A torchcodec ``VideoDecoder``.
@@ -132,7 +137,7 @@ def open_decoder(
     source = cast(Any, os.fspath(source) if isinstance(source, os.PathLike) else source)
     if isinstance(source, bytes) and not source:
         raise ValueError("Can't decode an empty video: the source has 0 bytes.")
-    is_mpeg_ts = _is_mpeg_ts(source)
+    is_mpeg_ts = seek_mode == "exact" and _is_mpeg_ts(source)
     try:
         import torchcodec
         from torchcodec.decoders import VideoDecoder, set_cuda_backend
@@ -144,7 +149,7 @@ def open_decoder(
         ) from e
     if device.type == "cpu":
         decoder = VideoDecoder(
-            source, device=device, seek_mode="exact", dimension_order="NHWC"
+            source, device=device, seek_mode=seek_mode, dimension_order="NHWC"
         )
         if is_mpeg_ts:
             _raise_if_seeks_miss(decoder)
@@ -171,7 +176,7 @@ def open_decoder(
         # created. Naming it keeps a future default from changing that.
         with set_cuda_backend("nvdec"):
             decoder = VideoDecoder(
-                source, device=device, seek_mode="exact", dimension_order="NHWC"
+                source, device=device, seek_mode=seek_mode, dimension_order="NHWC"
             )
     except RuntimeError as e:
         if "Unsupported device" in str(e):
@@ -244,6 +249,35 @@ def _raise_if_seeks_miss(decoder: "VideoDecoder") -> None:
         ) from cause
 
 
+class SeekMissedError(RuntimeError):
+    """A decoder in approximate seek mode didn't return a time window's
+    frames where their indices put them."""
+
+
+def seeks_like_exact_mode(decoder: "VideoDecoder") -> bool:
+    """Whether ``decoder``, opened in approximate seek mode, finds the frames
+    exact mode would, by index and by time.
+
+    Approximate mode maps frame ``i`` to the time ``i`` frames into the stream
+    at the header's frame rate. That's exact for constant frame rate video
+    whose header counts its frames and whose first frame starts the stream, as
+    in MP4 from most encoders: the header's frame count over its duration is
+    then its frame rate. Variable frame rate video maps to other frames, and a
+    header without a frame count, as in MKV and WebM, can miscount them.
+    Decodes the first frame.
+    """
+    metadata = decoder.metadata
+    fps = metadata.average_fps_from_header
+    num_frames = metadata.num_frames_from_header
+    duration = metadata.duration_seconds_from_header
+    if not (fps and num_frames and duration):
+        return False
+    if abs(num_frames / duration / fps - 1) >= _HEADER_FPS_TOLERANCE:
+        return False
+    first = float(decoder.get_frame_at(0).pts_seconds)
+    return abs(first - (metadata.begin_stream_seconds or 0.0)) < 0.5 / fps
+
+
 def _frame_period(decoder: "VideoDecoder") -> Optional[float]:
     """The average time between frames, in seconds.
 
@@ -308,6 +342,7 @@ def iter_frames(
     resize: Optional[Tuple[int, int]] = None,
     include_timestamps: bool = False,
     frames_per_batch: Optional[int] = None,
+    check_positions: bool = False,
 ) -> Iterator[Dict[str, "torch.Tensor"]]:
     """Decode frames in stream order, in batches of at most ``frames_per_batch``.
 
@@ -323,6 +358,11 @@ def iter_frames(
     is decoded, so full-size frames never exceed one batch in memory.
     ``frames_per_batch`` defaults to what fits ``DataContext``'s target block
     size at the stream's resolution.
+
+    With ``check_positions``, a window raises ``SeekMissedError`` if a frame
+    starts anywhere but where its index puts it, or the stream ends early: for
+    constant frame rate video in approximate seek mode, NVDEC lost an open-GOP
+    keyframe, which that mode doesn't know to decode into.
     """
     import torch
     from torchcodec import FrameBatch
@@ -370,6 +410,7 @@ def iter_frames(
         frames_per_batch=frames_per_batch,
         begin=begin,
         period=period,
+        check_positions=check_positions,
     )
     for first, batch in windowed:
         pts = batch.pts_seconds
@@ -428,6 +469,7 @@ def _iter_window(
     frames_per_batch: int,
     begin: float,
     period: float,
+    check_positions: bool = False,
 ) -> Iterator[Tuple[int, "FrameBatch"]]:
     """Yield the index of the first frame and a torchcodec ``FrameBatch`` of
     consecutive frames, from the frame before ``start`` (alone in the first
@@ -436,9 +478,26 @@ def _iter_window(
 
     ``begin`` is the stream's start and ``period`` its average frame duration,
     in seconds. For constant frame rate video, each batch holds at most
-    ``frames_per_batch`` frames.
+    ``frames_per_batch`` frames. ``check_positions`` is ``iter_frames``'.
     """
+    import torch
+
     num_frames = len(decoder)
+
+    def decode(first: int, stop_at: int) -> "FrameBatch":
+        try:
+            batch = decoder.get_frames_in_range(first, stop_at)
+        except RuntimeError as e:
+            if check_positions and "no more frames" in str(e):
+                raise SeekMissedError(
+                    f"The stream ended before frame {stop_at - 1}."
+                ) from e
+            raise
+        if check_positions:
+            found = ((batch.pts_seconds - begin) / period).round().long()
+            if not torch.equal(found, torch.arange(first, first + len(found))):
+                raise SeekMissedError(f"Frames from {first} start at other times.")
+        return batch
 
     def index_at(seconds: float) -> int:
         # The first frame starting at or after `seconds`, for constant frame
@@ -457,15 +516,15 @@ def _iter_window(
         # TODO: Seek straight to the window once torchcodec fixes
         # https://github.com/meta-pytorch/torchcodec/issues/1896.
         back = 1
-        lead = decoder.get_frames_in_range(index, index + 1)
+        lead = decode(index, index + 1)
         while index > 0 and float(lead.pts_seconds[0]) >= start:
             index, back = max(index - back, 0), 2 * back
-            lead = decoder.get_frames_in_range(index, index + 1)
+            lead = decode(index, index + 1)
         yield index, lead
         index += 1
     while index < num_frames:
         last = min(index + frames_per_batch, max(stop_index, index) + 1, num_frames)
-        batch = decoder.get_frames_in_range(index, last)
+        batch = decode(index, last)
         yield index, batch
         index = last
         if float(batch.pts_seconds[-1]) >= stop:
