@@ -42,6 +42,8 @@ print(ds.take_all())
 
 `ray.data.sql` parses the query as DuckDB SQL. It checks table and column names when you call it, if Ray Data knows the input's schema without running it. Otherwise, a misspelled column fails when the query runs.
 
+A join, a `UNION`, and `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, need the column names of what they read when you call `ray.data.sql`. If Ray Data doesn't know their column names without running them, `ray.data.sql` runs them until their first row to find them.
+
 ## Supported SQL
 
 A query reads one table, or several joined tables, and can use the following clauses:
@@ -115,8 +117,6 @@ Anything else, such as `CROSS JOIN`, comma joins, `USING`, `NATURAL` and `SEMI` 
 - `CAST` of a float with a fractional part to an integer type raises an error instead of rounding.
 - A number with a decimal point, such as `1.5`, is a 64-bit float rather than a `DECIMAL`.
 - `WHERE`, `HAVING` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works, and so does a `GROUP BY` key if Ray Data knows the table's columns.
-- A join needs its tables' column names when you call `ray.data.sql`, to keep columns with the same name apart. If Ray Data doesn't know them, it runs part of the input to find them.
 - `SELECT *` over a join raises an error if two tables share a column name. DuckDB returns both columns.
-- `UNION` matches columns by position and takes its column names from the first query, as SQL does, but it doesn't convert types: both queries must return the same types. It needs both queries' column names when you call `ray.data.sql`, and runs part of the input to find them if Ray Data doesn't know them.
+- `UNION` matches columns by position and takes its column names from the first query, as SQL does, but it doesn't convert types: both queries must return the same types.
 - A `WITH` query runs once for each place that reads it.
-- To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the input's column names when you call it. If Ray Data doesn't know them, it runs part of the input to find them.

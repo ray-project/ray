@@ -30,7 +30,15 @@ _CAST_TYPES = {
     exp.DataType.Type.TIMESTAMPNTZ: pa.timestamp("us"),
 }
 
-_EXTRACT_PARTS = {"year", "month", "day", "hour", "minute", "second"}
+# Date and time parts, for both `YEAR(x)` and `EXTRACT(year FROM x)`.
+_DATE_PARTS: Dict[str, Callable[[Expr], Expr]] = {
+    "year": lambda e: e.dt.year(),
+    "month": lambda e: e.dt.month(),
+    "day": lambda e: e.dt.day(),
+    "hour": lambda e: e.dt.hour(),
+    "minute": lambda e: e.dt.minute(),
+    "second": lambda e: e.dt.second(),
+}
 
 
 def unsupported(node: exp.Expr) -> NotImplementedError:
@@ -45,7 +53,7 @@ def check_args(node: exp.Expr, allowed: Iterable[str]) -> None:
         raise unsupported(node)
 
 
-def literal_value(node: exp.Expression) -> Any:
+def literal_value(node: exp.Expr) -> Any:
     """Return the Python value of a literal, or raise if ``node`` isn't one."""
     expr = to_expr(node, lambda _: None)
     if not isinstance(expr, LiteralExpr):
@@ -61,20 +69,20 @@ def _literal(node: exp.Literal) -> Expr:
     return lit(float(node.this))
 
 
-def _neg(node: exp.Neg, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _neg(node: exp.Neg, t: Callable[[exp.Expr], Expr]) -> Expr:
     value = t(node.this)
     if isinstance(value, LiteralExpr) and isinstance(value.value, (int, float)):
         return lit(-value.value)
     return value.negate()
 
 
-def _is(node: exp.Is, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _is(node: exp.Is, t: Callable[[exp.Expr], Expr]) -> Expr:
     if not isinstance(node.expression, exp.Null):
         raise unsupported(node)
     return t(node.this).is_null()
 
 
-def _in(node: exp.In, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _in(node: exp.In, t: Callable[[exp.Expr], Expr]) -> Expr:
     values = [literal_value(value) for value in node.expressions]
     if not values or any(value is None for value in values):
         raise unsupported(node)
@@ -85,14 +93,14 @@ def _in(node: exp.In, t: Callable[[exp.Expression], Expr]) -> Expr:
     return value.is_in(values) | (value.is_null() & (value == value))
 
 
-def _like(node: exp.Expression, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _like(node: exp.Expr, t: Callable[[exp.Expr], Expr]) -> Expr:
     pattern = literal_value(node.expression)
     if not isinstance(pattern, str):
         raise unsupported(node)
     return t(node.this).str.match(pattern, ignore_case=isinstance(node, exp.ILike))
 
 
-def _trim(node: exp.Trim, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _trim(node: exp.Trim, t: Callable[[exp.Expr], Expr]) -> Expr:
     # Like DuckDB, trim only spaces unless the query names the characters.
     characters = " "
     if node.expression is not None:
@@ -108,7 +116,7 @@ def _trim(node: exp.Trim, t: Callable[[exp.Expression], Expr]) -> Expr:
     return value.strip(characters)
 
 
-def _substring(node: exp.Substring, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _substring(node: exp.Substring, t: Callable[[exp.Expr], Expr]) -> Expr:
     start = literal_value(node.args["start"])
     length = node.args.get("length")
     length = None if length is None else literal_value(length)
@@ -121,7 +129,7 @@ def _substring(node: exp.Substring, t: Callable[[exp.Expression], Expr]) -> Expr
     return t(node.this).str.slice(start - 1, start - 1 + length)
 
 
-def _replace(node: exp.Replace, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _replace(node: exp.Replace, t: Callable[[exp.Expr], Expr]) -> Expr:
     pattern = literal_value(node.expression)
     replacement = literal_value(node.args["replacement"])
     if not isinstance(pattern, str) or not isinstance(replacement, str):
@@ -129,11 +137,11 @@ def _replace(node: exp.Replace, t: Callable[[exp.Expression], Expr]) -> Expr:
     return t(node.this).str.replace(pattern, replacement)
 
 
-def _extract(node: exp.Extract, t: Callable[[exp.Expression], Expr]) -> Expr:
-    part = node.name.lower()
-    if part not in _EXTRACT_PARTS:
+def _extract(node: exp.Extract, t: Callable[[exp.Expr], Expr]) -> Expr:
+    part = _DATE_PARTS.get(node.name.lower())
+    if part is None:
         raise unsupported(node)
-    return getattr(t(node.expression).dt, part)()
+    return part(t(node.expression))
 
 
 def _cast_to(value: Expr, arrow_type: pa.DataType) -> Expr:
@@ -146,7 +154,7 @@ def _cast_to(value: Expr, arrow_type: pa.DataType) -> Expr:
     return value.cast(DataType.from_arrow(arrow_type))
 
 
-def _cast(node: exp.Cast, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _cast(node: exp.Cast, t: Callable[[exp.Expr], Expr]) -> Expr:
     to = node.args["to"]
     arrow_type = _CAST_TYPES.get(to.this)
     if arrow_type is None or to.expressions:
@@ -154,14 +162,14 @@ def _cast(node: exp.Cast, t: Callable[[exp.Expression], Expr]) -> Expr:
     return _cast_to(t(node.this), arrow_type)
 
 
-def _concat(node: exp.DPipe, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _concat(node: exp.DPipe, t: Callable[[exp.Expr], Expr]) -> Expr:
     # DuckDB's `||` converts its operands to strings first.
     return _cast_to(t(node.this), pa.string()) + _cast_to(
         t(node.expression), pa.string()
     )
 
 
-def _power(node: exp.Pow, t: Callable[[exp.Expression], Expr]) -> Expr:
+def _power(node: exp.Pow, t: Callable[[exp.Expr], Expr]) -> Expr:
     exponent = literal_value(node.expression)
     if not isinstance(exponent, (int, float)):
         raise unsupported(node)
@@ -170,7 +178,7 @@ def _power(node: exp.Pow, t: Callable[[exp.Expression], Expr]) -> Expr:
 
 _Translation = Tuple[
     Tuple[str, ...],
-    Callable[[Any, Callable[[exp.Expression], Expr]], Expr],
+    Callable[[Any, Callable[[exp.Expr], Expr]], Expr],
 ]
 
 
@@ -231,13 +239,13 @@ _TRANSLATIONS: Dict[Type[exp.Expr], _Translation] = {
     exp.Floor: _unary(lambda e: e.floor()),
     exp.Ln: _unary(lambda e: e.ln()),
     exp.Exp: _unary(lambda e: e.exp()),
-    exp.Year: _unary(lambda e: e.dt.year()),
-    exp.Month: _unary(lambda e: e.dt.month()),
-    exp.Day: _unary(lambda e: e.dt.day()),
-    exp.DayOfMonth: _unary(lambda e: e.dt.day()),
-    exp.Hour: _unary(lambda e: e.dt.hour()),
-    exp.Minute: _unary(lambda e: e.dt.minute()),
-    exp.Second: _unary(lambda e: e.dt.second()),
+    exp.Year: _unary(_DATE_PARTS["year"]),
+    exp.Month: _unary(_DATE_PARTS["month"]),
+    exp.Day: _unary(_DATE_PARTS["day"]),
+    exp.DayOfMonth: _unary(_DATE_PARTS["day"]),
+    exp.Hour: _unary(_DATE_PARTS["hour"]),
+    exp.Minute: _unary(_DATE_PARTS["minute"]),
+    exp.Second: _unary(_DATE_PARTS["second"]),
     exp.Extract: (("this", "expression"), _extract),
 }
 
