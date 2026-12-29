@@ -1018,12 +1018,14 @@ def _setup_ray_cluster_internal(
             # A standalone executor takes the whole spark worker node unless
             # these configs size it. On yarn and kubernetes they always size it,
             # and spark's defaults are 1 CPU and no GPU.
+            # SparkConf.get takes only string defaults.
             executor_cores = spark_conf.get(
-                "spark.executor.cores", 1 if is_yarn_or_k8s else num_cpus_spark_worker
+                "spark.executor.cores",
+                "1" if is_yarn_or_k8s else str(num_cpus_spark_worker),
             )
             executor_gpus = spark_conf.get(
                 "spark.executor.resource.gpu.amount",
-                0 if is_yarn_or_k8s else num_gpus_spark_worker,
+                "0" if is_yarn_or_k8s else str(num_gpus_spark_worker),
             )
             num_cpus_worker_node = min(num_cpus_spark_worker, int(executor_cores))
             num_gpus_worker_node = min(num_gpus_spark_worker, int(executor_gpus))

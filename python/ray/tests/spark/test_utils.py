@@ -232,9 +232,19 @@ class _StopBeforeStartingRay(Exception):
     pass
 
 
+class _FakeSparkConf(dict):
+    """A dict of Spark configs that, like a JVM-backed SparkConf, rejects
+    defaults that aren't strings."""
+
+    def get(self, key, default=None):
+        assert default is None or isinstance(default, str), default
+        return super().get(key, default)
+
+
 def _fake_spark_session(master, conf):
     """Return just enough of a SparkSession for `setup_ray_cluster` to size the
     Ray worker nodes, running Spark jobs in this process."""
+    conf = _FakeSparkConf(conf)
 
     def parallelize(data, num_slices):
         return SimpleNamespace(
