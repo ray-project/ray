@@ -90,7 +90,7 @@ busy / obp / starved
 blocked / self-limited
     The two parts of a producer's obp: blocked while its consumer had no
     idle slot, self-limited while the consumer had one and the producer's
-    own output budget held it back.
+    own object store budget held it back.
 
 bottleneck
     An op no edge's arrow points away from, with enough severity (how much

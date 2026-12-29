@@ -561,6 +561,13 @@ DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING: bool = env_bool(
     "RAY_DATA_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING", True
 )
 
+# Reconstruct a task that runs out of memory at most this many times in a row, so
+# that a task that always runs out of memory can't loop forever. 0 turns this off.
+# Applies only to the actor-only backend.
+DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES: int = env_integer(
+    "RAY_DATA_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES", 2
+)
+
 
 DEFAULT_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO: float = env_float(
     "RAY_DATA_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO", 2.0
@@ -1146,6 +1153,11 @@ class DataContext:
             tasks Ray Core runs to reconstruct lost objects toward an operator's
             reported resource usage. When disabled, those tasks occupy resources
             that backpressure doesn't know about.
+        lineage_reconstruction_max_consecutive_oom_retries: How many times in a
+            row Ray Data reconstructs a task that runs out of memory before the
+            task fails. Any other outcome of the task resets the count. Set to 0
+            to fail the task the first time. Applies only to the actor-only
+            backend with Ray Data lineage reconstruction. Default is 2.
         enforce_schemas: Whether to enforce schema consistency across dataset operations.
         pandas_block_ignore_metadata: Whether to ignore pandas metadata when converting
             between Arrow and pandas formats for better type inference.
@@ -1414,6 +1426,9 @@ class DataContext:
     enable_lineage_reconstruction_resource_accounting: bool = (
         DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING
     )
+    lineage_reconstruction_max_consecutive_oom_retries: int = (
+        DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES
+    )
 
     enforce_schemas: bool = DEFAULT_ENFORCE_SCHEMAS
 
@@ -1434,6 +1449,11 @@ class DataContext:
     # Per-dataset override of ``RAY_DATA_ACTOR_ONLY_BACKEND``; ``None`` defers to
     # the env var. Scoped to one dataset so concurrent executors are unaffected.
     _actor_only_backend_override: Optional[bool] = None
+
+    # Per-dataset override of ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE``; ``None``
+    # defers to the env var. Experimental, actor-only backend only: produce
+    # intermediate blocks with Ray Core move semantics (``_consume_once``).
+    _actor_backend_enable_move: Optional[bool] = None
 
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list

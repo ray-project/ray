@@ -148,7 +148,7 @@ The two rules serve different decisions:
 So `blocked_s + self_limited_s = obp_s` (the producer's), and each interval's
 output-backpressured time goes entirely to one side. Blocked means the
 consumer had no room, so it holds the producer back. Self-limited means the
-consumer had room, so the producer's own output budget (blocks still in
+consumer had room, so the producer's own object store budget (blocks still in
 flight, counted against it until consumed) held it back.
 
 `EdgeShareWindow` keeps and evicts samples the same way as `OpShareWindow`,

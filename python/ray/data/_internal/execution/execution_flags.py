@@ -16,32 +16,33 @@ if TYPE_CHECKING:
 # core actor backpressure is enabled. Must match ``yield_block_with_stats``.
 CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD: int = 2
 
-# The number of output bytes an actor can produce before its generator pulls
-# are backpressured. When unset, a default is derived per node from
-# ``OBJECT_STORE_OUTPUT_FRACTION`` and clamped to
+# Each actor's object store budget: the bytes of blocks it may hold in the
+# object store. Its generator pulls are backpressured once its outputs reach
+# the budget; when its inputs are moved, the inputs its tasks hold count too,
+# and it takes another task only if the budget fits it. When unset, a default is
+# derived per node from ``ACTOR_OBJECT_STORE_FRACTION`` and clamped to
 # [PER_ACTOR_OBJECT_STORE_MIN_BYTES, PER_ACTOR_OBJECT_STORE_MAX_BYTES].
-PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT: Optional[int] = env_integer(
-    "RAY_DATA_PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT", None
+PER_ACTOR_OBJECT_STORE_BUDGET: Optional[int] = env_integer(
+    "RAY_DATA_PER_ACTOR_OBJECT_STORE_BUDGET", None
 )
 
-# Fraction of each node's object-store memory that may be used for actor
-# output buffering. Used to derive a default per-actor output-bytes
-# backpressure limit when RAY_DATA_PER_ACTOR_OUTPUT_BYTES_BACKPRESSURE_LIMIT
-# is unset.
-OBJECT_STORE_OUTPUT_FRACTION: float = env_float(
-    "RAY_DATA_OBJECT_STORE_OUTPUT_FRACTION", 0.5
+# Fraction of each node's object store that its actors' object store budgets
+# share, split by CPU. Used to derive the default per-actor budget when
+# PER_ACTOR_OBJECT_STORE_BUDGET is unset.
+ACTOR_OBJECT_STORE_FRACTION: float = env_float(
+    "RAY_DATA_ACTOR_OBJECT_STORE_FRACTION", 0.5
 )
 
-# Fraction of a per-actor output-bytes budget used as the task's target max
+# Fraction of a per-actor object store budget used as the task's target max
 # block size (0-1). Default 0.25 keeps ~4 sized blocks under the budget
 # (e.g. 512MiB limit -> 128MiB blocks).
-BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO: float = env_float(
-    "RAY_DATA_BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO", 0.25
+BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO: float = env_float(
+    "RAY_DATA_BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO", 0.25
 )
 
 # Whether an actor-only map task shrinks its target block size to fit the
-# actor's output budget (``budget * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO``). Off by
-# default: a lineage re-run may land on an actor with a different budget, cut
+# actor's object store budget
+# (``budget * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO``). Off by default: a lineage re-run may land on an actor with a different budget, cut
 # rows into different blocks, and break the positional "already delivered"
 # check, which duplicates or drops rows.
 BUDGET_BASED_BLOCK_SIZING: bool = env_bool(
@@ -49,13 +50,13 @@ BUDGET_BASED_BLOCK_SIZING: bool = env_bool(
 )
 
 # How long the withheld-deadlock escape hatch waits for a deadlocked actor's
-# node peers to free output budget by draining, before it grants the actor
-# bytes nothing backs (which can spill). Seconds.
+# node peers to free object store budget by draining, before it grants the
+# actor bytes nothing backs (which can spill). Seconds.
 WITHHELD_DEADLOCK_WAIT_MAX_S: float = env_float(
     "RAY_DATA_WITHHELD_DEADLOCK_WAIT_MAX_S", 60.0
 )
 
-# Hard [min, max] bounds on the per-actor object-store output-bytes budget.
+# Hard [min, max] bounds on the per-actor object store budget.
 PER_ACTOR_OBJECT_STORE_MIN_BYTES: int = env_integer(
     "RAY_DATA_PER_ACTOR_OBJECT_STORE_MIN_BYTES", 16 * MiB
 )
@@ -166,3 +167,25 @@ def actor_only_backend_enabled(data_context: "DataContext") -> bool:
     if data_context._actor_only_backend_override is not None:
         return data_context._actor_only_backend_override
     return env_bool("RAY_DATA_ACTOR_ONLY_BACKEND", False)
+
+
+def actor_backend_move_enabled(data_context: "DataContext") -> bool:
+    """Return whether the actor-only backend moves intermediate blocks.
+
+    When on, an actor-pool operator whose only consumer is another actor-pool
+    operator produces its outputs with ``_consume_once=True``. Ray Core then
+    moves each block into the consumer's node instead of copying it, and frees
+    the producer's copy once the consumer pulls it.
+
+    Args:
+        data_context: The dataset's context. Its
+            ``_actor_backend_enable_move`` wins when set. Otherwise reads
+            ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE`` on every call (not cached).
+
+    Returns:
+        Whether intermediate blocks are moved. Only takes effect on the
+        actor-only backend.
+    """
+    if data_context._actor_backend_enable_move is not None:
+        return data_context._actor_backend_enable_move
+    return env_bool("RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE", False)
