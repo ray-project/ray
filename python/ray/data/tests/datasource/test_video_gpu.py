@@ -112,10 +112,8 @@ def test_read_videos_on_gpu_matches_cpu(
 
 
 def test_read_videos_on_gpu_reads_every_file(ray_start_regular_shared, videos):
-    # Eight read tasks, four to a GPU, with workers reused as the docs suggest.
-    ds = ray.data.read_videos(
-        [videos["h264"]] * 8, decode_device="cuda", num_gpus=0.25, max_calls=0
-    )
+    # Eight read tasks, four to a GPU, on reused workers.
+    ds = ray.data.read_videos([videos["h264"]] * 8, decode_device="cuda", num_gpus=0.25)
 
     expected = pd.DataFrame({"frame_index": list(range(NUM_FRAMES)) * 8})
     assert rows_same(ds.select_columns(["frame_index"]).to_pandas(), expected)
