@@ -1795,7 +1795,7 @@ pygments==2.18.0
     #   knack
     #   nbconvert
     #   rich
-pyiceberg==0.11.0 ; python_version < "3.14"
+pyiceberg==0.12.0 ; python_version < "3.15"
     # via -r python/requirements/ml/data-test-requirements.txt
 pyjwt==2.15.1
     # via
