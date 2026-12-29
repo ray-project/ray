@@ -399,6 +399,15 @@ WebDataset
 
    read_webdataset
 
+XML
+^^^
+
+.. autosummary::
+   :nosignatures:
+   :toctree: doc/
+
+   read_xml
+
 Zarr
 ^^^^
 

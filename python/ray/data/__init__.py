@@ -86,6 +86,7 @@ from ray.data.read_api import (  # noqa: F401
     read_unity_catalog,
     read_videos,
     read_webdataset,
+    read_xml,
     read_zarr,
 )
 from ray.data.catalog import (
@@ -216,6 +217,7 @@ __all__ = [
     "read_videos",
     "read_zarr",
     "read_webdataset",
+    "read_xml",
     "CatalogAccessMode",
     "Catalog",
     "ReaderFormat",

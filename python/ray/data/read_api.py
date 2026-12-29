@@ -3154,6 +3154,197 @@ def read_text(
     )
 
 
+_XML_FILE_EXTENSIONS = ["xml", "xml.gz", "xml.br", "xml.zst", "xml.lz4"]
+
+
+@PublicAPI(stability="alpha")
+def read_xml(
+    paths: Union[str, List[str]],
+    *,
+    record_tag: str,
+    filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    arrow_open_stream_args: Optional[Dict[str, Any]] = None,
+    partition_filter: Optional[PathPartitionFilter] = None,
+    partitioning: Optional[Partitioning] = None,
+    include_paths: bool = False,
+    ignore_missing_paths: bool = False,
+    file_extensions: Optional[List[str]] = _XML_FILE_EXTENSIONS,
+    shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+    concurrency: Optional[int] = None,
+    override_num_blocks: Optional[int] = None,
+    num_cpus: Optional[float] = None,
+    num_gpus: Optional[float] = None,
+    memory: Optional[float] = None,
+    # Advanced Ray remote parameters
+    label_selector: Optional[Dict[str, str]] = None,
+    fallback_strategy: Optional[List[Dict[str, Any]]] = None,
+    max_calls: Optional[int] = None,
+    resources: Optional[Dict[str, float]] = None,
+    accelerator_type: Optional[str] = None,
+    runtime_env: Optional[Dict[str, Any]] = None,
+) -> Dataset:
+    """Creates a :class:`~ray.data.Dataset` from XML files, one row per record.
+
+    A record is an element whose tag is ``record_tag``, anywhere in a file. An
+    element with that tag inside a record is part of that record. Each row has
+    these columns, all strings:
+
+    - ``@<name>`` for each attribute of the record, and ``#text`` for its text.
+    - ``<tag>`` for the text of each element inside the record,
+      ``<tag>.@<name>`` for its attributes, and ``<tag>.<child>`` for the
+      elements inside it, to any depth.
+
+    Ray Data strips leading and trailing whitespace from text, and counts the
+    text between an element's children as that element's text. A value a
+    record doesn't have, such as the text of an empty element, is ``None``.
+
+    When a tag occurs more than once under one parent, each column under it is
+    a list with one item per element, in the order of the file. Item ``i`` of
+    every such list comes from the same element, and is ``None`` when that
+    element lacks the value. Ray Data decides which columns are lists for each
+    block, from its records: once a tag repeats in any record of a block, its
+    columns are lists in every row of the block. A block is a file, or a part
+    of a file larger than ``DataContext.target_max_block_size``. A column that
+    is a list in one block and a string in another can't be combined, so the
+    read, or a later step that combines those blocks, fails with an error that
+    names the column.
+
+    Tags and attributes in a namespace keep the ``{uri}name`` form of
+    :mod:`xml.etree.ElementTree`, both in ``record_tag`` and in column names.
+    Each file's XML declaration or byte order mark gives its encoding, which
+    is UTF-8 when neither does. A file that isn't well-formed XML fails the
+    read with an error that names the file. To skip such files, set
+    ``max_errored_blocks`` on the :class:`~ray.data.context.DataContext`.
+    Ray Data then drops the rest of the failed read task, which can include
+    other files.
+
+    Note:
+        This function always uses the DataSourceV2 reader, whatever the
+        ``use_datasource_v2`` setting of :class:`~ray.data.context.DataContext`.
+
+    Note:
+        Ray Data parses each file as a stream with
+        :mod:`xml.etree.ElementTree`, which doesn't support XPath. If you read
+        XML from sources you don't trust, see the
+        `Python XML documentation <https://docs.python.org/3/library/xml.html>`_
+        for the attacks it resists.
+
+    Examples:
+        >>> import os
+        >>> import tempfile
+        >>> import ray
+        >>> path = os.path.join(tempfile.mkdtemp(), "books.xml")
+        >>> with open(path, "w") as f:
+        ...     _ = f.write(
+        ...         '<catalog>'
+        ...         '<book id="1"><title>Dune</title>'
+        ...         '<author><name>Frank Herbert</name></author></book>'
+        ...         '<book id="2"><title>Good Omens</title>'
+        ...         '<author><name>Terry Pratchett</name></author>'
+        ...         '<author><name>Neil Gaiman</name></author></book>'
+        ...         '</catalog>'
+        ...     )
+        >>> ds = ray.data.read_xml(path, record_tag="book")
+        >>> ds.schema()
+        Column       Type
+        ------       ----
+        @id          string
+        title        string
+        author.name  list<item: string>
+        >>> ds.take_all()  # doctest: +NORMALIZE_WHITESPACE
+        [{'@id': '1', 'title': 'Dune', 'author.name': ['Frank Herbert']},
+         {'@id': '2', 'title': 'Good Omens',
+          'author.name': ['Terry Pratchett', 'Neil Gaiman']}]
+
+    Args:
+        paths: A single file or directory, or a list of file or directory paths.
+            A list of paths can contain both files and directories.
+        record_tag: The tag of the elements to read as rows, such as ``"book"``.
+        filesystem: The PyArrow filesystem
+            implementation to read from. These filesystems are specified in the
+            `PyArrow docs <https://arrow.apache.org/docs/python/api/\
+            filesystems.html#filesystem-implementations>`_. Specify this parameter if
+            you need to provide specific configurations to the filesystem. By default,
+            the filesystem is automatically selected based on the scheme of the paths.
+            For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        arrow_open_stream_args: kwargs passed to
+            `pyarrow.fs.FileSystem.open_input_stream <https://arrow.apache.org/docs/\
+                python/generated/pyarrow.fs.FileSystem.html\
+                    #pyarrow.fs.FileSystem.open_input_stream>`_
+            when opening input files to read.
+        partition_filter: A
+            :class:`~ray.data.datasource.partitioning.PathPartitionFilter`. Use
+            with a custom callback to read only selected partitions of a dataset.
+        partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
+            that describes how paths are organized. Defaults to ``None``.
+        include_paths: If ``True``, include the path to each XML file. File paths are
+            stored in the ``'path'`` column.
+        ignore_missing_paths: If ``True``, ignores any file or directory paths in
+            ``paths`` that are not found. Defaults to ``False``.
+        file_extensions: A list of file extensions to filter files by. Defaults to
+            ``.xml`` files, uncompressed or compressed with gzip, Brotli,
+            Zstandard or LZ4.
+        shuffle: If setting to ``"files"``, randomly shuffle input files order
+            before read. If setting to :class:`~ray.data.FileShuffleConfig`, you can
+            pass a seed to shuffle the input files. Defaults to not shuffle with
+            ``None``.
+        concurrency: The maximum number of Ray tasks to run concurrently. Set this
+            to control number of tasks to run concurrently. This doesn't change the
+            total number of tasks run or the total number of output blocks. By default,
+            concurrency is dynamically decided based on the available resources.
+        override_num_blocks: Override the number of output blocks from all read tasks.
+            By default, the number of output blocks is dynamically decided based on
+            input data size and available resources. You shouldn't manually set this
+            value in most cases.
+        num_cpus: The number of CPUs to reserve for each parallel read worker.
+        num_gpus: The number of GPUs to reserve for each parallel read worker. For
+            example, specify `num_gpus=1` to request 1 GPU for each parallel read
+            worker.
+        memory: The heap memory in bytes to reserve for each parallel read worker.
+        label_selector: Labels required on the node where each read task runs.
+        fallback_strategy: Alternative label requirements that Ray tries in order if
+            ``label_selector`` can't be satisfied.
+        max_calls: The maximum number of read tasks a worker runs before exiting.
+        resources: Custom resources to reserve for each read task, expressed as a
+            mapping from resource name to quantity.
+        accelerator_type: The accelerator type required for each read task.
+        runtime_env: The runtime environment to use for each read task.
+
+    Returns:
+        A :class:`~ray.data.Dataset` with one row per record of the XML files.
+    """  # noqa: E501
+    from ray.data._internal.datasource_v2.formats.xml.xml_datasource_v2 import (
+        XMLDatasourceV2,
+    )
+
+    datasource = XMLDatasourceV2(
+        _normalize_paths_to_strings(paths),
+        record_tag=record_tag,
+        filesystem=filesystem,
+        open_stream_args=arrow_open_stream_args,
+        partitioning=partitioning,
+        file_extensions=file_extensions,
+        ignore_missing_paths=ignore_missing_paths,
+        include_paths=include_paths,
+        shuffle=shuffle,
+    )
+    return _read_datasource_v2(
+        datasource,
+        parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+        num_cpus=num_cpus,
+        num_gpus=num_gpus,
+        memory=memory,
+        label_selector=label_selector,
+        fallback_strategy=fallback_strategy,
+        max_calls=max_calls,
+        resources=resources,
+        accelerator_type=accelerator_type,
+        runtime_env=runtime_env,
+        concurrency=concurrency,
+        partition_filter=partition_filter,
+    )
+
+
 @PublicAPI
 def read_avro(
     paths: Union[str, List[str]],
