@@ -8,9 +8,11 @@ import sys
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import ray
+from ray.data._internal.datasource_v2.formats.video.video_reader import VideoReader
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.util import (
@@ -117,6 +119,38 @@ def test_read_videos_on_gpu_reads_every_file(ray_start_regular_shared, videos):
 
     expected = pd.DataFrame({"frame_index": list(range(NUM_FRAMES)) * 8})
     assert rows_same(ds.select_columns(["frame_index"]).to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [pytest.param({}, id="every_frame"), pytest.param({"fps": 1}, id="fps")]
+)
+def test_read_videos_on_gpu_counts_frames_like_cpu(
+    ray_start_regular_shared, videos, kwargs
+):
+    # Keeping only frame indices, as `count()` does, takes them from the frame
+    # count exact seek mode makes when the decoder opens.
+    gpu = ray.data.read_videos(
+        videos["hevc_open_gop"], decode_device="cuda", num_gpus=0.25, **kwargs
+    )
+    cpu = ray.data.read_videos(videos["hevc_open_gop"], **kwargs)
+
+    assert gpu.count() == cpu.count()
+    assert rows_same(
+        gpu.select_columns(["frame_index"]).to_pandas(),
+        cpu.select_columns(["frame_index"]).to_pandas(),
+    )
+
+
+def test_video_reader_on_gpu_stops_decoding_at_the_limit(videos):
+    path = videos["h264"]
+    reader = VideoReader(
+        columns=["frame", "frame_index"], limit=2, decode_device="cuda"
+    )
+
+    with pa.input_stream(path) as stream:
+        first = next(reader._read_stream(stream, path))
+
+    assert first.column("frame_index").to_pylist() == [0, 1]
 
 
 def test_read_videos_on_gpu_rejects_unsupported_video(
