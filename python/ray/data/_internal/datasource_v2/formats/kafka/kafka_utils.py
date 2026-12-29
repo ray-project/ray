@@ -23,6 +23,7 @@ from typing import (
     Set,
     Tuple,
     Union,
+    cast,
 )
 
 import pyarrow as pa
@@ -622,18 +623,20 @@ def _read_partition(
                 continue
 
             for msg in msgs:
-                if msg.error():
+                err = msg.error()
+                if err is not None:
                     # In confluent-kafka, errors are delivered
                     # as messages. Only skip partition EOF
                     # events, raise others.
-                    err = msg.error()
                     if err.code() == KafkaError._PARTITION_EOF:
                         continue
                     raise KafkaException(err)
 
+                # Every message without an error has an offset.
+                offset = cast(int, msg.offset())
                 # Stop once we reached the end offset
                 # (exclusive).
-                if msg.offset() >= resolved_end:
+                if offset >= resolved_end:
                     partition_done = True
                     break
 
@@ -642,7 +645,7 @@ def _read_partition(
                 headers_dict = dict(headers_list)
                 records.append(
                     {
-                        "offset": msg.offset(),
+                        "offset": offset,
                         "key": msg.key(),
                         "value": msg.value(),
                         "topic": msg.topic(),
@@ -653,7 +656,7 @@ def _read_partition(
                     }
                 )
 
-                next_offset = msg.offset() + 1
+                next_offset = offset + 1
 
                 if len(records) >= KAFKA_BATCH_SIZE_FOR_YIELD:
                     yield pa.Table.from_pylist(records)
