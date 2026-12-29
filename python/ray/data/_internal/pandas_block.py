@@ -972,6 +972,11 @@ class PandasBlockAccessor(TableBlockAccessor):
 
         # Evaluate the expression to get a boolean mask
         mask = eval_expr(predicate_expr, self._table)
+        if isinstance(mask, pd.Series) and mask.hasnans:
+            # A null predicate keeps no row, as on Arrow blocks. pandas can't
+            # mask with None in an object column, which is how Arrow-backed
+            # expressions return a nullable bool.
+            mask = mask.astype("boolean").fillna(False)
 
         # Use pandas boolean indexing
         return self._table[mask]
