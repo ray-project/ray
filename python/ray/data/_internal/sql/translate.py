@@ -162,7 +162,7 @@ class _Scope:
             f"clause, which has {[t.name for t in self.tables]}."
         )
 
-    def resolve(self, node: exp.Expression) -> Optional[Expr]:
+    def resolve(self, node: exp.Expr) -> Optional[Expr]:
         if not isinstance(node, exp.Column):
             return None
         check_args(node, ("this", "table"))
@@ -296,7 +296,7 @@ def _join(
     if join_type is None or on is None:
         raise unsupported(join)
     keys: List[Tuple[str, str]] = []
-    others: List[exp.Expression] = []
+    others: List[exp.Expr] = []
     for condition in on.flatten() if isinstance(on, exp.And) else [on]:
         pair = _key_pair(condition, scope, left_columns)
         if pair is None:
@@ -331,7 +331,7 @@ def _join(
 
 
 def _key_pair(
-    condition: exp.Expression, scope: _Scope, left_columns: Set[str]
+    condition: exp.Expr, scope: _Scope, left_columns: Set[str]
 ) -> Optional[Tuple[str, str]]:
     """Return the left and right key columns that a join condition compares.
 
@@ -427,7 +427,7 @@ def _aggregate(
         ds = ds.with_columns(computed)
     ds = ds.groupby(list(keys.values()) or None).aggregate(*aggregates.values())
 
-    def resolve(node: exp.Expression) -> Optional[Expr]:
+    def resolve(node: exp.Expr) -> Optional[Expr]:
         if isinstance(node, exp.AggFunc):
             return col(aggregates[_canonical(node, scope.resolve)].name)
         canonical = _canonical(node, scope.resolve)

@@ -13,7 +13,7 @@ DIALECT = "duckdb"
 
 # Called on every node before it's translated. Returns the expression for a
 # node the caller binds itself, such as a column reference, or None.
-Resolver = Callable[[exp.Expression], Optional[Expr]]
+Resolver = Callable[[exp.Expr], Optional[Expr]]
 
 _CAST_TYPES = {
     exp.DataType.Type.TINYINT: pa.int8(),
@@ -187,7 +187,7 @@ def _unary(op: Callable[[Expr], Expr]) -> _Translation:
 
 # Each node type maps to the arguments it may set and its translation. A node
 # that sets any other argument, such as `BETWEEN SYMMETRIC`, is unsupported.
-_TRANSLATIONS: Dict[Type[exp.Expression], _Translation] = {
+_TRANSLATIONS: Dict[Type[exp.Expr], _Translation] = {
     exp.Literal: (("this", "is_string"), lambda node, t: _literal(node)),
     exp.Boolean: (("this",), lambda node, t: lit(bool(node.this))),
     exp.Null: ((), lambda node, t: lit(None)),
@@ -242,7 +242,7 @@ _TRANSLATIONS: Dict[Type[exp.Expression], _Translation] = {
 }
 
 
-def to_expr(node: exp.Expression, resolve: Resolver) -> Expr:
+def to_expr(node: exp.Expr, resolve: Resolver) -> Expr:
     """Translate a sqlglot scalar expression into a Ray Data expression.
 
     Args:
