@@ -27,17 +27,18 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
     MCAPSelection,
     TimeRange,
 )
-from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data.tests.unit.datasource_v2.mcap_testing import (
     BASE_TIME,
     STEP,
     SeekLog,
+    as_read_task,
     chunks_read,
     infer_schema,
     list_manifests,
     mixed_encoding_messages,
     read_all,
     round_robin_messages,
+    scanner_for,
     summary_of,
     without_summary_records,
     write_corrupt_chunk,
@@ -741,7 +742,7 @@ def test_json_past_the_sample_with_a_clashing_type_fails_where_combined(tmp_path
 
 def test_mixed_json_types_in_one_task_are_refused(tmp_path):
     """JSON values Arrow cannot type together fall back to pickled objects, which
-    the reader refuses. Read tasks run with unpickling forbidden, so mirror that.
+    a read refuses.
     """
     path = os.path.join(tmp_path, "mixed.mcap")
     write_mcap(
@@ -751,10 +752,11 @@ def test_mixed_json_types_in_one_task_are_refused(tmp_path):
     )
     datasource = MCAPDatasourceV2([path])
 
-    with forbid_untrusted_unpickling(), pytest.raises(
-        ValueError, match="arrow_pickled_object"
-    ):
-        read_all(datasource, list_manifests(datasource)[0])
+    reader = scanner_for(datasource).create_reader()
+    read_task = as_read_task(list_manifests(datasource)[0])
+
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(reader.read(read_task))
 
 
 if __name__ == "__main__":

@@ -75,7 +75,6 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
 )
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import iterate_with_retry
 from ray.data.datasource.partitioning import Partitioning, PathPartitionParser
 from ray.util.annotations import DeveloperAPI
@@ -435,7 +434,7 @@ class MCAPReader(Reader[FileManifest]):
 
     def _project(self, table: pa.Table) -> pa.Table:
         """Apply the projection, keeping the row count of a table left without
-        columns, and refuse pickled-object columns."""
+        columns."""
         num_rows = table.num_rows
         if self._columns is not None:
             produced = set(table.column_names)
@@ -444,10 +443,6 @@ class MCAPReader(Reader[FileManifest]):
                 table = table.append_column(
                     _BATCH_SIZE_PRESERVING_STUB_COL_NAME, pa.nulls(num_rows)
                 )
-        # A JSON payload Arrow cannot type falls back to Ray's pickled-object
-        # extension. Unpickling runs arbitrary code, so such a column is refused
-        # unless the user opted in, as in every other datasource.
-        raise_on_pickle_object_columns(table)
         return table
 
     def _append_partition_columns(

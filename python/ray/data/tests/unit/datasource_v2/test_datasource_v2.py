@@ -21,6 +21,8 @@ from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
+from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data._internal.untrusted_unpickling import UntrustedUnpicklingError
 from ray.data.read_api import _read_datasource_v2
 
 _SCHEMA = pa.schema([("x", pa.int64())])
@@ -162,6 +164,25 @@ def test_read_forwards_file_source_members():
     list_files_op = ds._logical_plan.dag.input_dependencies[0]
     assert isinstance(list_files_op.filesystem, pafs.LocalFileSystem)
     assert isinstance(source.scanner.filesystem, pafs.LocalFileSystem)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pa.schema([("x", ArrowPythonObjectType())]),
+        pa.schema([("x", pa.struct([("y", pa.list_(ArrowPythonObjectType()))]))]),
+    ],
+    ids=["top_level", "nested"],
+)
+def test_read_refuses_a_pickled_object_schema_from_any_source(schema):
+    # The source builds its schema from table metadata, which no footer check
+    # sees. Planning refuses it without the source checking anything itself.
+    class _PickledSchemaSource(_MetadataSource):
+        def infer_schema(self, sample) -> pa.Schema:
+            return schema
+
+    with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
+        _plan_read(_PickledSchemaSource())
 
 
 def test_read_rejects_direct_base_subclass():

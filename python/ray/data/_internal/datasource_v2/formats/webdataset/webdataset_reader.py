@@ -83,6 +83,11 @@ class WebDatasetReader(Reader[FileManifest]):
     Each shard is read sequentially from start to end.
     """
 
+    # A decoded value Arrow can't type (a PIL image, for example) becomes a
+    # pickled-object column. Ray pickles it here from the decoded value; the
+    # shard's own pickles stay behind ``allow_unsafe_deserialization``.
+    emits_python_objects = True
+
     def __init__(
         self,
         *,

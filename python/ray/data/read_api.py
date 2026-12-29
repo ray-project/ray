@@ -569,6 +569,9 @@ def _read_datasource_v2(
     from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
         PartitionHints,
     )
+    from ray.data._internal.object_extensions.arrow import (
+        raise_on_pickle_object_schema,
+    )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
     ctx = DataContext.get_current()
@@ -672,6 +675,11 @@ def _read_datasource_v2(
             planning_num_rows = inference.num_rows
         else:
             schema = datasource.infer_schema(sample)
+        # Whatever the schema was built from (file footers, a table log, a
+        # catalog), it becomes the read schema, and a reader casts the files'
+        # plain bytes to it. ``None`` means the read blocks define the schema.
+        if schema is not None:
+            raise_on_pickle_object_schema(schema)
     schema_elapsed = (
         time.perf_counter() - schema_started if schema_started is not None else None
     )
@@ -7271,6 +7279,15 @@ def read_delta(
     # versions (1.6.4 to 1.6.6) don't reject the table either, so the columns
     # would read back as nulls.
     check_column_mapping(dt.metadata().configuration)
+    import pyarrow as pa
+
+    from ray.data._internal.object_extensions.arrow import (
+        raise_on_pickle_object_schema,
+    )
+
+    # The log's schema becomes the read schema, and no footer check sees it.
+    with forbid_untrusted_unpickling():
+        raise_on_pickle_object_schema(pa.schema(dt.schema().to_arrow()))
     partition_filter_kwargs = (
         _delta_partition_filter_kwargs(dt, partition_filters)
         if partition_filters is not None

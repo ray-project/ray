@@ -110,7 +110,6 @@ from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnit,
     ReadUnitFragment,
 )
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import NumBytes, RetryingPyFileSystem
 from ray.data.datasource.file_based_datasource import _decompress_snappy
 
@@ -426,11 +425,6 @@ class LineChunkableFileReader(FileReader):
             if physical_schema.get_field_index(name) == -1
         ]
         return pa.schema(list(physical_schema) + missing_fields)
-
-    @override
-    def _on_batch_read(self, table: pa.Table) -> None:
-        super()._on_batch_read(table)
-        raise_on_pickle_object_columns(table)
 
     def _make_chunk_fragment(
         self, lines: memoryview, *, starts_at_file_start: bool, path: str
