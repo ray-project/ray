@@ -69,6 +69,11 @@ def test_otherwise_finishes_the_builder():
             "otherwise",
             id="unfinished_default",
         ),
+        pytest.param(
+            lambda: col("a") + when(col("a") > 0, 1),
+            "otherwise",
+            id="unfinished_operand",
+        ),
     ],
 )
 def test_builder_rejects(build, match):

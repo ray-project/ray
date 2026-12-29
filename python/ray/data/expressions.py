@@ -1301,6 +1301,11 @@ class LiteralExpr(Expr):
     data_type: DataType = field(init=False)
 
     def __post_init__(self):
+        if isinstance(self.value, CaseBuilder):
+            raise TypeError(
+                "when(...) needs .otherwise(...) before it can be used as an "
+                "expression."
+            )
         # Infer the type from the value using DataType.infer_dtype
         inferred_dtype = DataType.infer_dtype(self.value)
 
@@ -1521,10 +1526,6 @@ class CaseBuilder:
 
 
 def _case_value(value: Any) -> Expr:
-    if isinstance(value, CaseBuilder):
-        raise TypeError(
-            "A when(...) used as a value needs .otherwise(...) to finish it."
-        )
     return value if isinstance(value, Expr) else LiteralExpr(value)
 
 

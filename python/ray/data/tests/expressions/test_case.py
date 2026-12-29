@@ -6,7 +6,10 @@ import pyarrow.parquet as pq
 import pytest
 
 import ray
-from ray.data._internal.logical.interfaces import LogicalPlan
+from ray.data._internal.logical.interfaces import (
+    LogicalOperatorSupportsProjectionPushdown,
+    LogicalPlan,
+)
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.util import rows_same
 from ray.data.expressions import col, when
@@ -95,7 +98,11 @@ def test_read_keeps_columns_case_uses(ray_start_regular_shared, tmp_path):
 
     plan = LogicalOptimizer().optimize(ds._logical_plan)
     assert isinstance(plan, LogicalPlan)
-    read = next(plan.dag.post_order_iter())
+    (read,) = [
+        op
+        for op in plan.dag.post_order_iter()
+        if isinstance(op, LogicalOperatorSupportsProjectionPushdown)
+    ]
 
     assert read.infer_schema() == pa.schema([("a", pa.int64()), ("b", pa.string())])
     assert rows_same(ds.to_pandas(), pd.DataFrame({"c": ["x", "neg"]}))
