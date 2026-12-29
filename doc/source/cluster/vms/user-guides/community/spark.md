@@ -39,8 +39,9 @@ if __name__ == "__main__":
     # Set up a ray cluster on this spark application, it creates a background
     # spark job that each spark task launches one ray worker node.
     # ray head node is launched in spark application driver side.
-    # Resources (CPU / GPU / memory) allocated to each ray worker node is equal
-    # to resources allocated to the corresponding spark task.
+    # Resources (CPU / GPU / memory) allocated to each ray worker node are
+    # those of one spark executor, or of one spark task if spark can't use
+    # stage scheduling. See "How Ray on Spark sizes Ray worker nodes" below.
     setup_ray_cluster(max_worker_nodes=MAX_NUM_WORKER_NODES)
 
     # You can any ray application code here, the ray application will be executed
