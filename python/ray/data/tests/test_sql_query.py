@@ -286,6 +286,14 @@ def _rows(names, **columns):
             [],
             id="aggregate_of_empty_input",
         ),
+        # An aggregate's hidden name doesn't collide with a group key that has
+        # it.
+        pytest.param(
+            "SELECT __sql_agg_0, COUNT(*) AS n FROM reserved GROUP BY __sql_agg_0 "
+            "ORDER BY 1",
+            [{"__sql_agg_0": "a", "n": 1}, {"__sql_agg_0": "b", "n": 1}],
+            id="hidden_aggregate_name",
+        ),
     ],
 )
 def test_ordered_query(tables, query, expected):

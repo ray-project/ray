@@ -1,5 +1,6 @@
 """Translate a SQL query into Ray Data Dataset operations."""
 
+import functools
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Type
 
@@ -39,6 +40,7 @@ _AGGREGATES: Dict[Type[exp.Expr], Callable[..., AggregateFn]] = {
     exp.Max: Max,
     exp.Stddev: Std,
     exp.StddevSamp: Std,
+    exp.StddevPop: functools.partial(Std, ddof=0),
 }
 
 
@@ -262,14 +264,18 @@ def _aggregate(
                 keys[canonical] = column_for(node, "__sql_group_")
 
     aggregates: Dict[str, AggregateFn] = {}
+
+    def aggregate_name() -> str:
+        taken = [*keys.values(), *(a.name for a in aggregates.values())]
+        return _unused("__sql_agg_", taken)
+
     for call in _aggregate_calls(select):
         canonical = _canonical(call, scope.resolve)
         if canonical not in aggregates:
-            name = f"__sql_agg_{len(aggregates)}"
-            aggregates[canonical] = _aggregate_fn(call, name, column_for)
+            aggregates[canonical] = _aggregate_fn(call, aggregate_name(), column_for)
     if not aggregates:
         # GROUP BY without aggregates still needs one aggregation to group by.
-        aggregates[""] = Count(alias_name="__sql_agg_0")
+        aggregates[""] = Count(alias_name=aggregate_name())
 
     if computed:
         ds = ds.with_columns(computed)
@@ -336,9 +342,6 @@ def _aggregate_fn(
         return Count(
             column_for(argument, "__sql_arg_"), ignore_nulls=True, alias_name=name
         )
-    if isinstance(call, exp.StddevPop):
-        check_args(call, ("this",))
-        return Std(column_for(call.this, "__sql_arg_"), ddof=0, alias_name=name)
     aggregation = _AGGREGATES.get(type(call))
     if aggregation is None or isinstance(call.this, exp.Distinct):
         raise unsupported(call)
