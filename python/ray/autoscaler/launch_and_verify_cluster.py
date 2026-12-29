@@ -542,66 +542,75 @@ def run_ray_commands(
     provider_type = config_yaml.get("provider", {}).get("type")
     if provider_type == "azure":
         azure_authenticate()
-    print("======================================")
-    print("Starting new cluster...")
-    cmd = ["ray", "up", "-v", "-y"]
-    if no_config_cache:
-        cmd.append("--no-config-cache")
-    cmd.append(str(cluster_config))
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
+
+    # Whatever happens from here on, the cluster is torn down before this returns:
+    # `ray up` can fail after it has launched the head node, and nothing else
+    # owns that node.
+    verified = False
     try:
-        subprocess.run(cmd, check=True, capture_output=True, env=env)
-    except subprocess.CalledProcessError as e:
-        print(e.output)
-        # print stdout and stderr
-        print(f"stdout:\n{e.stdout.decode('utf-8')}")
-        print(f"stderr:\n{e.stderr.decode('utf-8')}")
-        raise e
-
-    print("======================================")
-    print("Verifying Ray is running...")
-
-    success = False
-    count = 0
-    while count < retries:
+        print("======================================")
+        print("Starting new cluster...")
+        cmd = ["ray", "up", "-v", "-y"]
+        if no_config_cache:
+            cmd.append("--no-config-cache")
+        cmd.append(str(cluster_config))
         try:
-            cmd = [
-                "ray",
-                "exec",
-                "-v",
-                str(cluster_config),
-                (
-                    'python -c \'import ray; ray.init("localhost:6379");'
-                    + f" assert len(ray.nodes()) >= {num_expected_nodes}'"
-                ),
-            ]
-            if no_config_cache:
-                cmd.append("--no-config-cache")
-            subprocess.run(cmd, check=True, env=env)
-            success = True
-            break
-        except subprocess.CalledProcessError:
-            count += 1
-            print(f"Verification failed. Retry attempt {count} of {retries}...")
-            time.sleep(60)
+            subprocess.run(cmd, check=True, capture_output=True, env=env)
+        except subprocess.CalledProcessError as e:
+            print(e.output)
+            # print stdout and stderr
+            print(f"stdout:\n{e.stdout.decode('utf-8')}")
+            print(f"stderr:\n{e.stderr.decode('utf-8')}")
+            raise e
 
-    if not success:
         print("======================================")
-        print(
-            f"Error: Verification failed after {retries} attempts. Cleaning up cluster "
-            "before exiting..."
-        )
-        print_head_node_diagnostics(cluster_config, env)
-        cleanup_cluster(config_yaml, cluster_config)
+        print("Verifying Ray is running...")
+
+        count = 0
+        while count < retries:
+            try:
+                cmd = [
+                    "ray",
+                    "exec",
+                    "-v",
+                    str(cluster_config),
+                    (
+                        'python -c \'import ray; ray.init("localhost:6379");'
+                        + f" assert len(ray.nodes()) >= {num_expected_nodes}'"
+                    ),
+                ]
+                if no_config_cache:
+                    cmd.append("--no-config-cache")
+                subprocess.run(cmd, check=True, env=env)
+                verified = True
+                break
+            except subprocess.CalledProcessError:
+                count += 1
+                print(f"Verification failed. Retry attempt {count} of {retries}...")
+                time.sleep(60)
+
+        if not verified:
+            print("======================================")
+            print(
+                f"Error: Verification failed after {retries} attempts. Cleaning up "
+                "cluster before exiting..."
+            )
+            print_head_node_diagnostics(cluster_config, env)
+            sys.exit(1)
+
         print("======================================")
-        print("Exiting script.")
-        sys.exit(1)
-
-    print("======================================")
-    print("Ray verification successful.")
-
-    cleanup_cluster(config_yaml, cluster_config)
+        print("Ray verification successful.")
+    finally:
+        try:
+            cleanup_cluster(config_yaml, cluster_config)
+        except Exception:
+            # A cleanup failure fails a run that was otherwise passing. On a run
+            # that already failed, report it and keep the original error.
+            if verified:
+                raise
+            traceback.print_exc()
 
     print("======================================")
     print("Finished executing script successfully.")

@@ -152,5 +152,56 @@ def test_find_local_ray_wheel_picks_job_python(monkeypatch, tmp_path):
     assert launcher.find_local_ray_wheel() == str(wheel)
 
 
+@pytest.mark.parametrize(
+    "failing_command, cleanup_fails, expected_error",
+    [
+        # A passing run.
+        (None, False, None),
+        # `ray up` can fail after it has launched the head node.
+        ("up", False, subprocess.CalledProcessError),
+        ("exec", False, SystemExit),
+        # A cleanup failure doesn't hide why the run failed...
+        ("up", True, subprocess.CalledProcessError),
+        ("exec", True, SystemExit),
+        # ...and fails a run that was passing.
+        (None, True, RuntimeError),
+    ],
+)
+def test_run_ray_commands_always_cleans_up(
+    failing_command, cleanup_fails, expected_error, monkeypatch
+):
+    def run(cmd, **kwargs):
+        if cmd[1] == failing_command:
+            raise subprocess.CalledProcessError(1, cmd, output=b"out", stderr=b"err")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    cleanups = []
+
+    def cleanup_cluster(config_yaml, cluster_config):
+        cleanups.append(cluster_config)
+        if cleanup_fails:
+            raise RuntimeError("ray down failed")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(launcher, "print_head_node_diagnostics", lambda *args: None)
+    monkeypatch.setattr(launcher, "cleanup_cluster", cleanup_cluster)
+
+    def run_ray_commands():
+        launcher.run_ray_commands(
+            {"provider": {"type": "aws"}},
+            "cluster.yaml",
+            retries=2,
+            no_config_cache=False,
+        )
+
+    if expected_error is None:
+        run_ray_commands()
+    else:
+        with pytest.raises(expected_error):
+            run_ray_commands()
+    assert cleanups == ["cluster.yaml"]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
