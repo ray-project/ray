@@ -50,6 +50,14 @@ Dask
 
    Dataset.to_dask
 
+Delta Lake
+^^^^^^^^^^
+
+.. autosummary::
+   :nosignatures:
+
+   Dataset.write_delta
+
 Iceberg
 ^^^^^^^
 
@@ -73,6 +81,14 @@ JSON
    :nosignatures:
 
    Dataset.write_json
+
+Kafka
+^^^^^
+
+.. autosummary::
+   :nosignatures:
+
+   Dataset.write_kafka
 
 Lance
 ^^^^^
