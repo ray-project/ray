@@ -22,7 +22,10 @@ def test_execution_timeout_fails_a_long_execution(ray_start_regular):
     ds = ray.data.range(1).map(hang)
     ds.context.execution_timeout_s = 2
     start = time.perf_counter()
-    with pytest.raises(ExecutionTimeoutError, match="execution_timeout_s"):
+    with pytest.raises(
+        ExecutionTimeoutError,
+        match=r"(?s)execution_timeout_s.*Operators still running:.*Map\(hang\)",
+    ):
         ds.take_all()
     assert time.perf_counter() - start < 60
 

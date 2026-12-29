@@ -39,7 +39,11 @@ from ray.data._internal.execution.interfaces import (
 )
 from ray.data._internal.execution.lineage_tracker import LineageTracker
 from ray.data._internal.execution.metadata_fetcher import make_metadata_fetcher
-from ray.data._internal.execution.no_progress_guard import NoProgressGuard
+from ray.data._internal.execution.no_progress_guard import (
+    NoProgressGuard,
+    check_timeout_setting,
+    running_operators_lines,
+)
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
@@ -378,6 +382,8 @@ class StreamingExecutor(Executor, threading.Thread):
             self._callbacks = []
 
         self._initial_stats = initial_stats
+        self._execution_timeout_s = self._data_context.execution_timeout_s
+        check_timeout_setting("execution_timeout_s", self._execution_timeout_s)
         self._start_time = time.perf_counter()
 
         if logger.isEnabledFor(logging.DEBUG):
@@ -502,12 +508,6 @@ class StreamingExecutor(Executor, threading.Thread):
             self._topology,
             self._data_context.execution_no_progress_timeout_s,
         )
-        self._execution_timeout_s = self._data_context.execution_timeout_s
-        if self._execution_timeout_s == 0:
-            raise ValueError(
-                "execution_timeout_s must be positive, or -1 to disable the "
-                "timeout. Zero would fail every execution as soon as it started."
-            )
 
         self._has_op_completed = dict.fromkeys(self._topology, False)
 
@@ -962,7 +962,7 @@ class StreamingExecutor(Executor, threading.Thread):
         # Check until all oprators have completed.
         should_continue = not all(op.has_completed() for op in topology)
         self._no_progress_guard.check()
-        self._check_execution_timeout()
+        self._check_execution_timeout(topology)
 
         if should_continue and self._made_no_progress(
             topology, completed, num_dispatched
@@ -970,18 +970,27 @@ class StreamingExecutor(Executor, threading.Thread):
             self._scheduler_wakeup.wait(WAIT_FOR_TASK_COMPLETION_TIMEOUT_S)
         return should_continue
 
-    def _check_execution_timeout(self) -> None:
+    def _check_execution_timeout(self, topology: Topology) -> None:
         """Raise ``ExecutionTimeoutError`` once the execution has run longer than
         ``DataContext.execution_timeout_s``."""
         elapsed_s = time.perf_counter() - self._start_time
-        if 0 < self._execution_timeout_s <= elapsed_s:
-            raise ExecutionTimeoutError(
-                f"Dataset {self._dataset_id} ran for {elapsed_s:.0f}s, longer "
-                f"than its time limit of {self._execution_timeout_s:.0f}s "
-                "(DataContext.execution_timeout_s). To raise the limit for this "
-                "Dataset, set `ds.context.execution_timeout_s = <seconds>`, or set "
-                "it to -1 to disable it."
-            )
+        if not 0 < self._execution_timeout_s <= elapsed_s:
+            return
+        lines = [
+            f"Dataset {self._dataset_id} ran for {elapsed_s:.0f}s, longer than "
+            f"its time limit of {self._execution_timeout_s:.0f}s "
+            "(DataContext.execution_timeout_s)."
+        ]
+        lines.extend(running_operators_lines(topology))
+        lines.append(
+            "To raise the limit for this Dataset, set "
+            "`ds.context.execution_timeout_s = <seconds>`, or set it to -1 to "
+            "disable. To change the default, set "
+            "`DataContext.get_current().execution_timeout_s` before creating a "
+            "Dataset, or set RAY_DATA_EXECUTION_TIMEOUT_S before starting the "
+            "process."
+        )
+        raise ExecutionTimeoutError("\n".join(lines))
 
     def _get_operator_progress_extra(self, op_state: OpState) -> str:
         return ""

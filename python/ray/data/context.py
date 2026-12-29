@@ -977,7 +977,8 @@ class DataContext:
             clock starts when the execution starts and runs until every operator
             finishes, including time spent waiting for cluster capacity or for a
             slow consumer. Each execution of the Dataset starts a new clock. Set
-            to -1 to disable, which is the default.
+            to -1 to disable. Defaults to -1, or the
+            ``RAY_DATA_EXECUTION_TIMEOUT_S`` environment variable if set.
         output_backpressure_guard_release_interval_s: Per-operator minimum interval
             in seconds between successive ``OutputBackpressureGuard`` releases. The
             guard exists as a liveness escape hatch: when the resource allocator
