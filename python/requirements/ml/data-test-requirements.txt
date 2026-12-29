@@ -12,6 +12,8 @@ google-cloud-core
 google-cloud-bigquery-storage
 google-api-core
 webdataset
+# Dataset.map_sql, which imports it only when called.
+duckdb
 raydp==1.7.0b20250423.dev0; python_version < '3.14'
 pylance
 delta-sharing
