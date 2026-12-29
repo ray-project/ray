@@ -160,11 +160,28 @@ class SegmentTree:
         assert 0 <= idx < self.capacity
         return self.value[idx + self.capacity]
 
+    def double_capacity(self) -> None:
+        """Doubles the tree's capacity. All values keep their indices."""
+        values = self.value[self.capacity :]
+        self.capacity *= 2
+        self.value = [self.neutral_element] * (2 * self.capacity)
+        self.value[self.capacity : self.capacity + len(values)] = values
+        # Recalculate all reduction values bottom-up.
+        for idx in range(self.capacity - 1, 0, -1):
+            self.value[idx] = self.operation(
+                self.value[2 * idx], self.value[2 * idx + 1]
+            )
+
     def get_state(self):
         return self.value
 
     def set_state(self, state):
-        assert len(state) == self.capacity * 2
+        # The state may come from a tree that has grown (see `double_capacity`).
+        capacity = len(state) // 2
+        assert (
+            len(state) % 2 == 0 and capacity > 0 and capacity & (capacity - 1) == 0
+        ), "State must hold 2 * capacity values, with capacity a power of 2!"
+        self.capacity = capacity
         self.value = state
 
 

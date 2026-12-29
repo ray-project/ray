@@ -143,6 +143,41 @@ class TestMultiAgentPrioritizedEpisodeReplayBuffer(unittest.TestCase):
             self.assertTrue(buffer.get_num_timesteps(module_id) == 91)
             self.assertTrue(buffer.get_added_timesteps(module_id) == 424)
 
+    def test_agents_sharing_a_module(self):
+        """Tests filling the buffer when several agents map to the same module.
+
+        The capacity counts env steps, but the module's segment trees hold one node per
+        agent step. They are created with 256 nodes for a capacity of 100.
+        """
+        agent_ids = [f"agent_{i}" for i in range(4)]
+        buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100)
+        for i in range(20):
+            episode = MultiAgentEpisode(
+                id_=str(i),
+                observations=[dict.fromkeys(agent_ids, 0.0)],
+                infos=[{agent_id: {} for agent_id in agent_ids}],
+                agent_module_ids=dict.fromkeys(agent_ids, "shared"),
+            )
+            for t in range(10):
+                episode.add_env_step(
+                    observations=dict.fromkeys(agent_ids, float(t + 1)),
+                    actions=dict.fromkeys(agent_ids, 0),
+                    rewards=dict.fromkeys(agent_ids, 1.0),
+                    infos={agent_id: {} for agent_id in agent_ids},
+                )
+            buffer.add(episode)
+        self.assertEqual(buffer.get_num_timesteps(), 100)
+        self.assertEqual(buffer.get_num_timesteps("shared"), 400)
+        self.assertEqual(buffer._module_to_sum_segment["shared"].sum(), 400.0)
+        buffer.sample(batch_size_B=16, n_step=1)
+        buffer.update_priorities(np.array([0.5] * 16), "shared")
+
+        # A buffer with grown trees can be saved and restored.
+        restored = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100)
+        restored.set_state(buffer.get_state())
+        self.assertEqual(restored.get_num_timesteps("shared"), 400)
+        restored.sample(batch_size_B=16, n_step=1)
+
     def test_buffer_independent_sample_logic(self):
         """Samples independently from the multi-agent buffer."""
         buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=10000)

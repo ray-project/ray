@@ -35,6 +35,27 @@ class TestSegmentTree(unittest.TestCase):
         assert np.isclose(tree.sum(2), 3.0)
         assert np.isclose(tree.sum(1, 2), 0.0)
 
+    def test_double_capacity(self):
+        values = [1.0, 2.0, 3.0, 4.0]
+        sum_tree, min_tree = SumSegmentTree(4), MinSegmentTree(4)
+        for i, value in enumerate(values):
+            sum_tree[i] = min_tree[i] = value
+        for tree in (sum_tree, min_tree):
+            tree.double_capacity()
+            self.assertEqual(tree.capacity, 8)
+            self.assertEqual([tree[i] for i in range(4)], values)
+        self.assertEqual(sum_tree.sum(), 10.0)
+        self.assertEqual(sum_tree.sum(1, 3), 5.0)
+        self.assertEqual(sum_tree.find_prefixsum_idx(6.5), 3)
+        self.assertEqual(min_tree.min(), 1.0)
+
+        # The new half of the tree can be used.
+        sum_tree[7] = 5.0
+        min_tree[7] = 0.5
+        self.assertEqual(sum_tree.sum(), 15.0)
+        self.assertEqual(sum_tree.find_prefixsum_idx(12.0), 7)
+        self.assertEqual(min_tree.min(), 0.5)
+
     def test_prefixsum_idx(self):
         tree = SumSegmentTree(4)
 

@@ -702,6 +702,10 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
             ``self._indices`.
         """
         # Get an index from the free nodes in the segment trees.
+        if not self._free_nodes:
+            self._free_nodes = self._grow_segment_trees(
+                self._sum_segment, self._min_segment
+            )
         idx = self._free_nodes.popleft()
         self._max_idx = idx if idx > self._max_idx else self._max_idx
         # Add the weight to the segments.
@@ -711,6 +715,30 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
         self._tree_idx_to_sample_idx[idx] = sample_index
         # Return the index.
         return idx
+
+    @staticmethod
+    def _grow_segment_trees(
+        sum_segment: SumSegmentTree, min_segment: MinSegmentTree
+    ) -> deque:
+        """Doubles the capacity of two segment trees without free nodes.
+
+        The trees run out of free nodes if the buffer overflows (e.g. the only
+        episode in the buffer grows beyond the buffer's capacity) or, for the trees
+        of a module, if several agents that share the module add timesteps.
+
+        Args:
+            sum_segment: The sum tree to grow.
+            min_segment: The min tree to grow. Must have the same capacity.
+
+        Returns:
+            The new free nodes.
+        """
+        old_capacity = sum_segment.capacity
+        sum_segment.double_capacity()
+        min_segment.double_capacity()
+        return deque(
+            range(old_capacity, sum_segment.capacity), maxlen=sum_segment.capacity
+        )
 
     def _num_remaining_episodes(self, new_eps: List[str], evicted_eps: List[str]):
         """Calculates the number of remaining episodes.
