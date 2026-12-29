@@ -991,8 +991,8 @@ class Pool:
         max_size: maximum number of actors. Defaults to ``processes`` when
             given, otherwise the current cluster CPU count.
         idle_timeout_s: seconds an actor above ``min_size`` may remain idle
-            before it is retired. Must be finite and non-negative. Defaults
-            to 60 seconds.
+            before it is retired. Must be a finite, non-negative number.
+            Booleans are not accepted. Defaults to 60 seconds.
     """
 
     def __init__(
@@ -1017,7 +1017,8 @@ class Pool:
         _validate_pool_size("min_size", min_size, 0)
         _validate_pool_size("max_size", max_size, 1)
         if idle_timeout_s is not None and (
-            not isinstance(idle_timeout_s, (int, float))
+            isinstance(idle_timeout_s, bool)
+            or not isinstance(idle_timeout_s, (int, float))
             or not math.isfinite(idle_timeout_s)
             or idle_timeout_s < 0
         ):

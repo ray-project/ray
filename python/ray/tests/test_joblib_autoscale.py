@@ -7,6 +7,7 @@ import sys
 import threading
 import weakref
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import joblib
 import pytest
@@ -419,6 +420,8 @@ def test_pool_can_be_collected_without_explicit_shutdown(shutdown_only, cpus):
         {"max_size": 0},
         {"min_size": -1, "max_size": 1},
         {"min_size": 2, "max_size": 1},
+        {"max_size": 1, "idle_timeout_s": True},
+        {"max_size": 1, "idle_timeout_s": False},
         {"max_size": 1, "idle_timeout_s": -1},
         {"max_size": 1, "idle_timeout_s": float("nan")},
         {"max_size": 1, "idle_timeout_s": float("inf")},
@@ -436,10 +439,11 @@ def test_pool_validates_capacity(monkeypatch, options):
 
 
 @pytest.mark.parametrize("maxtasksperchild", [0, -1, 1.5, True])
-def test_pool_validates_maxtasksperchild(maxtasksperchild):
+@patch.object(Pool, "_init_ray")
+def test_pool_validates_maxtasksperchild(init_ray, maxtasksperchild):
     with pytest.raises(ValueError, match="maxtasksperchild"):
         Pool(max_size=1, maxtasksperchild=maxtasksperchild)
-    assert not ray.is_initialized()
+    init_ray.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -451,10 +455,11 @@ def test_pool_validates_maxtasksperchild(maxtasksperchild):
         ("max_task_retries", 1),
     ],
 )
-def test_adjustable_pool_rejects_incompatible_actor_options(option, value):
+@patch.object(Pool, "_init_ray")
+def test_adjustable_pool_rejects_incompatible_actor_options(init_ray, option, value):
     with pytest.raises(ValueError, match=rf"{option}=.*got {value}"):
         Pool(max_size=1, ray_remote_args={option: value})
-    assert not ray.is_initialized()
+    init_ray.assert_not_called()
 
 
 def wait_for_signal(gate):
