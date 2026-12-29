@@ -26,17 +26,18 @@ from typing import (
 
 import pyarrow as pa
 
-from ray.data._internal.datasource.kafka_datasource import (
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
     KAFKA_MSG_SCHEMA,
     KafkaAuthConfig,
+    KafkaConnection,
     PerPartitionOffsets,
-    _build_consumer_config_for_read,
     _check_offset_partitions_exist,
     _list_topic_partitions,
     _partition_offset,
     _read_partition,
     _resolve_offsets,
     _validate_read_args,
+    partition_path,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
@@ -50,7 +51,6 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data._internal.util import _check_import
-from ray.data.context import DataContext
 
 if TYPE_CHECKING:
     from confluent_kafka import Consumer
@@ -73,11 +73,6 @@ _OFFSET_RANGE_SCHEMA = pa.schema(
 OffsetRange = Tuple[str, int, int, int]
 
 
-def partition_path(topic: str, partition: int) -> str:
-    """The manifest path, and read unit id, of one partition."""
-    return f"kafka://{topic}/{partition}"
-
-
 def offset_range_manifest(offset_range: OffsetRange) -> FileManifest:
     """A one-row manifest that tells a read task which offsets to read."""
     topic, partition, start, end = offset_range
@@ -98,39 +93,6 @@ def offset_range_manifest(offset_range: OffsetRange) -> FileManifest:
             schema=_OFFSET_RANGE_SCHEMA,
         ),
     )
-
-
-class KafkaConnection:
-    """What a task needs to open a consumer.
-
-    The consumer config can hold credentials, so ``repr`` shows none of it.
-    Ray Data exports scanner and indexer ``repr``s as operator metadata.
-    """
-
-    def __init__(
-        self,
-        bootstrap_servers: List[str],
-        kafka_auth_config: Optional[KafkaAuthConfig],
-        consumer_config: Optional[Dict[str, Any]],
-    ):
-        self._bootstrap_servers = bootstrap_servers
-        self._kafka_auth_config = kafka_auth_config
-        self._consumer_config = consumer_config
-
-    def consumer(self) -> "Consumer":
-        """Open a consumer. The caller closes it."""
-        from confluent_kafka import Consumer
-
-        return Consumer(
-            _build_consumer_config_for_read(
-                self._bootstrap_servers,
-                self._kafka_auth_config,
-                self._consumer_config,
-            )
-        )
-
-    def __repr__(self) -> str:
-        return "KafkaConnection(<hidden>)"
 
 
 def resolve_offset_ranges(
@@ -227,15 +189,9 @@ class KafkaIndexer(FileIndexer):
 class KafkaReader(Reader[FileManifest]):
     """Read each manifest row's offset range of one partition."""
 
-    def __init__(
-        self,
-        connection: KafkaConnection,
-        timeout_ms: Optional[int],
-        target_max_block_size: Optional[int],
-    ):
+    def __init__(self, connection: KafkaConnection, timeout_ms: Optional[int]):
         self._connection = connection
         self._timeout_ms = timeout_ms
-        self._target_max_block_size = target_max_block_size
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
         extra_columns = input_split.extra_columns
@@ -250,7 +206,6 @@ class KafkaReader(Reader[FileManifest]):
                     row[_START_OFFSET_COLUMN],
                     row[_END_OFFSET_COLUMN],
                     self._timeout_ms,
-                    self._target_max_block_size,
                 )
             finally:
                 consumer.close()
@@ -259,26 +214,15 @@ class KafkaReader(Reader[FileManifest]):
 class KafkaScanner(Scanner[FileManifest]):
     """Scan whole Kafka messages. Supports no pushdowns."""
 
-    def __init__(
-        self,
-        connection: KafkaConnection,
-        timeout_ms: Optional[int],
-        target_max_block_size: Optional[int],
-    ):
+    def __init__(self, connection: KafkaConnection, timeout_ms: Optional[int]):
         self._connection = connection
         self._timeout_ms = timeout_ms
-        self._target_max_block_size = target_max_block_size
 
     def read_schema(self) -> pa.Schema:
         return KAFKA_MSG_SCHEMA
 
     def create_reader(self) -> KafkaReader:
-        return KafkaReader(
-            self._connection, self._timeout_ms, self._target_max_block_size
-        )
-
-    def __repr__(self) -> str:
-        return "KafkaScanner()"
+        return KafkaReader(self._connection, self._timeout_ms)
 
 
 class KafkaDatasourceV2(DataSourceWithMetadata[FileManifest]):
@@ -334,7 +278,6 @@ class KafkaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         self._start_offset = start_offset
         self._end_offset = end_offset
         self._timeout_ms = timeout_ms
-        self._target_max_block_size = DataContext.get_current().target_max_block_size
 
     @property
     def paths(self) -> List[str]:
@@ -355,6 +298,4 @@ class KafkaDatasourceV2(DataSourceWithMetadata[FileManifest]):
     def create_scanner(
         self, schema: pa.Schema, filesystem=None, **options
     ) -> KafkaScanner:
-        return KafkaScanner(
-            self._connection, self._timeout_ms, self._target_max_block_size
-        )
+        return KafkaScanner(self._connection, self._timeout_ms)

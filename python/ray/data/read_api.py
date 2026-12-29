@@ -45,11 +45,7 @@ from ray.data._internal.datasource.json_datasource import (
     ArrowJSONDatasource,
     PandasJSONDatasource,
 )
-from ray.data._internal.datasource.kafka_datasource import (
-    KafkaAuthConfig,
-    KafkaDatasource,
-    PerPartitionOffsets,
-)
+from ray.data._internal.datasource.kafka_datasource import KafkaDatasource
 from ray.data._internal.datasource.lance_datasource import LanceDatasource
 from ray.data._internal.datasource.lerobot_datasource import (
     LeRobotDatasource,
@@ -77,6 +73,10 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
     HiveReadSpec,
+)
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
+    KafkaAuthConfig,
+    PerPartitionOffsets,
 )
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
