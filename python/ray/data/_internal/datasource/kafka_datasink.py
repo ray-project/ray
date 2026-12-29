@@ -9,9 +9,12 @@ Requires:
 import json
 import logging
 from collections.abc import Iterable, Mapping
+from datetime import date, datetime, time
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Optional
 
+from ray.data._internal.datasource.kafka_datasource import _datetime_to_ms
 from ray.data._internal.execution.interfaces import TaskContext
 from ray.data._internal.util import _check_import
 from ray.data.block import Block, BlockAccessor
@@ -43,13 +46,32 @@ class SerializerFormat(str, Enum):
     BYTES = "bytes"
 
 
+def _json_default(value: Any) -> Any:
+    """Encode a value the ``json`` module can't, as ``Dataset.write_json`` does.
+
+    Datetimes and dates become milliseconds since the Unix epoch, with naive
+    values taken as UTC, and bytes are decoded as UTF-8. Decimals become
+    strings, which keeps their precision. ``write_json`` does the same with
+    pandas 3 but writes floats with pandas 2.
+    """
+    if isinstance(value, datetime):
+        return _datetime_to_ms(value)
+    if isinstance(value, date):
+        return _datetime_to_ms(datetime.combine(value, time()))
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _serialize(data: Any, serializer: SerializerFormat) -> bytes:
     """Serialize *data* according to *serializer*.
 
     This is a standalone function so it can be used without a class instance.
     """
     if serializer == SerializerFormat.JSON:
-        return json.dumps(data).encode("utf-8")
+        return json.dumps(data, default=_json_default).encode("utf-8")
     elif serializer == SerializerFormat.STRING:
         return str(data).encode("utf-8")
     else:  # BYTES
