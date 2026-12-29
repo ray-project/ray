@@ -100,13 +100,8 @@ class VideoDatasourceV2(FileStreamDatasourceV2):
         return _VideoSizeEstimator()
 
     @override
-    def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
-        # Never called: `infer_schema` below doesn't build on it.
-        raise NotImplementedError
-
-    @override
-    def infer_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
-        """Return ``None``, so the schema comes from the first block read."""
+    def _infer_file_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
+        """Plan no schema, so it comes from the first block read."""
         return None
 
     @override
