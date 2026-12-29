@@ -424,6 +424,9 @@ def iter_frames(
         # The exact seek mode knows it for any stream that has frames.
         return
     start = begin if start_seconds is None else max(start_seconds, begin)
+    # The stream's begin can be rounded past its first frame's start, so it
+    # only places the window; frames are kept from the start asked for.
+    keep_from = -math.inf if start_seconds is None else start_seconds
     # Not the stream's end: when a file doesn't store the last frame's
     # duration, the stream ends where that frame starts, which would drop it.
     stop = math.inf if end_seconds is None else end_seconds
@@ -440,7 +443,7 @@ def iter_frames(
     for first, batch in windowed:
         pts = batch.pts_seconds
         frame_index = torch.arange(first, first + len(pts))
-        keep = (pts >= start) & (pts < stop) & (frame_index % stride == 0)
+        keep = (pts >= keep_from) & (pts < stop) & (frame_index % stride == 0)
         if not keep.any():
             continue
         if not keep.all():
