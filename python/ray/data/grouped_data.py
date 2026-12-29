@@ -19,7 +19,7 @@ from ray.data.dataset import (
     Dataset,
     _warn_on_ray_remote_args_fn,
 )
-from ray.data.expressions import DownloadExpr, Expr, StarExpr
+from ray.data.expressions import DownloadExpr, Expr, StarExpr, _check_expr
 from ray.util.annotations import PublicAPI
 
 CDS_API_GROUP = "Computations or Descriptive Stats"
@@ -354,10 +354,7 @@ class GroupedData:
             raise ValueError(
                 f"column_name must be a non-empty string, got: {column_name!r}"
             )
-        if not isinstance(expr, Expr):
-            raise TypeError(
-                "expr must be a Ray Data expression created via the expression API."
-            )
+        _check_expr(expr, f"Column {column_name!r}")
         if isinstance(expr, DownloadExpr):
             raise TypeError(
                 "GroupedData.with_column does not yet support download expressions."

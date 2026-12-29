@@ -1303,8 +1303,8 @@ class LiteralExpr(Expr):
     def __post_init__(self):
         if isinstance(self.value, CaseBuilder):
             raise TypeError(
-                "when(...) needs .otherwise(...) before it can be used as an "
-                "expression."
+                f"when(...) without .otherwise(...) can't be part of an expression. "
+                f"{_FINISH_CASE}"
             )
         # Infer the type from the value using DataType.infer_dtype
         inferred_dtype = DataType.infer_dtype(self.value)
@@ -1527,6 +1527,28 @@ class CaseBuilder:
 
 def _case_value(value: Any) -> Expr:
     return value if isinstance(value, Expr) else LiteralExpr(value)
+
+
+_FINISH_CASE = (
+    "Finish it with .otherwise(value), or .otherwise(None) for null where no "
+    "condition is true."
+)
+
+
+def _check_expr(value: Any, what: str) -> None:
+    """Raise ``TypeError`` unless ``value`` is an expression.
+
+    Args:
+        value: The value that must be an ``Expr``.
+        what: What expects it, for the error message, like ``"filter()"``.
+    """
+    if isinstance(value, CaseBuilder):
+        raise TypeError(
+            f"{what} expects an expression, got when(...) without "
+            f".otherwise(...). {_FINISH_CASE}"
+        )
+    if not isinstance(value, Expr):
+        raise TypeError(f"{what} expects an expression, got {type(value).__name__}.")
 
 
 @dataclass(frozen=True)
@@ -2714,8 +2736,7 @@ def unnest(expr: Expr) -> UnnestExpr:
     """
     if isinstance(expr, UnnestExpr):
         raise TypeError("unnest() cannot be nested inside another unnest().")
-    if not isinstance(expr, Expr):
-        raise TypeError(f"unnest() expects an expression, got {type(expr).__name__}.")
+    _check_expr(expr, "unnest()")
     return UnnestExpr(expr=expr)
 
 

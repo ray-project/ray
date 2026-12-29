@@ -14,7 +14,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     _StructuralFingerprintVisitor,
     get_column_references,
 )
-from ray.data.expressions import CaseExpr, Expr, col, lit, random, when
+from ray.data.expressions import CaseExpr, Expr, col, lit, random, unnest, when
 
 TO_BLOCK = [
     pytest.param(lambda table: table, id="arrow"),
@@ -73,6 +73,11 @@ def test_otherwise_finishes_the_builder():
             lambda: col("a") + when(col("a") > 0, 1),
             "otherwise",
             id="unfinished_operand",
+        ),
+        pytest.param(
+            lambda: unnest(when(col("a") > 0, 1)),  # pyrefly: ignore[bad-argument-type]
+            "otherwise",
+            id="unfinished_unnest",
         ),
     ],
 )

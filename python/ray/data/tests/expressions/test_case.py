@@ -53,6 +53,46 @@ def test_filter(ray_start_regular_shared, make_ds):
     assert rows_same(actual, TABLE.take([0, 3]).to_pandas())
 
 
+@pytest.mark.parametrize(
+    "call,value,match",
+    [
+        pytest.param(
+            lambda ds, e: ds.with_column("x", e),
+            when(col("id") > 0, 1),
+            r"\.otherwise\(",
+            id="with_column",
+        ),
+        pytest.param(
+            lambda ds, e: ds.with_columns({"x": e}),
+            when(col("id") > 0, 1),
+            r"\.otherwise\(",
+            id="with_columns",
+        ),
+        pytest.param(
+            lambda ds, e: ds.filter(expr=e),
+            when(col("id") > 0, True),
+            r"\.otherwise\(",
+            id="filter",
+        ),
+        pytest.param(
+            lambda ds, e: ds.groupby("id").with_column("x", e),
+            when(col("id") > 0, 1),
+            r"\.otherwise\(",
+            id="groupby_with_column",
+        ),
+        pytest.param(
+            lambda ds, e: ds.with_column("x", e),
+            "id",
+            "expects an expression, got str",
+            id="not_an_expression",
+        ),
+    ],
+)
+def test_rejects_unfinished_when(ray_start_regular_shared, call, value, match):
+    with pytest.raises(TypeError, match=match):
+        call(ray.data.range(1), value)
+
+
 def test_schema_is_known_before_execution(ray_start_regular_shared):
     ds = ray.data.from_arrow(TABLE).with_column(
         "points", when(col("bonus"), col("score")).otherwise(0.5)
