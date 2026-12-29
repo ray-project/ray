@@ -239,7 +239,7 @@ def cli(logging_level, logging_format):
     "--no-config-cache",
     is_flag=True,
     default=False,
-    help="Disable the local cluster config cache.",
+    help="Disable the local cluster config cache in ~/.ray/config_cache.",
 )
 @PublicAPI
 def dashboard(cluster_config_file, cluster_name, port, remote_port, no_config_cache):
@@ -1657,7 +1657,7 @@ def kill_actor(
     "--no-config-cache",
     is_flag=True,
     default=False,
-    help="Disable the local cluster config cache.",
+    help="Disable the local cluster config cache in ~/.ray/config_cache.",
 )
 @click.option(
     "--redirect-command-output",
@@ -1830,7 +1830,7 @@ def monitor(cluster_config_file, lines, cluster_name):
     "--no-config-cache",
     is_flag=True,
     default=False,
-    help="Disable the local cluster config cache.",
+    help="Disable the local cluster config cache in ~/.ray/config_cache.",
 )
 @click.option("--new", "-N", is_flag=True, help="Force creation of a new screen.")
 @click.option(
@@ -1958,7 +1958,7 @@ def rsync_up(cluster_config_file, source, target, cluster_name, all_nodes):
     "--no-config-cache",
     is_flag=True,
     default=False,
-    help="Disable the local cluster config cache.",
+    help="Disable the local cluster config cache in ~/.ray/config_cache.",
 )
 @click.option(
     "--port-forward",
@@ -2147,7 +2147,7 @@ def submit(
     "--no-config-cache",
     is_flag=True,
     default=False,
-    help="Disable the local cluster config cache.",
+    help="Disable the local cluster config cache in ~/.ray/config_cache.",
 )
 @click.option(
     "--port-forward",

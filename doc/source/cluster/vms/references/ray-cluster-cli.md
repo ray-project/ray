@@ -51,7 +51,7 @@ Running `ray up` on an existing cluster will do all the following:
 
 If you don't want the update to restart services (e.g. because the changes don't require a restart), pass `--no-restart` to the update call.
 
-If you want to force re-generation of the config to pick up possible changes in the cloud environment, pass `--no-config-cache` to the update call.
+Ray caches the resolved cluster config in `~/.ray/config_cache`, a directory that only you can access. The cache doesn't store credentials written inline in the cluster config, such as `aws_credentials`. If you want to force re-generation of the config to pick up possible changes in the cloud environment, pass `--no-config-cache` to the update call.
 
 If you want to skip the setup commands and only run `ray stop`/`ray start` on all nodes, pass `--restart-only` to the update call.
 
