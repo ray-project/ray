@@ -68,11 +68,13 @@ join_argv(int argc, char **argv)
 
 #ifndef __darwin__
 
+#ifndef __linux__
 /* I don't expect it to be defined: should include limits.h. But then it's
  * another of those ./configure can of worms to find where it is... */
 #ifndef ARG_MAX
 #define ARG_MAX (96 * 1024)
 #endif
+#endif /* !__linux__ */
 
 
 /* Return a copy of argv[0] encoded in the default encoding.
@@ -113,6 +115,7 @@ exit:
 }
 
 
+#ifndef __linux__
 /* Find the original arg buffer starting from the env position.
  *
  * Return a malloc'd argv vector, pointing to the original arguments.
@@ -199,6 +202,10 @@ exit:
 }
 
 
+#endif /* !__linux__ */
+
+
+#ifdef __linux__
 /* read /proc/self/stat to extract arg_start (field 48) and
  * arg_end (field 49). These addresses are set by the kernel at execve()
  * time and never change for the lifetime of the process, so they survive
@@ -257,7 +264,7 @@ exit:
 }
 
 
-/* fallback to /proc/self/stat when find_argv_from_env() fails.
+/* Locate the original argv strings using /proc/self/stat bounds.
  *
  * Returns a malloc'd argv vector of `argc` pointers into the original
  * argv memory region, or NULL on error. arg0 (the encoded argv[0] from
@@ -276,12 +283,12 @@ find_argv_from_proc_stat(int argc, char *arg0)
     char **rv = NULL;
     int i;
 
-    spt_debug("falling back to /proc/self/stat for argv bounds");
+    spt_debug("reading /proc/self/stat for argv bounds");
 
     if (read_proc_arg_bounds(&arg_start, &arg_end) < 0) {
         goto exit;
     }
-    if (arg_end <= arg_start) {
+    if (arg_start == 0 || arg_end <= arg_start) {
         spt_debug("invalid arg_start/arg_end from /proc/self/stat");
         goto exit;
     }
@@ -289,9 +296,14 @@ find_argv_from_proc_stat(int argc, char *arg0)
     base = (char *)(uintptr_t)arg_start;
     limit = (char *)(uintptr_t)arg_end;
 
-    /* Validate that the bytes at base match the arg0 we already know.
-     * strncmp guards against running past the region if arg0 happens to be
-     * longer than what's actually there. */
+    /* Ensure the region is NUL-terminated so strncmp and downstream strlen()
+     * cannot match a truncated prefix or read past limit. */
+    if (*(limit - 1) != '\0') {
+        spt_debug("/proc arg region is not NUL-terminated");
+        goto exit;
+    }
+
+    /* Validate that the bytes at base match the arg0 we already know. */
     if (strncmp(base, arg0, (size_t)(limit - base)) != 0) {
         spt_debug("argv[0] at /proc arg_start doesn't match expected arg0");
         goto exit;
@@ -323,6 +335,9 @@ exit:
     if (buf) { free(buf); }
     return rv;
 }
+
+
+#endif /* __linux__ */
 
 
 /* Come on, why is this missing?! this is just cruel!
@@ -499,19 +514,21 @@ get_argc_argv(int *argc_o, char ***argv_o)
         }
     }
 
-    /* If we don't know argv but we know the content of argv[0], we can walk
-     * backwards from environ and see if we get it. */
     if (arg0 && !argv) {
+#ifdef __linux__
+        /* Ray patch: on Linux, read the kernel-recorded arg_start/arg_end from
+         * /proc/self/stat directly instead of walking backward from
+         * environ[0] - 1 (which can SIGSEGV or underflow if environ[0] was
+         * relocated off the initial stack, e.g. by glibc GLIBC_TUNABLES or
+         * setenv()/putenv()). */
+        argv = find_argv_from_proc_stat(argc, arg0);
+#else
+        /* If we don't know argv but we know the content of argv[0], we can walk
+         * backwards from environ and see if we get it. */
         argv = find_argv_from_env(argc, arg0);
+#endif
         if (!argv) {
-            spt_debug("couldn't find argv from environ; trying /proc/self/stat");
-            /* Ray patch: fall back to /proc/self/stat's arg_start/arg_end,
-             * which the kernel sets at execve() and which survive libc
-             * setenv() reallocations that move `environ`. */
-            argv = find_argv_from_proc_stat(argc, arg0);
-        }
-        if (!argv) {
-            spt_debug("couldn't find argv from environ or /proc/self/stat");
+            spt_debug("couldn't locate argv");
             goto exit;
         }
     }

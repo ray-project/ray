@@ -266,9 +266,10 @@ def test_setproctitle_falls_back_to_proc_stat_when_environ_broken(tmp_path):
     relied on find_argv_from_env(), which walks backward from environ[0] to
     locate the original argv memory region. That walk silently fails once
     libc setenv()/putenv() has moved environ, leaving every subsequent
-    setproctitle() call as a no-op. We added find_argv_from_proc_stat() as
-    a fallback that reads the kernel-recorded arg_start/arg_end from
-    /proc/self/stat (set at execve() time, immune to env mutation).
+    setproctitle() call as a no-op (or crashes if environ[0] - 1 is unmapped).
+    On Linux, find_argv_from_proc_stat() reads the kernel-recorded
+    arg_start/arg_end directly from /proc/self/stat (set at execve() time,
+    immune to env mutation).
 
     This test deliberately clears os.environ in a subprocess BEFORE the
     first setproctitle() call. Without the fallback, env[0] is NULL,
@@ -326,6 +327,105 @@ def test_setproctitle_falls_back_to_proc_stat_when_environ_broken(tmp_path):
         f"expected {marker!r}, got {first_arg!r}. "
         f"This typically means the /proc/self/stat fallback in "
         f"src/ray/thirdparty/setproctitle/spt_setup.c regressed."
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason=(
+        "Test specifically targets the Linux /proc/self/stat path in "
+        "src/ray/thirdparty/setproctitle/spt_setup.c."
+    ),
+)
+def test_setproctitle_when_environ0_relocated_to_page_boundary():
+    """Regression test for SIGSEGV when environ[0] is moved off the stack.
+
+    On Linux, the dynamic loader (e.g. glibc 2.28 handling GLIBC_TUNABLES via
+    __sbrk) or setenv()/putenv() can relocate environ[0] to the start of a
+    heap/mmap page whose preceding page is unmapped. Walking backward from
+    environ[0] - 1 in find_argv_from_env() immediately SIGSEGVs before any
+    fallback can run. Reading arg_start/arg_end directly from /proc/self/stat
+    avoids dereferencing environ[0] - 1 altogether.
+    """
+    import subprocess
+    import textwrap
+
+    marker = "ray::PROC_STAT_RELOCATED_ENV_OK"
+    script = textwrap.dedent(
+        f"""
+        import ctypes, mmap
+
+        # Import _raylet before mutating environ[0]; spt_setup() is lazy and
+        # only runs on the first setproctitle() call below.
+        import ray._raylet
+
+        page_size = mmap.PAGESIZE
+        libc = ctypes.CDLL(None)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        ]
+        libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+
+        # Map two adjacent pages: page 0 is a PROT_NONE guard page so reading
+        # (page1 - 1) deterministically triggers SIGSEGV; page 1 holds the
+        # relocated environ[0] string starting at offset 0.
+        base = libc.mmap(
+            None,
+            2 * page_size,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+        assert base and base != ctypes.c_void_p(-1).value
+        assert libc.mprotect(base, page_size, 0) == 0
+
+        page1 = base + page_size
+        entry = b"RELOCATED_ENV=1" + bytes(1)
+        ctypes.memmove(page1, entry, len(entry))
+
+        environ_pp = ctypes.POINTER(ctypes.c_void_p).in_dll(libc, "environ")
+        assert environ_pp[0] is not None
+        environ_pp[0] = page1
+
+        ray._raylet.setproctitle({marker!r})
+
+        with open("/proc/self/cmdline", "rb") as f:
+            cmdline = f.read()
+        first_arg = cmdline.split(b"\\x00", 1)[0].decode("utf-8", "replace")
+        print("FIRST_ARG=" + first_arg)
+        """
+    )
+    env = dict(os.environ)
+    env.setdefault("RAY_TEST_DUMMY_ENV", "1")
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"subprocess failed (rc={result.returncode}): "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    first_arg_lines = [
+        line for line in result.stdout.splitlines() if line.startswith("FIRST_ARG=")
+    ]
+    assert first_arg_lines, (
+        f"FIRST_ARG line missing from subprocess output. "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    first_arg = first_arg_lines[-1][len("FIRST_ARG=") :]
+    assert first_arg == marker, (
+        f"setproctitle did not take effect with relocated environ[0]: "
+        f"expected {marker!r}, got {first_arg!r}."
     )
 
 
