@@ -535,5 +535,37 @@ class TestSparkLocalCluster:
         proc.terminate()
 
 
+class TestExecutorSmallerThanSparkWorker:
+    @classmethod
+    def setup_class(cls):
+        # One 4-core Spark worker that runs two 2-core executors.
+        cls.spark = (
+            SparkSession.builder.master("local-cluster[1, 4, 2048]")
+            .config("spark.executor.cores", "2")
+            .config("spark.task.maxFailures", "1")
+            .config("spark.executorEnv.RAY_ON_SPARK_WORKER_CPU_CORES", "4")
+            .getOrCreate()
+        )
+
+    @classmethod
+    def teardown_class(cls):
+        time.sleep(10)  # Wait all background spark job canceled.
+        cls.spark.stop()
+
+    def test_default_worker_node_takes_one_executor(self):
+        with _setup_ray_cluster(
+            max_worker_nodes=MAX_NUM_WORKER_NODES,
+            head_node_options={"include_dashboard": False},
+        ):
+            ray.init()
+            get_workers = RayOnSparkCPUClusterTestBase.get_ray_worker_resources_list
+            wait_for_condition(
+                lambda: sorted(worker["CPU"] for worker in get_workers()) == [2, 2],
+                timeout=60,
+                retry_interval_ms=1000,
+            )
+            ray.shutdown()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
