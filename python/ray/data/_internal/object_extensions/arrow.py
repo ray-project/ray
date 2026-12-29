@@ -18,6 +18,8 @@ from ray.util.annotations import PublicAPI
 _check_pyarrow_version()
 
 ARROW_PYTHON_OBJECT_EXTENSION_NAME = "ray.data.arrow_pickled_object"
+# Field-metadata key that holds an Arrow extension type's name.
+_ARROW_EXTENSION_NAME_KEY = b"ARROW:extension:name"
 
 
 def raise_on_pickle_object_columns(table: "pa.Table") -> None:
@@ -25,12 +27,24 @@ def raise_on_pickle_object_columns(table: "pa.Table") -> None:
 
     For datasources handed tables that were built before the read (so the
     extension type was never rebuilt under the guard), such as HuggingFace
-    datasets loaded by the user.
+    datasets loaded by the user, and for readers that read a table's values
+    without yielding it.
+    """
+    raise_on_pickle_object_schema(table.schema)
+
+
+def raise_on_pickle_object_schema(schema: "pa.Schema") -> None:
+    """Raise if ``schema`` has a pickled-object column and unpickling is forbidden.
+
+    Like :func:`raise_on_pickle_object_columns`, for callers that hold only a
+    schema, such as the read schema a source builds from table metadata. A field
+    that names the type in its metadata counts too, at any nesting depth: Arrow
+    rebuilds the type from that metadata when the data is next serialized.
     """
     if not is_unpickling_forbidden():
         return
     pickle_cols = [
-        field.name for field in table.schema if _contains_pickle_object_type(field.type)
+        field.name for field in schema if _field_contains_pickle_object(field)
     ]
     if pickle_cols:
         raise UntrustedUnpicklingError(
@@ -38,14 +52,29 @@ def raise_on_pickle_object_columns(table: "pa.Table") -> None:
             f"'{ARROW_PYTHON_OBJECT_EXTENSION_NAME}': {pickle_cols}. Reading them "
             f"requires unpickling, which can execute arbitrary code and is unsafe "
             f"with untrusted data. If you trust the source of this data, set "
-            f"{AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR}=1 on all worker nodes "
-            f"(e.g. via 'runtime_env')."
+            f"{AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR}=1 on the driver and on all "
+            f"worker nodes ('runtime_env' sets it on the workers only)."
         )
+
+
+def _field_contains_pickle_object(field: "pa.Field") -> bool:
+    """Return whether ``field`` names the pickled-object type in its metadata, or
+    its type is or nests that type."""
+    metadata = field.metadata
+    if (
+        metadata is not None
+        and metadata.get(_ARROW_EXTENSION_NAME_KEY)
+        == ARROW_PYTHON_OBJECT_EXTENSION_NAME.encode()
+    ):
+        return True
+    return _contains_pickle_object_type(field.type)
 
 
 def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
     """Return whether ``dtype`` is, or nests, the pickled-object extension type."""
-    if isinstance(dtype, pa.ExtensionType):
+    # ``BaseExtensionType`` also covers the types PyArrow defines in C++, which
+    # aren't ``ExtensionType`` subclasses.
+    if isinstance(dtype, pa.BaseExtensionType):
         if dtype.extension_name == ARROW_PYTHON_OBJECT_EXTENSION_NAME:
             return True
         return _contains_pickle_object_type(dtype.storage_type)
@@ -53,8 +82,7 @@ def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
     if pa.types.is_dictionary(dtype):
         return _contains_pickle_object_type(dtype.value_type)
     return any(
-        _contains_pickle_object_type(dtype.field(i).type)
-        for i in range(dtype.num_fields)
+        _field_contains_pickle_object(dtype.field(i)) for i in range(dtype.num_fields)
     )
 
 
