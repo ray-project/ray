@@ -20,8 +20,8 @@ from ray.util.annotations import DeveloperAPI
 class PDFScanner(FileStreamScanner):
     """Scanner for PDF files on DataSource V2.
 
-    Supports column pruning, a per-task row limit and partition pruning, as
-    :class:`FileStreamScanner` does; not filter pushdown.
+    Supports column pruning, a per-task row limit and partition pruning; not
+    filter pushdown.
 
     Attributes:
         granularity: ``"page"`` for one row per page, ``"document"`` for one

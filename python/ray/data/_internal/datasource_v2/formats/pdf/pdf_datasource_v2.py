@@ -1,10 +1,4 @@
-"""``PDFDatasourceV2``: ``read_pdfs`` on DataSource V2.
-
-Each file is one read unit, read whole and parsed with pypdf by
-:class:`PDFPageReader` (one row per page) or :class:`PDFDocumentReader` (one
-row per file). The schema is fixed, so no file is opened while planning. Read
-tasks are sized by bytes on disk: the text a PDF holds is usually smaller than
-the file, and a read holds one file in memory at a time.
+"""Concrete ``DataSourceV2`` for PDF files, behind ``read_pdfs``.
 
 The scanner supports column pruning, a per-task row limit and partition
 pruning; not filter pushdown.
@@ -35,7 +29,11 @@ GRANULARITIES = ("page", "document")
 
 @DeveloperAPI
 class PDFDatasourceV2(FileStreamDatasourceV2):
-    """V2 datasource for PDF files, read with pypdf."""
+    """V2 datasource that lists PDF files and extracts their text with pypdf.
+
+    The schema is fixed, so planning opens no file. Read tasks are sized by
+    bytes on disk: a PDF's text is usually smaller than the file.
+    """
 
     def __init__(
         self,

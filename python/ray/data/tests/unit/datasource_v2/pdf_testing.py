@@ -1,6 +1,5 @@
 """Write PDF files for the ``read_pdfs`` tests with pypdf's public API."""
 
-import io
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -46,8 +45,6 @@ def write_pdf(
         writer.encrypt(
             user_password=user_password, owner_password="owner", algorithm="AES-128"
         )
-    buffer = io.BytesIO()
-    writer.write(buffer)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(buffer.getvalue())
+    writer.write(path)
     return path

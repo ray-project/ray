@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import List
 
 import pyarrow as pa
+import pypdf
 import pytest
 
 from ray.data._internal.datasource_v2.common.file_stream_reader import (
@@ -39,19 +40,9 @@ def _rows(reader: FileStreamReader, *paths: Path) -> List[dict]:
             id="page",
         ),
         pytest.param(
-            PDFPageReader(columns=["page_number"]),
-            [{"page_number": 1}, {"page_number": 2}, {"page_number": 3}],
-            id="page_without_text",
-        ),
-        pytest.param(
             PDFDocumentReader(),
             [{"text": "alpha\n\n\n\ngamma", "num_pages": 3}],
             id="document",
-        ),
-        pytest.param(
-            PDFDocumentReader(columns=["num_pages"]),
-            [{"num_pages": 3}],
-            id="document_without_text",
         ),
     ],
 )
@@ -71,15 +62,39 @@ def test_page_reader_stops_at_the_limit(tmp_path):
     ]
 
 
-def test_page_reader_splits_a_file_at_the_target_block_size(
-    tmp_path, restore_data_context
-):
-    restore_data_context.target_max_block_size = 1
-    path = write_pdf(tmp_path / "a.pdf", ["a1", "a2", "a3"])
+# With a parsing budget of one token, pypdf fails to extract any page's text.
+_NO_TEXT_EXTRACTION = {"stream_parsing_work_maximum_count": 1}
 
-    tables = list(PDFPageReader().read(manifest_of(path)))
 
-    assert [table.num_rows for table in tables] == [1, 1, 1]
+@pytest.mark.parametrize(
+    "reader", [PDFPageReader(), PDFDocumentReader()], ids=["page", "document"]
+)
+def test_reader_names_the_page_whose_text_it_cant_extract(tmp_path, reader):
+    path = write_pdf(tmp_path / "a.pdf", ["alpha", "beta"])
+
+    with pypdf.apply_configuration(**_NO_TEXT_EXTRACTION):
+        with pytest.raises(ValueError, match="page 1 of PDF file .*a.pdf"):
+            _rows(reader, path)
+
+
+@pytest.mark.parametrize(
+    "reader, expected",
+    [
+        pytest.param(
+            PDFPageReader(columns=["page_number"]),
+            [{"page_number": 1}, {"page_number": 2}],
+            id="page",
+        ),
+        pytest.param(
+            PDFDocumentReader(columns=["num_pages"]), [{"num_pages": 2}], id="document"
+        ),
+    ],
+)
+def test_reader_without_the_text_column_extracts_no_text(tmp_path, reader, expected):
+    path = write_pdf(tmp_path / "a.pdf", ["alpha", "beta"])
+
+    with pypdf.apply_configuration(**_NO_TEXT_EXTRACTION):
+        assert _rows(reader, path) == expected
 
 
 def test_reader_reads_a_compressed_file(tmp_path):

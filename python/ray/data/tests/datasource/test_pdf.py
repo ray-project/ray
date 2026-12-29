@@ -66,12 +66,6 @@ def test_read_pdfs_count_and_limit(
     assert (ds.count(), ds.limit(1).count()) == (num_rows, 1)
 
 
-def test_read_pdfs_without_text(ray_start_regular_shared, pdf_dir):
-    ds = ray.data.read_pdfs(str(pdf_dir)).select_columns(["page_number"])
-
-    assert rows_same(ds.to_pandas(), pd.DataFrame({"page_number": [1, 2, 1]}))
-
-
 def test_read_pdfs_ignores_missing_paths(ray_start_regular_shared, tmp_path):
     path = write_pdf(tmp_path / "a.pdf", ["a1"])
 

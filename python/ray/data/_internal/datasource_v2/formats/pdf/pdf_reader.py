@@ -1,25 +1,4 @@
-"""The PDF ``Reader``s: extract each file's text with pypdf.
-
-Each file is read whole into memory, since pypdf needs to seek, and parsed
-with ``pypdf.PdfReader``. A file encrypted with an empty user password, as
-files that only restrict printing or copying are, is decrypted; a file that
-needs a password, or that pypdf can't parse, raises an error naming it.
-
-:class:`PDFPageReader` yields one row per page: ``text`` and ``page_number``
-(1-based). It collects pages into tables of about
-``DataContext.target_max_block_size`` bytes of text, or of the per-task row
-limit, so a limit stops extraction early. When the projection drops ``text``,
-as ``count()`` does, pages are counted without extracting their text.
-
-:class:`PDFDocumentReader` yields one row per file: ``text``, the pages' text
-joined by blank lines, and ``num_pages``. Every file is one row, so
-``count()`` opens no file.
-
-A page with no text layer, such as a scanned page, has the text ``""``::
-
-    file --read into memory--> pypdf.PdfReader --extract_text() per page-->
-        rows --batched to the target block size--> Arrow tables
-"""
+"""The PDF ``Reader``s: extract each file's text with pypdf."""
 
 import io
 from typing import TYPE_CHECKING, Dict, Iterator, List, Tuple
@@ -58,7 +37,13 @@ PAGE_SEPARATOR = "\n\n"
 
 
 def _open_pdf(stream: pa.NativeFile, path: str) -> Tuple["pypdf.PdfReader", int]:
-    """Parse one PDF file and return its reader and page count."""
+    """Parse one PDF file and return its reader and page count.
+
+    The file is read into memory, since pypdf needs to seek. pypdf opens a
+    file encrypted with an empty user password, as files that only restrict
+    printing or copying are. A file that needs a password, or that pypdf can't
+    parse, raises an error naming it.
+    """
     import pypdf
 
     # Read outside the ``try`` so I/O errors keep their type and message, which
@@ -66,15 +51,13 @@ def _open_pdf(stream: pa.NativeFile, path: str) -> Tuple["pypdf.PdfReader", int]
     data = stream.read()
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
-        decrypted = not reader.is_encrypted or bool(reader.decrypt(""))
-        num_pages = len(reader.pages) if decrypted else 0
-    except Exception as e:
-        raise ValueError(f"Failed to read PDF file {path!r}: {e}") from e
-    if not decrypted:
+        return reader, len(reader.pages)
+    except pypdf.errors.FileNotDecryptedError as e:
         raise ValueError(
             f"Failed to read PDF file {path!r}: it is encrypted with a password."
-        )
-    return reader, num_pages
+        ) from e
+    except Exception as e:
+        raise ValueError(f"Failed to read PDF file {path!r}: {e}") from e
 
 
 def _page_text(reader: "pypdf.PdfReader", index: int, path: str) -> str:
@@ -90,55 +73,42 @@ def _page_text(reader: "pypdf.PdfReader", index: int, path: str) -> str:
 
 @DeveloperAPI
 class PDFPageReader(FileStreamReader):
-    """Reads PDF files with pypdf, one row per page."""
+    """Reads PDF files with pypdf, one row per page.
+
+    The columns are ``text``, ``""`` for a page with no text layer such as a
+    scanned page, and ``page_number``, which starts at 1. When the projection
+    drops ``text``, as ``count()`` does, pages are counted without extracting
+    their text. A file's pages make one table, which ends at the per-task row
+    limit, so a limit stops extraction early.
+    """
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
-        from ray.data.context import DataContext
-
         reader, num_pages = _open_pdf(stream, path)
         with_text = self._wants(TEXT_COLUMN_NAME)
-        target_bytes = DataContext.get_current().target_max_block_size
-        limit = self._limit
-
         rows: Dict[str, List] = {PAGE_NUMBER_COLUMN_NAME: []}
         if with_text:
-            rows[TEXT_COLUMN_NAME] = []
-        num_bytes = 0
+            rows = {TEXT_COLUMN_NAME: [], **rows}
         for index in range(num_pages):
             if with_text:
-                text = _page_text(reader, index, path)
-                rows[TEXT_COLUMN_NAME].append(text)
-                num_bytes += len(text.encode("utf-8"))
+                rows[TEXT_COLUMN_NAME].append(_page_text(reader, index, path))
             # Always kept, so a table has rows even when the projection keeps
             # no column, as for ``count()``.
             rows[PAGE_NUMBER_COLUMN_NAME].append(index + 1)
-            # The base class stops reading once the limit is met, so a table
-            # at the limit ends extraction there.
-            if (target_bytes is not None and num_bytes >= target_bytes) or (
-                limit is not None and len(rows[PAGE_NUMBER_COLUMN_NAME]) >= limit
-            ):
-                yield _page_table(rows)
-                rows = {name: [] for name in rows}
-                num_bytes = 0
+            # The base class stops reading once the limit is met.
+            if self._limit is not None and index + 1 == self._limit:
+                break
         if rows[PAGE_NUMBER_COLUMN_NAME]:
-            yield _page_table(rows)
-
-
-def _page_table(rows: Dict[str, List]) -> pa.Table:
-    """Build a table of the collected page rows, in ``PAGE_SCHEMA`` order."""
-    return pa.table(
-        {
-            field.name: pa.array(rows[field.name], type=field.type)
-            for field in PAGE_SCHEMA
-            if field.name in rows
-        }
-    )
+            yield pa.table(rows)
 
 
 @DeveloperAPI
 class PDFDocumentReader(FileStreamReader, FixedRowsPerFileMetadata):
-    """Reads PDF files with pypdf, one row per file."""
+    """Reads PDF files with pypdf, one row per file.
+
+    The columns are ``text``, the pages' text separated by blank lines, and
+    ``num_pages``. Every file is one row, so ``count()`` opens no file.
+    """
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
