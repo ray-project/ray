@@ -25,7 +25,6 @@ from ray.data.aggregate import (
     Std,
     Sum,
 )
-from ray.data.context import DataContext
 from ray.data.dataset import Dataset
 from ray.data.expressions import ColumnExpr, Expr, col
 
@@ -294,7 +293,8 @@ def _join(
     ds = left.join(
         right,
         join_type=join_type,
-        num_partitions=DataContext.get_current().default_hash_shuffle_parallelism,
+        # Like GROUP BY's shuffle, use the input's context.
+        num_partitions=left.context.default_hash_shuffle_parallelism,
         on=tuple(names),
     ).drop_columns(names)
     for condition in others:
