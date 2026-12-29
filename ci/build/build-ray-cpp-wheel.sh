@@ -15,7 +15,7 @@ set -exuo pipefail
 TRAVIS_COMMIT="${TRAVIS_COMMIT:-$BUILDKITE_COMMIT}"
 
 # Use any Python 3 to run setuptools (wheel content is Python-agnostic)
-PYTHON="cp310-cp310"
+PYTHON="cp311-cp311"
 
 mkdir -p .whl
 cd python

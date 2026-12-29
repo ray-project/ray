@@ -300,8 +300,10 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
       << "Initializing worker at address: "
       << BuildAddress(rpc_address.ip_address(), rpc_address.port());
 
+  gcs::GcsClientOptions gcs_options = options.gcs_options;
+  gcs_options.record_network_latency_ = true;
   auto gcs_client = std::make_shared<gcs::GcsClient>(
-      options.gcs_options, options.node_ip_address, worker_context->GetWorkerID());
+      gcs_options, options.node_ip_address, worker_context->GetWorkerID());
   RAY_CHECK_OK(gcs_client->Connect(io_service_));
 
   if (RayConfig::instance().task_events_report_interval_ms() > 0) {
@@ -545,6 +547,7 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
       gcs_client,
       *task_by_state_gauge_,
       *total_lineage_bytes_gauge_,
+      *task_retry_submissions_counter_,
       /*free_actor_object_callback=*/
       [this](const ObjectID &object_id) {
         auto core_worker = GetCoreWorker();
@@ -673,7 +676,7 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
     auto core_worker = GetCoreWorker();
     std::vector<rpc::Address> locations;
     const std::optional<absl::flat_hash_set<NodeID>> object_locations =
-        core_worker->reference_counter_->GetObjectLocations(object_id);
+        core_worker->reference_counter_->GetObjectLocationsForRecovery(object_id);
     std::vector<NodeID> nodes_to_lookup;
     if (object_locations.has_value()) {
       locations.reserve(object_locations->size());
@@ -738,7 +741,8 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
                                     /*contained_object_ids=*/{},
                                     object_id,
                                     /*pin_object=*/pin_object));
-      });
+      },
+      *object_recovery_attempts_counter_);
 
   // Set event context for current core worker thread.
   RayEventContext::Instance().SetEventContext(
@@ -794,8 +798,14 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
                      : options_.worker_id),
       io_work_(io_service_.get_executor()),
       object_freed_callback_service_work_(object_freed_callback_service_.get_executor()),
-      client_call_manager_(std::make_unique<rpc::ClientCallManager>(
-          io_service_, /*record_stats=*/false, options.node_ip_address)),
+      client_call_manager_(
+          std::make_unique<rpc::ClientCallManager>(io_service_,
+                                                   /*record_stats=*/false,
+                                                   options.node_ip_address,
+                                                   ClusterID::Nil(),
+                                                   /*num_threads=*/1,
+                                                   /*call_timeout_ms=*/-1,
+                                                   /*record_network_latency=*/true)),
       task_execution_service_work_(task_execution_service_.get_executor()),
       service_handler_(std::make_unique<CoreWorkerServiceHandlerProxy>()) {
   if (options_.enable_logging) {
@@ -903,6 +913,10 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
       new ray::stats::Gauge(GetOwnedObjectsByStateGaugeMetric()));
   owned_objects_size_counter_ = std::unique_ptr<ray::stats::Gauge>(
       new ray::stats::Gauge(GetSizeOfOwnedObjectsByStateGaugeMetric()));
+  object_recovery_attempts_counter_ = std::unique_ptr<ray::stats::Count>(
+      new ray::stats::Count(GetObjectRecoveryAttemptsCountMetric()));
+  task_retry_submissions_counter_ = std::unique_ptr<ray::stats::Count>(
+      new ray::stats::Count(GetTaskRetrySubmissionsCountMetric()));
   scheduler_placement_time_percentile_ms_ = GetSchedulerPlacementTimePercentileMsMetric();
 
   // Dependencies for the RayTaskEventRecorder.

@@ -5,36 +5,61 @@ import math
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import ray
+from ray._common.network_utils import build_address, parse_address
+from ray._common.utils import env_float
 from ray._private.accelerators import TPUAcceleratorManager
 from ray._private.accelerators.tpu import (
     DEFAULT_MEGASCALE_PORT,
+    DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
     DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S,
-    TPU_SUBSLICE_LABEL_PREFIX,
+    DEFAULT_TPU_PROCESS_PORT,
+    DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
+    GKE_TPU_TOPOLOGY_ENV_VAR,
+    TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR,
+    TORCH_TPU_TOPOLOGY_ENV_VAR,
+    TPU_CHIPS_PER_HOST_BOUNDS_MAP,
+    TPU_CHIPS_PER_PROCESS_BOUNDS_ENV_VAR,
+    TPU_PROCESS_ADDRESSES_ENV_VAR,
+    TPU_PROCESS_BOUNDS_ENV_VAR,
+    TPU_PROCESS_PORT_ENV_VAR,
+    TPU_SKIP_MDS_QUERY_ENV_VAR,
+    TPU_WORKER_HOSTNAMES_ENV_VAR,
+    TPU_WORKER_ID_ENV_VAR,
     VALID_TPU_TYPES,
-    _build_subslice_labels,
     _get_default_chips_per_vm,
     _get_physical_worker_id_from_coords,
+    _get_subslice_index,
     _get_worker_dims_for_topology,
     _parse_topology_dims,
+    _query_local_tpu_chip_coordinates,
     get_chips_per_host,
     get_num_chips_from_topology,
     get_tpu_resource_per_chip,
     infer_tpu_pod_type_from_topology,
+    normalize_torchtpu_topology,
+    normalize_tpu_accelerator_type,
     reserve_tpu_slice,
+    wait_for_tpu_vfio_ready,
 )
 from ray._private.client_mode_hook import client_mode_wrap
 from ray.util.annotations import Deprecated, DeveloperAPI, PublicAPI
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
+    placement_group_table,
     remove_placement_group,
 )
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_TPU_SLICE_DISCOVERY_TIMEOUT_S: float = env_float(
+    "RAY_TPU_SLICE_DISCOVERY_TIMEOUT_S", 180.0
+)
 
 
 @PublicAPI(stability="alpha")
@@ -50,14 +75,7 @@ def get_tpu_version_from_type(accelerator_type: str) -> str:
     Raises:
         ValueError: If the accelerator type is invalid.
     """
-    accel_type_lower = accelerator_type.lower()
-
-    if accel_type_lower.startswith("tpu-"):
-        version = accel_type_lower.replace("tpu-", "")
-    elif accel_type_lower.startswith("tpu"):
-        version = accel_type_lower.replace("tpu", "v")
-    else:
-        version = accel_type_lower
+    version = normalize_tpu_accelerator_type(accelerator_type)
 
     if version not in VALID_TPU_TYPES:
         raise ValueError(
@@ -70,8 +88,7 @@ def get_tpu_version_from_type(accelerator_type: str) -> str:
 
 @PublicAPI(stability="alpha")
 def get_current_pod_name() -> Optional[str]:
-    """
-    Return the name of the TPU pod that the worker is a part of.
+    """Return the name of the TPU pod that the worker is a part of.
 
     Returns:
         The name of the TPU pod. Returns None if not part of a TPU pod.
@@ -84,8 +101,7 @@ def get_current_pod_name() -> Optional[str]:
 
 @PublicAPI(stability="alpha")
 def get_current_pod_worker_count() -> Optional[int]:
-    """
-    Count the number of workers associated with the TPU pod that the worker belongs to.
+    """Count the number of workers associated with the TPU pod that the worker belongs to.
 
     Returns:
         The total number of workers in the TPU pod. Returns None if the worker is not
@@ -96,12 +112,14 @@ def get_current_pod_worker_count() -> Optional[int]:
 
 @PublicAPI(stability="alpha")
 def get_num_tpu_chips_on_node() -> int:
-    """
-    Return the number of TPU chips on the node.
+    """Return the number of TPU chips on the node.
     Returns:
         The total number of chips on the TPU node. Returns 0 if none are found.
     """
-    return TPUAcceleratorManager.get_current_node_num_accelerators()
+    num_accelerators = TPUAcceleratorManager.get_current_node_num_accelerators()
+    if num_accelerators <= 0:
+        return 0
+    return num_accelerators // get_tpu_resource_per_chip()
 
 
 @PublicAPI(stability="alpha")
@@ -112,8 +130,7 @@ def get_tpu_num_slices_for_workers(
     resources_per_worker: Optional[Dict[str, float]] = None,
     tpu_resource_per_chip: Optional[int] = None,
 ) -> int:
-    """
-    Calculates the number of slices needed to accommodate the specified number of workers.
+    """Calculates the number of slices needed to accommodate the specified number of workers.
 
     Args:
         topology: The TPU topology string.
@@ -157,8 +174,7 @@ def get_tpu_worker_resources(
     chips_per_vm: Optional[int] = None,
     tpu_resource_per_chip: Optional[int] = None,
 ) -> Tuple[int, Dict[str, float]]:
-    """
-    Calculates the number of workers and the resources required for each worker
+    """Calculates the number of workers and the resources required for each worker
     to run based on a TPU topology.
 
     Args:
@@ -248,8 +264,7 @@ def get_tpu_coordinator_env_vars(
     slice_id: int,
     coordinator_port: str = DEFAULT_MEGASCALE_PORT,
 ) -> Dict[str, str]:
-    """
-    Returns the environment variables required for TPU multi-slice coordination.
+    """Returns the environment variables required for TPU multi-slice coordination.
 
     Args:
         coordinator_address: The IP address or hostname of the coordinator.
@@ -268,6 +283,144 @@ def get_tpu_coordinator_env_vars(
     }
 
 
+def _validate_worker_id(
+    worker_id: Optional[int],
+    num_hosts: int,
+) -> Optional[int]:
+    """Returns worker_id, defaulting to 0 on a single host, validated against num_hosts."""
+    if worker_id is None:
+        return 0 if num_hosts == 1 else None
+    if type(worker_id) is not int:
+        raise TypeError(f"worker_id must be an integer, got {type(worker_id)}.")
+    if num_hosts == 0:
+        if worker_id < 0:
+            raise ValueError(f"worker_id {worker_id} must be >= 0.")
+        return worker_id
+    if not (0 <= worker_id < num_hosts):
+        raise ValueError(
+            f"worker_id {worker_id} is out of bounds for {num_hosts} host(s). "
+            f"Must be in range [0, {num_hosts - 1}]."
+        )
+    return worker_id
+
+
+def _strip_endpoint_port(endpoint: str) -> str:
+    """Strip the port from a network endpoint (e.g. '10.0.0.1:8471' or '[::1]:8471')."""
+    s = endpoint.strip()
+    parsed = parse_address(s)
+    return parsed[0] if parsed is not None else s.strip("[]")
+
+
+def _get_pg_bundle_node_ips(
+    pg: PlacementGroup,
+    bundle_indices: Sequence[int],
+) -> List[Optional[str]]:
+    """Returns the node IP of each bundle, or None for bundles not yet placed."""
+    bundles_to_node_id = placement_group_table(pg).get("bundles_to_node_id", {})
+    node_id_to_ip = {
+        node["NodeID"]: node.get("NodeManagerAddress")
+        for node in ray.nodes()
+        if node.get("Alive", False)
+    }
+    return [node_id_to_ip.get(bundles_to_node_id.get(idx)) for idx in bundle_indices]
+
+
+@PublicAPI(stability="alpha")
+@dataclass(frozen=True)
+class TPUHostInfo:
+    """Metadata for a single host in a TPU slice or subslice placement group.
+
+    Hosts returned by :meth:`SlicePlacementGroup.get_hosts` and
+    :meth:`SubslicePlacementGroup.get_hosts` preserve the exact bundle host
+    order of :meth:`SlicePlacementGroup.get_worker_addrs` and
+    :meth:`SubslicePlacementGroup.get_worker_addrs`:
+
+    - Across multiple slices, hosts are ordered slice-major
+      (``slice_index``, then ``rank`` in ``0..hosts_per_slice - 1``).
+    - Within each slice or subslice, hosts preserve placement-group bundle host
+      order (``SubslicePlacementGroup`` bundles are constructed in ascending
+      physical worker order; ``SlicePlacementGroup`` bundles follow
+      ``ray.io/tpu-worker-id`` host slots).
+
+    Args:
+        rank: 0-based host rank within its slice or subslice, matching the
+            ``worker_id`` argument to ``get_jax_env_vars`` and
+            ``get_torchtpu_env_vars`` and the index order of
+            ``get_worker_addrs``.
+        node_id: Ray NodeID where this host's bundle is placed, or None if
+            unplaced or the node is not alive.
+        ip: IP address (``NodeManagerAddress``) of the Ray node, or None if
+            unplaced or the node is not alive.
+        tpu_worker_id: Integer value of the node's ``ray.io/tpu-worker-id``
+            label within the physical parent slice, or None if unavailable.
+            For subslices this can differ from ``rank``; pass ``rank`` (not
+            ``tpu_worker_id``) as ``worker_id``.
+        slice_name: Value of the node's ``ray.io/tpu-slice-name`` label
+            (falling back to the subslice's slice name), or None.
+        bundle_index: First placement group bundle index for this host within
+            its placement group.
+        slice_index: 0-based TPU slice index within a ``SlicePlacementGroup``
+            (always 0 for ``SubslicePlacementGroup``).
+    """
+
+    rank: int
+    node_id: Optional[str]
+    ip: Optional[str]
+    tpu_worker_id: Optional[int]
+    slice_name: Optional[str]
+    bundle_index: int
+    slice_index: int = 0
+
+
+def _resolve_hosts_from_pg(
+    pg: PlacementGroup,
+    bundle_indices: Sequence[int],
+    slice_index: int = 0,
+    fallback_slice_name: Optional[str] = None,
+    nodes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    bundles_to_node_id: Optional[Dict[int, str]] = None,
+) -> List[TPUHostInfo]:
+    """Build TPUHostInfo entries in bundle host order matching get_worker_addrs()."""
+    if bundles_to_node_id is None:
+        bundles_to_node_id = placement_group_table(pg).get("bundles_to_node_id", {})
+    if nodes_by_id is None:
+        nodes_by_id = {
+            node["NodeID"]: node for node in ray.nodes() if node.get("Alive", False)
+        }
+
+    hosts: List[TPUHostInfo] = []
+    for local_idx, bundle_idx in enumerate(bundle_indices):
+        raw_node_id = bundles_to_node_id.get(bundle_idx) or None
+        node = nodes_by_id.get(raw_node_id) if raw_node_id is not None else None
+        node_id = raw_node_id if node is not None else None
+        labels = (node.get("Labels") or {}) if node is not None else {}
+        ip = node.get("NodeManagerAddress") if node is not None else None
+        slice_name = (
+            labels.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY) or fallback_slice_name
+        )
+        wid_raw = labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
+        tpu_worker_id: Optional[int] = None
+        if wid_raw is not None:
+            try:
+                tpu_worker_id = int(wid_raw)
+            except (TypeError, ValueError):
+                tpu_worker_id = None
+
+        hosts.append(
+            TPUHostInfo(
+                rank=local_idx,
+                node_id=node_id,
+                ip=ip,
+                tpu_worker_id=tpu_worker_id,
+                slice_name=slice_name,
+                bundle_index=bundle_idx,
+                slice_index=slice_index,
+            )
+        )
+
+    return hosts
+
+
 @PublicAPI(stability="alpha")
 def get_tpu_slice_name_from_node(node: Dict[str, Any]) -> Optional[str]:
     """Returns the TPU slice name for a given Ray node dictionary.
@@ -279,6 +432,61 @@ def get_tpu_slice_name_from_node(node: Dict[str, Any]) -> Optional[str]:
         The TPU slice name if the node belongs to a multi-host slice, otherwise None.
     """
     return node.get("Labels", {}).get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY)
+
+
+@PublicAPI(stability="alpha")
+def get_jax_env_vars(
+    worker_hostnames: Union[str, List[str]],
+    worker_id: Optional[int] = None,
+    process_bounds: Optional[str] = None,
+    chips_per_process_bounds: Optional[str] = None,
+) -> Dict[str, str]:
+    """Returns the JAX / libtpu environment variables for one host of a TPU slice.
+
+    Works for full slices and subslices, and assumes one JAX process per TPU
+    host (``worker_id`` in ``0..num_hosts - 1``). ``TPU_PROCESS_PORT`` is taken
+    from the calling process's environment, falling back to ``8471``.
+
+    Args:
+        worker_hostnames: Comma-separated string or list of host IP addresses or
+            DNS hostnames. Ports (e.g. "10.0.0.1:8471") are stripped, since
+            libtpu expects bare hostnames.
+        worker_id: Optional integer ID of the worker host (0-indexed). Defaults to 0
+            for a single host; when omitted on multiple hosts, ``TPU_WORKER_ID`` is
+            not set (valid for full slices whose hosts already have matching
+            ``TPU_WORKER_ID`` in their environment).
+        process_bounds: Optional process bounds string (e.g. "1,2,1") for subslice execution.
+        chips_per_process_bounds: Optional chips per process bounds string (e.g. "2,2,1").
+
+    Returns:
+        A dictionary mapping JAX / libtpu environment variables to their values.
+
+    Raises:
+        ValueError: If no hosts are provided or if worker_id is out of bounds.
+    """
+    if isinstance(worker_hostnames, str):
+        worker_hostnames = worker_hostnames.split(",")
+    hosts = [host for item in worker_hostnames if (host := _strip_endpoint_port(item))]
+    if not hosts:
+        raise ValueError("worker_hostnames must contain at least one host.")
+    worker_id = _validate_worker_id(worker_id, len(hosts))
+
+    port = os.environ.get(TPU_PROCESS_PORT_ENV_VAR) or DEFAULT_TPU_PROCESS_PORT
+    env_vars = {
+        TPU_WORKER_HOSTNAMES_ENV_VAR: ",".join(hosts),
+        TPU_PROCESS_ADDRESSES_ENV_VAR: ",".join(build_address(h, port) for h in hosts),
+        # Export the same port used in TPU_PROCESS_ADDRESSES so every host
+        # binds the port its peers dial.
+        TPU_PROCESS_PORT_ENV_VAR: port,
+    }
+    if worker_id is not None:
+        env_vars[TPU_WORKER_ID_ENV_VAR] = str(worker_id)
+    if process_bounds is not None:
+        env_vars[TPU_PROCESS_BOUNDS_ENV_VAR] = process_bounds
+    if chips_per_process_bounds is not None:
+        env_vars[TPU_CHIPS_PER_PROCESS_BOUNDS_ENV_VAR] = chips_per_process_bounds
+
+    return env_vars
 
 
 @PublicAPI(stability="alpha")
@@ -307,13 +515,250 @@ def get_tpu_nodes_for_slice(
     ]
 
 
+@PublicAPI(stability="alpha")
+def get_torchtpu_env_vars(
+    topology: str,
+    worker_hostnames: Optional[Union[str, List[str]]] = None,
+    worker_id: Optional[int] = None,
+    slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+    slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+    master_addr: Optional[str] = None,
+    tpu_resource_per_chip: int = 1,
+    accelerator_type: Optional[str] = None,
+    local_rank: Optional[int] = None,
+    master_port: Optional[int] = None,
+    skip_mds_query: bool = False,
+    slice_index: int = 0,
+    num_slices: int = 1,
+) -> Dict[str, str]:
+    """Returns environment variables required for PyTorch/TPU (torch_tpu) execution.
+
+    Derived ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` entries are ordered host-major
+    across ``worker_hostnames`` with ``devices_per_host`` sequential ports per
+    host starting at ``slicebuilder_port`` (``torch_tpu`` indexes
+    ``addresses[RANK % len(addresses)]``). When ``local_rank``, ``master_port``,
+    or ``skip_mds_query`` are provided, the corresponding per-process variables
+    (``RANK``, ``LOCAL_RANK``, ``WORLD_SIZE``, ``MASTER_PORT``,
+    ``TPU_SKIP_MDS_QUERY``) are included as well; when omitted, those variables
+    are left to the caller or launcher (such as ``torchrun``). Multi-slice
+    workloads pair this with :func:`get_tpu_coordinator_env_vars`.
+
+    Args:
+        topology: The target TPU topology string (e.g. "4x4", "2x4", or "4,4,1").
+        worker_hostnames: Optional comma-separated string or list of host IP addresses
+            or DNS hostnames. When both ``worker_hostnames`` and
+            ``slicebuilder_addresses`` are omitted, only ``TORCH_TPU_TOPOLOGY``
+            (plus any explicitly requested port/MDS options) is returned for
+            pairing with ambient container environment variables; computing rank
+            variables via ``local_rank`` requires ``worker_hostnames`` or
+            ``slicebuilder_addresses``.
+        worker_id: Optional integer ID of the worker host (0-indexed, for passing
+            to ``torchrun``-style launchers as ``--node_rank`` / ``NODE_RANK``).
+            Defaults to 0 for a single host; when omitted on multiple hosts,
+            ``TPU_WORKER_ID`` is not set.
+        slicebuilder_addresses: Optional comma-separated string or list of address:port
+            strings. If omitted, derived from ``worker_hostnames`` and
+            ``slicebuilder_port``.
+        slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+        master_addr: Optional IP address or hostname of the rank-0 master node. If omitted,
+            defaults to the first worker hostname.
+        tpu_resource_per_chip: Logical TPU resources per physical chip (defaults to 1).
+        accelerator_type: Optional TPU accelerator version or type (e.g. "v6e", "v7x").
+        local_rank: Optional 0-indexed device rank on the local host. When set,
+            requires ``worker_hostnames`` or ``slicebuilder_addresses`` (with one
+            slicebuilder address per TPU device in the slice), ``master_port``,
+            and ``master_addr`` when ``slice_index > 0``; populates
+            ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE``.
+        master_port: Optional TCP port for ``MASTER_PORT`` (1..65535).
+        skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"`` (useful for
+            soft-slice and explicit-topology TorchTPU runs).
+        slice_index: 0-based slice index used when computing global ``RANK``
+            across multiple slices (defaults to 0).
+        num_slices: Total number of slices used when computing ``WORLD_SIZE``
+            (defaults to 1).
+
+    Returns:
+        A dictionary mapping PyTorch/TPU environment variables to their values.
+
+    Raises:
+        TypeError: If ``worker_id``, ``slicebuilder_port``,
+            ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
+            ``slice_index``, or ``num_slices`` is not an integer, or if
+            ``skip_mds_query`` is not a bool.
+        ValueError: If ``topology``, ``worker_hostnames``, ``slicebuilder_addresses``,
+            ``slicebuilder_port``, ``master_addr``, ``worker_id``,
+            ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
+            ``slice_index``, or ``num_slices`` is invalid.
+    """
+    if type(slicebuilder_port) is not int:
+        raise TypeError(
+            f"slicebuilder_port must be an integer, got {type(slicebuilder_port)}."
+        )
+    if not (1 <= slicebuilder_port <= 65535):
+        raise ValueError(
+            f"slicebuilder_port must be in [1, 65535], got {slicebuilder_port}."
+        )
+    if master_port is not None:
+        if type(master_port) is not int:
+            raise TypeError(f"master_port must be an integer, got {type(master_port)}.")
+        if not (1 <= master_port <= 65535):
+            raise ValueError(f"master_port must be in [1, 65535], got {master_port}.")
+    if type(num_slices) is not int:
+        raise TypeError(f"num_slices must be an integer, got {type(num_slices)}.")
+    if num_slices < 1:
+        raise ValueError(f"num_slices must be >= 1, got {num_slices}.")
+    if type(slice_index) is not int:
+        raise TypeError(f"slice_index must be an integer, got {type(slice_index)}.")
+    if not (0 <= slice_index < num_slices):
+        raise ValueError(
+            f"slice_index {slice_index} is out of range for {num_slices} slice(s)."
+        )
+    if local_rank is not None and type(local_rank) is not int:
+        raise TypeError(f"local_rank must be an integer, got {type(local_rank)}.")
+
+    env_vars: Dict[str, str] = {
+        TORCH_TPU_TOPOLOGY_ENV_VAR: normalize_torchtpu_topology(
+            topology,
+            tpu_resource_per_chip=tpu_resource_per_chip,
+            accelerator_type=accelerator_type,
+        )
+    }
+    if master_addr is not None:
+        clean_master = _strip_endpoint_port(master_addr)
+        if not clean_master:
+            raise ValueError(f"Invalid master_addr: {master_addr!r}.")
+        env_vars["MASTER_ADDR"] = clean_master
+    if master_port is not None:
+        env_vars["MASTER_PORT"] = str(master_port)
+    if not isinstance(skip_mds_query, bool):
+        raise TypeError(f"skip_mds_query must be a bool, got {type(skip_mds_query)}.")
+    if skip_mds_query:
+        env_vars[TPU_SKIP_MDS_QUERY_ENV_VAR] = "1"
+
+    if slicebuilder_addresses is not None:
+        if isinstance(slicebuilder_addresses, str):
+            slicebuilder_addresses = slicebuilder_addresses.split(",")
+        norm_sb_list = []
+        unique_hosts = {}
+        for a in slicebuilder_addresses:
+            if a_str := a.strip():
+                parsed = parse_address(a_str)
+                if (
+                    not parsed
+                    or not parsed[0]
+                    or not parsed[1].isdecimal()
+                    or not (1 <= int(parsed[1]) <= 65535)
+                ):
+                    raise ValueError(
+                        f"Invalid slicebuilder address {a!r}; expected 'host:port' "
+                        "with port in [1, 65535]."
+                    )
+                norm_sb_list.append(build_address(parsed[0], int(parsed[1])))
+                unique_hosts[parsed[0]] = None
+        if not norm_sb_list:
+            raise ValueError(
+                "slicebuilder_addresses must contain at least one address."
+            )
+        env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR] = ",".join(norm_sb_list)
+        if worker_hostnames is None:
+            worker_hostnames = list(unique_hosts)
+
+    total_devices_per_slice = math.prod(
+        int(d) for d in env_vars[TORCH_TPU_TOPOLOGY_ENV_VAR].split(",")
+    )
+    clean_hosts: List[str] = []
+    if worker_hostnames is not None:
+        if isinstance(worker_hostnames, str):
+            worker_hostnames = worker_hostnames.split(",")
+        for item in worker_hostnames:
+            if item_str := item.strip():
+                host = _strip_endpoint_port(item_str)
+                if not host:
+                    raise ValueError(f"Invalid host in worker_hostnames: {item!r}.")
+                clean_hosts.append(host)
+        if not clean_hosts:
+            raise ValueError("worker_hostnames must contain at least one host.")
+        env_vars[TPU_WORKER_HOSTNAMES_ENV_VAR] = ",".join(clean_hosts)
+        if TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR not in env_vars:
+            if total_devices_per_slice % len(clean_hosts) != 0:
+                raise ValueError(
+                    f"Total TPU devices ({total_devices_per_slice}) for topology "
+                    f"'{topology}' must be divisible by the number of hosts "
+                    f"({len(clean_hosts)})."
+                )
+            devices_per_host = total_devices_per_slice // len(clean_hosts)
+            if slicebuilder_port + devices_per_host - 1 > 65535:
+                raise ValueError(
+                    f"slicebuilder_port {slicebuilder_port} with {devices_per_host} "
+                    "ports per host exceeds the maximum TCP port 65535."
+                )
+            env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR] = ",".join(
+                build_address(h, slicebuilder_port + i)
+                for h in clean_hosts
+                for i in range(devices_per_host)
+            )
+        env_vars.setdefault("MASTER_ADDR", clean_hosts[0])
+
+    worker_id = _validate_worker_id(worker_id, len(clean_hosts))
+    if worker_id is not None:
+        env_vars[TPU_WORKER_ID_ENV_VAR] = str(worker_id)
+
+    if local_rank is not None:
+        if not clean_hosts:
+            raise ValueError(
+                "worker_hostnames or slicebuilder_addresses is required when "
+                "local_rank is specified."
+            )
+        if total_devices_per_slice % len(clean_hosts) != 0:
+            raise ValueError(
+                f"Total TPU devices ({total_devices_per_slice}) for topology "
+                f"'{topology}' must be divisible by the number of hosts "
+                f"({len(clean_hosts)})."
+            )
+        devices_per_host = total_devices_per_slice // len(clean_hosts)
+        if not (0 <= local_rank < devices_per_host):
+            raise ValueError(
+                f"local_rank {local_rank} is out of bounds for {devices_per_host} "
+                f"device(s) per host. Must be in range [0, {devices_per_host - 1}]."
+            )
+        if worker_id is None:
+            raise ValueError(
+                "worker_id is required when local_rank is specified on a "
+                f"multi-host slice ({len(clean_hosts)} hosts)."
+            )
+        if master_port is None:
+            raise ValueError("master_port is required when local_rank is specified.")
+        if slice_index > 0 and master_addr is None:
+            raise ValueError(
+                "master_addr is required when local_rank is specified with "
+                "slice_index > 0."
+            )
+        sb_addrs = env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR].split(",")
+        if len(sb_addrs) != total_devices_per_slice:
+            raise ValueError(
+                f"{TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR} must contain "
+                f"{total_devices_per_slice} addresses (one per TPU device), "
+                f"got {len(sb_addrs)}."
+            )
+        world_size = total_devices_per_slice * num_slices
+        rank = (
+            slice_index * total_devices_per_slice
+            + worker_id * devices_per_host
+            + local_rank
+        )
+        env_vars["LOCAL_RANK"] = str(local_rank)
+        env_vars["RANK"] = str(rank)
+        env_vars["WORLD_SIZE"] = str(world_size)
+
+    return env_vars
+
+
 def _get_intact_tpu_slices(
     topology: str,
     accelerator_type: str,
     tpu_resource_per_chip: int = 1,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    Returns a mapping of slice names to lists of node dictionaries for all
+    """Returns a mapping of slice names to lists of node dictionaries for all
     TPU slices of the specified topology that are physically intact (alive,
     matching total chip count, and having a head worker).
     """
@@ -388,8 +833,7 @@ def get_num_ready_tpu_slices(
     accelerator_type: str,
     tpu_resource_per_chip: Optional[int] = None,
 ) -> int:
-    """
-    Checks the cluster state to determine how many full TPU slices of the
+    """Checks the cluster state to determine how many full TPU slices of the
     specified topology are currently intact and available.
 
     Args:
@@ -422,11 +866,13 @@ def get_num_ready_tpu_slices(
         for n in nodes:
             node_id = n.get("NodeID")
             total_tpus = n.get("Resources", {}).get("TPU", 0)
-
-            # If the node is in ray.nodes() but hasn't heartbeated its State to GCS
-            # yet, we default to assuming it's available since this means it was
-            # just provisioned.
-            avail_tpus = node_avail_resources.get(node_id, {}).get("TPU", total_tpus)
+            # Ray's sparse resource map omits "TPU" when none are available. A
+            # node missing from the map has not reported yet, so treat it as idle.
+            avail_tpus = (
+                node_avail_resources[node_id].get("TPU", 0)
+                if node_id in node_avail_resources
+                else total_tpus
+            )
 
             # If available TPUs < total TPUs on this specific node, it is in use
             if avail_tpus < total_tpus:
@@ -445,8 +891,7 @@ def get_num_tpu_slices(
     accelerator_type: str,
     tpu_resource_per_chip: Optional[int] = None,
 ) -> int:
-    """
-    Checks the cluster state to determine how many full TPU slices of the
+    """Checks the cluster state to determine how many full TPU slices of the
     specified topology are physically intact (all hosts alive with the
     expected chip count).
 
@@ -472,8 +917,7 @@ def get_num_tpu_slices(
 
 @PublicAPI(stability="alpha")
 class SlicePlacementGroup:
-    """
-    A handle to a placement group reservation for a TPU slice.
+    """A handle to a placement group reservation for a TPU slice.
 
     The following definitions are added for clarity:
 
@@ -486,6 +930,11 @@ class SlicePlacementGroup:
         topology: The TPU topology string (e.g. "2x2x2").
         accelerator_version: The TPU accelerator generation (e.g. "v6e", "v5p", "v4").
         resources_per_bundle: Optionally specify the resources to include in every worker bundle.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
+            The TPU count per bundle must evenly divide the TPU devices on one host.
         strategy: PlacementGroup parameter. The strategy to create the placement group. Currently default to "SPREAD"
 
             - "PACK": Packs Bundles into as few nodes as possible.
@@ -528,6 +977,7 @@ class SlicePlacementGroup:
         ...     spmd_task.options(
         ...         scheduling_strategy=PlacementGroupSchedulingStrategy(
         ...             placement_group=slice_pg,
+        ...             placement_group_bundle_index=i,
         ...         )
         ...     ).remote(world=4, rank=i)
         ...     for i in range(slice_handle.num_hosts)
@@ -648,7 +1098,17 @@ class SlicePlacementGroup:
 
         self._bundle_label_selector = []
         all_bundles = []
-        bundles_per_slice = self._num_bundles // self._num_slices
+        bundles_per_slice = self.bundles_per_slice
+        # Every host must hold the same number of bundles. Otherwise the bundles
+        # cannot fit on the slice's hosts and the placement group stays pending.
+        if bundles_per_slice % self.hosts_per_slice != 0:
+            raise ValueError(
+                f"TPU resources per bundle ({self._bundle_resources['TPU']}) must "
+                "evenly divide the logical TPU devices per host "
+                f"({self._logical_devices_per_host}): {bundles_per_slice} bundles "
+                f"cannot be spread evenly across {self.hosts_per_slice} hosts."
+            )
+        bundles_per_host = bundles_per_slice // self.hosts_per_slice
 
         total_chips = get_num_chips_from_topology(self._topology)
         is_single_host = total_chips <= self._chips_per_host
@@ -713,6 +1173,14 @@ class SlicePlacementGroup:
                     )
                     # TPU slice name label takes precedence; user labels fill in the rest.
                     merged_labels = {**user_labels, **tpu_slice_name_label}
+                    if not is_single_host:
+                        # Pin each host's bundles to the node whose tpu-worker-id
+                        # label equals the host rank, so bundle order matches the
+                        # TPU_WORKER_ID that libtpu reads on each host.
+                        merged_labels.setdefault(
+                            ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
+                            str(bundle_idx // bundles_per_host),
+                        )
                     self._bundle_label_selector.append(merged_labels)
                     slice_bundle_label_selector.append(merged_labels)
 
@@ -781,6 +1249,129 @@ class SlicePlacementGroup:
         return self._managed_pgs
 
     @property
+    def hosts_per_slice(self) -> int:
+        """The number of hosts in each TPU slice."""
+        return self.num_hosts // self.num_slices
+
+    @property
+    def bundles_per_slice(self) -> int:
+        """The number of bundles in each TPU slice."""
+        return self.num_bundles // self.num_slices
+
+    def get_worker_addrs(self, slice_index: int = 0) -> List[Optional[str]]:
+        """Returns the IP addresses of all worker hosts in a given slice.
+
+        Args:
+            slice_index: The 0-based index of the TPU slice.
+
+        Returns:
+            A list of IP address strings (or None for unscheduled bundles)
+            ordered by host rank (0 to hosts_per_slice - 1).
+
+        Raises:
+            ValueError: If slice_index is out of range.
+            RuntimeError: If this SlicePlacementGroup has been shut down.
+        """
+        if not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for {self.num_slices} slice(s)."
+            )
+
+        if not self._managed_pgs:
+            raise RuntimeError("This SlicePlacementGroup has been shut down.")
+        if self._pg_per_slice:
+            pg, start = self._managed_pgs[slice_index], 0
+        else:
+            pg, start = self._managed_pgs[0], slice_index * self.bundles_per_slice
+        # _reserve_slice validates that bundles divide evenly across hosts.
+        bundles_per_host = self.bundles_per_slice // self.hosts_per_slice
+        return _get_pg_bundle_node_ips(
+            pg,
+            [start + h * bundles_per_host for h in range(self.hosts_per_slice)],
+        )
+
+    def get_hosts(self, slice_index: Optional[int] = None) -> List[TPUHostInfo]:
+        """Returns host metadata in slice-major bundle host order.
+
+        Within each slice, hosts are ordered by bundle host slot matching
+        :meth:`get_worker_addrs`, with ``rank`` in ``0..hosts_per_slice - 1``
+        and ``slice_index`` identifying the slice.
+
+        Args:
+            slice_index: Optional 0-based TPU slice index. When omitted
+                (``None``), returns hosts across all slices in slice-major
+                order.
+
+        Returns:
+            A list of :class:`TPUHostInfo` entries.
+
+        Raises:
+            TypeError: If ``slice_index`` is not an integer or None.
+            ValueError: If ``slice_index`` is out of range.
+            RuntimeError: If this SlicePlacementGroup has been shut down.
+        """
+        if slice_index is not None:
+            if isinstance(slice_index, bool) or not isinstance(slice_index, int):
+                raise TypeError(
+                    f"slice_index must be an int, got {type(slice_index).__name__}."
+                )
+            if not (0 <= slice_index < self.num_slices):
+                raise ValueError(
+                    f"slice_index {slice_index} is out of range for "
+                    f"{self.num_slices} slice(s)."
+                )
+        if not self._managed_pgs:
+            raise RuntimeError("This SlicePlacementGroup has been shut down.")
+        slice_indices = (
+            [slice_index] if slice_index is not None else list(range(self.num_slices))
+        )
+        nodes_by_id = {
+            node["NodeID"]: node for node in ray.nodes() if node.get("Alive", False)
+        }
+        # Multiple managed PGs iff pg_per_slice=True with num_slices > 1;
+        # for a single slice both layouts share _managed_pgs[0] at offset 0.
+        pg_per_slice = len(self._managed_pgs) > 1
+        shared_bundles_to_node_id = (
+            None
+            if pg_per_slice
+            else placement_group_table(self._managed_pgs[0]).get(
+                "bundles_to_node_id", {}
+            )
+        )
+        bundles_per_host = self.bundles_per_slice // self.hosts_per_slice
+        all_hosts: List[TPUHostInfo] = []
+        for s_idx in slice_indices:
+            if pg_per_slice:
+                pg, start = self._managed_pgs[s_idx], 0
+            else:
+                pg, start = self._managed_pgs[0], s_idx * self.bundles_per_slice
+            all_hosts.extend(
+                _resolve_hosts_from_pg(
+                    pg=pg,
+                    bundle_indices=[
+                        start + h * bundles_per_host
+                        for h in range(self.hosts_per_slice)
+                    ],
+                    slice_index=s_idx,
+                    nodes_by_id=nodes_by_id,
+                    bundles_to_node_id=shared_bundles_to_node_id,
+                )
+            )
+        return all_hosts
+
+    def _resolve_placed_worker_addrs(self, slice_index: int) -> List[str]:
+        """Returns get_worker_addrs(slice_index), raising if any bundle is unplaced."""
+        worker_addrs = self.get_worker_addrs(slice_index)
+        if None in worker_addrs:
+            raise RuntimeError(
+                f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for slice "
+                f"{slice_index} because its placement group bundles are not yet "
+                "placed. Wait for the placement group to be ready, or pass "
+                "`worker_hostnames` explicitly."
+            )
+        return worker_addrs
+
+    @property
     def chips_per_host(self) -> int:
         """The number of physical chips per host for this TPU slice.
 
@@ -799,6 +1390,131 @@ class SlicePlacementGroup:
         request this value for the "TPU" resource requirement.
         """
         return self._logical_devices_per_host
+
+    def get_jax_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        slice_index: int = 0,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+    ) -> Dict[str, str]:
+        """Returns the JAX TPU environment variables for this slice.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the slice
+                (0-indexed), between 0 and hosts_per_slice - 1. Defaults to 0
+                on a single-host slice; when omitted on a multi-host slice,
+                ``TPU_WORKER_ID`` is not set.
+            slice_index: The 0-based index of the TPU slice.
+            worker_hostnames: If omitted, resolved from the placement group
+                bundles in this slice.
+
+        Returns:
+            A dictionary mapping JAX TPU environment variables to their values.
+
+        Raises:
+            ValueError: If slice_index is out of range or if worker_id is out
+                of bounds.
+            RuntimeError: If worker hostnames cannot be resolved.
+        """
+        if not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for {self.num_slices} slice(s)."
+            )
+
+        if worker_hostnames is None:
+            worker_hostnames = self._resolve_placed_worker_addrs(slice_index)
+
+        return get_jax_env_vars(worker_hostnames=worker_hostnames, worker_id=worker_id)
+
+    def get_torchtpu_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        slice_index: int = 0,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+        slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+        master_addr: Optional[str] = None,
+        local_rank: Optional[int] = None,
+        master_port: Optional[int] = None,
+        skip_mds_query: bool = False,
+    ) -> Dict[str, str]:
+        """Returns the PyTorch/TPU (torch_tpu) environment variables for this slice.
+
+        See :func:`get_torchtpu_env_vars` for details on address ordering and
+        optional per-rank ``torch.distributed`` variables.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the slice
+                (0-indexed), between 0 and hosts_per_slice - 1. Defaults to 0 on
+                a single-host slice; when omitted on a multi-host slice,
+                ``TPU_WORKER_ID`` is not set.
+            slice_index: The 0-based index of the TPU slice.
+            worker_hostnames: Optional comma-separated string or list of host IP
+                addresses or DNS hostnames. If omitted, resolved from placement
+                group bundles in this slice.
+            slicebuilder_addresses: Optional explicit comma-separated string or list
+                of address:port strings for this slice.
+            slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+            master_addr: Optional IP address or hostname of the rank-0 master node.
+                If omitted, slice 0 uses its first worker hostname and other slices
+                resolve the placed IP of slice 0's host 0. When ``local_rank`` is
+                omitted, callers running independent single-slice worlds can pass
+                ``spg.get_worker_addrs(slice_index)[0]`` once that slice is ready;
+                when ``local_rank`` is set, global rank and world size span all
+                slices in the group, so use separate placement groups or
+                :func:`get_torchtpu_env_vars` for independent single-slice worlds.
+            local_rank: Optional 0-indexed device rank on the local host. When set,
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE`` across ``num_slices``.
+            master_port: Optional TCP port for ``MASTER_PORT``.
+            skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
+
+        Returns:
+            A dictionary mapping PyTorch/TPU environment variables to their values.
+
+        Raises:
+            TypeError: If worker_id, slice_index, slicebuilder_port,
+                local_rank, or master_port is not an integer, or if
+                skip_mds_query is not a bool.
+            ValueError: If slice_index, worker_id, local_rank, or any address
+                or port argument is invalid.
+            RuntimeError: If worker hostnames or slice 0's master address cannot
+                be resolved.
+        """
+        if type(slice_index) is not int:
+            raise TypeError(f"slice_index must be an integer, got {type(slice_index)}.")
+        if not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for {self.num_slices} slice(s)."
+            )
+
+        if worker_hostnames is None and slicebuilder_addresses is None:
+            worker_hostnames = self._resolve_placed_worker_addrs(slice_index)
+
+        if master_addr is None and slice_index > 0:
+            master_addr = self.get_worker_addrs(0)[0]
+            if master_addr is None:
+                raise RuntimeError(
+                    "Could not resolve MASTER_ADDR from slice 0 because its "
+                    "placement group bundles are not yet placed. Wait for "
+                    "slice 0 to be ready, or pass `master_addr` explicitly."
+                )
+
+        return get_torchtpu_env_vars(
+            topology=self._topology,
+            worker_hostnames=worker_hostnames,
+            worker_id=worker_id,
+            slicebuilder_addresses=slicebuilder_addresses,
+            slicebuilder_port=slicebuilder_port,
+            master_addr=master_addr,
+            tpu_resource_per_chip=self._tpu_resource_per_chip,
+            accelerator_type=self._accelerator_version,
+            local_rank=local_rank,
+            master_port=master_port,
+            skip_mds_query=skip_mds_query,
+            slice_index=slice_index,
+            num_slices=self.num_slices,
+        )
 
     @property
     def num_hosts(self) -> int:
@@ -889,6 +1605,59 @@ class SlicePlacementGroup:
                     )
                 self._head_pgs[idx] = None
 
+    def _bundle_targets(
+        self, slice_index: Optional[int] = None
+    ) -> List[Tuple[PlacementGroup, int, float]]:
+        """Return ``(PlacementGroup, bundle_index, tpu_resources)`` for each bundle."""
+        if slice_index is not None and not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for "
+                f"{self.num_slices} slice(s)."
+            )
+        pgs = (
+            self.slice_placement_groups
+            if self._pg_per_slice
+            else [self.slice_placement_group]
+        )
+        if not pgs or any(pg is None for pg in pgs):
+            raise RuntimeError("Underlying SlicePlacementGroup has been shut down.")
+        slice_indices = (
+            [slice_index] if slice_index is not None else range(self.num_slices)
+        )
+        targets: List[Tuple[PlacementGroup, int, float]] = []
+        for s in slice_indices:
+            pg = pgs[s] if self._pg_per_slice else pgs[0]
+            base = 0 if self._pg_per_slice else s * self.bundles_per_slice
+            specs = pg.bundle_specs
+            for offset in range(self.bundles_per_slice):
+                idx = base + offset
+                tpu_qty = float(specs[idx].get("TPU", 0)) if idx < len(specs) else 0.0
+                targets.append((pg, idx, tpu_qty))
+        return targets
+
+    def wait_for_vfio_ready(
+        self,
+        timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
+        slice_index: Optional[int] = None,
+    ) -> None:
+        """Wait for TPU VFIO device release on every bundle in the slice(s).
+
+        Schedules a lightweight task into each placement group bundle requesting
+        the bundle's ``TPU`` resource (when present). Requesting the bundle's
+        ``TPU`` resource ensures the Raylet waits for killed actors to release
+        the bundle and sets ``TPU_VISIBLE_CHIPS`` to only this slice's chips
+        before probing ``/dev/vfio``.
+
+        Args:
+            timeout_s: Timeout in seconds passed to ``wait_for_tpu_vfio_ready()``
+                on each bundle.
+            slice_index: Optional zero-based slice index. When set, scopes
+                probes to that slice only; ``None`` (default) probes all slices.
+        """
+        _wait_for_vfio_ready_on_bundles(
+            self._bundle_targets(slice_index=slice_index), timeout_s
+        )
+
     def shutdown(self):
         """Remove the worker placement group and all internal head PGs.
 
@@ -925,13 +1694,16 @@ def slice_placement_group(
     group for scheduling tasks or actors.
 
     Args:
-        topology: The desired TPU pod topology (e.g. "4x4", "2x8").
+        topology: The desired TPU pod topology (e.g. "4x4", "2x4").
         accelerator_version: The TPU accelerator generation, (e.g. "v4", "v5p", "v6e").
         resources_per_bundle: Specify the number of resources to reserve per bundle.
-            When unspecified, SlicePlacementGroup defaults to reserving 1 bundle per TPU host in
-            a topology, with the bundle resources set to the number of TPU in a host.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
             Ex: Specifying {"TPU": 1} for a 4x4 topology would result in 16 bundles, each with 1 TPU.
             If resources_per_bundle=None for the same topology, there would be 4 bundles with 4 TPU each.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
+            The TPU count per bundle must evenly divide the TPU devices on one host.
         num_slices: The number of tpu slices within the placement group.
         chips_per_vm: An optional override for the number of chips per TPU VM.
             Useful for ambiguous topologies like v6e 2x4 which have 1 host, but can be provisioned
@@ -1173,6 +1945,13 @@ def dispatch(*args: Any, **kwargs: Any) -> "List[ray.ObjectRef]":
     """Run a remote function on every host in a TPU slice.
 
     Deprecated, please use ``run_on_slice`` instead.
+
+    Args:
+        *args: Positional arguments passed to ``run_on_slice``.
+        **kwargs: Keyword arguments passed to ``run_on_slice``.
+
+    Returns:
+        The object refs that ``run_on_slice`` returns, one per host in the slice.
     """
     return run_on_slice(*args, **kwargs)
 
@@ -1254,9 +2033,10 @@ def _cleanup_jax_profiler_kv(key: str) -> None:
 # Internal KV namespace for subslice topology data.
 _TPU_SUBSLICE_KV_NAMESPACE = "tpu_subslice"
 
-# Runtime cache: {slice_name: {worker_id_label: {label_key: label_value}}}
-# worker_id_label is the string value of the ray.io/tpu-worker-id node label.
-_tpu_subslice_cache: Dict[str, Dict[str, Dict[str, str]]] = {}
+# Runtime cache: {slice_name: {worker_id_label: physical_worker_id}}
+# Maps each node's ray.io/tpu-worker-id label to its 0-based physical position
+# in the slice mesh.
+_tpu_subslice_cache: Dict[str, Dict[str, int]] = {}
 
 # Guards all reads and writes of _tpu_subslice_cache. Ray drivers are commonly
 # multi-threaded (Serve, Train), so concurrent subslice_placement_group() calls
@@ -1277,8 +2057,9 @@ def _find_valid_parent_topologies(
     """Return cluster topologies able to parent *subslice_topology*, smallest-first.
 
     Consults actual node labels (not a static table) so the result reflects
-    what is physically present. A topology is a valid parent when its
-    worker-grid dimensions are >= the subslice's in every axis.
+    what is physically present. A topology is a valid parent when it has
+    strictly more chips than *subslice_topology* and each of its worker grid
+    dimensions is a multiple of the subslice's.
     """
     sub_worker_dims = _get_worker_dims_for_topology(subslice_topology)
 
@@ -1290,6 +2071,8 @@ def _find_valid_parent_topologies(
         is not None
     }
 
+    sub_chips = get_num_chips_from_topology(subslice_topology)
+
     candidates: List[Tuple[str, Tuple[int, ...]]] = []
     for topo in cluster_topologies:
         if topo == subslice_topology:
@@ -1298,44 +2081,73 @@ def _find_valid_parent_topologies(
             topo_worker_dims = _get_worker_dims_for_topology(topo)
         except ValueError:
             continue  # topology not in the known dims map; skip
+        if get_num_chips_from_topology(topo) <= sub_chips:
+            continue
         if len(topo_worker_dims) != len(sub_worker_dims):
             continue  # dimensionality mismatch
-        if all(pd >= sd for pd, sd in zip(topo_worker_dims, sub_worker_dims)):
+        if all(pd % sd == 0 for pd, sd in zip(topo_worker_dims, sub_worker_dims)):
             candidates.append((topo, topo_worker_dims))
 
     candidates.sort(key=lambda x: math.prod(x[1]))
     return [topo for topo, _ in candidates]
 
 
-def _discover_tpu_node_coords(
-    mock_coords: Optional[List[Tuple[str, int, List[int]]]] = None,
-) -> Dict[str, Any]:
+def _discover_tpu_node_coords(num_hosts: int) -> Dict[str, Any]:
     """Remote function: discover this TPU worker's physical chip coordinates.
 
-    Uses libtpu.sdk to get the (x, y[, z]) coordinate of every chip on this
-    worker. Returns ``{"node_id": str, "coords": [(hostname, chip_index,
-    [x, y, ...]), ...]}``. *mock_coords* overrides libtpu for testing.
+    Args:
+        num_hosts: The number of hosts in the slice.
+
+    Returns:
+        ``{"node_id": str, "coords": [[x, y, z], ...]}`` with one coordinate
+        list per local chip, as reported by ``jax.local_devices(backend="tpu")``.
     """
-    node_id = ray.get_runtime_context().get_node_id()
-
-    if mock_coords is not None:
-        return {"node_id": node_id, "coords": mock_coords}
-
-    try:
-        from libtpu import sdk  # type: ignore[import-untyped]
-    except ImportError:
-        raise RuntimeError(
-            "libtpu is required for TPU subslice discovery. "
-            "Install libtpu on all TPU worker nodes."
-        )
-
-    coords = sdk.slice.get_chip_coordinates()
     return {
-        "node_id": node_id,
-        "coords": [
-            (c.hostname(), c.chip_index(), list(c.coordinates())) for c in coords
-        ],
+        "node_id": ray.get_runtime_context().get_node_id(),
+        "coords": _query_local_tpu_chip_coordinates(num_hosts=num_hosts),
     }
+
+
+def _compute_worker_physical_ids_from_discovery(
+    discovery_results: List[Dict[str, Any]],
+    nodes: List[Dict[str, Any]],
+    parent_topology: str,
+) -> Dict[str, int]:
+    """Maps each discovered worker's tpu-worker-id label to its physical worker ID.
+
+    GKE's tpu-worker-id node label is what Ray label selectors match against,
+    whereas physical_worker_id (derived from chip coordinates) determines which
+    hosts are physically adjacent in a subslice and their rank order within it.
+
+    Args:
+        discovery_results: The results of _discover_tpu_node_coords, one per host.
+        nodes: The Ray node table, used to look up each node's tpu-worker-id label.
+        parent_topology: The topology of the discovered slice.
+
+    Returns:
+        A mapping from tpu-worker-id label to 0-based physical worker ID.
+    """
+    node_id_to_wid = {
+        n["NodeID"]: n["Labels"][ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY]
+        for n in nodes
+        if ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY in n.get("Labels", {})
+    }
+    worker_physical_ids: Dict[str, int] = {}
+    for result in discovery_results:
+        if not result or not result.get("coords"):
+            continue
+        wid = node_id_to_wid.get(result["node_id"])
+        if wid is None:
+            logger.warning(
+                "Node %s missing tpu-worker-id label; "
+                "skipping physical worker ID assignment.",
+                result["node_id"],
+            )
+            continue
+        worker_physical_ids[wid] = _get_physical_worker_id_from_coords(
+            result["coords"], parent_topology
+        )
+    return worker_physical_ids
 
 
 def _discover_and_persist_subslices(
@@ -1344,15 +2156,15 @@ def _discover_and_persist_subslices(
     chips_per_vm: int,
     head_reservation_timeout_s: Optional[float],
     target_slice_name: Optional[str] = None,
-) -> Tuple[str, Dict[str, Dict[str, str]]]:
-    """Reserve a full slice, run libtpu discovery, persist subslice labels to
-    internal KV, then release the slice.
+) -> Tuple[str, Dict[str, int]]:
+    """Reserve a full slice, run JAX coordinate discovery, persist worker physical IDs
+    to internal KV, then release the slice.
 
     The head PG reservation serializes concurrent discovery of the same slice:
     the loser reuses the winner's persisted result. The worker PG is scheduled
     onto the reserved slice by name, so it does not reserve a second head.
 
-    Returns ``(slice_name, {worker_id_label: {label_key: label_value}})``.
+    Returns ``(slice_name, {worker_id_label: physical_worker_id})``.
     """
     logger.info(
         "Running TPU subslice topology discovery for %s (%s)...",
@@ -1380,22 +2192,22 @@ def _discover_and_persist_subslices(
     try:
         # A concurrent caller may have discovered this slice while we were
         # blocked on the head; persist precedes head release, so any KV entry is
-        # complete. Reuse it and skip the libtpu fan-out.
+        # complete. Reuse it and skip coordinate discovery.
         try:
             existing = ray.experimental.internal_kv._internal_kv_get(
                 _get_subslice_kv_key(slice_name),
                 namespace=_TPU_SUBSLICE_KV_NAMESPACE,
             )
             if existing:
-                worker_labels = json.loads(existing)
+                worker_physical_ids = json.loads(existing)
                 with _tpu_subslice_cache_lock:
-                    _tpu_subslice_cache[slice_name] = worker_labels
+                    _tpu_subslice_cache[slice_name] = worker_physical_ids
                 logger.info(
-                    "Subslice labels for '%s' found in KV after slice "
-                    "reservation; skipping libtpu discovery.",
+                    "Subslice physical worker IDs for '%s' found in KV after "
+                    "slice reservation; skipping coordinate discovery.",
                     slice_name,
                 )
-                return slice_name, worker_labels
+                return slice_name, worker_physical_ids
         except Exception:
             logger.warning(
                 "KV pre-check for '%s' failed; proceeding with full discovery.",
@@ -1430,99 +2242,82 @@ def _discover_and_persist_subslices(
                 f"discovery; it may have become busy after being observed idle."
             ) from e
 
-        # Fan out coordinate discovery to every worker in the slice.
-        discover_remote = ray.remote(_discover_tpu_node_coords)
-        futures = []
-        for i in range(full_slice.num_bundles):
-            futures.append(
-                discover_remote.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=full_slice.placement_group,
-                        placement_group_bundle_index=i,
-                    )
-                ).remote()
+        # Bundle i of the full slice runs on tpu-worker-id i. Every discovery
+        # task gets all worker hostnames so PJRT reports global coordinates, and
+        # exits afterwards so it releases the TPU devices JAX opened.
+        discover_remote = ray.remote(max_calls=1)(_discover_tpu_node_coords)
+        jax_env = full_slice.get_jax_env_vars()
+        try:
+            results = ray.get(
+                [
+                    discover_remote.options(
+                        resources={"TPU": full_slice.devices_per_host},
+                        scheduling_strategy=PlacementGroupSchedulingStrategy(
+                            placement_group=full_slice.placement_group,
+                            placement_group_bundle_index=i,
+                        ),
+                        runtime_env={"env_vars": jax_env},
+                    ).remote(num_hosts=full_slice.num_hosts)
+                    for i in range(full_slice.num_hosts)
+                ],
+                timeout=DEFAULT_TPU_SLICE_DISCOVERY_TIMEOUT_S,
             )
-        results = ray.get(futures)
+        except ray.exceptions.GetTimeoutError as e:
+            raise TimeoutError(
+                f"Timed out after {DEFAULT_TPU_SLICE_DISCOVERY_TIMEOUT_S}s waiting "
+                f"for TPU coordinate discovery tasks on slice '{slice_name}' "
+                f"('{parent_topology}'). To increase this timeout, set "
+                "`RAY_TPU_SLICE_DISCOVERY_TIMEOUT_S`."
+            ) from e
 
-        # Compute physical positions → subslice labels.
-        # The node's tpu-worker-id label is the key (what the scheduler sees).
-        # The physical position from libtpu determines subslice membership.
-        nodes = ray.nodes()
-        node_id_to_info = {n["NodeID"]: n for n in nodes}
+        worker_physical_ids = _compute_worker_physical_ids_from_discovery(
+            results, ray.nodes(), parent_topology
+        )
 
-        subslice_labels_by_worker_id: Dict[str, Dict[str, str]] = {}
-
-        for result in results:
-            if not result or not result.get("coords"):
-                continue
-
-            node_id = result["node_id"]
-            node_info = node_id_to_info.get(node_id, {})
-            worker_id_label = node_info.get("Labels", {}).get(
-                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY
-            )
-
-            if worker_id_label is None:
-                logger.warning(
-                    "Node %s missing tpu-worker-id label; "
-                    "skipping subslice label assignment.",
-                    node_id,
-                )
-                continue
-
-            # Compute physical position from chip coordinates.
-            # result["coords"] is [(hostname, chip_index, [x, y, ...]), ...]
-            # Extract just the coordinate lists.
-            coords_list = [c[2] for c in result["coords"]]
-            physical_worker = _get_physical_worker_id_from_coords(
-                coords_list, parent_topology
-            )
-
-            # Build subslice labels based on physical position.
-            labels = _build_subslice_labels(physical_worker, parent_topology)
-            subslice_labels_by_worker_id[worker_id_label] = labels
-
-        # Validate that every expected worker was labeled. If any worker
-        # lacked a tpu-worker-id label or returned no chip coordinates, the
-        # mapping is incomplete. Persisting partial data would later produce
-        # placement groups with the wrong number of hosts, so we fail fast here.
-        #
-        # Use full_slice.num_bundles (= total_chips // chips_per_vm) as the
-        # expected count rather than the static _VALID_TOPOLOGY_WORKER_DIMS_2D
-        # table. The static table assumes chips_per_vm=4 for all 2D topologies,
-        # which is wrong for single-host v6e/v5litepod configurations (8
-        # chips/VM, 1 bundle). The fan-out itself runs full_slice.num_bundles
-        # tasks, so this value is always the correct expected number of results.
-        expected_workers = full_slice.num_bundles
-        if len(subslice_labels_by_worker_id) < expected_workers:
+        # Require a complete 0..num_hosts-1 physical worker permutation before
+        # persisting (num_hosts handles 8-chip single-host 2x4 slices cleanly).
+        expected_workers = full_slice.num_hosts
+        physical_ids = sorted(worker_physical_ids.values())
+        if physical_ids != list(range(expected_workers)):
             raise RuntimeError(
-                f"Subslice discovery for '{slice_name}' is incomplete: "
-                f"labeled {len(subslice_labels_by_worker_id)} of "
-                f"{expected_workers} expected workers. Workers may be missing "
-                f"'tpu-worker-id' labels or failed to return chip coordinates."
+                f"Subslice discovery for '{slice_name}' is incomplete or returned "
+                f"invalid IDs: expected physical worker IDs 0..{expected_workers - 1}, "
+                f"got {physical_ids}. Workers may be missing 'tpu-worker-id' labels, "
+                "failed to return chip coordinates, or reported overlapping "
+                "chip coordinates."
             )
+
+        # Release the discovery worker PG and wait for its TPUs to report free
+        # before publishing to KV and releasing the head PG, so concurrent
+        # callers taking the KV pre-check fast path never wait for full slice
+        # idleness or observe stale busy TPUs.
+        full_slice.shutdown()
+        full_slice = None
+        _wait_for_slice_resources_freed(slice_name, head_reservation_timeout_s)
 
         # Persist to internal KV.
         ray.experimental.internal_kv._internal_kv_put(
             _get_subslice_kv_key(slice_name),
-            json.dumps(subslice_labels_by_worker_id).encode(),
+            json.dumps(worker_physical_ids).encode(),
             namespace=_TPU_SUBSLICE_KV_NAMESPACE,
         )
 
         # Cache in runtime dict.
         with _tpu_subslice_cache_lock:
-            _tpu_subslice_cache[slice_name] = subslice_labels_by_worker_id
+            _tpu_subslice_cache[slice_name] = worker_physical_ids
 
         logger.info(
             "Subslice discovery complete for slice '%s' (%s). Found %d workers.",
             slice_name,
             parent_topology,
-            len(subslice_labels_by_worker_id),
+            len(worker_physical_ids),
         )
 
-        return slice_name, subslice_labels_by_worker_id
+        return slice_name, worker_physical_ids
 
     finally:
+        # Removing the full-slice placement group also kills any discovery
+        # tasks still running in its bundles, so no task keeps the TPU open.
         if full_slice is not None:
             full_slice.shutdown()
         try:
@@ -1555,7 +2350,10 @@ def _wait_for_slice_resources_freed(
         freed = True
         for node in ray.nodes():
             nl = node.get("Labels", {})
-            if nl.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY) != slice_name:
+            if (
+                not node.get("Alive")
+                or nl.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY) != slice_name
+            ):
                 continue
             total = node.get("Resources", {}).get("TPU", 0)
             if avail.get(node["NodeID"], {}).get("TPU", 0) < total:
@@ -1578,20 +2376,32 @@ def _refresh_cache_from_kv(
     parent_topologies: List[str],
     nodes: List[Dict[str, Any]],
 ) -> None:
-    """Load KV-persisted subslice labels into the runtime cache for any
+    """Load KV-persisted worker physical IDs into the runtime cache for any
     not-yet-cached slice of a candidate parent topology.
 
     Isolates the cache-population side effect so that
-    :func:`_collect_known_slice_labels` and
+    :func:`_collect_known_slices` and
     :func:`_find_undiscovered_idle_slice` stay pure reads. Call once before
     them so both observe KV-persisted slices.
     """
     parent_set = set(parent_topologies)
 
+    # Group alive nodes by slice name so intact single-node slices can be
+    # hydrated deterministically without full-slice coordinate discovery.
+    slice_alive_nodes: Dict[str, List[Dict[str, Any]]] = {}
+    for node in nodes:
+        if not node.get("Alive"):
+            continue
+        sname = node.get("Labels", {}).get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY)
+        if sname:
+            slice_alive_nodes.setdefault(sname, []).append(node)
+
     # Each slice has one node per worker; deduplicate by slice name to avoid
     # redundant GCS round-trips for the same key.
     seen_slice_names: Set[str] = set()
     for node in nodes:
+        if not node.get("Alive"):
+            continue
         node_labels = node.get("Labels", {})
         slice_name = node_labels.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY)
         node_topology = node_labels.get(ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY)
@@ -1606,36 +2416,51 @@ def _refresh_cache_from_kv(
         with _tpu_subslice_cache_lock:
             if slice_name in _tpu_subslice_cache:
                 continue
+
+        wid = node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
+        expected_tpus = (
+            get_num_chips_from_topology(node_topology) * get_tpu_resource_per_chip()
+        )
+        node_tpus = node.get("Resources", {}).get("TPU", 0)
+        if (
+            len(slice_alive_nodes.get(slice_name, ())) == 1
+            and wid is not None
+            and node_tpus == expected_tpus > 0
+        ):
+            with _tpu_subslice_cache_lock:
+                _tpu_subslice_cache[slice_name] = {wid: 0}
+            continue
+
         try:
             existing = ray.experimental.internal_kv._internal_kv_get(
                 _get_subslice_kv_key(slice_name),
                 namespace=_TPU_SUBSLICE_KV_NAMESPACE,
             )
-            worker_labels = json.loads(existing) if existing else None
+            worker_physical_ids = json.loads(existing) if existing else None
         except Exception:
             # KV is a best-effort cache; a lookup or decode failure (e.g. a
             # transient GCS error or corrupt persisted value) just means we
             # fall back to fresh discovery. Log at debug to avoid noise since
             # this runs per undiscovered slice per call.
             logger.debug(
-                "KV lookup for subslice labels of '%s' failed; "
+                "KV lookup for subslice data of '%s' failed; "
                 "will fall back to discovery.",
                 slice_name,
                 exc_info=True,
             )
             continue
-        if worker_labels is not None:
+        if worker_physical_ids is not None:
             with _tpu_subslice_cache_lock:
-                _tpu_subslice_cache[slice_name] = worker_labels
-            logger.info("Loaded subslice labels for '%s' from KV store.", slice_name)
+                _tpu_subslice_cache[slice_name] = worker_physical_ids
+            logger.info("Loaded subslice data for '%s' from KV store.", slice_name)
 
 
-def _collect_known_slice_labels(
+def _collect_known_slices(
     parent_topology: str,
     nodes: List[Dict[str, Any]],
-) -> List[Tuple[str, Dict[str, Dict[str, str]]]]:
-    """Return ``(slice_name, worker_labels)`` for every cached slice whose
-    nodes match *parent_topology*.
+) -> List[Tuple[str, Dict[str, int]]]:
+    """Return ``(slice_name, worker_physical_ids)`` for every cached slice
+    whose nodes match parent_topology.
 
     A pure read of the runtime cache; call :func:`_refresh_cache_from_kv`
     first so KV-persisted slices are present.
@@ -1643,54 +2468,115 @@ def _collect_known_slice_labels(
     with _tpu_subslice_cache_lock:
         cache_snapshot = dict(_tpu_subslice_cache)
 
-    results: List[Tuple[str, Dict[str, Dict[str, str]]]] = []
-    for slice_name, labels in cache_snapshot.items():
+    results: List[Tuple[str, Dict[str, int]]] = []
+    for slice_name, worker_physical_ids in cache_snapshot.items():
         for node in nodes:
+            if not node.get("Alive"):
+                continue
             node_labels = node.get("Labels", {})
             if (
                 node_labels.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY) == slice_name
                 and node_labels.get(ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY)
                 == parent_topology
             ):
-                results.append((slice_name, labels))
+                results.append((slice_name, worker_physical_ids))
                 break
 
     return results
 
 
+def _get_pg_reserved_tpus_per_node(
+    slice_worker_to_node: Dict[Tuple[str, str], Any],
+) -> Dict[str, Tuple[float, float]]:
+    """Return ``(acquired_tpus, queued_tpus)`` per node across non-REMOVED PGs."""
+    reserved: Dict[str, Tuple[float, float]] = {}
+    if not ray.is_initialized():
+        return reserved
+    try:
+        accessor = ray._private.state.state._connect_and_get_accessor()
+        raw_pgs = accessor.get_placement_group_table()
+    except Exception:
+        return reserved
+
+    from ray._common.utils import binary_to_hex
+    from ray.core.generated import gcs_pb2
+
+    slice_key = ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY
+    wid_key = ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY
+    for raw in raw_pgs:
+        msg = gcs_pb2.PlacementGroupTableData.FromString(raw)
+        if msg.state == gcs_pb2.PlacementGroupTableData.REMOVED:
+            continue
+        in_flight_prepare = (
+            msg.state == gcs_pb2.PlacementGroupTableData.PENDING
+            and msg.stats.scheduling_attempt == 1
+            and msg.stats.scheduling_state == gcs_pb2.PlacementGroupStats.QUEUED
+        )
+        for bundle in msg.bundles:
+            tpu_qty = float(bundle.unit_resources.get("TPU", 0.0))
+            if tpu_qty <= 0:
+                continue
+            if bundle.node_id:
+                node_id = binary_to_hex(bundle.node_id)
+                placed, pending = reserved.get(node_id, (0.0, 0.0))
+                reserved[node_id] = (placed + tpu_qty, pending)
+            else:
+                sel = bundle.label_selector
+                target = slice_worker_to_node.get(
+                    (sel.get(slice_key), sel.get(wid_key))
+                )
+                if target is not None:
+                    node_id = target["NodeID"]
+                    placed, pending = reserved.get(node_id, (0.0, 0.0))
+                    if in_flight_prepare:
+                        reserved[node_id] = (placed + tpu_qty, pending)
+                    else:
+                        reserved[node_id] = (placed, pending + tpu_qty)
+    return reserved
+
+
 def _find_available_subslice(
     slice_name: str,
+    parent_topology: str,
     subslice_topology: str,
-    worker_labels: Dict[str, Dict[str, str]],
+    worker_physical_ids: Dict[str, int],
     avail: Dict[str, Dict[str, float]],
     slice_worker_to_node: Dict[Tuple[str, str], Any],
     subslice_index: Optional[int] = None,
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Tuple[Optional[List[str]], Optional[int]]:
-    """Find an idle subslice of *subslice_topology* within *slice_name*.
+    """Find an available subslice of *subslice_topology* within *slice_name*.
 
-    An idle subslice has all of its workers' full TPU resources available.
+    Multi-host subslices require all workers in the subslice to have their full
+    TPU capacity available. Single-host / sub-host subslices (e.g. ``"1x1"`` on
+    a 4-chip host, or ``"2x2"`` on an 8-chip host) only require the host to have
+    enough free TPU resources for the subslice's chips, allowing multiple
+    sub-host subslices to share a host.
+
     Returns ``(target_worker_ids, subslice_index)`` or ``(None, None)``.
     *slice_worker_to_node* (``(slice_name, worker_id) -> node``) should be
     built once by the caller and reused across calls.
     """
-    label_key = f"{TPU_SUBSLICE_LABEL_PREFIX}{subslice_topology}"
-
-    # Build mapping: subslice_index → list of worker_id labels.
-    subslice_indices: Dict[str, List[str]] = {}
-    for worker_id, labels in worker_labels.items():
-        idx = labels.get(label_key)
-        if idx is not None:
-            if subslice_index is not None and int(idx) != subslice_index:
-                continue
-            subslice_indices.setdefault(idx, []).append(worker_id)
-
-    if not subslice_indices:
-        return None, None
+    # Iterate workers in ascending physical_worker_id order so each subslice's
+    # worker list is ordered by physical position (x fastest).
+    subslice_workers: Dict[int, List[str]] = {}
+    for worker_id, physical_id in sorted(
+        worker_physical_ids.items(), key=lambda item: item[1]
+    ):
+        idx = _get_subslice_index(physical_id, parent_topology, subslice_topology)
+        if subslice_index is not None and idx != subslice_index:
+            continue
+        subslice_workers.setdefault(idx, []).append(worker_id)
 
     expected_host_count = math.prod(_get_worker_dims_for_topology(subslice_topology))
+    needed_tpus_per_host = (
+        get_num_chips_from_topology(subslice_topology) * get_tpu_resource_per_chip()
+        if expected_host_count == 1
+        else None
+    )
 
-    for idx in sorted(subslice_indices.keys(), key=int):
-        worker_ids = subslice_indices[idx]
+    for idx in sorted(subslice_workers):
+        worker_ids = subslice_workers[idx]
 
         # Skip subslices with the wrong number of workers — these indicate
         # corrupted or partial cache data and would produce a PG that never
@@ -1708,25 +2594,29 @@ def _find_available_subslice(
             continue
 
         all_idle = True
-
         for wid in worker_ids:
             node = slice_worker_to_node.get((slice_name, wid))
-
-            if node is None or not node.get("Alive"):
+            if node is None:
                 all_idle = False
                 break
 
             total_tpus = node.get("Resources", {}).get("TPU", 0)
-            avail_tpus = avail.get(node["NodeID"], {}).get("TPU", total_tpus)
-
-            if avail_tpus < total_tpus:
+            node_id = node["NodeID"]
+            avail_tpus = (
+                avail[node_id].get("TPU", 0) if node_id in avail else total_tpus
+            )
+            if pg_reserved_tpus:
+                placed, pending = pg_reserved_tpus.get(node_id, (0.0, 0.0))
+                avail_tpus = min(avail_tpus, total_tpus - placed) - pending
+            required_tpus = (
+                needed_tpus_per_host if needed_tpus_per_host is not None else total_tpus
+            )
+            if total_tpus <= 0 or avail_tpus < required_tpus:
                 all_idle = False
                 break
 
         if all_idle:
-            # Sort by integer worker-id so bundle index 0 always maps to the
-            # numerically-lowest worker, giving deterministic rank assignment.
-            return sorted(worker_ids, key=int), int(idx)
+            return worker_ids, idx
 
     return None, None
 
@@ -1758,11 +2648,15 @@ class SubslicePlacementGroup:
         subslice_index: Index of this subslice within the parent.
         slice_name: Name of the physical TPU slice.
         num_hosts: Number of hosts (VM workers) in this subslice.
-        chips_per_host: TPU chips available per host.
+        chips_per_host: TPU chips this subslice uses on each host.
         bundle_resources: Resources per PG bundle.
         head_placement_groups: Internal head PGs for cleanup.
         bundle_label_selectors: Label selectors used per bundle when
             creating the PG.
+        accelerator_version: The TPU accelerator version (e.g. "v6e" or "v7x").
+        tpu_resource_per_chip: Logical TPU resources per physical chip.
+        is_subhost: Whether this subslice uses fewer chips than its host VM.
+            When ``True``, JAX env vars set ``ALLOW_MULTIPLE_LIBTPU_LOAD="1"``.
     """
 
     def __init__(
@@ -1777,6 +2671,10 @@ class SubslicePlacementGroup:
         bundle_resources: Dict[str, float],
         head_placement_groups: Optional[List[PlacementGroup]] = None,
         bundle_label_selectors: Optional[List[Dict[str, str]]] = None,
+        accelerator_version: Optional[str] = None,
+        tpu_resource_per_chip: Optional[int] = None,
+        *,
+        is_subhost: bool = False,
     ):
         self._placement_group = placement_group
         self._parent_topology = parent_topology
@@ -1790,6 +2688,13 @@ class SubslicePlacementGroup:
         self._bundle_label_selectors: List[Dict[str, str]] = (
             bundle_label_selectors or []
         )
+        self._accelerator_version = accelerator_version
+        self._tpu_resource_per_chip = (
+            tpu_resource_per_chip
+            if tpu_resource_per_chip is not None
+            else get_tpu_resource_per_chip()
+        )
+        self._is_subhost = is_subhost
 
     @property
     def placement_group(self) -> PlacementGroup:
@@ -1821,9 +2726,63 @@ class SubslicePlacementGroup:
         """Number of hosts (VM workers) in this subslice."""
         return self._num_hosts
 
+    def get_worker_addrs(self) -> List[Optional[str]]:
+        """Returns the IP addresses of all worker hosts in this subslice.
+
+        Returns:
+            A list of IP address strings (or None for unscheduled bundles)
+            ordered by host rank (0 to num_hosts - 1).
+
+        Raises:
+            RuntimeError: If this SubslicePlacementGroup has been shut down.
+        """
+        pg = self._placement_group
+        if pg is None:
+            raise RuntimeError("This SubslicePlacementGroup has been shut down.")
+        bundles_per_host = pg.bundle_count // self._num_hosts
+        return _get_pg_bundle_node_ips(
+            pg, [h * bundles_per_host for h in range(self._num_hosts)]
+        )
+
+    def get_hosts(self) -> List[TPUHostInfo]:
+        """Returns host metadata in bundle host order matching :meth:`get_worker_addrs`.
+
+        Subslice bundles are constructed in ascending physical worker order (x
+        varying fastest) within the parent slice, with ``rank`` in
+        ``0..num_hosts - 1`` and ``slice_index == 0``.
+
+        Returns:
+            A list of :class:`TPUHostInfo` entries.
+
+        Raises:
+            RuntimeError: If this SubslicePlacementGroup has been shut down.
+        """
+        pg = self._placement_group
+        if pg is None:
+            raise RuntimeError("This SubslicePlacementGroup has been shut down.")
+        bundles_per_host = pg.bundle_count // self._num_hosts
+        return _resolve_hosts_from_pg(
+            pg=pg,
+            bundle_indices=[h * bundles_per_host for h in range(self._num_hosts)],
+            slice_index=0,
+            fallback_slice_name=self._slice_name,
+        )
+
+    def _resolve_placed_worker_addrs(self) -> List[str]:
+        """Returns get_worker_addrs(), raising if any bundle is unplaced."""
+        worker_addrs = self.get_worker_addrs()
+        if None in worker_addrs:
+            raise RuntimeError(
+                f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for subslice "
+                f"{self._subslice_index} of '{self._slice_name}' because its "
+                "placement group bundles are not yet placed. Wait for the "
+                "placement group to be ready, or pass `worker_hostnames` explicitly."
+            )
+        return worker_addrs
+
     @property
     def chips_per_host(self) -> int:
-        """TPU chips available per host."""
+        """TPU chips this subslice uses on each host."""
         return self._chips_per_host
 
     @property
@@ -1841,6 +2800,122 @@ class SubslicePlacementGroup:
         """Label selectors used for each bundle when creating the PG."""
         return self._bundle_label_selectors
 
+    def get_jax_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+    ) -> Dict[str, str]:
+        """Returns the JAX TPU environment variables for this subslice.
+
+        Process bounds are the subslice's host grid and chips-per-process bounds
+        are the chip grid of one host; see :func:`get_jax_env_vars` for the
+        remaining variables.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the subslice
+                (0-indexed), between 0 and num_hosts - 1. Defaults to 0 on a
+                single-host subslice; when omitted on a multi-host subslice,
+                ``TPU_WORKER_ID`` is not set (pass ``worker_id`` per bundle on
+                multi-host subslices so ``TPU_WORKER_ID`` overrides the parent
+                slice's worker rank for ``libtpu`` and ``jax.distributed``).
+            worker_hostnames: If omitted, resolved from the placement group
+                bundles in this subslice.
+
+        Returns:
+            A dictionary mapping JAX TPU environment variables to their values.
+
+        Raises:
+            ValueError: If worker_id is out of bounds.
+            RuntimeError: If worker hostnames cannot be resolved.
+        """
+        if worker_hostnames is None:
+            # Use the placed subslice bundles, not the parent slice's env vars.
+            worker_hostnames = self._resolve_placed_worker_addrs()
+
+        w_dims = _get_worker_dims_for_topology(self._subslice_topology)
+        bounds_3d = w_dims if len(w_dims) == 3 else (*w_dims, 1)
+        env_vars = get_jax_env_vars(
+            worker_hostnames=worker_hostnames,
+            worker_id=worker_id,
+            process_bounds=",".join(str(d) for d in bounds_3d),
+            chips_per_process_bounds=TPU_CHIPS_PER_HOST_BOUNDS_MAP[
+                self._chips_per_host
+            ],
+        )
+        env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
+        if self._is_subhost:
+            env_vars["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
+        return env_vars
+
+    def get_torchtpu_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+        slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+        master_addr: Optional[str] = None,
+        local_rank: Optional[int] = None,
+        master_port: Optional[int] = None,
+        skip_mds_query: bool = False,
+    ) -> Dict[str, str]:
+        """Returns the PyTorch/TPU (torch_tpu) environment variables for this subslice.
+
+        See :func:`get_torchtpu_env_vars` for details on address ordering and
+        optional per-rank ``torch.distributed`` variables.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the subslice
+                (0-indexed), between 0 and num_hosts - 1. Defaults to 0 on a
+                single-host subslice; when omitted on a multi-host subslice,
+                ``TPU_WORKER_ID`` is not set (pass ``worker_id`` per bundle on
+                multi-host subslices so ``TPU_WORKER_ID`` overrides the parent
+                slice's worker rank).
+            worker_hostnames: Optional comma-separated string or list of host IP
+                addresses or DNS hostnames. If omitted, resolved from placement
+                group bundles in this subslice.
+            slicebuilder_addresses: Optional explicit comma-separated string or list
+                of address:port strings for this subslice.
+            slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+                Callers sharing a host across multi-device TorchTPU subslices
+                should pass distinct ``slicebuilder_port`` values or
+                worker-probed ``slicebuilder_addresses``.
+            master_addr: Optional IP address or hostname of the rank-0 master node.
+            local_rank: Optional 0-indexed device rank on the local host. When set,
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE``.
+            master_port: Optional TCP port for ``MASTER_PORT``.
+            skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
+
+        Returns:
+            A dictionary mapping PyTorch/TPU environment variables to their values.
+
+        Raises:
+            TypeError: If worker_id, slicebuilder_port, local_rank, or
+                master_port is not an integer, or if skip_mds_query is not a
+                bool.
+            ValueError: If worker_id, local_rank, or any address or port
+                argument is invalid.
+            RuntimeError: If worker hostnames cannot be resolved.
+        """
+        if worker_hostnames is None and slicebuilder_addresses is None:
+            worker_hostnames = self._resolve_placed_worker_addrs()
+
+        env_vars = get_torchtpu_env_vars(
+            topology=self._subslice_topology,
+            worker_hostnames=worker_hostnames,
+            worker_id=worker_id,
+            slicebuilder_addresses=slicebuilder_addresses,
+            slicebuilder_port=slicebuilder_port,
+            master_addr=master_addr,
+            tpu_resource_per_chip=self._tpu_resource_per_chip,
+            accelerator_type=self._accelerator_version,
+            local_rank=local_rank,
+            master_port=master_port,
+            skip_mds_query=skip_mds_query,
+        )
+        env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
+        return env_vars
+
     @DeveloperAPI(stability="alpha")
     def release_head_pgs(self) -> None:
         """Remove all internal head placement groups. Idempotent."""
@@ -1854,6 +2929,35 @@ class SubslicePlacementGroup:
                     "Failed to remove TPU head PG %s",
                     getattr(pg, "id", pg),
                 )
+
+    def _bundle_targets(self) -> List[Tuple[PlacementGroup, int, float]]:
+        """Return ``(PlacementGroup, bundle_index, tpu_resources)`` for each bundle."""
+        pg = self.placement_group
+        if pg is None:
+            raise RuntimeError("Underlying SubslicePlacementGroup has been shut down.")
+        specs = pg.bundle_specs
+        targets: List[Tuple[PlacementGroup, int, float]] = []
+        for idx in range(pg.bundle_count):
+            tpu_qty = float(specs[idx].get("TPU", 0)) if idx < len(specs) else 0.0
+            targets.append((pg, idx, tpu_qty))
+        return targets
+
+    def wait_for_vfio_ready(
+        self, timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S
+    ) -> None:
+        """Wait for TPU VFIO device release on every bundle in the subslice.
+
+        Schedules a lightweight task into each placement group bundle requesting
+        the bundle's ``TPU`` resource (when present). Requesting the bundle's
+        ``TPU`` resource ensures the Raylet waits for killed actors to release
+        the bundle and sets ``TPU_VISIBLE_CHIPS`` to only this subslice's chips
+        before probing ``/dev/vfio``.
+
+        Args:
+            timeout_s: Timeout in seconds passed to ``wait_for_tpu_vfio_ready()``
+                on each bundle.
+        """
+        _wait_for_vfio_ready_on_bundles(self._bundle_targets(), timeout_s)
 
     def shutdown(self):
         """Remove the worker placement group and all head PGs. Idempotent."""
@@ -1879,6 +2983,7 @@ def _build_slice_worker_to_node(
             node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY),
         ): node
         for node in nodes
+        if node.get("Alive")
         for node_labels in [node.get("Labels", {})]
         if node_labels.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY)
         and node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
@@ -1907,9 +3012,9 @@ def _slice_head_available(
     for node in slice_nodes:
         if node.get("Labels", {}).get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY) != "0":
             continue
-        node_avail = avail.get(node["NodeID"], {})
-        if head_resource in node_avail:
-            return node_avail[head_resource] >= 1
+        node_id = node["NodeID"]
+        if node_id in avail and head_resource in node.get("Resources", {}):
+            return avail[node_id].get(head_resource, 0) >= 1
         return True  # head resource not reported; cannot assess, don't reject
     return True  # no worker-0 node found; don't reject
 
@@ -1919,6 +3024,7 @@ def _find_undiscovered_idle_slice(
     nodes: List[Dict[str, Any]],
     avail: Dict[str, Dict[str, float]],
     version: str,
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Optional[Tuple[str, str]]:
     """Return ``(parent_topology, slice_name)`` for the first undiscovered
     (absent from cache), fully idle slice, scanning *parent_topologies*
@@ -1930,7 +3036,7 @@ def _find_undiscovered_idle_slice(
     slice's worker 0.
 
     Must run after :func:`_refresh_cache_from_kv` so the cache already
-    reflects KV-persisted labels; otherwise an already-discovered slice may
+    reflects KV-persisted discovery results; otherwise an already-discovered slice may
     be re-discovered.
     """
     parent_set = set(parent_topologies)
@@ -1963,7 +3069,13 @@ def _find_undiscovered_idle_slice(
             idle = True
             for node in sns:
                 total = node.get("Resources", {}).get("TPU", 0)
-                if avail.get(node["NodeID"], {}).get("TPU", total) < total:
+                node_id = node["NodeID"]
+                # An omitted "TPU" key in Ray's sparse resource map means 0 available.
+                avail_tpus = avail[node_id].get("TPU", 0) if node_id in avail else total
+                if pg_reserved_tpus:
+                    placed, pending = pg_reserved_tpus.get(node_id, (0.0, 0.0))
+                    avail_tpus = min(avail_tpus, total - placed) - pending
+                if avail_tpus < total:
                     idle = False
                     break
             if idle and _slice_head_available(
@@ -1981,28 +3093,31 @@ def _find_available_cached_subslice(
     avail: Dict[str, Dict[str, float]],
     slice_worker_to_node: Dict[Tuple[str, str], Any],
     subslice_index: Optional[int] = None,
-) -> Optional[Tuple[List[str], int, str, str, Dict[str, Dict[str, str]]]]:
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
+) -> Optional[Tuple[List[str], int, str, str]]:
     """Return the first idle subslice across all cached slices of any valid
     parent topology, or ``None``.
 
     A pure read of the runtime cache (call :func:`_refresh_cache_from_kv`
     first). On success returns ``(worker_ids, subslice_index, slice_name,
-    parent_topology, worker_labels)``.
+    parent_topology)``.
     """
     for parent_topology in parent_topologies:
-        for slice_name, worker_labels in _collect_known_slice_labels(
+        for slice_name, worker_physical_ids in _collect_known_slices(
             parent_topology, nodes
         ):
             worker_ids, idx = _find_available_subslice(
                 slice_name,
+                parent_topology,
                 subslice_topology,
-                worker_labels,
+                worker_physical_ids,
                 avail,
                 slice_worker_to_node,
                 subslice_index,
+                pg_reserved_tpus,
             )
             if worker_ids is not None:
-                return worker_ids, idx, slice_name, parent_topology, worker_labels
+                return worker_ids, idx, slice_name, parent_topology
     return None
 
 
@@ -2017,14 +3132,32 @@ def _build_subslice_pg(
     strategy: str,
     name: str,
     lifetime: Optional[str],
+    accelerator_version: Optional[str] = None,
 ) -> SubslicePlacementGroup:
     """Create a Ray placement group for the selected subslice workers and
     return a :class:`SubslicePlacementGroup` handle.
 
-    *resources_per_bundle* defaults to ``{"CPU": 1, "TPU": chips_per_vm}``.
+    resources_per_bundle defaults to one bundle per host with ``CPU: 1`` and all
+    of the subslice's logical TPU devices on that host.
     """
-    if resources_per_bundle is None:
-        resources_per_bundle = {"CPU": 1, "TPU": chips_per_vm}
+    # A subslice smaller than one host (e.g. 2x2 on an 8-chip v6e host) only
+    # uses its own chips on that host.
+    chips_per_host = min(chips_per_vm, get_num_chips_from_topology(subslice_topology))
+    tpu_resource_per_chip = get_tpu_resource_per_chip()
+    logical_devices_per_host = chips_per_host * tpu_resource_per_chip
+    resources_per_bundle = {
+        "CPU": 1,
+        "TPU": logical_devices_per_host,
+        **(resources_per_bundle or {}),
+    }
+
+    tpus_per_bundle = resources_per_bundle["TPU"]
+    if tpus_per_bundle <= 0 or logical_devices_per_host % tpus_per_bundle != 0:
+        raise ValueError(
+            f"TPU resources per bundle ({tpus_per_bundle}) must be positive and "
+            f"evenly divide the logical TPU devices per host ({logical_devices_per_host})."
+        )
+    bundles_per_host = int(logical_devices_per_host // tpus_per_bundle)
 
     bundle_label_selectors = [
         {
@@ -2032,10 +3165,11 @@ def _build_subslice_pg(
             ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: wid,
         }
         for wid in worker_ids
+        for _ in range(bundles_per_host)
     ]
 
     pg = placement_group(
-        bundles=[resources_per_bundle.copy() for _ in worker_ids],
+        bundles=[resources_per_bundle.copy() for _ in bundle_label_selectors],
         strategy=strategy,
         name=name,
         lifetime=lifetime,
@@ -2049,9 +3183,12 @@ def _build_subslice_pg(
         subslice_index=subslice_index,
         slice_name=slice_name,
         num_hosts=len(worker_ids),
-        chips_per_host=chips_per_vm,
+        chips_per_host=chips_per_host,
         bundle_resources=resources_per_bundle,
         bundle_label_selectors=bundle_label_selectors,
+        accelerator_version=accelerator_version,
+        tpu_resource_per_chip=tpu_resource_per_chip,
+        is_subhost=chips_per_host < chips_per_vm,
     )
 
 
@@ -2149,7 +3286,7 @@ def subslice_placement_group(
     accelerator_version: str,
     chips_per_vm: Optional[int] = None,
     resources_per_bundle: Optional[Dict[str, float]] = None,
-    strategy: str = "STRICT_SPREAD",
+    strategy: str = "SPREAD",
     name: str = "",
     lifetime: Optional[str] = None,
     head_reservation_timeout_s: Optional[
@@ -2164,9 +3301,13 @@ def subslice_placement_group(
     while maintaining ICI topology alignment.
 
     On the first call for a given topology this function temporarily reserves
-    a full parent slice to discover the physical chip layout, computes
-    subslice labels, and releases unused workers. Subsequent calls reuse the
-    cached data.
+    a full parent slice to discover the physical chip layout, computes each
+    worker's physical position, and releases unused workers. Subsequent calls
+    reuse the cached data.
+
+    Multi-host subslices claim whole hosts; sub-host subslices (such as
+    ``"1x1"`` on a 4-chip host or ``"2x2"`` on an 8-chip host) can share a host
+    as long as enough TPU chips remain available on that host.
 
     Args:
         subslice_topology: Desired subslice topology (e.g. ``"2x4"``).
@@ -2174,9 +3315,12 @@ def subslice_placement_group(
         chips_per_vm: Optional override for chips per VM. Useful for
             ambiguous topologies like v6e 2x4 which can be 1 VM (8 chips)
             or 2 VMs (4 chips each).
-        resources_per_bundle: Per-bundle resources. Defaults to
-            ``{"CPU": 1, "TPU": chips_per_vm}``.
-        strategy: Placement group strategy (default ``"STRICT_SPREAD"``).
+        resources_per_bundle: Per-bundle resources. If omitted, "CPU" defaults to 1 and
+            "TPU" defaults to the subslice's logical TPU devices on each host.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
+        strategy: Placement group strategy (default ``"SPREAD"``).
         name: Optional placement group name.
         lifetime: Placement group lifetime (``None`` or ``"detached"``).
         head_reservation_timeout_s: Maximum seconds to wait for TPU head
@@ -2193,7 +3337,8 @@ def subslice_placement_group(
     Raises:
         ValueError: If the subslice topology is invalid for the accelerator,
             or if no suitable parent topology is found in the cluster.
-        RuntimeError: If all slices are occupied, or if libtpu is missing.
+        RuntimeError: If all slices are occupied, or if TPU chip coordinate
+            discovery fails (for example, JAX is not installed on the TPU workers).
 
     Examples:
         >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -2203,6 +3348,7 @@ def subslice_placement_group(
         ...     subslice_topology="2x4",
         ...     accelerator_version="v6e",
         ... )
+        >>> ray.get(sg.placement_group.ready())
         >>> @ray.remote(num_cpus=0, resources={"TPU": 4})
         ... def train(world, rank):
         ...     ...
@@ -2210,7 +3356,9 @@ def subslice_placement_group(
         ...     train.options(
         ...         scheduling_strategy=PlacementGroupSchedulingStrategy(
         ...             placement_group=sg.placement_group,
-        ...         )
+        ...             placement_group_bundle_index=i,
+        ...         ),
+        ...         runtime_env={"env_vars": sg.get_jax_env_vars(worker_id=i)},
         ...     ).remote(world=sg.num_hosts, rank=i)
         ...     for i in range(sg.num_hosts)
         ... ]
@@ -2228,6 +3376,7 @@ def subslice_placement_group(
         nodes = ray.nodes()
         avail = available_resources_per_node()
         slice_worker_to_node = _build_slice_worker_to_node(nodes)
+        pg_reserved_tpus = _get_pg_reserved_tpus_per_node(slice_worker_to_node)
 
         # Populate the runtime cache from KV first so both the cached-subslice
         # search and the undiscovered-parent check observe persisted slices.
@@ -2239,9 +3388,10 @@ def subslice_placement_group(
             avail,
             slice_worker_to_node,
             subslice_index,
+            pg_reserved_tpus,
         )
         discoverable = _find_undiscovered_idle_slice(
-            parent_topologies, nodes, avail, version
+            parent_topologies, nodes, avail, version, pg_reserved_tpus
         )
 
         if cached_subslice is None and discoverable is None:
@@ -2251,20 +3401,33 @@ def subslice_placement_group(
             )
 
         if cached_subslice is not None:
-            worker_ids, subslice_index, slice_name, parent_topology, _ = cached_subslice
+            worker_ids, subslice_index, slice_name, parent_topology = cached_subslice
             # chips_per_vm depends on the parent's node type, so resolve it
-            # against the parent this subslice actually belongs to.
+            # against the selected worker's advertised TPU count when omitted.
+            resolved_chips_per_vm = _resolve_chips_per_vm(
+                user_chips_per_vm, parent_topology, version
+            )
+            if user_chips_per_vm is None and worker_ids:
+                host_tpus = (
+                    slice_worker_to_node.get((slice_name, worker_ids[0]), {})
+                    .get("Resources", {})
+                    .get("TPU", 0)
+                )
+                tpu_per_chip = get_tpu_resource_per_chip()
+                if host_tpus > 0 and host_tpus % tpu_per_chip == 0:
+                    resolved_chips_per_vm = int(host_tpus // tpu_per_chip)
             return _build_subslice_pg(
                 worker_ids,
                 subslice_index,
                 slice_name,
                 subslice_topology,
                 parent_topology,
-                _resolve_chips_per_vm(user_chips_per_vm, parent_topology, version),
+                resolved_chips_per_vm,
                 resources_per_bundle,
                 strategy,
                 name,
                 lifetime,
+                accelerator_version=version,
             )
 
         # No idle cached subslice found — discover the layout of the specific
@@ -2273,16 +3436,229 @@ def subslice_placement_group(
         # newly populated cache. chips_per_vm must match the parent discovered.
         assert discoverable is not None  # guaranteed by the check above
         discoverable_parent, discoverable_slice_name = discoverable
-        discovered_slice_name, _ = _discover_and_persist_subslices(
+        _discover_and_persist_subslices(
             discoverable_parent,
             version,
             _resolve_chips_per_vm(user_chips_per_vm, discoverable_parent, version),
             head_reservation_timeout_s,
             target_slice_name=discoverable_slice_name,
         )
-        # remove_placement_group() is async; block until the discovery
-        # reservation's TPU is released so the next iteration sees the slice as
-        # idle and can claim a subslice instead of wrongly raising.
-        _wait_for_slice_resources_freed(
-            discovered_slice_name, head_reservation_timeout_s
+
+
+def _wait_tpu_vfio_on_host(timeout_s: float) -> None:
+    """Remote helper: wait for kernel VFIO release on the assigned TPU bundle."""
+    still_busy = wait_for_tpu_vfio_ready(timeout_s=timeout_s)
+    if still_busy:
+        raise TimeoutError(
+            f"Timed out after {timeout_s:.2f}s waiting for TPU VFIO devices "
+            f"to be released: {still_busy}."
         )
+
+
+_WAIT_TPU_VFIO_REMOTE_FN: Optional[Any] = None
+
+
+def _get_wait_tpu_vfio_remote_fn() -> Any:
+    """Lazily wrap ``_wait_tpu_vfio_on_host`` once to avoid import-time cycles."""
+    global _WAIT_TPU_VFIO_REMOTE_FN
+    if _WAIT_TPU_VFIO_REMOTE_FN is None:
+        _WAIT_TPU_VFIO_REMOTE_FN = ray.remote(num_cpus=0)(_wait_tpu_vfio_on_host)
+    return _WAIT_TPU_VFIO_REMOTE_FN
+
+
+def _wait_for_vfio_ready_on_bundles(
+    bundle_targets: Sequence[Tuple[PlacementGroup, int, float]],
+    timeout_s: float,
+) -> None:
+    """Schedule VFIO readiness probes on each target bundle and cancel on error."""
+    wait_task = _get_wait_tpu_vfio_remote_fn()
+    refs = []
+    try:
+        for pg, bundle_idx, tpu_qty in bundle_targets:
+            opts: Dict[str, Any] = {
+                "scheduling_strategy": PlacementGroupSchedulingStrategy(
+                    placement_group=pg,
+                    placement_group_bundle_index=bundle_idx,
+                ),
+            }
+            if tpu_qty > 0:
+                opts["resources"] = {"TPU": tpu_qty}
+            refs.append(wait_task.options(**opts).remote(timeout_s))
+        if refs:
+            ray.get(refs, timeout=max(0.0, timeout_s) + 15.0)
+    except BaseException:
+        for ref in refs:
+            try:
+                ray.cancel(ref, force=True)
+            except Exception:
+                pass
+        raise
+
+
+@PublicAPI(stability="alpha")
+class SliceActorGroup:
+    """Fate-shared gang actor group for a TPU slice or subslice.
+
+    Manages a gang of Ray actors scheduled on a :class:`SlicePlacementGroup` or
+    :class:`SubslicePlacementGroup`. When any actor in the gang fails, all
+    sibling actors are torn down together (``ray.kill(..., no_restart=True)``),
+    every bundle waits for kernel TPU VFIO teardown via
+    ``wait_for_tpu_vfio_ready()`` so restarted actors do not hit ``EBUSY``, and
+    a fresh gang is created via ``actor_factory``.
+
+    In-place :meth:`restart` only recovers process crashes on a healthy slice.
+    If the TPU host session daemon fails (for example, timing out on
+    ``START_SESSION`` after a mid-startup kill even after ``/dev/vfio/*``
+    drains), replace the underlying placement group instead of restarting in
+    place.
+
+    Example:
+        .. code-block:: python
+
+            with SliceActorGroup(spg, make_workers) as gang:
+                for attempt in range(max_attempts):
+                    try:
+                        run_training(gang.actors)
+                        break
+                    except ray.exceptions.RayError:
+                        if attempt == max_attempts - 1:
+                            raise
+                        gang.restart()
+
+    Args:
+        slice_pg: The :class:`SlicePlacementGroup` or
+            :class:`SubslicePlacementGroup` hosting the actors.
+        actor_factory: Callable ``(slice_pg) -> Sequence[ActorHandle]`` used to
+            create the initial gang and to recreate the gang on :meth:`restart`.
+        slice_index: Optional zero-based slice index when ``slice_pg`` is a
+            :class:`SlicePlacementGroup`. When set, :meth:`wait_for_vfio_ready`
+            scopes bundle probes to that slice only (useful when running
+            independent actor gangs on separate slices of a multi-slice
+            placement group); ``actor_factory`` must target the same slice.
+            ``None`` (default) keeps all-slice fate-sharing.
+        vfio_ready_timeout_s: Timeout in seconds passed to
+            ``wait_for_tpu_vfio_ready()`` on each bundle during :meth:`restart`.
+    """
+
+    def __init__(
+        self,
+        slice_pg: Union[SlicePlacementGroup, SubslicePlacementGroup],
+        actor_factory: Callable[
+            [Union[SlicePlacementGroup, SubslicePlacementGroup]], Sequence[Any]
+        ],
+        *,
+        slice_index: Optional[int] = None,
+        vfio_ready_timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
+    ):
+        if not isinstance(slice_pg, (SlicePlacementGroup, SubslicePlacementGroup)):
+            raise TypeError(
+                "slice_pg must be a SlicePlacementGroup or SubslicePlacementGroup, "
+                f"got {type(slice_pg).__name__!r}."
+            )
+        if slice_index is not None:
+            if isinstance(slice_pg, SubslicePlacementGroup):
+                raise ValueError(
+                    "slice_index is not supported for SubslicePlacementGroup."
+                )
+            if not (0 <= slice_index < slice_pg.num_slices):
+                raise ValueError(
+                    f"slice_index {slice_index} is out of range for "
+                    f"{slice_pg.num_slices} slice(s)."
+                )
+        self._slice_pg = slice_pg
+        self._actor_factory = actor_factory
+        self._slice_index = slice_index
+        self._vfio_ready_timeout_s = vfio_ready_timeout_s
+        self._restart_count = 0
+        self._closed = False
+        self._killed_actors: List[Any] = []
+        self._actors: List[Any] = list(actor_factory(slice_pg))
+
+    @property
+    def actors(self) -> List[Any]:
+        """Current list of actor handles in the gang."""
+        return list(self._actors)
+
+    @property
+    def slice_pg(self) -> Union[SlicePlacementGroup, SubslicePlacementGroup]:
+        """Underlying TPU slice or subslice placement group."""
+        return self._slice_pg
+
+    @property
+    def restart_count(self) -> int:
+        """Number of times this gang has been restarted."""
+        return self._restart_count
+
+    def kill_all(self) -> None:
+        """Force-kill all actors in the gang with ``no_restart=True``."""
+        actors = self._actors
+        self._actors = []
+        if actors:
+            # Retain handles until the next non-empty kill so Python GC does
+            # not trigger out-of-scope graceful destruction ahead of the async
+            # force-kill RPC.
+            self._killed_actors = actors
+        for actor in actors:
+            try:
+                ray.kill(actor, no_restart=True)
+            except Exception:
+                logger.debug(
+                    "Ignoring error while killing gang actor %s",
+                    actor,
+                    exc_info=True,
+                )
+
+    def wait_for_vfio_ready(self, timeout_s: Optional[float] = None) -> None:
+        """Wait for TPU VFIO device release on every bundle in the slice.
+
+        Delegates to :meth:`SlicePlacementGroup.wait_for_vfio_ready` or
+        :meth:`SubslicePlacementGroup.wait_for_vfio_ready`.
+
+        Args:
+            timeout_s: Optional timeout in seconds passed to
+                ``wait_for_tpu_vfio_ready()`` on each bundle. Defaults to the
+                ``vfio_ready_timeout_s`` configured on this group.
+        """
+        resolved_timeout = (
+            self._vfio_ready_timeout_s if timeout_s is None else timeout_s
+        )
+        if isinstance(self._slice_pg, SlicePlacementGroup):
+            self._slice_pg.wait_for_vfio_ready(
+                timeout_s=resolved_timeout, slice_index=self._slice_index
+            )
+        else:
+            self._slice_pg.wait_for_vfio_ready(timeout_s=resolved_timeout)
+
+    def restart(self, *, vfio_ready_timeout_s: Optional[float] = None) -> List[Any]:
+        """Tear down all actors, wait for VFIO release on every bundle, and recreate.
+
+        In-place restart only recovers process crashes on a healthy slice;
+        host session daemon failures (such as ``START_SESSION`` timeouts)
+        require replacing the underlying placement group.
+
+        Args:
+            vfio_ready_timeout_s: Optional timeout in seconds passed to
+                :meth:`wait_for_vfio_ready`. Defaults to the group's configured
+                ``vfio_ready_timeout_s``.
+
+        Returns:
+            The newly created list of actor handles.
+        """
+        if self._closed:
+            raise RuntimeError("Cannot restart a shut-down SliceActorGroup.")
+        self.kill_all()
+        self.wait_for_vfio_ready(timeout_s=vfio_ready_timeout_s)
+        self._actors = list(self._actor_factory(self._slice_pg))
+        self._restart_count += 1
+        return list(self._actors)
+
+    def shutdown(self) -> None:
+        """Tear down all actors in the gang. Idempotent."""
+        self._closed = True
+        self.kill_all()
+
+    def __enter__(self) -> "SliceActorGroup":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.shutdown()

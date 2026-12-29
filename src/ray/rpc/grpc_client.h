@@ -16,6 +16,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <atomic>
 #include <boost/asio.hpp>
 #include <memory>
 #include <string>
@@ -81,10 +82,12 @@ class GrpcClient {
       : client_call_manager_(call_manager),
         channel_(std::move(channel)),
         stub_(GrpcService::NewStub(channel_)),
+        server_address_(server_address),
+        is_local_target_(IsLocalhost(server_address) ||
+                         server_address == call_manager.GetLocalAddress()),
         skip_testing_intra_node_rpc_failure_(
             ::RayConfig::instance().testing_rpc_failure_avoid_intra_node_failures() &&
-            (IsLocalhost(server_address) ||
-             server_address == call_manager.GetLocalAddress())) {}
+            is_local_target_) {}
 
   GrpcClient(const std::string &address,
              const int port,
@@ -93,9 +96,12 @@ class GrpcClient {
       : client_call_manager_(call_manager),
         channel_(BuildChannel(address, port, std::move(channel_arguments))),
         stub_(GrpcService::NewStub(channel_)),
+        server_address_(address),
+        is_local_target_(IsLocalhost(address) ||
+                         address == call_manager.GetLocalAddress()),
         skip_testing_intra_node_rpc_failure_(
             ::RayConfig::instance().testing_rpc_failure_avoid_intra_node_failures() &&
-            (IsLocalhost(address) || address == call_manager.GetLocalAddress())) {}
+            is_local_target_) {}
 
   /// Create a new `ClientCall` and send request.
   ///
@@ -115,9 +121,20 @@ class GrpcClient {
   void CallMethod(
       const PrepareAsyncFunction<GrpcService, Request, Reply> prepare_async_function,
       const Request &request,
-      const ClientCallback<Reply> &callback,
+      const ClientCallback<Reply> &user_callback,
       std::string call_name = "UNKNOWN_RPC",
       int64_t method_timeout_ms = -1) {
+    num_calls_in_flight_->fetch_add(1);
+    // The counter is shared so a reply that lands after this client is destroyed
+    // still has somewhere to decrement. Decrement only after the callback has run,
+    // so the client can't look idle (and be evicted) while it is still handling
+    // the reply.
+    ClientCallback<Reply> callback = [num_calls_in_flight = num_calls_in_flight_,
+                                      user_callback](const Status &status,
+                                                     Reply &&reply) {
+      user_callback(status, std::move(reply));
+      num_calls_in_flight->fetch_sub(1);
+    };
     testing::RpcFailure failure = skip_testing_intra_node_rpc_failure_
                                       ? testing::RpcFailure::None
                                       : testing::GetRpcFailure(call_name);
@@ -144,7 +161,9 @@ class GrpcClient {
                      Reply());
           },
           std::move(call_name),
-          method_timeout_ms);
+          method_timeout_ms,
+          is_local_target_,
+          server_address_);
     } else if (failure == testing::RpcFailure::InFlight) {
       // Simulate the case where the RPC fails after sending the request to the server but
       // before the reply is sent back.
@@ -158,7 +177,9 @@ class GrpcClient {
             // The actual reply is dropped.
           },
           std::move(call_name),
-          method_timeout_ms);
+          method_timeout_ms,
+          is_local_target_,
+          server_address_);
       client_call_manager_.GetMainService().post(
           [callback]() {
             callback(Status::RpcError("Unavailable", grpc::StatusCode::UNAVAILABLE),
@@ -172,7 +193,9 @@ class GrpcClient {
           request,
           callback,
           std::move(call_name),
-          method_timeout_ms);
+          method_timeout_ms,
+          is_local_target_,
+          server_address_);
       RAY_CHECK(call != nullptr);
     }
 
@@ -186,9 +209,12 @@ class GrpcClient {
   /// This method detects IDLE in the second case.
   /// Also see https://grpc.github.io/grpc/core/md_doc_connectivity-semantics-and-api.html
   /// for channel connectivity state machine.
+  ///
+  /// The channel state alone is not enough: gRPC leaves IDLE asynchronously once the
+  /// first call starts, so a channel can still report IDLE with a call in flight.
   bool IsChannelIdleAfterRPCs() const {
     return (channel_->GetState(false) == GRPC_CHANNEL_IDLE) &&
-           call_method_invoked_.load();
+           call_method_invoked_.load() && num_calls_in_flight_->load() == 0;
   }
 
  private:
@@ -199,6 +225,13 @@ class GrpcClient {
   std::unique_ptr<typename GrpcService::Stub> stub_;
   /// Whether CallMethod is invoked.
   std::atomic<bool> call_method_invoked_ = false;
+  /// Number of calls whose callback has not run yet.
+  std::shared_ptr<std::atomic<int64_t>> num_calls_in_flight_ =
+      std::make_shared<std::atomic<int64_t>>(0);
+  /// Address (IP) of the server.
+  std::string server_address_;
+  /// Whether the server is on the same node as this client.
+  bool is_local_target_ = false;
   bool skip_testing_intra_node_rpc_failure_ = false;
 };
 

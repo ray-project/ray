@@ -1,12 +1,9 @@
-"""
-PyTorch policy class used for SAC.
-"""
+"""PyTorch policy class used for SAC."""
 
 import logging
 from typing import Dict, List, Optional, Tuple, Type, Union
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Discrete
 
 import ray
@@ -30,6 +27,7 @@ from ray.rllib.policy.policy import Policy
 from ray.rllib.policy.policy_template import build_policy_class
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.torch_mixins import TargetNetworkMixin
+from ray.rllib.utils import tree
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.spaces.simplex import Simplex
 from ray.rllib.utils.torch_utils import (

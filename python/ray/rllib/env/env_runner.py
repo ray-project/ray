@@ -3,11 +3,11 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 
 import ray
 from ray.rllib.core import COMPONENT_RL_MODULE
 from ray.rllib.env.env_errors import StepFailedRecreateEnvError
+from ray.rllib.utils import tree
 from ray.rllib.utils.actor_manager import FaultAwareApply
 from ray.rllib.utils.debug import update_global_seed_if_necessary
 from ray.rllib.utils.framework import try_import_tf
@@ -199,7 +199,14 @@ class EnvRunner(FaultAwareApply, metaclass=abc.ABCMeta):
 
     @abc.abstractmethod
     def get_spaces(self) -> Dict[str, Tuple[gym.Space, gym.Space]]:
-        """Returns a dict mapping ModuleIDs to 2-tuples of obs- and action space."""
+        """Returns a dict mapping ModuleIDs to 2-tuples of obs- and action space.
+
+        Returns:
+            A dict mapping each ModuleID to a 2-tuple of the module's observation
+            space and action space. `SingleAgentEnvRunner` and `MultiAgentEnvRunner`
+            also include the env's own spaces under the `"__env__"` and
+            `"__env_single__"` keys.
+        """
 
     def stop(self) -> None:
         """Releases all resources used by this EnvRunner.

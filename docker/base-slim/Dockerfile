@@ -5,7 +5,7 @@
 
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-ARG PYTHON_VERSION="3.10"
+ARG PYTHON_VERSION="3.11"
 ARG PYTHON_DEPSET="python/deplocks/base_slim/ray_base_slim_py${PYTHON_VERSION}.lock"
 ARG CONSTRAINTS_FILE="python/requirements_compiled_py${PYTHON_VERSION}.txt"
 
@@ -120,23 +120,11 @@ rm /tmp/miniforge.sh
 /home/ray/anaconda3/bin/conda init bash
 
 eval "$(/home/ray/anaconda3/bin/conda shell.bash activate)"
-# conda-forge certifi builds from 2026 on require python>=3.11. Downgrading the
-# Miniforge python to 3.10 without a certifi cap makes the solver drop certifi,
-# requests and conda itself, and the transaction fails with RemoveError.
-# conda-forge pip 26.2.2 (the eMudhra CA fix) also requires python>=3.11, so
-# 3.10 installs it from PyPI after the conda step.
-# TODO(elliot-barn): remove this conditional once Python 3.10 is deprecated.
-CONDA_PYTHON_EXTRA_SPECS=("pip=26.2.2")
-if [[ "${PYTHON_VERSION}" == "3.10" ]]; then
-    CONDA_PYTHON_EXTRA_SPECS=("certifi<2026")
-fi
-/home/ray/anaconda3/bin/conda install -y "python=${PYTHON_VERSION}" "${CONDA_PYTHON_EXTRA_SPECS[@]}"
+# Pin certifi and pip to their eMudhra CA fix releases. certifi matches the pin
+# in the lock files, so the lock install below leaves conda's copy in place.
+# CVE-2026-111497: brotli-python < 1.2.1 is vulnerable.
+/home/ray/anaconda3/bin/conda install -y "python=${PYTHON_VERSION}" "certifi=2026.10.19" "pip=26.2.2" "brotli-python>=1.2.1"
 /home/ray/anaconda3/bin/conda clean -a
-
-# conda-forge pip 26.2.2 requires python>=3.11; PyPI's supports 3.10.
-if [[ "${PYTHON_VERSION}" == "3.10" ]]; then
-    uv pip install --system --no-cache-dir pip==26.2.2
-fi
 
 uv pip install --system --no-cache-dir --no-deps --index-strategy unsafe-best-match \
     -r $HOME/python_depset.lock

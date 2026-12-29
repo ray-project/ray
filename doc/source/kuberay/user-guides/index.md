@@ -23,6 +23,7 @@ storage
 config
 scheduling
 configuring-autoscaling
+idle-termination
 configuring-ippr
 label-based-scheduling
 gcs-ft
@@ -49,6 +50,7 @@ resource-isolation-with-writable-cgroups
 history-server
 k8s-events
 rayjob-sidecar-submitter-restart
+modal-sandbox
 ```
 
 
@@ -68,6 +70,7 @@ To learn the basics of Ray on Kubernetes, we recommend taking a look at the {ref
 * {ref}`kuberay-config`
 * {ref}`kuberay-scheduling`
 * {ref}`kuberay-autoscaling`
+* {ref}`kuberay-idle-termination`
 * {ref}`kuberay-gpu`
 * {ref}`kuberay-tpu`
 * {ref}`kuberay-gcs-ft`
@@ -92,3 +95,4 @@ To learn the basics of Ray on Kubernetes, we recommend taking a look at the {ref
 * {ref}`kuberay-history-server`
 * {ref}`kuberay-k8s-events`
 * {ref}`kuberay-rayjob-sidecar-submitter-restart`
+* {ref}`kuberay-modal-sandbox`

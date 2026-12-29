@@ -54,6 +54,10 @@ class Application:
                 my_app:
                     import_path: python_file:app
 
+    Args:
+        bound_deployment: The deployment, with its arguments bound. Use
+            ``Deployment.bind()`` to create an application rather than
+            constructing one directly.
     """
 
     def __init__(self, bound_deployment: "Deployment"):
@@ -61,6 +65,10 @@ class Application:
         self._bound_deployment = bound_deployment
         # Optional peer ingress request router for ingress bypass mode.
         self._ingress_request_router: Optional["Application"] = None
+        # Whether a router application picks this application's ingress replicas.
+        self._router_application_target = False
+        # How long HAProxy waits for this router application's decision.
+        self._router_route_timeout_s: Optional[float] = None
 
     def _with_ingress_request_router(
         self, ingress_request_router: "Application"
@@ -68,6 +76,21 @@ class Application:
         # Internal-only, unstable hook for the Serve LLM direct-ingress stack.
         # This is not a stable public Serve API.
         self._ingress_request_router = ingress_request_router
+        return self
+
+    def _with_router_application_target(self) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # A router application picks this ingress's replicas through its custom
+        # request router, so the ingress needs no ingress request router. HAProxy
+        # gives this application no public route, so only the router reaches it.
+        self._router_application_target = True
+        return self
+
+    def _with_router_route_timeout(self, timeout_s: float) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # HAProxy waits up to `timeout_s` for this router application's
+        # decision instead of RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+        self._router_route_timeout_s = timeout_s
         return self
 
 
@@ -153,6 +176,7 @@ class Deployment:
 
     @property
     def version(self) -> Optional[str]:
+        """Opaque version that determines whether replicas restart on update."""
         return self._version
 
     @property
@@ -192,30 +216,50 @@ class Deployment:
 
     @property
     def init_args(self) -> Tuple[Any]:
+        """Positional arguments passed to the deployment's constructor."""
         return self._replica_config.init_args
 
     @property
     def init_kwargs(self) -> Tuple[Any]:
+        """Keyword arguments passed to the deployment's constructor."""
         return self._replica_config.init_kwargs
 
     @property
     def logging_config(self) -> Dict:
+        """Logging configuration of the deployment."""
         return self._deployment_config.logging_config
 
     def set_logging_config(self, logging_config: Dict):
+        """Set the logging configuration of the deployment.
+
+        Args:
+            logging_config: The logging configuration.
+        """
         self._deployment_config.logging_config = logging_config
 
     def __call__(self):
+        """Not supported. Deployments can't be called or constructed directly.
+
+        Raises:
+            RuntimeError: Always.
+        """
         raise RuntimeError(
             "Deployments cannot be constructed directly. "
             "Use `deployment.deploy() instead.`"
         )
 
-    def bind(self, *args, **kwargs) -> Application:
+    def bind(self, *args: Any, **kwargs: Any) -> Application:
         """Bind the arguments to the deployment and return an Application.
 
         The returned Application can be deployed using `serve.run` (or via
         config file) or bound to another deployment for composition.
+
+        Args:
+            *args: Positional arguments to pass to the deployment's constructor.
+            **kwargs: Keyword arguments to pass to the deployment's constructor.
+
+        Returns:
+            An application that contains this deployment with the given arguments.
         """
         return Application(self.options(_init_args=args, _init_kwargs=kwargs))
 

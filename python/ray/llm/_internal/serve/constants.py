@@ -67,9 +67,15 @@ RAYLLM_GUIDED_DECODING_BACKEND = os.environ.get(
 RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING = (
     os.environ.get("RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING", "0") == "1"
 )
-RAY_SERVE_LLM_ENABLE_DECODE_BLOCK_PROGRESS = (
-    os.environ.get("RAY_SERVE_LLM_ENABLE_DECODE_BLOCK_PROGRESS", "0") == "1"
-)
+
+# Comma-separated origins whose pages may call the OpenAI-compatible endpoints
+# from a browser, for example "https://chat.example.com". Browser requests from
+# any other origin are rejected. "*" allows every origin.
+CORS_ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
 
 _RAY_SERVE_LLM_REPLICA_ENV_DEFAULTS = {
     "RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD": "0",

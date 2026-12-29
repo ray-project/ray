@@ -34,7 +34,6 @@ def _make_host(
         "ttl_seconds": 3600,
         "network": "none",
         "rootless": True,
-        "readonly": False,
         "capabilities": list(DOCKER_DEFAULT_CAPABILITIES),
         "cpu_limit": 2.0,
         "memory_limit_mb": 1024,
@@ -87,13 +86,12 @@ def test_boot_reaches_running_with_expected_create_kwargs() -> None:
     assert create_call["workdir"] == "/"
     # The API owns the TTL; the upstream runtime must not double-manage it.
     assert create_call["ttl_seconds"] is None
-    # Writability follows the runtime's (readonly, workdir) contract; no
-    # extra knobs are forwarded.
+    # Every sandbox has a writable root filesystem; no knob is forwarded.
     assert "mount_workdir" not in create_call
+    assert "readonly" not in create_call
     assert create_call["timeout_seconds"] == 45.0
     assert create_call["rootless"] is True
     assert create_call["network"] == "none"
-    assert create_call["readonly"] is False
     assert create_call["capabilities"] == list(DOCKER_DEFAULT_CAPABILITIES)
     assert "_oci_spec_transform_fn" not in create_call
 
@@ -194,6 +192,117 @@ def test_describe_long_poll_wakes_on_status_change() -> None:
     info = asyncio.run(scenario())
     # The long-poll woke on the pulling->starting transition (or later).
     assert info["status"] in ("starting", "running")
+
+
+def test_describe_until_booted_waits_through_the_boot_steps() -> None:
+    """With until_booted, a long poll isn't over when the sandbox goes from
+    pulling to starting: it returns once the sandbox runs."""
+    runtime = FakeSandboxRuntime()
+    runtime.pull_gate = threading.Event()
+    runtime.create_gate = threading.Event()
+    host = _make_host(runtime)
+
+    async def scenario() -> tuple:
+        boot_task = asyncio.create_task(host.boot())
+        while not runtime.pull_calls:
+            await asyncio.sleep(0.01)
+        waiter = asyncio.create_task(
+            host.describe(wait_seconds=10.0, until_booted=True)
+        )
+        runtime.pull_gate.set()
+        while (await host.describe())["status"] != "starting":
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        still_waiting = not waiter.done()
+        runtime.create_gate.set()
+        info = await asyncio.wait_for(waiter, timeout=5.0)
+        await boot_task
+        return still_waiting, info
+
+    still_waiting, info = asyncio.run(scenario())
+    assert still_waiting
+    assert info["status"] == "running"
+
+
+def test_describe_until_booted_gives_up_at_its_deadline() -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.pull_gate = threading.Event()
+    host = _make_host(runtime)
+
+    async def scenario() -> dict:
+        boot_task = asyncio.create_task(host.boot())
+        while not runtime.pull_calls:
+            await asyncio.sleep(0.01)
+        info = await host.describe(wait_seconds=0.05, until_booted=True)
+        runtime.pull_gate.set()
+        await boot_task
+        return info
+
+    assert asyncio.run(scenario())["status"] == "pulling"
+
+
+async def _held_describes(host: SandboxHost, runtime: FakeSandboxRuntime, count=1):
+    """Start the boot and ``count`` held describes while the image is pulled."""
+    boot_task = asyncio.create_task(host.boot())
+    while not runtime.pull_calls:
+        await asyncio.sleep(0.01)
+    waiters = [
+        asyncio.create_task(host.describe(wait_seconds=30.0, until_booted=True))
+        for _ in range(count)
+    ]
+    # Let every describe reach its wait.
+    await asyncio.sleep(0)
+    return boot_task, waiters
+
+
+def test_describe_until_booted_reports_a_failed_boot() -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.pull_gate = threading.Event()
+    runtime.pull_error = SandboxCreationError("registry says no")
+    host = _make_host(runtime)
+
+    async def scenario() -> dict:
+        boot_task, (waiter,) = await _held_describes(host, runtime)
+        runtime.pull_gate.set()
+        info = await asyncio.wait_for(waiter, timeout=5.0)
+        await boot_task
+        return info
+
+    info = asyncio.run(scenario())
+    assert info["status"] == "error"
+    assert "registry says no" in info["error"]
+
+
+def test_describe_until_booted_reports_a_terminate_during_the_boot() -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.pull_gate = threading.Event()
+    host = _make_host(runtime)
+
+    async def scenario() -> dict:
+        boot_task, (waiter,) = await _held_describes(host, runtime)
+        await host.terminate()
+        info = await asyncio.wait_for(waiter, timeout=5.0)
+        runtime.pull_gate.set()
+        await boot_task
+        return info
+
+    assert asyncio.run(scenario())["status"] == "terminated"
+    assert not runtime.create_calls
+
+
+def test_describe_until_booted_answers_every_waiter() -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.pull_gate = threading.Event()
+    host = _make_host(runtime)
+
+    async def scenario() -> list:
+        boot_task, waiters = await _held_describes(host, runtime, count=3)
+        runtime.pull_gate.set()
+        infos = await asyncio.wait_for(asyncio.gather(*waiters), timeout=5.0)
+        await boot_task
+        return infos
+
+    assert [info["status"] for info in asyncio.run(scenario())] == ["running"] * 3
 
 
 # ----------------------------------------------------------------------
@@ -387,6 +496,8 @@ def test_exec_output_truncated_with_marker() -> None:
         return await host.get_exec(started["exec_id"], wait_seconds=10.0)
 
     info = asyncio.run(scenario())
+    # The runtime gets the cap too, so it never buffers more than that.
+    assert runtime.exec_calls[-1]["max_output_bytes"] == 10
     assert info["stdout_truncated"] is True
     assert info["stdout"].startswith("x" * 10)
     assert "[truncated by ray-sandbox" in info["stdout"]
@@ -438,6 +549,102 @@ def test_exec_history_evicts_oldest_finished() -> None:
     assert last["status"] == "completed"
 
 
+def _sized_results(runtime: FakeSandboxRuntime, hold=None) -> None:
+    """Make ``"out N"`` print N bytes, and ``"hold"`` wait for ``hold``."""
+
+    def exec_(instance_id, command, **kwargs):
+        if command == "hold":
+            assert hold.wait(timeout=10)
+            return FakeExecResult(stdout="h")
+        _, size = command.split()
+        return FakeExecResult(stdout="o" * (int(size) - 2), stderr="ee")
+
+    runtime.exec = exec_
+
+
+async def _run(host: SandboxHost, command: str) -> str:
+    started = await host.start_exec(command)
+    await host.get_exec(started["exec_id"], wait_seconds=10.0)
+    return started["exec_id"]
+
+
+async def _kept(host: SandboxHost, *exec_ids: str) -> list:
+    return ["error_code" not in await host.get_exec(exec_id) for exec_id in exec_ids]
+
+
+def test_default_history_budget_tracks_file_and_output_caps():
+    host = _make_host(
+        FakeSandboxRuntime(),
+        settings_overrides={
+            "max_exec_history_bytes": None,
+            "max_file_bytes": 12,
+            "max_output_bytes": 10,
+        },
+    )
+    assert host._max_exec_history_bytes == 4 * 20
+
+
+def test_exec_history_bytes_evicts_oldest_results_first() -> None:
+    """Output and a read file's content both count, and the oldest go first."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/f"] = b"x" * 40
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        first = await _run(host, "out 40")
+        read = (await host.fs_read("read", "/f"))["exec_id"]
+        third = await _run(host, "out 40")
+        after_third = await _kept(host, first, read, third)
+        fourth = await _run(host, "out 90")
+        after_fourth = await _kept(host, read, third, fourth)
+        return after_third, after_fourth, await host.get_exec_by_key("read")
+
+    after_third, after_fourth, read = asyncio.run(scenario())
+    assert after_third == [False, True, True]
+    assert after_fourth == [False, False, True]
+    assert read["error_code"] == "exec_not_found"
+
+
+def test_exec_history_bytes_never_evicts_a_running_exec() -> None:
+    runtime = FakeSandboxRuntime()
+    hold = threading.Event()
+    _sized_results(runtime, hold)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        running = (await host.start_exec("hold"))["exec_id"]
+        first = await _run(host, "out 40")
+        second = await _run(host, "out 80")
+        kept = await _kept(host, running, first, second)
+        hold.set()
+        return kept, await host.get_exec(running, wait_seconds=10.0)
+
+    kept, held = asyncio.run(scenario())
+    assert kept == [True, False, True]
+    assert held["status"] == "completed"
+    assert held["stdout"] == "h"
+
+
+def test_exec_history_bytes_keeps_the_result_that_just_finished() -> None:
+    """A result over the whole budget is kept until the next one finishes."""
+    runtime = FakeSandboxRuntime()
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 10})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        small = await _run(host, "out 5")
+        big = await _run(host, "out 50")
+        return await _kept(host, small), await host.get_exec(big)
+
+    small_kept, big = asyncio.run(scenario())
+    assert small_kept == [False]
+    assert len(big["stdout"] + big["stderr"]) == 50
+
+
 # ----------------------------------------------------------------------
 # Files
 # ----------------------------------------------------------------------
@@ -461,6 +668,24 @@ def test_file_roundtrip_and_not_found() -> None:
     assert read["ok"] is True
     assert read["content"] == b"hello"
     assert missing["error_code"] == "file_not_found"
+
+
+def test_read_file_is_capped_by_max_file_bytes() -> None:
+    """The runtime refuses a file over max_file_bytes before reading all of
+    it, and the host reports that as too_large."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/data/fits"] = b"1234"
+    runtime.readable_files["/data/big"] = b"12345"
+    host = _make_host(runtime, settings_overrides={"max_file_bytes": 4})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        return await host.read_file("/data/fits"), await host.read_file("/data/big")
+
+    fits, big = asyncio.run(scenario())
+    assert fits == {"ok": True, "content": b"1234"}
+    assert big["error_code"] == "too_large"
+    assert "4-byte max_file_bytes" in big["message"]
 
 
 def test_file_ops_conflict_before_running() -> None:
@@ -736,6 +961,191 @@ def test_network_updates_are_serialized() -> None:
     info = asyncio.run(scenario())
     assert inside[1] == 1
     assert info["cidr_allowlist"] == runtime.allowlist_calls[-1]["cidrs"]
+
+
+# ----------------------------------------------------------------------
+# File writes through stdin (fs_write jobs)
+# ----------------------------------------------------------------------
+
+
+def _write_host(runtime: FakeSandboxRuntime, max_file_bytes: int = 1024):
+    return _make_host(runtime, settings_overrides={"max_file_bytes": max_file_bytes})
+
+
+def test_stdin_write_acknowledges_a_repeated_chunk() -> None:
+    runtime = FakeSandboxRuntime()
+    host = _write_host(runtime)
+
+    async def scenario():
+        await host.boot()
+        await host.fs_write_open("k", "/tmp/f")
+        first = await host.stdin_write("k", b"abc", 0)
+        # Its reply was lost and the caller sent it again.
+        again = await host.stdin_write("k", b"abc", 0)
+        # A different chunk at a stale offset is still a mismatch.
+        stale = await host.stdin_write("k", b"xyz", 0)
+        done = await host.stdin_write("k", b"de", 3, eof=True)
+        return first, again, stale, done, await host.get_exec_by_key("k", 5)
+
+    first, again, stale, done, job = asyncio.run(scenario())
+    assert first == again == {"num_bytes_written": 3, "closed": False}
+    assert stale["error_code"] == "offset_mismatch"
+    assert done == {"num_bytes_written": 5, "closed": True}
+    assert job["status"] == "completed"
+    assert runtime.written_files["/tmp/f"] == b"abcde"
+
+
+def test_stdin_write_after_too_large_stays_failed() -> None:
+    runtime = FakeSandboxRuntime()
+    host = _write_host(runtime, max_file_bytes=4)
+
+    async def scenario():
+        await host.boot()
+        await host.fs_write_open("k", "/tmp/f")
+        assert (await host.stdin_write("k", b"abc", 0))["num_bytes_written"] == 3
+        big = await host.stdin_write("k", b"defg", 3)
+        # A later chunk or EOF must neither revive the job nor write a file.
+        more = await host.stdin_write("k", b"d", 3)
+        eof = await host.stdin_write("k", b"", 3, eof=True)
+        return big, more, eof, await host.get_exec_by_key("k")
+
+    big, more, eof, job = asyncio.run(scenario())
+    assert big["error_code"] == more["error_code"] == eof["error_code"] == "too_large"
+    assert job["status"] == "error"
+    assert job["failure_code"] == "too_large"
+    assert "/tmp/f" not in runtime.written_files
+
+
+def test_file_jobs_fail_instead_of_hanging() -> None:
+    runtime = FakeSandboxRuntime()
+    host = _write_host(runtime)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("disk on fire")
+
+    async def scenario():
+        await host.boot()
+        runtime.write_file = broken
+        runtime.read_file = broken
+        await host.fs_write_open("w", "/tmp/f")
+        closed = await host.stdin_write("w", b"abc", 0, eof=True)
+        written = await host.get_exec_by_key("w", 5)
+        first = await host.fs_read("r", "/tmp/f")
+        # A repeat returns the finished job instead of waiting forever.
+        again = await asyncio.wait_for(host.fs_read("r", "/tmp/f"), 5)
+        return closed, written, first, again
+
+    closed, written, first, again = asyncio.run(scenario())
+    assert closed["closed"] is True
+    assert (written["status"], written["failure_code"]) == ("error", "write_failed")
+    assert first["status"] == again["status"] == "error"
+
+
+def test_final_stdin_write_returns_before_the_file_is_written() -> None:
+    """Writing a large file can outlast the facade's deadline for one call,
+    so the final stdin write returns at once, and the job finishes when the
+    file is written."""
+    runtime = FakeSandboxRuntime()
+    host = _write_host(runtime)
+    release = threading.Event()
+    write = runtime.write_file
+
+    def slow_write(*args, **kwargs):
+        release.wait(10)
+        return write(*args, **kwargs)
+
+    async def scenario():
+        await host.boot()
+        runtime.write_file = slow_write
+        await host.fs_write_open("k", "/tmp/f")
+        closed = await asyncio.wait_for(host.stdin_write("k", b"abc", 0, eof=True), 2)
+        writing = await host.get_exec_by_key("k")
+        release.set()
+        return closed, writing, await host.get_exec_by_key("k", 5)
+
+    closed, writing, done = asyncio.run(scenario())
+    assert closed == {"num_bytes_written": 3, "closed": True}
+    assert writing["status"] == "running"
+    assert done["status"] == "completed"
+    assert runtime.written_files["/tmp/f"] == b"abc"
+
+
+def test_host_joins_starts_with_the_same_exec_key() -> None:
+    """The host keeps each exec under the client's exec id, so a start that
+    any facade replica retries joins the first one."""
+
+    async def scenario():
+        runtime = FakeSandboxRuntime()
+        host = SandboxHost(
+            "sb-keys", {"image": "img"}, {}, runtime_factory=lambda: runtime
+        )
+        await host.boot()
+        first = await host.start_exec(["true"], exec_key="client-1")
+        again = await host.start_exec(["true"], exec_key="client-1")
+        done = await host.get_exec_by_key("client-1", wait_seconds=5)
+        return (
+            first["exec_id"],
+            again["exec_id"],
+            len(runtime.exec_calls),
+            done["status"],
+        )
+
+    first, again, calls, status = asyncio.run(scenario())
+    assert first == again
+    assert calls == 1
+    assert status == "completed"
+
+
+def test_host_forgets_keys_of_evicted_execs() -> None:
+    """Exec keys go with the finished execs the history cap evicts."""
+
+    async def scenario():
+        runtime = FakeSandboxRuntime()
+        host = SandboxHost(
+            "sb-evict",
+            {"image": "img"},
+            {"max_exec_history": 2},
+            runtime_factory=lambda: runtime,
+        )
+        await host.boot()
+        for i in range(4):
+            await host.start_exec(["true"], exec_key=f"k{i}")
+            await host.get_exec_by_key(f"k{i}", wait_seconds=5)
+        gone = await host.get_exec_by_key("k0")
+        return sorted(host._exec_keys), gone.get("error_code")
+
+    keys, gone = asyncio.run(scenario())
+    assert keys == ["k2", "k3"]
+    assert gone == "exec_not_found"
+
+
+def test_file_jobs_stay_failed_after_terminate() -> None:
+    """A read still running when the sandbox terminates must not report a
+    success once it returns."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/tmp/f"] = b"abc"
+    gate = threading.Event()
+    read_file = runtime.read_file
+
+    def slow_read(*args):
+        gate.wait(5)
+        return read_file(*args)
+
+    runtime.read_file = slow_read
+    host = _make_host(runtime)
+
+    async def scenario():
+        await host.boot()
+        read = asyncio.ensure_future(host.fs_read("k", "/tmp/f"))
+        await asyncio.sleep(0.05)
+        await host._shutdown()
+        gate.set()
+        await read
+        return await host.get_exec_by_key("k")
+
+    job = asyncio.run(scenario())
+    assert job["status"] == "error"
+    assert job.get("content") is None
 
 
 if __name__ == "__main__":

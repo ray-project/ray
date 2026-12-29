@@ -29,9 +29,10 @@ def test_get_wheel_names():
     ray_version = "2.50.0"
     wheel_names = _get_wheel_names(ray_version)
 
-    assert len(wheel_names) == len(PYTHON_VERSIONS) * len(ALL_PLATFORMS) + len(
-        ALL_PLATFORMS
-    )
+    assert (
+        len(wheel_names)
+        == len(PYTHON_VERSIONS) * len(ALL_PLATFORMS) + len(ALL_PLATFORMS) - 2
+    )  # Except for the macOS and Windows wheels for cp315
     python_versions = list(PYTHON_VERSIONS) + ["py3-none"]
 
     for wheel_name in wheel_names:

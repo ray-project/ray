@@ -418,8 +418,7 @@ def _resolve_paths_and_filesystem(
     paths: Union[str, List[str]],
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
 ) -> Tuple[List[str], "pyarrow.fs.FileSystem"]:
-    """
-    Resolves and normalizes all provided paths, infers a filesystem from the
+    """Resolves and normalizes all provided paths, infers a filesystem from the
     paths and assumes that all paths use the same filesystem.
 
     Args:
@@ -515,27 +514,26 @@ def _is_http_filesystem(fs: "pyarrow.fs.FileSystem") -> bool:
     """Return whether ``fs`` is a PyFileSystem handled by a fsspec HTTPFileSystem."""
     from pyarrow.fs import FSSpecHandler, PyFileSystem
 
-    # Try to import HTTPFileSystem
-    try:
-        from fsspec.implementations.http import HTTPFileSystem
-    except ModuleNotFoundError:
-        return False
-
     if isinstance(fs, RetryingPyFileSystem):
         fs = fs.unwrap()
 
-    if not isinstance(fs, PyFileSystem):
+    if not isinstance(fs, PyFileSystem) or not isinstance(fs.handler, FSSpecHandler):
         return False
 
-    return isinstance(fs.handler, FSSpecHandler) and isinstance(
-        fs.handler.fs, HTTPFileSystem
-    )
+    # fsspec's HTTP module imports aiohttp at import time, and ``ray[data]``
+    # doesn't install aiohttp. Catch ``ImportError``, not only
+    # ``ModuleNotFoundError``: when several threads import the module at once,
+    # the failure can surface as "cannot import name 'HTTPFileSystem'".
+    try:
+        from fsspec.implementations.http import HTTPFileSystem
+    except ImportError:
+        return False
+
+    return isinstance(fs.handler.fs, HTTPFileSystem)
 
 
 def _unwrap_protocol(path: str) -> str:
-    """
-    Slice off any protocol prefixes on path.
-    """
+    """Slice off any protocol prefixes on path."""
     if sys.platform == "win32" and _is_local_windows_path(path):
         # Represent as posix path such that downstream functions properly handle it.
         # This is executed when 'file://' is NOT included in the path.

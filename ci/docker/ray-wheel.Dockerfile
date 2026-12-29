@@ -31,7 +31,7 @@ FROM ${MANYLINUX_IMAGE} AS builder
 ARG RAYCI_IMAGE_PIP_INDEX_URL=""
 ENV PIP_INDEX_URL=${RAYCI_IMAGE_PIP_INDEX_URL:-https://pypi.org/simple}
 
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.11
 ARG BUILDKITE_COMMIT
 
 WORKDIR /home/forge/ray
@@ -42,7 +42,7 @@ COPY --from=ray-core /ray_py_proto.zip /tmp/
 
 # Source files needed for wheel build
 COPY --chown=forge ci/build/build-manylinux-wheel.sh ci/build/
-COPY --chown=forge README.rst pyproject.toml ./
+COPY --chown=forge README.md pyproject.toml ./
 COPY --chown=forge python/ python/
 
 USER forge

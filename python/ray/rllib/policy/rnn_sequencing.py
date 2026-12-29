@@ -16,9 +16,9 @@ import logging
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack
 from ray.rllib.utils.debug import summarize
 from ray.rllib.utils.framework import try_import_tf, try_import_torch
@@ -326,29 +326,22 @@ def chop_into_sequences(
             [NUM_SEQUENCES, ...].
         seq_lens: List of sequence lengths, of shape [NUM_SEQUENCES].
 
-    .. testcode::
-        :skipif: True
-
-        from ray.rllib.policy.rnn_sequencing import chop_into_sequences
-        f_pad, s_init, seq_lens = chop_into_sequences(
-            episode_ids=[1, 1, 5, 5, 5, 5],
-            unroll_ids=[4, 4, 4, 4, 4, 4],
-            agent_indices=[0, 0, 0, 0, 0, 0],
-            feature_columns=[[4, 4, 8, 8, 8, 8],
-                             [1, 1, 0, 1, 1, 0]],
-            state_columns=[[4, 5, 4, 5, 5, 5]],
-            max_seq_len=3)
-        print(f_pad)
-        print(s_init)
-        print(seq_lens)
-
-
-    .. testoutput::
-
-        [[4, 4, 0, 8, 8, 8, 8, 0, 0],
-         [1, 1, 0, 0, 1, 1, 0, 0, 0]]
-        [[4, 4, 5]]
-        [2, 3, 1]
+    Examples:
+        >>> from ray.rllib.policy.rnn_sequencing import chop_into_sequences
+        >>> f_pad, s_init, seq_lens = chop_into_sequences(
+        ...     episode_ids=[1, 1, 5, 5, 5, 5],
+        ...     unroll_ids=[4, 4, 4, 4, 4, 4],
+        ...     agent_indices=[0, 0, 0, 0, 0, 0],
+        ...     feature_columns=[[4, 4, 8, 8, 8, 8],
+        ...                      [1, 1, 0, 1, 1, 0]],
+        ...     state_columns=[[4, 5, 4, 5, 5, 5]],
+        ...     max_seq_len=3)
+        >>> print(f_pad)
+        [array([4, 4, 0, 8, 8, 8, 8, 0, 0]), array([1, 1, 0, 0, 1, 1, 0, 0, 0])]
+        >>> print(s_init)
+        [array([4, 4, 5])]
+        >>> print(seq_lens)
+        [2 3 1]
     """
 
     if seq_lens is None or len(seq_lens) == 0:

@@ -3,7 +3,16 @@
 set -exuo pipefail
 
 ARTIFACT_TYPE=${1:-wheel}
-if [[ "$OSTYPE" == "msys" ]]; then
+
+# MSYS2's bash reports "msys" in older releases and "cygwin" in newer ones
+# (MSYS2 moved its MSYS environment to the Cygwin host triplet in 2025).
+if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
+  IS_WINDOWS=1
+else
+  IS_WINDOWS=0
+fi
+
+if [[ "$IS_WINDOWS" == "1" ]]; then
   ARTIFACT_MOUNT="/c/artifact-mount"
 else
   ARTIFACT_MOUNT="/artifact-mount"
@@ -17,7 +26,7 @@ fi
 if [[ "$ARTIFACT_TYPE" == "wheel" ]]; then
   BRANCH_DESTINATION="branch_wheels"
   MASTER_DESTINATION="wheels"
-  if [[ "$OSTYPE" == "msys" ]]; then
+  if [[ "$IS_WINDOWS" == "1" ]]; then
     ARTIFACT_PATH="python/dist"
   else
     ARTIFACT_PATH=".whl"
@@ -26,11 +35,6 @@ else
   BRANCH_DESTINATION="branch_jars"
   MASTER_DESTINATION="jars"
   ARTIFACT_PATH=".jar/linux"
-fi
-
-if [[ "$OSTYPE" == "msys" ]]; then
-  ARTIFACT_PATH="python/dist"
-  ARTIFACT_MOUNT="/c/artifact-mount"
 fi
 
 export PATH=/opt/python/cp39-cp39/bin:$PATH

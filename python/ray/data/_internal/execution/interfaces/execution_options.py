@@ -376,6 +376,19 @@ class ExecutionResources:
         )
 
 
+def sum_by_node(
+    *parts: Dict[NodeIdStr, ExecutionResources],
+) -> Dict[NodeIdStr, ExecutionResources]:
+    """Sum per-node resources across ``parts``, keyed by node."""
+    total: Dict[NodeIdStr, ExecutionResources] = {}
+    for part in parts:
+        for node_id, resources in part.items():
+            total[node_id] = (
+                total[node_id].add(resources) if node_id in total else resources
+            )
+    return total
+
+
 @DeveloperAPI
 class ExecutionOptions:
     """Common options for execution.

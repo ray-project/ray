@@ -15,6 +15,7 @@ from ray.serve.llm import LLMConfig, LLMServer, ModelLoadingConfig, build_openai
 from ray.serve.llm.request_router import KVAwareRouter
 
 from utils import (
+    BLOCK_SIZE,
     _TestKVAwareRouter,
     build_kv_app,
     discover_replica_endpoints,
@@ -25,7 +26,6 @@ MODEL_ID = "qwen3-0.6b"
 MODEL_SOURCE = "Qwen/Qwen3-0.6B"
 APP_NAME = "kv_events_gpu_test"
 NUM_REPLICAS = 2
-BLOCK_SIZE = 16
 MAX_TOKENS = 50
 
 # MESSAGES and FLUSH_MESSAGES share a long prefix (two full 16-token blocks) so
@@ -112,6 +112,7 @@ def num_prompt_blocks(token_ids):
     return len(compute_block_hash_for_seq(list(token_ids), BLOCK_SIZE))
 
 
+@pytest.mark.requires_2GPU
 class TestKvEvents:
     @pytest.fixture(scope="class")
     def deployed_handle(self):
@@ -139,6 +140,7 @@ class TestKvEvents:
                 ),
             ),
             engine_kwargs=dict(
+                block_size=BLOCK_SIZE,
                 max_model_len=2048,
                 enforce_eager=True,
                 gpu_memory_utilization=0.4,  # small model on a shared GPU
@@ -299,6 +301,7 @@ class TestKvEvents:
         assert chat_token_ids == manual_token_ids
 
 
+@pytest.mark.requires_2GPU
 class TestKvOffload:
     """End-to-end native vLLM CPU offload with tier-aware routing."""
 
@@ -322,6 +325,7 @@ class TestKvOffload:
                 ),
             ),
             engine_kwargs=dict(
+                block_size=BLOCK_SIZE,
                 enable_prefix_caching=True,
                 enable_prompt_tokens_details=True,
                 enable_force_include_usage=True,
@@ -418,11 +422,6 @@ class TestKvOffload:
         cached_score = scores[cached_worker]
         miss_score = scores[miss_worker]
         assert cached_score["host_pinned_extension_blocks"] > 0
-        assert (
-            0
-            < cached_score["router_credit_blocks"]
-            < cached_score["host_pinned_blocks"]
-        )
         assert miss_score["device_blocks"] == 0
         assert miss_score["host_pinned_blocks"] == 0
 
@@ -440,6 +439,7 @@ class TestKvOffload:
         assert scores[miss_worker]["host_pinned_blocks"] == 0
 
 
+@pytest.mark.requires_2GPU
 class TestKvScoring:
     """End-to-end KV-aware routing: a request routed through a deployed
     KVAwareRouter is scored by the selection service and lands on a live

@@ -176,7 +176,7 @@ class TestDirectStreamingLLMRouter:
             return_value=("127.0.0.1", 9001, "DeploymentName#replica", None)
         )
 
-        # Truncated prefix is not valid JSON so json.loads fails.
+        # Truncated prefix is not valid JSON so parsing fails.
         body = b'{"model":"x","prompt":"' + (b"x" * 1024)
         request = _FakeRequest(body, headers={"x-body-truncated": "1058/90000"})
 
@@ -195,10 +195,13 @@ class TestDirectStreamingLLMRouter:
         router = _new_direct_router()
         router._pick_replica = AsyncMock(side_effect=RuntimeError("no replicas"))
 
-        with pytest.raises(HTTPException) as exc_info:
-            await router.route(_FakeRequest(b"{}"))
+        with patch.object(router_module.logger, "exception") as mock_exception:
+            with pytest.raises(HTTPException) as exc_info:
+                await router.route(_FakeRequest(b"{}"))
         assert exc_info.value.status_code == 503
         assert "no replicas" in exc_info.value.detail
+        # The traceback of the root error is logged.
+        mock_exception.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_route_returns_400_on_bad_routing_request(self):

@@ -1,17 +1,22 @@
 import asyncio
 import pickle
+import socket
 import sys
+from contextlib import asynccontextmanager
 from typing import Generator, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from ray._common.test_utils import async_wait_for_condition
 from ray._common.utils import get_or_create_event_loop
 from ray.serve import HTTPOptions
 from ray.serve._private.common import DeploymentID
 from ray.serve._private.http_util import (
+    ASGIAppReplicaWrapper,
     ASGIReceiveProxy,
     MessageQueue,
     configure_http_middlewares,
@@ -20,6 +25,7 @@ from ray.serve._private.http_util import (
     get_http_response_status,
     retry_after_headers,
     send_http_response_on_exception,
+    start_asgi_http_server,
 )
 from ray.serve._private.proxy_request_response import ResponseStatus
 from ray.serve.exceptions import BackPressureError, DeploymentUnavailableError
@@ -429,6 +435,83 @@ class TestBackpressureHTTPResponse:
         exc = pickle.loads(pickle.dumps(BackPressureError(3, 2)))
         assert exc.status_code == 503
         assert exc.retry_after_s is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope_type", ["http", "websocket"])
+async def test_asgi_app_wrapper_copies_lifespan_state_into_request(scope_type):
+    resource = object()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield {"resource": resource, "overridden": "lifespan"}
+
+    wrapper = ASGIAppReplicaWrapper(FastAPI(lifespan=lifespan))
+    await wrapper._run_asgi_lifespan_startup()
+
+    seen = []
+
+    async def record_scope(scope, receive, send):
+        seen.append(scope["state"])
+
+    wrapper._asgi_app = record_scope
+    await wrapper(
+        {"type": scope_type, "state": {"kept": 1, "overridden": "request"}}, None, None
+    )
+    request_state = seen[0]
+
+    # The request has the lifespan's entries and its own, and its value wins.
+    assert request_state == {"resource": resource, "kept": 1, "overridden": "request"}
+    # The request gets a copy, so changing it doesn't change the lifespan state.
+    assert request_state is not wrapper._serve_asgi_lifespan.state
+    request_state["added"] = True
+    assert wrapper._serve_asgi_lifespan.state == {
+        "resource": resource,
+        "overridden": "lifespan",
+    }
+
+    await wrapper._serve_asgi_lifespan.shutdown()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Only on Linux do accepted sockets keep IPPROTO_TCP, which asyncio checks.",
+)
+def test_start_asgi_http_server_sets_tcp_nodelay():
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def accepted_connection_nodelay() -> int:
+        task, server = await start_asgi_http_server(
+            app,
+            HTTPOptions(host="127.0.0.1", port=0),
+            event_loop=asyncio.get_running_loop(),
+        )
+        await async_wait_for_condition(lambda: server.started)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        await reader.readuntil(b"ok")
+        (connection,) = server.server_state.connections
+        nodelay = connection.transport.get_extra_info("socket").getsockopt(
+            socket.IPPROTO_TCP, socket.TCP_NODELAY
+        )
+
+        writer.close()
+        await writer.wait_closed()
+        server.should_exit = True
+        await task
+        return nodelay
+
+    # Plain asyncio: uvloop sets TCP_NODELAY on every TCP connection anyway.
+    loop = asyncio.SelectorEventLoop()
+    try:
+        nodelay = loop.run_until_complete(accepted_connection_nodelay())
+    finally:
+        loop.close()
+    assert nodelay
 
 
 if __name__ == "__main__":

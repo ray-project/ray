@@ -36,6 +36,7 @@
 #include "ray/rpc/metrics.h"
 #include "ray/rpc/rpc_callback_types.h"
 #include "ray/stats/metric.h"
+#include "ray/util/time.h"
 
 namespace ray {
 namespace rpc {
@@ -213,7 +214,7 @@ class ServerCallImpl : public ServerCall {
         start_time_(0),
         record_metrics_(record_metrics),
         server_metrics_(server_metrics) {
-    reply_ = google::protobuf::Arena::CreateMessage<Reply>(&arena_);
+    reply_ = google::protobuf::Arena::Create<Reply>(&arena_);
     // TODO(Yi Cheng) call_name_ sometimes get corrunpted due to memory issues.
     RAY_CHECK(!call_name_.empty()) << "Call name is empty";
     if (record_metrics_) {
@@ -224,6 +225,7 @@ class ServerCallImpl : public ServerCall {
   ServerCallState GetState() const override { return state_; }
 
   void HandleRequest() override {
+    receive_time_ns_ = current_time_ns();
     stats_handle_ = io_service_.stats()->RecordStart(call_name_);
     bool auth_success = true;
 
@@ -363,17 +365,16 @@ class ServerCallImpl : public ServerCall {
   Status ValidateAuthenticationToken() {
     const auto &metadata = context_.client_metadata();
     auto it = metadata.find(kAuthTokenKey);
-    // If auth token is empty, we assume auth is disabled, and reject clients that
-    // send a token so that they opt out too. The only exception is when
-    // ENABLE_K8S_TOKEN_AUTH is true where the server auth token can be empty.
-    if ((!auth_token_ || auth_token_->empty()) &&
-        !::RayConfig::instance().ENABLE_K8S_TOKEN_AUTH()) {
+    // With auth disabled, reject clients that send a token so that they opt out too.
+    // The mode decides this, not an empty server token, which Kubernetes token auth
+    // also has.
+    if (GetAuthenticationMode() != AuthenticationMode::TOKEN) {
       if (it == metadata.end()) {
         return Status::OK();
       }
       RAY_LOG(DEBUG) << "Rejecting " << call_name_
                      << " with a token because auth is disabled";
-      return Status::Unauthenticated(kAuthModeMismatchErrorMessage);
+      return Status::Unauthenticated(kTokenAuthErrorMessage);
     }
 
     if (it == metadata.end()) {
@@ -404,6 +405,12 @@ class ServerCallImpl : public ServerCall {
       return;
     }
     state_ = ServerCallState::SENDING_REPLY;
+    // Report the time spent in Ray's server code so the client can subtract it
+    // from the round trip time. Must be added before Finish().
+    if (::RayConfig::instance().enable_rpc_network_latency_recording()) {
+      context_.AddTrailingMetadata(kServerProcessingTimeNsKey,
+                                   std::to_string(current_time_ns() - receive_time_ns_));
+    }
     response_writer_.Finish(*reply_, RayStatusToGrpcStatus(status), this);
   }
 
@@ -465,6 +472,9 @@ class ServerCallImpl : public ServerCall {
 
   /// The ts when the request created
   int64_t start_time_;
+
+  /// Steady clock time (ns) when HandleRequest() first saw this request.
+  int64_t receive_time_ns_ = 0;
 
   /// If true, the server call will generate gRPC server metrics.
   bool record_metrics_;

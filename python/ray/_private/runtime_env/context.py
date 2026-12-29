@@ -64,6 +64,7 @@ class RuntimeEnvContext:
         override_worker_entrypoint: Optional[str] = None,
         java_jars: List[str] = None,
         container: Optional[Dict[str, Any]] = None,
+        fork_server_socket_path: Optional[str] = None,
     ):
         self.command_prefix = command_prefix or []
         self.env_vars = env_vars or {}
@@ -71,6 +72,7 @@ class RuntimeEnvContext:
         self.override_worker_entrypoint: Optional[str] = override_worker_entrypoint
         self.java_jars = java_jars or []
         self.container = container or {}
+        self.fork_server_socket_path: Optional[str] = fork_server_socket_path
 
     def serialize(self) -> str:
         return json.dumps(self.__dict__)
@@ -96,7 +98,9 @@ class RuntimeEnvContext:
                 local_java_jars.append(f"{java_jar}/*")
                 local_java_jars.append(java_jar)
 
-            class_path_args = ["-cp", ray_jars + ":" + str(":".join(local_java_jars))]
+            # An empty classpath entry, such as after a trailing separator, means the
+            # current directory, which other users may be able to write to.
+            class_path_args = ["-cp", os.pathsep.join([ray_jars] + local_java_jars)]
             passthrough_args = class_path_args + passthrough_args
         elif sys.platform == "win32":
             executable = []

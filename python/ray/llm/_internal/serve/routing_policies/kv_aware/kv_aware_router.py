@@ -4,6 +4,7 @@ from typing import List, Optional
 
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DEFAULT_SESSION_AFFINITY_TTL_S,
     REQUEST_TOKEN_IDS_KWARG,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
@@ -42,14 +43,39 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
     Dynamo selection service and the global KV index) built by the LLMRouter in
     this same ingress process; this per-handle router stays thin and simply maps
     candidate replicas to/from Dynamo worker ids.
+
+    Send the same ``x-session-id`` header on each conversation turn to keep
+    requests on the same replica. The first turn uses token-load scoring and
+    KV-cache overlap. Later turns stay on that replica until the session's idle
+    timeout expires or the replica becomes unavailable or ineligible.
     """
 
-    def initialize_state(self):
+    def initialize_state(
+        self,
+        session_affinity_ttl_s: float = DEFAULT_SESSION_AFFINITY_TTL_S,
+        kv_overlap_score_credit: Optional[float] = None,
+        active_request_weight: Optional[float] = None,
+    ):
         """Bind to the ``KVTokenTracker`` the LLMRouter registered in this
         process. When absent (e.g. the proxy's fallback router), KV-aware
         routing degrades to load-balanced selection instead of erroring.
+
+        Args:
+            session_affinity_ttl_s: How long to keep an idle session on the same
+                replica, in seconds. Defaults to 1800 (30 minutes).
+                ``0`` disables session pinning.
+            kv_overlap_score_credit: How many KV blocks of load each prompt
+                block a replica already holds offsets. Defaults to 1.0, or to 0
+                for a P/D decode deployment, whose replicas pull the prompt's KV
+                cache from prefill. Overrides ``DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT``.
+            active_request_weight: Cost, in KV blocks, of each request a replica
+                is serving. Defaults to 0. Overrides
+                ``DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT``.
+
+        The LLMRouter's ``KVTokenTracker`` reads these from the deployment's
+        ``request_router_kwargs``.
         """
-        self._kv_token_tracker = get_kv_token_tracker()
+        self._kv_token_tracker = get_kv_token_tracker(self._deployment_id)
         if self._kv_token_tracker is None:
             logger.warning(
                 "No KVTokenTracker in this process (%s); KVAwareRouter "
@@ -111,6 +137,9 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
         if not token_ids or self._kv_token_tracker is None:
             return [[random.choice(candidate_replicas)]] if candidate_replicas else []
 
+        # Every candidate is scored in one pick. If Serve asks for another pick
+        # because this one can't take the request, it should wait first.
+        pending_request.routing_context.should_backoff = True
         worker_id_to_replica = {
             get_worker_id(replica.replica_id.unique_id): replica
             for replica in candidate_replicas
@@ -124,6 +153,7 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             # the selection service salts its KV hashes with it, so each adapter
             # gets its own KV namespace. Empty means the base model.
             lora_name=pending_request.metadata.multiplexed_model_id or None,
+            session_id=pending_request.metadata.session_id or None,
         )
         return [[worker_id_to_replica[selection["worker_id"]]]]
 

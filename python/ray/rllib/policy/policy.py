@@ -17,7 +17,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box
 from packaging import version
 
@@ -33,6 +32,7 @@ from ray.rllib.models.catalog import ModelCatalog
 from ray.rllib.models.modelv2 import ModelV2
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.view_requirement import ViewRequirement
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic,
@@ -739,11 +739,9 @@ class Policy(metaclass=ABCMeta):
         Returns:
             Dictionary of extra metadata from `compute_gradients()`.
 
-        .. testcode::
-            :skipif: True
-
-            policy, sample_batch = ...
-            policy.learn_on_batch(sample_batch)
+        Examples:
+            >>> policy, sample_batch = ...  # doctest: +SKIP_EXAMPLE
+            >>> policy.learn_on_batch(sample_batch)
         """
         # The default implementation is simply a fused `compute_gradients` plus
         # `apply_gradients` call.
@@ -1092,12 +1090,10 @@ class Policy(metaclass=ABCMeta):
                 `self.get_state()` calls of its different Policies.
             checkpoint_format: Either one of 'cloudpickle' or 'msgpack'.
 
-        .. testcode::
-            :skipif: True
-
-            from ray.rllib.algorithms.ppo import PPOTorchPolicy
-            policy = PPOTorchPolicy(...)
-            policy.export_checkpoint("/tmp/export_dir")
+        Examples:
+            >>> from ray.rllib.algorithms.ppo import PPOTorchPolicy  # doctest: +SKIP_EXAMPLE
+            >>> policy = PPOTorchPolicy(...)
+            >>> policy.export_checkpoint("/tmp/export_dir")
         """
         # `filename_prefix` should not longer be used as new Policy checkpoints
         # contain more than one file with a fixed filename structure.

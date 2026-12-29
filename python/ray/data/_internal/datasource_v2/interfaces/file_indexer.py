@@ -8,6 +8,7 @@ from typing import (
     Optional,
 )
 
+import pyarrow as pa
 from pyarrow.fs import FileSystem
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -44,6 +45,15 @@ class FileIndexer(ABC):
         with the same traversal settings.
         """
         return None
+
+    def with_read_schema(self, schema: pa.Schema) -> "FileIndexer":
+        """An indexer that knows the schema the read casts to; ``self`` if unused.
+
+        The schema is inferred from a sample this indexer lists, so it can't be a
+        constructor argument. Any format has one; an indexer that sizes files as
+        they decode, such as Parquet's, overrides this.
+        """
+        return self
 
     @abstractmethod
     def list_files(
@@ -126,6 +136,7 @@ class FileIndexer(ABC):
         file_infos: Iterable["FileInfo"],
         *,
         filesystem: Optional["FileSystem"],
+        pruners: Optional[List[FilePruner]] = None,
         preserve_order: bool = False,
         predicate: Optional["Expr"] = None,
         limit: Optional[int] = None,
@@ -139,7 +150,9 @@ class FileIndexer(ABC):
         File-based indexers can implement this to reuse one planning-time
         listing during execution. The input keeps discovery order; a file shuffle
         may reorder it, while ``preserve_order`` governs metadata result order.
-        Metadata-backed indexers need not support it.
+        ``pruners`` are execution-time filters derived after discovery, not the
+        initial user filters. Metadata-backed indexers also use them to prove
+        which rows survive before stopping under a limit.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot process prelisted file infos"
