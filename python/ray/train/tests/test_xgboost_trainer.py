@@ -235,6 +235,49 @@ def test_callback_get_model(tmp_path):
     RayTrainReportCallback.get_model(checkpoint, filename=custom_filename)
 
 
+def test_checkpoint_at_end_no_duplicate_on_resume():
+    """Resuming training from an existing booster must not save a duplicate
+    final checkpoint when periodic checkpointing aligns with the final round."""
+    dtrain = xgb.DMatrix([[0.0], [1.0]], label=[0.0, 1.0], nthread=1)
+    start_model = xgb.train({"nthread": 1}, dtrain, num_boost_round=1)
+
+    saved_rounds = []
+
+    def fake_report(metrics, checkpoint=None):
+        if checkpoint is not None:
+            saved_rounds.append(
+                RayTrainReportCallback.get_model(checkpoint).num_boosted_rounds()
+            )
+
+    with (
+        mock.patch(
+            "ray.train.get_context",
+            return_value=mock.Mock(get_world_rank=mock.Mock(return_value=0)),
+        ),
+        mock.patch("ray.train.report", side_effect=fake_report),
+    ):
+        # Aligned final round (1 + 2 = 3 rounds, frequency=2): save once at round 3.
+        xgb.train(
+            {"nthread": 1},
+            dtrain,
+            num_boost_round=2,
+            xgb_model=start_model,
+            callbacks=[RayTrainReportCallback(frequency=2, checkpoint_at_end=True)],
+        )
+        assert saved_rounds == [3]
+
+        # Unaligned final round (1 + 3 = 4 rounds, frequency=2): save at round 3 and 4.
+        saved_rounds.clear()
+        xgb.train(
+            {"nthread": 1},
+            dtrain,
+            num_boost_round=3,
+            xgb_model=start_model,
+            callbacks=[RayTrainReportCallback(frequency=2, checkpoint_at_end=True)],
+        )
+        assert saved_rounds == [3, 4]
+
+
 if __name__ == "__main__":
     import sys
 

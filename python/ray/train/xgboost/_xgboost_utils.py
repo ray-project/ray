@@ -45,8 +45,9 @@ class RayReportCallback(TrainingCallback):
         # so that the latest metrics can be reported with the checkpoint
         # at the end of training.
         self._evals_log = None
-        # Keep track of the last checkpoint iteration to avoid double-checkpointing
-        # when using `checkpoint_at_end=True`.
+        # Keep track of the last checkpoint's boosted round (0-indexed) to avoid
+        # double-checkpointing when using `checkpoint_at_end=True`, including on
+        # resumed training where callback epochs restart at 0.
         self._last_checkpoint_iteration = None
 
     @classmethod
@@ -131,7 +132,7 @@ class RayReportCallback(TrainingCallback):
 
         report_dict = self._get_report_dict(evals_log)
         if should_checkpoint:
-            self._last_checkpoint_iteration = epoch
+            self._last_checkpoint_iteration = model.num_boosted_rounds() - 1
             self._save_and_report_checkpoint(report_dict, model)
 
         else:
@@ -201,6 +202,11 @@ class RayTrainReportCallback(RayReportCallback):
             the metrics dict that will be reported (after it has been flattened)
             and returns a modified dict. For example, this can be used to
             average results across CV fold when using ``xgboost.cv``.
+
+    .. note::
+        For distributed multi-worker training combining ``early_stopping_rounds``
+        or ``EarlyStopping`` with this callback, use ``xgboost>=3.1.2`` so
+        callback execution order is deterministic across workers.
     """
 
     def __init__(
