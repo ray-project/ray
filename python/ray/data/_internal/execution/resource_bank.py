@@ -136,6 +136,9 @@ class UniqueBlockMetadata:
     # Held back by Ray Data lineage reconstruction until the child task's whole
     # input set is re-produced (see ``ResourceBank.on_output_withheld``).
     withheld_for_reconstruction: bool = False
+    # Whether Ray Core moves this block into its consumer, i.e. the task that
+    # produced it ran with ``_consume_once=True``.
+    moved: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -1218,6 +1221,7 @@ class ResourceBankBase(ABC):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -1236,6 +1240,14 @@ class ResourceBankBase(ABC):
 
     def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
+
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Whether Ray Core moves the block into its consumer.
+
+        False by default, unlike the other methods: a test double that never
+        moves a block has nothing to report.
+        """
+        return False
 
     def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
@@ -1359,6 +1371,8 @@ class ResourceBank(ResourceBankBase):
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
         self.live_block_refs: Dict[str, UniqueBlockMetadata] = {}
+        # Tasks in flight whose outputs are moved (see ``on_task_submitted``).
+        self._tasks_with_moved_outputs: Set[ray.TaskID] = set()
         # Only the executor thread writes `stats` and `live_block_refs`. Consumer
         # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
@@ -1408,11 +1422,22 @@ class ResourceBank(ResourceBankBase):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
-        """Keep track of which task belongs to which actor."""
+        """Keep track of which task belongs to which actor.
+
+        Args:
+            actor_id: The actor that runs the task.
+            task_id: The submitted task.
+            input_bms: The metadata of the task's input blocks.
+            outputs_moved: Whether the task runs with ``_consume_once=True``, so
+                Ray Core moves its outputs into their consumer.
+        """
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        if outputs_moved:
+            self._tasks_with_moved_outputs.add(task_id)
         self.stats.on_task_submitted(
             actor_id=actor_id,
             task_id=task_id,
@@ -1445,7 +1470,17 @@ class ResourceBank(ResourceBankBase):
             op=op,
             bm=bm,
             task_id=task_id,
+            moved=task_id in self._tasks_with_moved_outputs,
         )
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Whether Ray Core moves the block into its consumer. False for a block
+        the bank doesn't track."""
+        unique_bm = self.live_block_refs.get(
+            ref.hex()  # pyrefly: ignore[missing-attribute]
+        )
+        return unique_bm is not None and unique_bm.moved
 
     @override
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID):
@@ -1453,6 +1488,7 @@ class ResourceBank(ResourceBankBase):
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        self._tasks_with_moved_outputs.discard(task_id)
         op_stats = self.stats.per_operator.get(op)
         if op_stats is None or not op_stats.actors.has_task_info(task_id=task_id):
             return
@@ -1850,6 +1886,7 @@ class ResourceBank(ResourceBankBase):
         # all tracked stats and refs regardless of which operators are passed in.
         self.stats.clear()
         self.live_block_refs = {}
+        self._tasks_with_moved_outputs = set()
         self._reserved_headroom_bytes = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise

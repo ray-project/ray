@@ -26,8 +26,7 @@ __all__ = ["ConfigureConsumeOnceOutputs"]
 
 class ConfigureConsumeOnceOutputs(Rule):
     """Mark the actor-only ops whose outputs Ray Core should move into their
-    consumer (produce them with ``_consume_once=True``), and mark that consumer
-    so its pool withdraws moved inputs from the producer at submit time.
+    consumer (produce them with ``_consume_once=True``).
 
     A no-op unless the plan's DataContext enables both the actor-only backend
     and move (``actor_backend_move_enabled``).
@@ -48,9 +47,8 @@ class ConfigureConsumeOnceOutputs(Rule):
         consumer_of: Dict[
             PhysicalOperator, Optional[ExperimentalActorPoolMapOperator]
         ] = {op: _move_consumer(op) for op in ops}
-        # A consumer takes either only moved inputs or only copied ones, so
-        # its pool accounts for every input the same way. If any op feeding it
-        # can't move its outputs, none of them do.
+        # A consumer is planned to take either only moved inputs or only copied
+        # ones. If any op feeding it can't move its outputs, none of them do.
         for consumer in {c for c in consumer_of.values() if c is not None}:
             producers = _producers(consumer)
             if not all(consumer_of.get(p) is consumer for p in producers):
@@ -62,7 +60,6 @@ class ConfigureConsumeOnceOutputs(Rule):
         # may be stale.
         for op in ops:
             op.set_moved_outputs_consumer(consumer_of[op])
-            op.set_inputs_moved(any(consumer_of.get(p) is op for p in _producers(op)))
         return plan
 
     @classmethod

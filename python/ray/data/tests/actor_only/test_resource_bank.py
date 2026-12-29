@@ -545,6 +545,36 @@ def test_local_input_transfers_primary_copy_without_double_count_after_drain():
     _assert_empty(bank.live_object_store())
 
 
+def test_block_is_moved_only_if_its_task_moves_outputs():
+    """Two tasks of one actor can differ: a producer copies until its consumer
+    can take moved blocks. Each block keeps its own task's answer, also after
+    the task completes, until the block is consumed."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_op()
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    copying, moving = _tid(1), _tid(2)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=copying, input_bms=[])
+    bank.on_task_submitted(
+        actor_id=ACTOR, task_id=moving, input_bms=[], outputs_moved=True
+    )
+    copied_ref = _new_output(bank, op, "copied", task_id=copying)
+    moved_ref = _new_output(bank, op, "moved", task_id=moving)
+    source_ref = _new_output(bank, _make_op(), "source")
+    bank.on_task_completed(op=op, task_id=copying)
+    bank.on_task_completed(op=op, task_id=moving)
+
+    def is_moved(ref: _FakeRef) -> bool:
+        return bank.is_block_moved(ref=cast(ObjectRef[Block], ref))
+
+    assert is_moved(moved_ref)
+    assert not is_moved(copied_ref)
+    assert not is_moved(source_ref)
+
+    _consume(bank, moved_ref)
+    assert not is_moved(moved_ref)
+    assert not bank._tasks_with_moved_outputs
+
+
 def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
     bank = ResourceBank(data_context=DataContext.get_current())
     # One actor stays busy (a single in-flight task), so its pool reports one

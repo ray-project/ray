@@ -159,33 +159,6 @@ def test_only_outputs_with_one_actor_consumer_move(
     assert _moved_ops(build(_source())) == expected
 
 
-@pytest.mark.parametrize(
-    "build, inputs_moved",
-    [
-        pytest.param(
-            lambda ds: _add_ten(_add_one(ds).union(_add_one(_source()))),
-            True,
-            id="every_input_moves",
-        ),
-        pytest.param(
-            lambda ds: _add_ten(_add_one(ds).union(_add_one(_source()).limit(50))),
-            False,
-            id="one_input_cannot_move",
-        ),
-    ],
-)
-def test_union_consumer_takes_only_moved_or_only_copied_inputs(
-    ray_start_10_cpus_shared, restore_data_context, build, inputs_moved
-):
-    """A consumer behind a Union accounts for all its inputs one way, so it
-    takes moved inputs only if every op feeding it moves its outputs."""
-    _enable_move()
-    (consumer,) = [
-        op for op in _actor_ops(build(_source())) if op.name == "MapBatches(AddTen)"
-    ]
-    assert consumer.actor_pool._inputs_moved is inputs_moved
-
-
 def test_consume_once_rule_runs_last():
     # It must see the final DAG: whether an op can move its outputs depends on
     # which op consumes them.
