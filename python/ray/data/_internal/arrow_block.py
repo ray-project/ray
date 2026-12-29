@@ -322,12 +322,15 @@ class ArrowBlockAccessor(TableBlockAccessor):
             return cls(pyarrow.ipc.open_stream(data).read_all())
 
     @staticmethod
-    def _build_tensor_row(row: ArrowRow, row_idx: int, col_name: str) -> np.ndarray:
+    def _build_tensor_row(
+        row: ArrowRow, row_idx: int, col_name: str
+    ) -> Optional[np.ndarray]:
 
         element = row[col_name][row_idx]
         arr = element.as_py()
 
-        assert isinstance(arr, np.ndarray), type(arr)
+        # A null tensor is returned as None, like a null in any other column.
+        assert arr is None or isinstance(arr, np.ndarray), type(arr)
         return arr
 
     def slice(self, start: int, end: int, copy: bool = False) -> "pyarrow.Table":

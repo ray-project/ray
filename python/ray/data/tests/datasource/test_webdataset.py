@@ -348,6 +348,26 @@ def test_webdataset_write(ray_start_2_cpus, tmp_path):
     assert_archive(chained_path, lambda i: f"encoded-prefixed-{i}")
 
 
+def test_write_webdataset_omits_missing_values(ray_start_2_cpus, tmp_path):
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    full = {"txt": "hi", "cls": 7, "json": {"a": 1}, "png": image, "npy": None}
+    ds = ray.data.from_items(
+        [{"__key__": "0", **full}, {"__key__": "1", **dict.fromkeys(full)}],
+        override_num_blocks=1,
+    )
+    ds.write_webdataset(tmp_path)
+
+    [path] = glob.glob(f"{tmp_path}/*.tar")
+    with tarfile.open(path) as tf:
+        # JSON has its own null, so a missing value is still written there.
+        assert tf.getnames() == ["0.txt", "0.cls", "0.json", "0.png", "1.json"]
+
+    row, empty_row = ray.data.read_webdataset(path).take_all()
+    np.testing.assert_array_equal(row["png"], image)
+    assert (row["txt"], row["cls"], row["json"]) == ("hi", 7, {"a": 1})
+    assert all(empty_row[name] is None for name in ["txt", "cls", "json", "png"])
+
+
 def custom_decoder(sample):
     for key, value in sample.items():
         if key == "png":
