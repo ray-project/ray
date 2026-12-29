@@ -4711,9 +4711,12 @@ def read_files(
 
     ``read_files`` passes the reader only the arguments below. For a reader's
     own options, such as ``columns`` for :func:`read_parquet`, call that reader.
-    It doesn't recognize table formats: on a Delta Lake or Hudi table, it reads
-    every data file, including those the table no longer references. Use
-    :func:`read_delta` or :func:`read_hudi` for those.
+
+    Without ``format``, ``read_files`` refuses a path that is the root of a Delta
+    Lake or Hudi table, whose data files it would otherwise read as plain files,
+    including those the table no longer references. Read those tables with
+    :func:`read_delta` or :func:`read_hudi`. It doesn't look for tables below the
+    paths you pass.
 
     Examples:
         Read a Parquet file.
@@ -4768,8 +4771,9 @@ def read_files(
 
     Raises:
         ValueError: If ``format`` isn't one of the formats above. Without
-            ``format``, if no file is found, if a file's extension matches no
-            format or more than one, or if the files have more than one format.
+            ``format``, if a path is the root of a Delta Lake or Hudi table, if
+            no file is found, if a file's extension matches no format or more
+            than one, or if the files have more than one format.
     """
     from ray.data._internal.format_detection import detect_file_format
 

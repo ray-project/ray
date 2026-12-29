@@ -143,6 +143,26 @@ def test_read_files(
             ["clip.rm"], None, r"format of '.*clip\.rm'", id="extension_of_two_formats"
         ),
         pytest.param([], None, "No files found", id="no_files"),
+        # The check looks only for the log directory, so any file in it will do.
+        pytest.param(
+            ["_delta_log/00000000000000000000.json", "part-0.parquet"],
+            None,
+            r"is a Delta Lake table\. Read it with `ray\.data\.read_delta`",
+            id="delta_table",
+        ),
+        pytest.param(
+            [".hoodie/hoodie.properties", "part-0.parquet"],
+            None,
+            r"is a Hudi table\. Read it with `ray\.data\.read_hudi`",
+            id="hudi_table",
+        ),
+        # Iceberg isn't checked for: its metadata files make the format mixed.
+        pytest.param(
+            ["metadata/v1.metadata.json", "metadata/snap-1.avro", "data/0.parquet"],
+            None,
+            r"more than one format: avro \(.*\), json \(.*\), parquet",
+            id="iceberg_table",
+        ),
         pytest.param(
             ["a.parquet"],
             "binary",

@@ -1,6 +1,8 @@
+import posixpath
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import pyarrow as pa
+from pyarrow.fs import FileType
 
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
@@ -14,6 +16,15 @@ from ray.data.datasource.path_util import (
 
 if TYPE_CHECKING:
     import pyarrow.fs
+
+# The hidden directory at the root of a Delta Lake or Hudi table, with the
+# format's name and reader. The listing skips hidden directories, so it would read
+# the table's data files as plain files, including those the table no longer
+# references.
+TABLE_MARKERS = {
+    "_delta_log": ("Delta Lake", "read_delta"),
+    ".hoodie": ("Hudi", "read_hudi"),
+}
 
 
 def detect_file_format(
@@ -37,13 +48,31 @@ def detect_file_format(
         The key of ``extensions`` that every listed file matches.
 
     Raises:
-        ValueError: If no file is found, a file's extension matches no format or
-            more than one, or the files have more than one format.
+        ValueError: If a path is the root of a Delta Lake or Hudi table, no file
+            is found, a file's extension matches no format or more than one, or
+            the files have more than one format.
     """
     resolved_paths, filesystem = _resolve_paths_and_filesystem(paths, filesystem)
     filesystem = RetryingPyFileSystem.wrap(
         filesystem, retryable_errors=DataContext.get_current().retried_io_errors
     )
+    # Paths that end in a known extension are taken to be files, not table roots.
+    roots = [
+        path
+        for path in resolved_paths
+        if not any(_has_file_extension(path, exts) for exts in extensions.values())
+    ]
+    for info in filesystem.get_file_info(
+        [posixpath.join(root, marker) for root in roots for marker in TABLE_MARKERS]
+    ):
+        if info.type == FileType.Directory:
+            table_format, reader = TABLE_MARKERS[posixpath.basename(info.path)]
+            raise ValueError(
+                f"{posixpath.dirname(info.path)!r} is a {table_format} table. Read "
+                f"it with `ray.data.{reader}`: `read_files` would read every data "
+                "file under it, including those the table no longer references."
+            )
+
     indexer = NonSamplingFileIndexer(ignore_missing_paths=ignore_missing_paths)
     # The first file found of each format.
     examples: Dict[str, str] = {}
