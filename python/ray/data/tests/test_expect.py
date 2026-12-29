@@ -1,6 +1,5 @@
 import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -16,7 +15,7 @@ from ray.tests.conftest import *  # noqa
 
 @udf(return_dtype=DataType.from_arrow(pa.bool_()))
 def is_even(x):
-    return pc.equal(pc.bit_wise_and(x, 1), 0)
+    return x.to_numpy() % 2 == 0
 
 
 @pytest.mark.parametrize(
@@ -116,7 +115,7 @@ def test_expect_rejects_non_boolean_expression(ray_start_regular_shared):
 @udf(return_dtype=DataType.from_arrow(pa.bool_()))
 class IsPositive:
     def __call__(self, x):
-        return pc.greater(x, 0)
+        return x.to_numpy() > 0
 
 
 @pytest.mark.parametrize(
