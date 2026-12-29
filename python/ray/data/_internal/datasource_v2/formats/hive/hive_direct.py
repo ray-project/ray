@@ -1,4 +1,4 @@
-"""Hive metadata planning composed with native Parquet and ORC datasources."""
+"""Hive metadata planning for native reads."""
 
 import copy
 import logging
@@ -11,6 +11,7 @@ from dataclasses import (
     replace,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -22,10 +23,11 @@ from typing import (
     Union,
     cast,
 )
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import pyarrow as pa
 import pyarrow.dataset as pds
+from pyarrow.fs import FileSystem
 from typing_extensions import override
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
@@ -56,8 +58,13 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileInfo,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.util import iterate_with_retry
+from ray.data._internal.util import _check_import, iterate_with_retry
 from ray.data.context import DataContext
+
+if TYPE_CHECKING:
+    from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (
+        IcebergDatasourceV2,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +78,7 @@ _FORMATS = {
         "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
     ): "orc",
 }
+_ICEBERG_STORAGE_HANDLER = "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler"
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,30 @@ class HiveFileTable:
     force_positional_evolution: bool = False
     tolerate_missing_schema: bool = True
     schema_evolution_case_sensitive: bool = False
+
+
+@dataclass(frozen=True)
+class HiveIcebergTable:
+    """An Iceberg registration resolved through DESCRIBE FORMATTED."""
+
+    location: str
+    metadata_location: str
+    bucket: str
+
+    def create_datasource(
+        self, identifier: Tuple[str, str], filesystem: Optional[FileSystem] = None
+    ) -> "IcebergDatasourceV2":
+        _check_import(self, module="pyiceberg", package="pyiceberg")
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            check_pyiceberg_version,
+        )
+
+        check_pyiceberg_version()
+        from ray.data._internal.datasource_v2.formats.hive.hive_iceberg import (
+            create_iceberg_datasource,
+        )
+
+        return create_iceberg_datasource(self, identifier, filesystem)
 
 
 def _read_hive_setting(cursor, option: str, default=None):
@@ -100,7 +132,28 @@ def _read_hive_setting(cursor, option: str, default=None):
     return value.strip().lower()
 
 
-def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
+def parse_iceberg_s3_uri(location: str) -> SplitResult:
+    """Validate the bucket without decoding percent escapes in partition keys."""
+    if not re.search(r"[\s\x00-\x1f\x7f\\?#]", location):
+        try:
+            uri = urlsplit(location)
+        except ValueError:
+            pass
+        else:
+            if (
+                uri.scheme in ("s3", "s3a")
+                and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", uri.netloc)
+                and uri.path.lstrip("/")
+            ):
+                return uri
+    raise ValueError(
+        "Hive Iceberg direct-read requires an absolute s3:// or s3a:// path"
+    )
+
+
+def read_direct_table_metadata(
+    spec: HiveReadSpec,
+) -> Union[HiveFileTable, HiveIcebergTable]:
     """Read and validate Hive table metadata without executing a data query."""
     identifier = spec.table_identifier
     if identifier is None:
@@ -111,7 +164,9 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
     try:
         cursor = connection.cursor(user=spec.user)
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
-        metadata = _parse_file_table(cursor.fetchall())
+        metadata = _parse_direct_table(cursor.fetchall())
+        if isinstance(metadata, HiveIcebergTable):
+            return metadata
         if metadata.file_format == "parquet":
             value = _read_hive_setting(cursor, "parquet.column.index.access", "false")
             if value not in ("true", "false"):
@@ -164,11 +219,14 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
             connection.close()
 
 
-def _parse_file_table(rows) -> HiveFileTable:
-    columns: List[pa.Field] = []
+def _parse_direct_table(rows) -> Union[HiveFileTable, HiveIcebergTable]:
+    columns: List[Tuple[str, str]] = []
     details: Dict[str, str] = {}
     table_properties: Dict[str, str] = {}
     serde_properties: Dict[str, str] = {}
+    ambiguous_identity = None
+    iceberg_marker = False
+    has_transforms = False
     in_columns = True
     properties: Optional[Dict[str, str]] = None
     for row in rows:
@@ -179,8 +237,14 @@ def _parse_file_table(rows) -> HiveFileTable:
         )
         if key.startswith("# Partition Information"):
             raise ValueError("Hive direct-read does not yet support partitioned tables")
+        if key == "# Partition Transform Information":
+            # Hive 4 reports Iceberg transforms between the columns and details.
+            # PyIceberg reads the partition specs from the registered metadata.
+            has_transforms = True
         if key.startswith("# Detailed Table Information"):
             in_columns = False
+        if in_columns and has_transforms:
+            continue
         if key.startswith("#"):
             if in_columns and not (key == "# col_name" and value == "data_type"):
                 raise ValueError("Unsupported Hive column metadata header")
@@ -191,14 +255,8 @@ def _parse_file_table(rows) -> HiveFileTable:
         if in_columns:
             if not key or not value:
                 raise ValueError("Hive direct-read requires complete column metadata")
-            columns.append(
-                pa.field(
-                    # DESCRIBE preserves literal column names, including spaces.
-                    str(row[0]),
-                    hive_type_to_arrow(value),
-                    metadata={b"hive_type": value.encode()},
-                )
-            )
+            # DESCRIBE preserves literal column names, including spaces.
+            columns.append((str(row[0]), value))
         elif key == "Table Parameters:":
             properties = table_properties
         elif key == "Storage Desc Params:":
@@ -207,20 +265,61 @@ def _parse_file_table(rows) -> HiveFileTable:
             properties = None
             details[key] = value
         elif properties is not None:
-            if key:
-                properties[key.casefold()] = value
-            else:
-                properties[value.casefold()] = comment
+            name, property_value = (key, value) if key else (value, comment)
+            folded = name.casefold()
+            # Hive pads DESCRIBE keys on the right but looks up exact property
+            # names. Never let a duplicate hide an Iceberg registration.
+            if properties is table_properties and folded in (
+                "storage_handler",
+                "table_type",
+                "metadata_location",
+                "iceberg.catalog",
+            ):
+                raw_name = str(row[0] if key else row[1]).rstrip(" ")
+                if raw_name != folded or folded in properties:
+                    ambiguous_identity = folded
+                if (
+                    folded == "storage_handler"
+                    and property_value == _ICEBERG_STORAGE_HANDLER
+                ) or (folded == "table_type" and property_value.lower() == "iceberg"):
+                    iceberg_marker = True
+            properties[folded] = property_value
 
-    if details.get("Table Type:") not in ("MANAGED_TABLE", "EXTERNAL_TABLE"):
+    table_type = details.get("Table Type:")
+    if table_type not in ("MANAGED_TABLE", "EXTERNAL_TABLE"):
         raise ValueError("Hive direct-read requires a managed or external file table")
     if table_properties.get(
         "transactional", "false"
     ).lower() != "false" or table_properties.get("transactional_properties"):
         raise ValueError("Hive direct-read does not support Hive ACID tables")
-    if table_properties.get("storage_handler") or table_properties.get(
-        "table_type", ""
-    ).lower() in ("iceberg", "delta", "hudi"):
+    location = details.get("Location:", "")
+    storage_handler = table_properties.get("storage_handler")
+    table_format = table_properties.get("table_type", "").lower()
+    if iceberg_marker and ambiguous_identity:
+        raise ValueError(f"Ambiguous Hive Iceberg {ambiguous_identity}")
+    if storage_handler == _ICEBERG_STORAGE_HANDLER and table_format == "iceberg":
+        if table_type != "EXTERNAL_TABLE" or any(
+            "iceberg.catalog" in props for props in (table_properties, serde_properties)
+        ):
+            raise ValueError(
+                "Hive Iceberg direct-read requires an external Hive catalog table"
+            )
+        metadata_location = table_properties.get("metadata_location", "")
+        if not metadata_location.endswith(".metadata.json"):
+            raise ValueError(
+                "Hive Iceberg direct-read requires an exact metadata_location"
+            )
+        table_uri = parse_iceberg_s3_uri(location)
+        if parse_iceberg_s3_uri(metadata_location).netloc != table_uri.netloc:
+            raise ValueError(
+                "Hive Iceberg direct-read requires metadata in the table's S3 bucket"
+            )
+        return HiveIcebergTable(location, metadata_location, table_uri.netloc)
+    if (
+        has_transforms
+        or storage_handler
+        or table_format in ("iceberg", "delta", "hudi")
+    ):
         raise ValueError("Hive table formats require their dedicated reader")
     provider = table_properties.get("spark.sql.sources.provider", "hive").lower()
     if provider not in ("hive", "parquet", "orc"):
@@ -241,7 +340,6 @@ def _parse_file_table(rows) -> HiveFileTable:
             )
     if file_format is None:
         raise ValueError("Hive direct-read requires a supported Parquet or ORC SerDe")
-    location = details.get("Location:")
     if not location or not columns:
         raise ValueError("Hive direct-read requires a location and complete schema")
     uri = urlsplit(location)
@@ -251,9 +349,17 @@ def _parse_file_table(rows) -> HiveFileTable:
         raise ValueError(
             "Configure storage credentials on the filesystem, not LOCATION"
         )
-    if len({field.name.lower() for field in columns}) != len(columns):
+    if len({name.lower() for name, _ in columns}) != len(columns):
         raise ValueError("Hive direct-read requires unambiguous column names")
-    return HiveFileTable(location, file_format, pa.schema(columns))
+    schema = pa.schema(
+        [
+            pa.field(
+                name, hive_type_to_arrow(value), metadata={b"hive_type": value.encode()}
+            )
+            for name, value in columns
+        ]
+    )
+    return HiveFileTable(location, file_format, schema)
 
 
 def _compatible_read_type(expected: pa.DataType, actual: pa.DataType) -> pa.DataType:

@@ -12,16 +12,23 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveRead
 from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     HiveDirectDatasource,
     HiveFileTable,
+    HiveIcebergTable,
     _cast_hive_timestamps,
-    _parse_file_table,
+    _parse_direct_table,
     _read_schema,
-    read_file_table_metadata,
+    read_direct_table_metadata,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_to_arrow
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
 
-def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=None):
+def _metadata(
+    file_format="parquet",
+    table_type="EXTERNAL_TABLE",
+    properties=None,
+    *,
+    location="hdfs://namenode:8020/warehouse/events",
+):
     formats = {
         "parquet": (
             "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
@@ -40,7 +47,7 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
         ("", "", ""),
         ("# Detailed Table Information", None, None),
         ("Table Type:", table_type, None),
-        ("Location:", "hdfs://namenode:8020/warehouse/events", None),
+        ("Location:", location, None),
         ("Table Parameters:", None, None),
         *[("", key, value) for key, value in (properties or {}).items()],
         ("# Storage Information", None, None),
@@ -49,7 +56,7 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
     ]
 
 
-def _metadata_session(file_format="orc", settings=None):
+def _metadata_session(file_format="orc", settings=None, *, rows=None):
     connection = MagicMock()
     cursor = connection.cursor.return_value
     values = {
@@ -66,7 +73,7 @@ def _metadata_session(file_format="orc", settings=None):
     def fetch():
         statement = cursor.execute.call_args.args[0]
         if statement.startswith("DESCRIBE"):
-            return _metadata(file_format)
+            return rows if rows is not None else _metadata(file_format)
         key = statement[4:]
         value = values[key]
         if isinstance(value, list):
@@ -80,7 +87,8 @@ def _metadata_session(file_format="orc", settings=None):
 @pytest.mark.parametrize("file_format", ["parquet", "orc"])
 @pytest.mark.parametrize("table_type", ["MANAGED_TABLE", "EXTERNAL_TABLE"])
 def test_metadata_accepts_supported_file_tables(file_format, table_type):
-    table = _parse_file_table(_metadata(file_format, table_type))
+    table = _parse_direct_table(_metadata(file_format, table_type))
+    assert isinstance(table, HiveFileTable)
     assert table.file_format == file_format
     assert table.schema.names == ["id", "payload"]
     assert pa.types.is_struct(table.schema.field("payload").type)
@@ -96,7 +104,8 @@ def test_metadata_preserves_column_name_whitespace(file_format):
         (key, value, comment) if key in names else (f" {key} ", value, comment)
         for key, value, comment in rows
     ]
-    table = _parse_file_table(rows)
+    table = _parse_direct_table(rows)
+    assert isinstance(table, HiveFileTable)
     assert table.schema.names == names
     assert all(field.type == pa.int64() for field in table.schema)
     assert all(field.metadata == {b"hive_type": b"bigint"} for field in table.schema)
@@ -105,7 +114,8 @@ def test_metadata_preserves_column_name_whitespace(file_format):
 def test_serde_transactional_key_is_not_a_table_transaction_flag():
     rows = _metadata()
     rows.extend([("Storage Desc Params:", None, None), ("", "transactional", "true")])
-    assert _parse_file_table(rows).file_format == "parquet"
+    table = _parse_direct_table(rows)
+    assert isinstance(table, HiveFileTable) and table.file_format == "parquet"
 
 
 @pytest.mark.parametrize("section", ["table", "serde"])
@@ -120,7 +130,7 @@ def test_positional_options_are_checked_in_both_namespaces(section):
         ]
     )
     with pytest.raises(ValueError, match="positional"):
-        _parse_file_table(rows)
+        _parse_direct_table(rows)
 
 
 @pytest.mark.parametrize(
@@ -134,11 +144,12 @@ def test_metadata_session_settings_and_cleanup(file_format, value):
         else "orc.force.positional.evolution"
     )
     connection, cursor = _metadata_session(file_format, {key: value})
-    result = read_file_table_metadata(
+    result = read_direct_table_metadata(
         HiveReadSpec(
             connection_factory=lambda: connection, table="events", user="reader"
         )
     )
+    assert isinstance(result, HiveFileTable)
     assert result.file_format == file_format
     assert result.schema.field("id").type == pa.int64()
     assert result.force_positional_evolution == (value == "true")
@@ -154,15 +165,137 @@ def test_metadata_session_settings_and_cleanup(file_format, value):
     connection.close.assert_called_once()
 
 
+_LOCATION = "s3a://warehouse/Events"
+_POINTER = f"{_LOCATION}/metadata/00001.metadata.json"
+_HANDLER = "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler"
+
+
+def _iceberg_rows(*, location=_LOCATION, pointers=(_POINTER,), extra=()):
+    rows = _metadata(
+        location=location,
+        properties={"storage_handler": _HANDLER, "table_type": "ICEBERG"},
+    )
+    # DESCRIBE can return duplicate keys. Preserve them for ambiguity checks.
+    index = rows.index(("# Storage Information", None, None))
+    rows[index:index] = [("", "metadata_location", p) for p in pointers] + list(extra)
+    return rows
+
+
+@pytest.mark.parametrize(
+    "scheme", [pytest.param("s3", id="s3"), pytest.param("s3a", id="s3a")]
+)
+def test_iceberg_registration_only_needs_describe(scheme):
+    location = f"{scheme}://warehouse/Events"
+    pointer = f"{location}/metadata/00001.metadata.json"
+    rows = _iceberg_rows(location=location, pointers=[pointer])
+    connection, cursor = _metadata_session(rows=rows)
+    spec = HiveReadSpec(connection_factory=lambda: connection, table="events")
+    assert read_direct_table_metadata(spec) == HiveIcebergTable(
+        location, pointer, "warehouse"
+    )
+    cursor.execute.assert_called_once_with("DESCRIBE FORMATTED `default`.`events`")
+
+
+def test_iceberg_transforms_are_not_hive_columns():
+    rows = _iceberg_rows()
+    index = rows.index(("# Detailed Table Information", None, None))
+    rows[index:index] = [
+        ("# Partition Transform Information", None, None),
+        ("# col_name", "transform_type", None),
+        ("id", "bucket[16]", None),
+    ]
+    assert _parse_direct_table(rows) == HiveIcebergTable(
+        _LOCATION, _POINTER, "warehouse"
+    )
+
+
+def test_file_table_cannot_ignore_partition_transforms():
+    rows = _metadata()
+    rows.insert(2, ("# Partition Transform Information", None, None))
+    with pytest.raises(ValueError, match="dedicated reader"):
+        _parse_direct_table(rows)
+
+
+@pytest.mark.parametrize(
+    "pointers,error",
+    [
+        pytest.param([], "exact metadata_location", id="missing"),
+        pytest.param([_LOCATION], "exact metadata_location", id="directory"),
+        pytest.param(["file:///1.metadata.json"], "absolute s3://", id="local"),
+        pytest.param(
+            ["s3://user@warehouse/1.metadata.json"], "absolute s3://", id="userinfo"
+        ),
+        pytest.param(["s3a://other/1.metadata.json"], "S3 bucket", id="other_bucket"),
+        pytest.param(
+            [_POINTER, "s3a://warehouse/2.metadata.json"],
+            "Ambiguous Hive Iceberg metadata_location",
+            id="duplicate",
+        ),
+    ],
+)
+def test_iceberg_requires_authoritative_pointer(pointers, error):
+    with pytest.raises(ValueError, match=error):
+        _parse_direct_table(_iceberg_rows(pointers=pointers))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(key, id=key)
+        for key in ("storage_handler", "table_type", "metadata_location")
+    ],
+)
+def test_iceberg_requires_exact_registration_keys(name):
+    rows = [
+        (key, name.upper() if prop == name else prop, value)
+        for key, prop, value in _iceberg_rows()
+    ]
+    with pytest.raises(ValueError, match=f"Ambiguous Hive Iceberg {name}"):
+        _parse_direct_table(rows)
+
+
+def test_iceberg_conflicting_markers_cannot_select_file_reader():
+    rows = _iceberg_rows(
+        extra=[("", "storage_handler", ""), ("", "table_type", "parquet")]
+    )
+    with pytest.raises(ValueError, match="Ambiguous Hive Iceberg"):
+        _parse_direct_table(rows)
+
+
+def test_iceberg_rejects_named_catalog():
+    with pytest.raises(ValueError, match="external Hive catalog table"):
+        _parse_direct_table(_iceberg_rows(extra=[("", "iceberg.catalog", "external")]))
+
+
+def test_iceberg_rejects_non_s3_location():
+    with pytest.raises(ValueError, match="absolute s3://"):
+        _parse_direct_table(_iceberg_rows(location="hdfs://warehouse/Events"))
+
+
+def test_iceberg_rejects_merge_schema():
+    from ray.data import read_hive
+
+    connection, _ = _metadata_session(rows=_iceberg_rows())
+    with pytest.raises(ValueError, match="does not support merge_schema"):
+        read_hive(
+            "events",
+            connection_factory=lambda: connection,
+            read_mode="direct",
+            merge_schema=True,
+        )
+
+
 @pytest.mark.parametrize("file_format", ["parquet", "orc"])
 def test_metadata_uses_lowercase_for_name_ambiguity(file_format):
     rows = _metadata(file_format)
     rows[1:3] = [("ss", "bigint", None), ("\u00df", "bigint", None)]
-    assert _parse_file_table(rows).schema.names == ["ss", "\u00df"]
+    table = _parse_direct_table(rows)
+    assert isinstance(table, HiveFileTable)
+    assert table.schema.names == ["ss", "\u00df"]
     if file_format == "parquet":
         rows[2] = ("SS", "bigint", None)
         with pytest.raises(ValueError, match="unambiguous"):
-            _parse_file_table(rows)
+            _parse_direct_table(rows)
 
 
 def test_lookup_preserves_error_and_closes_on_failure():
@@ -171,7 +304,7 @@ def test_lookup_preserves_error_and_closes_on_failure():
     cursor.execute.side_effect = RuntimeError("metadata failed")
     cursor.close.side_effect = RuntimeError("cleanup failed")
     with pytest.raises(RuntimeError, match="metadata failed"):
-        read_file_table_metadata(
+        read_direct_table_metadata(
             HiveReadSpec(connection_factory=lambda: connection, table="events")
         )
     connection.close.assert_called_once()
