@@ -10,6 +10,7 @@ import pytest
 
 import ray
 from ray.data._internal.util import rows_same
+from ray.data.context import DataContext
 from ray.exceptions import UserCodeException
 from ray.tests.conftest import *  # noqa
 
@@ -20,15 +21,37 @@ PEOPLE = pa.table(
         "city": ["Paris", "Oslo", "Paris", None],
     }
 )
+CITIES = pa.table(
+    {"city": ["Paris", "Oslo", "Rome"], "country": ["France", "Norway", "Italy"]}
+)
+COUNTRIES = pa.table({"country": ["France", "Norway"], "currency": ["EUR", "NOK"]})
 
 
 @pytest.fixture(scope="module")
-def people(ray_start_regular_shared, tmp_path_factory):
+def tables(ray_start_regular_shared, tmp_path_factory):
+    # Like conftest's configure_shuffle_method, shuffle these few rows into a
+    # few partitions instead of the default 200. Each Dataset keeps a copy of
+    # the context it's created with.
+    ctx = DataContext.get_current()
+    parallelism = ctx.default_hash_shuffle_parallelism
+    ctx.default_hash_shuffle_parallelism = 8
     # Two files, so that sorts span blocks and filters can push into the read.
     path = tmp_path_factory.mktemp("people")
     pq.write_table(PEOPLE.slice(0, 2), path / "0.parquet")
     pq.write_table(PEOPLE.slice(2), path / "1.parquet")
-    return ray.data.read_parquet(str(path))
+    yield {
+        "people": ray.data.read_parquet(str(path)),
+        # Columns named like the translator's hidden columns.
+        "reserved": ray.data.from_items(
+            [
+                {"__sql_nulls_0": 2, "__sql_agg_0": "b"},
+                {"__sql_nulls_0": 1, "__sql_agg_0": "a"},
+            ]
+        ),
+        "cities": ray.data.from_arrow(CITIES),
+        "countries": ray.data.from_arrow(COUNTRIES),
+    }
+    ctx.default_hash_shuffle_parallelism = parallelism
 
 
 @pytest.mark.parametrize(
@@ -87,84 +110,6 @@ def people(ray_start_regular_shared, tmp_path_factory):
             {"name": ["Bob", "Carol"]},
             id="like_or_between",
         ),
-    ],
-)
-def test_query(people, query, expected):
-    actual = ray.data.sql(query, {"people": people}).to_pandas()
-    assert rows_same(actual, pd.DataFrame(expected))
-
-
-def _rows(names, **columns):
-    return [
-        {"name": name, **{k: v[i] for k, v in columns.items()}}
-        for i, name in enumerate(names)
-    ]
-
-
-@pytest.mark.parametrize(
-    "query, expected",
-    [
-        # Like DuckDB, nulls sort last unless the query says otherwise.
-        pytest.param(
-            "SELECT name FROM people ORDER BY age",
-            _rows(["Bob", "Alice", "Dan", "Carol"]),
-            id="nulls_last",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY age DESC",
-            _rows(["Dan", "Alice", "Bob", "Carol"]),
-            id="descending_nulls_last",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY age NULLS FIRST",
-            _rows(["Carol", "Bob", "Alice", "Dan"]),
-            id="nulls_first",
-        ),
-        pytest.param(
-            "SELECT name, age AS a FROM people ORDER BY a DESC NULLS FIRST",
-            _rows(["Carol", "Dan", "Alice", "Bob"], a=[None, 42, 31, 25]),
-            id="output_alias",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY 1 DESC",
-            _rows(["Dan", "Carol", "Bob", "Alice"]),
-            id="position",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY city, name",
-            _rows(["Bob", "Alice", "Carol", "Dan"]),
-            id="two_keys",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY length(name) DESC, name",
-            _rows(["Alice", "Carol", "Bob", "Dan"]),
-            id="expression",
-        ),
-        pytest.param(
-            "SELECT * FROM people ORDER BY age LIMIT 2",
-            _rows(["Bob", "Alice"], age=[25, 31], city=["Oslo", "Paris"]),
-            id="star_limit",
-        ),
-        pytest.param(
-            "SELECT name FROM people ORDER BY age DESC LIMIT 1",
-            _rows(["Dan"]),
-            id="top_one",
-        ),
-    ],
-)
-def test_ordered_query(people, query, expected):
-    assert ray.data.sql(query, {"people": people}).take_all() == expected
-
-
-@pytest.mark.parametrize("limit", [0, 2])
-def test_limit(people, limit):
-    query = f"SELECT name FROM people LIMIT {limit}"
-    assert ray.data.sql(query, {"people": people}).count() == limit
-
-
-@pytest.mark.parametrize(
-    "query, expected",
-    [
         # Like SQL, a GROUP BY puts the nulls of a key in one group.
         pytest.param(
             "SELECT city, COUNT(*) AS n FROM people GROUP BY city",
@@ -248,16 +193,157 @@ def test_limit(people, limit):
             PEOPLE.to_pandas(),
             id="distinct_star",
         ),
+        pytest.param(
+            "SELECT p.name, c.country FROM people AS p JOIN cities AS c "
+            "ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol"],
+                "country": ["France", "Norway", "France"],
+            },
+            id="inner",
+        ),
+        # Dan's city is null, and a null key matches nothing.
+        pytest.param(
+            "SELECT p.name, c.country FROM people p LEFT JOIN cities c ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol", "Dan"],
+                "country": ["France", "Norway", "France", None],
+            },
+            id="left",
+        ),
+        pytest.param(
+            "SELECT p.name, c.country FROM people p RIGHT JOIN cities c "
+            "ON p.city = c.city",
+            {
+                "name": ["Alice", "Bob", "Carol", None],
+                "country": ["France", "Norway", "France", "Italy"],
+            },
+            id="right",
+        ),
+        # Each table keeps its own key column, null where it has no match.
+        pytest.param(
+            "SELECT p.city AS person_city, c.city AS city FROM people p "
+            "FULL OUTER JOIN cities c ON p.city = c.city",
+            {
+                "person_city": ["Paris", "Paris", "Oslo", None, None],
+                "city": ["Paris", "Paris", "Oslo", None, "Rome"],
+            },
+            id="full",
+        ),
+        pytest.param(
+            "SELECT name, country FROM people JOIN cities "
+            "ON people.city = cities.city WHERE country = 'Norway'",
+            {"name": ["Bob"], "country": ["Norway"]},
+            id="unqualified_columns",
+        ),
+        pytest.param(
+            "SELECT p.*, c.country FROM people p JOIN cities c ON p.city = c.city "
+            "WHERE p.name = 'Bob'",
+            {"name": ["Bob"], "age": [25], "city": ["Oslo"], "country": ["Norway"]},
+            id="table_star",
+        ),
+        pytest.param(
+            "SELECT a.name AS first, b.name AS second FROM people a JOIN people b "
+            "ON a.city = b.city WHERE a.name < b.name",
+            {"first": ["Alice"], "second": ["Carol"]},
+            id="self_join",
+        ),
+        pytest.param(
+            "SELECT a.name FROM people a JOIN people b "
+            "ON a.name = b.name AND a.city = b.city",
+            {"name": ["Alice", "Bob", "Carol"]},
+            id="join_two_keys",
+        ),
+        pytest.param(
+            "SELECT p.name FROM people p JOIN cities c ON p.city = c.city AND p.age > 30",
+            {"name": ["Alice"]},
+            id="inner_join_other_condition",
+        ),
+        pytest.param(
+            "SELECT p.name, k.currency FROM people p JOIN cities c ON p.city = c.city "
+            "JOIN countries k ON c.country = k.country",
+            {"name": ["Alice", "Bob", "Carol"], "currency": ["EUR", "NOK", "EUR"]},
+            id="three_tables",
+        ),
+        pytest.param(
+            "SELECT c.country, COUNT(*) AS n FROM people p JOIN cities c "
+            "ON p.city = c.city GROUP BY c.country",
+            {"country": ["France", "Norway"], "n": [2, 1]},
+            id="join_group_by",
+        ),
     ],
 )
-def test_aggregate_query(people, query, expected):
-    actual = ray.data.sql(query, {"people": people}).to_pandas()
+def test_query(tables, query, expected):
+    actual = ray.data.sql(query, tables).to_pandas()
     assert rows_same(actual, pd.DataFrame(expected))
+
+
+def _rows(names, **columns):
+    return [
+        {"name": name, **{k: v[i] for k, v in columns.items()}}
+        for i, name in enumerate(names)
+    ]
 
 
 @pytest.mark.parametrize(
     "query, expected",
     [
+        # Like DuckDB, nulls sort last unless the query says otherwise.
+        pytest.param(
+            "SELECT name FROM people ORDER BY age",
+            _rows(["Bob", "Alice", "Dan", "Carol"]),
+            id="nulls_last",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY age DESC",
+            _rows(["Dan", "Alice", "Bob", "Carol"]),
+            id="descending_nulls_last",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY age NULLS FIRST",
+            _rows(["Carol", "Bob", "Alice", "Dan"]),
+            id="nulls_first",
+        ),
+        pytest.param(
+            "SELECT name, age AS a FROM people ORDER BY a DESC NULLS FIRST",
+            _rows(["Carol", "Dan", "Alice", "Bob"], a=[None, 42, 31, 25]),
+            id="output_alias",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY 1 DESC",
+            _rows(["Dan", "Carol", "Bob", "Alice"]),
+            id="position",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY city, name",
+            _rows(["Bob", "Alice", "Carol", "Dan"]),
+            id="two_keys",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY length(name) DESC, name",
+            _rows(["Alice", "Carol", "Bob", "Dan"]),
+            id="expression",
+        ),
+        pytest.param(
+            "SELECT * FROM people ORDER BY age LIMIT 2",
+            _rows(["Bob", "Alice"], age=[25, 31], city=["Oslo", "Paris"]),
+            id="star_limit",
+        ),
+        pytest.param(
+            "SELECT name FROM people ORDER BY age DESC LIMIT 1",
+            _rows(["Dan"]),
+            id="top_one",
+        ),
+        # The hidden null flag of the sort key doesn't replace the input column
+        # that has its name.
+        pytest.param(
+            "SELECT * FROM reserved ORDER BY __sql_nulls_0",
+            [
+                {"__sql_nulls_0": 1, "__sql_agg_0": "a"},
+                {"__sql_nulls_0": 2, "__sql_agg_0": "b"},
+            ],
+            id="hidden_column_name",
+        ),
         pytest.param(
             "SELECT city, COUNT(*) AS n FROM people GROUP BY city ORDER BY n DESC, city",
             [
@@ -277,17 +363,42 @@ def test_aggregate_query(people, query, expected):
             [{"city": "Paris"}, {"city": "Oslo"}, {"city": None}],
             id="distinct",
         ),
+        # SQL returns one row here, with a count of 0. Ray Data's aggregations
+        # return no rows for empty input.
+        pytest.param(
+            "SELECT COUNT(*) AS n FROM people WHERE age > 100",
+            [],
+            id="aggregate_of_empty_input",
+        ),
+        # An aggregate's hidden name doesn't collide with a group key that has
+        # it.
+        pytest.param(
+            "SELECT __sql_agg_0, COUNT(*) AS n FROM reserved GROUP BY __sql_agg_0 "
+            "ORDER BY 1",
+            [{"__sql_agg_0": "a", "n": 1}, {"__sql_agg_0": "b", "n": 1}],
+            id="hidden_aggregate_name",
+        ),
+        pytest.param(
+            "SELECT p.name, c.country FROM people p LEFT JOIN cities c "
+            "ON p.city = c.city ORDER BY c.country NULLS FIRST, p.name",
+            [
+                {"name": "Dan", "country": None},
+                {"name": "Alice", "country": "France"},
+                {"name": "Carol", "country": "France"},
+                {"name": "Bob", "country": "Norway"},
+            ],
+            id="join",
+        ),
     ],
 )
-def test_ordered_aggregate_query(people, query, expected):
-    assert ray.data.sql(query, {"people": people}).take_all() == expected
+def test_ordered_query(tables, query, expected):
+    assert ray.data.sql(query, tables).take_all() == expected
 
 
-def test_aggregate_of_empty_input(people):
-    # SQL returns one row here, with a count of 0. Ray Data's aggregations
-    # return no rows for empty input.
-    query = "SELECT COUNT(*) AS n FROM people WHERE age > 100"
-    assert ray.data.sql(query, {"people": people}).take_all() == []
+@pytest.mark.parametrize("limit", [0, 2])
+def test_limit(tables, limit):
+    query = f"SELECT name FROM people LIMIT {limit}"
+    assert ray.data.sql(query, tables).count() == limit
 
 
 @pytest.mark.parametrize(
@@ -401,143 +512,6 @@ def test_aggregate_of_empty_input(people):
             "doesn't support",
             id="distinct_on",
         ),
-    ],
-)
-def test_invalid_query(people, query, error, match):
-    with pytest.raises(error, match=match):
-        ray.data.sql(query, {"people": people})
-
-
-def test_query_is_lazy(ray_start_regular_shared):
-    def fail(row):
-        raise RuntimeError("the input ran")
-
-    ds = ray.data.range(3).map(fail)
-    query = "SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1"
-    result = ray.data.sql(query, {"t": ds})
-    with pytest.raises(UserCodeException, match="the input ran"):
-        result.take_all()
-
-
-CITIES = pa.table(
-    {"city": ["Paris", "Oslo", "Rome"], "country": ["France", "Norway", "Italy"]}
-)
-COUNTRIES = pa.table({"country": ["France", "Norway"], "currency": ["EUR", "NOK"]})
-
-
-@pytest.fixture(scope="module")
-def tables(people):
-    return {
-        "people": people,
-        "cities": ray.data.from_arrow(CITIES),
-        "countries": ray.data.from_arrow(COUNTRIES),
-    }
-
-
-@pytest.mark.parametrize(
-    "query, expected",
-    [
-        pytest.param(
-            "SELECT p.name, c.country FROM people AS p JOIN cities AS c "
-            "ON p.city = c.city",
-            {
-                "name": ["Alice", "Bob", "Carol"],
-                "country": ["France", "Norway", "France"],
-            },
-            id="inner",
-        ),
-        # Dan's city is null, and a null key matches nothing.
-        pytest.param(
-            "SELECT p.name, c.country FROM people p LEFT JOIN cities c ON p.city = c.city",
-            {
-                "name": ["Alice", "Bob", "Carol", "Dan"],
-                "country": ["France", "Norway", "France", None],
-            },
-            id="left",
-        ),
-        pytest.param(
-            "SELECT p.name, c.country FROM people p RIGHT JOIN cities c "
-            "ON p.city = c.city",
-            {
-                "name": ["Alice", "Bob", "Carol", None],
-                "country": ["France", "Norway", "France", "Italy"],
-            },
-            id="right",
-        ),
-        # Each table keeps its own key column, null where it has no match.
-        pytest.param(
-            "SELECT p.city AS person_city, c.city AS city FROM people p "
-            "FULL OUTER JOIN cities c ON p.city = c.city",
-            {
-                "person_city": ["Paris", "Paris", "Oslo", None, None],
-                "city": ["Paris", "Paris", "Oslo", None, "Rome"],
-            },
-            id="full",
-        ),
-        pytest.param(
-            "SELECT name, country FROM people JOIN cities "
-            "ON people.city = cities.city WHERE country = 'Norway'",
-            {"name": ["Bob"], "country": ["Norway"]},
-            id="unqualified_columns",
-        ),
-        pytest.param(
-            "SELECT p.*, c.country FROM people p JOIN cities c ON p.city = c.city "
-            "WHERE p.name = 'Bob'",
-            {"name": ["Bob"], "age": [25], "city": ["Oslo"], "country": ["Norway"]},
-            id="table_star",
-        ),
-        pytest.param(
-            "SELECT a.name AS first, b.name AS second FROM people a JOIN people b "
-            "ON a.city = b.city WHERE a.name < b.name",
-            {"first": ["Alice"], "second": ["Carol"]},
-            id="self_join",
-        ),
-        pytest.param(
-            "SELECT a.name FROM people a JOIN people b "
-            "ON a.name = b.name AND a.city = b.city",
-            {"name": ["Alice", "Bob", "Carol"]},
-            id="two_keys",
-        ),
-        pytest.param(
-            "SELECT p.name FROM people p JOIN cities c ON p.city = c.city AND p.age > 30",
-            {"name": ["Alice"]},
-            id="inner_join_other_condition",
-        ),
-        pytest.param(
-            "SELECT p.name, k.currency FROM people p JOIN cities c ON p.city = c.city "
-            "JOIN countries k ON c.country = k.country",
-            {"name": ["Alice", "Bob", "Carol"], "currency": ["EUR", "NOK", "EUR"]},
-            id="three_tables",
-        ),
-        pytest.param(
-            "SELECT c.country, COUNT(*) AS n FROM people p JOIN cities c "
-            "ON p.city = c.city GROUP BY c.country",
-            {"country": ["France", "Norway"], "n": [2, 1]},
-            id="group_by",
-        ),
-    ],
-)
-def test_join_query(tables, query, expected):
-    actual = ray.data.sql(query, tables).to_pandas()
-    assert rows_same(actual, pd.DataFrame(expected))
-
-
-def test_ordered_join_query(tables):
-    query = (
-        "SELECT p.name, c.country FROM people p LEFT JOIN cities c "
-        "ON p.city = c.city ORDER BY c.country NULLS FIRST, p.name"
-    )
-    assert ray.data.sql(query, tables).take_all() == [
-        {"name": "Dan", "country": None},
-        {"name": "Alice", "country": "France"},
-        {"name": "Carol", "country": "France"},
-        {"name": "Bob", "country": "Norway"},
-    ]
-
-
-@pytest.mark.parametrize(
-    "query, error, match",
-    [
         pytest.param(
             "SELECT city FROM people p JOIN cities c ON p.city = c.city",
             ValueError,
@@ -589,9 +563,26 @@ def test_ordered_join_query(tables):
         ),
     ],
 )
-def test_invalid_join_query(tables, query, error, match):
+def test_invalid_query(tables, query, error, match):
     with pytest.raises(error, match=match):
         ray.data.sql(query, tables)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1", id="select"),
+        pytest.param("SELECT id, COUNT(*) AS n FROM t GROUP BY id", id="group_by"),
+    ],
+)
+def test_query_is_lazy(ray_start_regular_shared, query):
+    def fail(row):
+        raise RuntimeError("the input ran")
+
+    # The schema of `t` is unknown until it runs.
+    result = ray.data.sql(query, {"t": ray.data.range(3).map(fail)})
+    with pytest.raises(UserCodeException, match="the input ran"):
+        result.take_all()
 
 
 if __name__ == "__main__":
