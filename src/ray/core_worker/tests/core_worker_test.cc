@@ -109,12 +109,17 @@ class LocalPinRayletClient : public rpc::FakeRayletClient {
       const std::vector<ObjectID> &object_ids,
       const ObjectID &generator_id,
       const WorkerID &producer_worker_id,
+      const std::vector<uint64_t> &pin_epochs,
       const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) override {
     std::optional<std::pair<Status, bool>> auto_reply;
     {
       absl::MutexLock lock(&mu_);
-      rpc::FakeRayletClient::PinObjectIDs(
-          caller_address, object_ids, generator_id, producer_worker_id, callback);
+      rpc::FakeRayletClient::PinObjectIDs(caller_address,
+                                          object_ids,
+                                          generator_id,
+                                          producer_worker_id,
+                                          pin_epochs,
+                                          callback);
       if (!auto_reply_.has_value()) {
         pending_callbacks_.push_back(callback);
         return;
