@@ -39,6 +39,8 @@ For Pandas Users
      - :meth:`ds.iter_rows() <ray.data.Dataset.iter_rows>`
    * - df.drop()
      - :meth:`ds.drop_columns() <ray.data.Dataset.drop_columns>`
+   * - df.drop_duplicates()
+     - :meth:`ds.distinct() <ray.data.Dataset.distinct>`
    * - df.transform()
      - :meth:`ds.map_batches() <ray.data.Dataset.map_batches>` or :meth:`ds.map() <ray.data.Dataset.map>`
    * - df.groupby()

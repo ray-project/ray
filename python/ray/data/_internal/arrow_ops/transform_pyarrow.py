@@ -467,8 +467,9 @@ def take_table(
 def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     """Keep the first row of each distinct combination of ``keys`` values.
 
-    Arrow's group-by decides which values are equal: nulls match nulls and NaN
-    matches NaN. Rows keep their input order.
+    Arrow's group-by decides which values are equal: nulls match nulls, and
+    every NaN in a floating-point key column is rewritten to one NaN, so NaNs
+    match each other. Rows keep their input order.
 
     Args:
         table: The rows to deduplicate.
@@ -477,6 +478,17 @@ def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     Returns:
         The rows of ``table`` that are the first with their ``keys`` values.
     """
+    import pyarrow.compute as pac
+
+    # Arrow's group-by and the shuffle's hash compare floats bit by bit, and
+    # NaNs can differ in sign and payload bits.
+    for i, field in enumerate(table.schema):
+        if field.name in keys and pyarrow.types.is_floating(field.type):
+            column = table.column(i)
+            nan = pyarrow.scalar(float("nan"), field.type)
+            table = table.set_column(
+                i, field, pac.if_else(pac.is_nan(column), nan, column)
+            )
     # Positional names keep the row index from colliding with a key column.
     names = [f"key_{i}" for i in range(len(keys))]
     indexed = pyarrow.Table.from_arrays(
