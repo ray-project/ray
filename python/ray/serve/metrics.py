@@ -39,7 +39,10 @@ def _add_serve_metric_tags(tag_keys: Optional[Tuple[str]] = None) -> Tuple[str]:
 
 
 def _add_serve_metric_default_tags(default_tags: Dict[str, str]):
-    """Add serve context tags and values to the default_tags"""
+    """Add serve context tags and values to a copy of the default_tags.
+
+    The caller's dict is not modified, so it can be passed again.
+    """
     if context._get_internal_replica_context() is None:
         return default_tags
     if DEPLOYMENT_TAG in default_tags:
@@ -49,6 +52,7 @@ def _add_serve_metric_default_tags(default_tags: Dict[str, str]):
     if APPLICATION_TAG in default_tags:
         raise ValueError(f"'{APPLICATION_TAG}' tag is reserved for Ray Serve metrics")
     replica_context = context._get_internal_replica_context()
+    default_tags = dict(default_tags)
     # TODO(zcin): use replica_context.deployment for deployment tag
     default_tags[DEPLOYMENT_TAG] = replica_context.deployment
     default_tags[REPLICA_TAG] = replica_context.replica_tag
@@ -137,7 +141,7 @@ class Counter(metrics.Counter):
         self.set_default_tags({})
 
     def set_default_tags(self, default_tags: Dict[str, str]):
-        super().set_default_tags(_add_serve_metric_default_tags(default_tags))
+        return super().set_default_tags(_add_serve_metric_default_tags(default_tags))
 
     def inc(self, value: Union[int, float] = 1.0, tags: Dict[str, str] = None):
         """Increment the counter by the given value, add serve context
@@ -201,7 +205,7 @@ class Gauge(metrics.Gauge):
         self.set_default_tags({})
 
     def set_default_tags(self, default_tags: Dict[str, str]):
-        super().set_default_tags(_add_serve_metric_default_tags(default_tags))
+        return super().set_default_tags(_add_serve_metric_default_tags(default_tags))
 
     def set(self, value: Union[int, float], tags: Dict[str, str] = None):
         """Set the gauge to the given value, add serve context
@@ -273,7 +277,7 @@ class Histogram(metrics.Histogram):
         self.set_default_tags({})
 
     def set_default_tags(self, default_tags: Dict[str, str]):
-        super().set_default_tags(_add_serve_metric_default_tags(default_tags))
+        return super().set_default_tags(_add_serve_metric_default_tags(default_tags))
 
     def observe(self, value: Union[int, float], tags: Dict[str, str] = None):
         """Observe the given value, add serve context
