@@ -1,5 +1,6 @@
 """Integration tests for expressions on pandas blocks with a non-default index."""
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -35,6 +36,16 @@ def negate_to_arrow(x):
     return pa.array([-value for value in x])
 
 
+@udf(return_dtype=DataType.float64())
+def negate_to_new_series(x):
+    return pd.Series(-np.asarray(x))
+
+
+@udf(return_dtype=DataType.float64())
+def negate_in_sorted_order(x):
+    return -x.sort_values()
+
+
 @pytest.mark.parametrize(
     "expr, expected",
     [
@@ -42,8 +53,11 @@ def negate_to_arrow(x):
         (col("s").str.upper(), ["B", "C", "D"]),
         (col("x").abs() + col("id"), [21.0, 32.0, 43.0]),
         (negate_to_arrow(col("x")), [20.0, 30.0, 40.0]),
+        (negate_to_new_series(col("x")), [20.0, 30.0, 40.0]),
+        # This one keeps the labels of the block, so pandas can still align on them.
+        (negate_in_sorted_order(col("x")), [20.0, 30.0, 40.0]),
     ],
-    ids=["compute", "string", "nested", "arrow_udf"],
+    ids=["compute", "string", "nested", "arrow_udf", "new_series_udf", "sorted_udf"],
 )
 def test_with_column_after_filter(filtered_ds, expr, expected):
     rows = filtered_ds.with_column("y", expr).take_all()

@@ -832,6 +832,14 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
             result, (pa.Array, pa.ChunkedArray)
         ):
             result = self._with_block_index(result.to_pandas())
+        elif block_type == BlockType.PANDAS and isinstance(result, pd.Series):
+            # A Series that the UDF built from scratch has the default index, so its
+            # rows are in block order. Any other index comes from the input, and
+            # pandas aligns on it.
+            if isinstance(result.index, pd.RangeIndex) and result.index.equals(
+                pd.RangeIndex(len(result))
+            ):
+                result = self._with_block_index(result)
 
         return result
 
