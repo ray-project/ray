@@ -237,7 +237,11 @@ class FileStreamReader(Reader[FileManifest], ABC):
         )
 
     def _finish(self, table: pa.Table, path: str, rows_before: int) -> pa.Table:
-        """Append partition and synthesized columns, then apply the projection."""
+        """Append partition and synthesized columns, then apply the projection.
+
+        Without a planned schema, nothing checked the projection before the
+        read, so a projected column the table lacks raises here.
+        """
         wanted = set(self._columns) if self._columns is not None else None
         num_rows = table.num_rows
         unit = ReadUnit(id=path, source=path, count=1)
@@ -246,6 +250,13 @@ class FileStreamReader(Reader[FileManifest], ABC):
         table = self._fill_missing_planned_columns(table, wanted)
         if self._columns is not None:
             produced = set(table.column_names)
+            if self._schema is None:
+                missing = [c for c in self._columns if c not in produced]
+                if missing:
+                    raise ValueError(
+                        f"Column {missing[0]!r} isn't in the data read from "
+                        f"{path!r}; its columns are {sorted(produced)}."
+                    )
             kept = [c for c in self._columns if c in produced]
             if not kept and num_rows > 0:
                 # ``count()`` projects no columns; a stub keeps the row count.
