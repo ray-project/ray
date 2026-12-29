@@ -967,6 +967,23 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert pool.num_running_actors() == 1
         assert pool.has_actor(pool.get_actor_logical_id(actor))
 
+    def test_release_if_dead_keeps_an_actor_not_reported_dead(self):
+        """A failed task doesn't mean that its actor died: a lost input block fails
+        the task on a healthy actor. The pool releases only a dead actor."""
+        pool = self._create_pool(max_tasks_in_flight=4)
+        actor = self._add_ready_actor(pool)
+
+        for state, released in [
+            (_ACTOR_STATE_ALIVE, False),
+            (None, False),  # Unknown state.
+            (_ACTOR_STATE_DEAD, True),
+        ]:
+            with self.subTest(state=state), mock.patch.object(
+                ActorHandle, "_get_local_state", return_value=state
+            ):
+                assert pool.release_if_dead(actor) is released
+                assert pool.num_running_actors() == (0 if released else 1)
+
     def test_failed_task_on_released_dead_actor_is_a_noop(self):
         """``release_dead_actor`` (called when a task fails with an actor-death
         error) releases the actor at once; its other in-flight tasks complete
@@ -2136,15 +2153,29 @@ def test_init_death_budget_charges_init_failures(restore_data_context):
         op._on_actor_init_death(broken_udf)
 
 
-def test_dead_actor_is_released_before_its_task_is_reversed():
+@pytest.mark.parametrize(
+    "exception, expected_calls",
+    [
+        pytest.param(None, ["complete"], id="success"),
+        pytest.param(
+            ray.exceptions.ActorDiedError(), ["release", "complete"], id="failure"
+        ),
+        pytest.param(
+            LineageReconstructionError(ray.exceptions.ActorDiedError(), "disabled"),
+            ["release", "complete"],
+            id="reconstruction-could-not-start",
+        ),
+    ],
+)
+def test_failed_task_releases_a_dead_actor_first(exception, expected_calls):
     """A draining actor that dies on its last task must record its drain as
-    interrupted: the pool decides that from the tasks still in flight, so the
-    actor is released before the finished task's in-flight count is reversed."""
+    interrupted. The pool decides that from the tasks still in flight, so the
+    operator releases a dead actor before it reverses the task's in-flight count."""
     op = _make_actor_op({"num_cpus": 1})
-    calls = mock.Mock()
+    calls = []
     pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
-    pool.release_dead_actor.side_effect = lambda actor: calls("release")
-    pool.on_task_completed.side_effect = lambda actor, input_bundle: calls("complete")
+    pool.release_if_dead.side_effect = lambda actor: calls.append("release")
+    pool.on_task_completed.side_effect = lambda *_, **__: calls.append("complete")
     op._actor_pool = pool
     op._resource_bank = mock.Mock()
     op._task_ray_id[0] = ray.TaskID.nil()
@@ -2152,34 +2183,11 @@ def test_dead_actor_is_released_before_its_task_is_reversed():
     op._on_task_done(
         _make_bundle(100),
         task_index=0,
-        exception=ray.exceptions.RayActorError(),
+        exception=exception,
         actor_to_return=mock.Mock(name="actor"),
     )
 
-    assert [c.args[0] for c in calls.call_args_list] == ["release", "complete"]
-
-
-def test_dead_actor_is_released_when_reconstruction_could_not_start():
-    """When lineage reconstruction can't start, the task is aborted with a
-    ``LineageReconstructionError`` wrapping the actor's death; the dead actor
-    is still released at once, so nothing else is dispatched to it."""
-    op = _make_actor_op({"num_cpus": 1})
-    pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
-    op._actor_pool = pool
-    op._resource_bank = mock.Mock()
-    op._task_ray_id[0] = ray.TaskID.nil()
-    actor = mock.Mock(name="actor")
-
-    op._on_task_done(
-        _make_bundle(100),
-        task_index=0,
-        exception=LineageReconstructionError(
-            ray.exceptions.RayActorError(), "reconstruction is disabled"
-        ),
-        actor_to_return=actor,
-    )
-
-    pool.release_dead_actor.assert_called_once_with(actor)
+    assert calls == expected_calls
 
 
 def test_init_death_budget_counts_runtime_env_failures(restore_data_context):

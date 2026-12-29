@@ -1021,15 +1021,32 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return actor, ready_ref, resource_usage
 
     def _update_running_actor_state(self, actor: ActorHandle):
-        """Refresh one running actor from its GCS-reported state: release it
-        if dead, else re-admit it to the scheduling heaps."""
-        # actor._get_local_state can return None if the state is unknown
-        # (possibly transiently): only a reported death releases the actor, as
-        # in the classic pool. A real death also surfaces as a failed task.
-        if actor._get_local_state() == _ACTOR_STATE_DEAD:
-            self.release_dead_actor(actor)
-        else:
+        """Release a running actor if it is dead. Otherwise, sync the actor to the
+        scheduling heaps.
+
+        Args:
+            actor: The running actor to refresh.
+        """
+        if not self.release_if_dead(actor):
             self._sync_actor_to_heaps(actor, self._running_actors[actor])
+
+    def release_if_dead(self, actor: ActorHandle) -> bool:
+        """Release an actor if Ray Core reports it dead.
+
+        Args:
+            actor: The actor to check.
+
+        Returns:
+            Whether Ray Core reports the actor dead.
+
+        NOTE: Ray Core can fail a preempted actor's task before it reports the actor
+        dead. ``refresh_actor_state`` releases that actor on a later step.
+        """
+        # The state is None while it is unknown. Keep the actor in that case.
+        if actor._get_local_state() != _ACTOR_STATE_DEAD:
+            return False
+        self.release_dead_actor(actor)
+        return True
 
     def release_dead_actor(self, actor: ActorHandle) -> None:
         """Release an actor that died (any status). Its in-flight tasks fail

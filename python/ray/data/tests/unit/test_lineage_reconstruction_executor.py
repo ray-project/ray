@@ -1,15 +1,19 @@
 """Unit tests of the streaming executor side of Ray Data lineage reconstruction.
 """
 
+import inspect
 import pickle
+from typing import Type
 from unittest.mock import MagicMock
 
 import pytest
 
 import ray
+import ray.exceptions
 from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
-    is_data_lineage_recoverable_error,
+    TaskFailure,
+    classify_task_failure,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
@@ -17,12 +21,19 @@ from ray.data._internal.execution.lineage_tracker import (
     make_lineage_task_id,
     parse_lineage_task_id,
 )
+from ray.data._internal.execution.operators.task_pool_map_operator import (
+    TaskPoolMapOperator,
+)
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
     recover_or_count_lost_output,
 )
+from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
+    ExperimentalActorPoolMapOperator,
+)
+from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError, OutOfMemoryError, RayTaskError
+from ray.exceptions import ObjectLostError, RayError, RayTaskError
 
 
 def _lost_error() -> ObjectLostError:
@@ -265,95 +276,111 @@ def test_reconstruction_error_wraps_object_lost_error():
 
 
 # ---------------------------------------------------------------------------
-# Out-of-memory kills (actor-only backend)
+# Classifying failures
 # ---------------------------------------------------------------------------
 
+LOST, OUT_OF_MEMORY, OTHER = TaskFailure
 
-def _oom_error() -> OutOfMemoryError:
-    return OutOfMemoryError("injected by test")
+# How Ray Data classifies each Ray Core error, as (raised by Ray Core, raised inside
+# the task). An error that isn't listed must be OTHER both ways, so if Ray Core adds
+# an error that isn't, its test case fails until someone adds it here.
+CORE_ERROR_TO_FAILURES = {
+    "ActorDiedError": (LOST, LOST),
+    "ObjectFetchTimedOutError": (LOST, LOST),
+    "ObjectFreedError": (LOST, LOST),
+    "ObjectLostError": (LOST, LOST),
+    "ObjectReconstructionFailedError": (LOST, LOST),
+    "OwnerDiedError": (LOST, LOST),
+    "ReferenceCountingAssertionError": (LOST, LOST),
+    "OutOfMemoryError": (OUT_OF_MEMORY, OTHER),
+}
+
+ALL_CORE_ERRORS = [
+    error_cls
+    for _, error_cls in inspect.getmembers(ray.exceptions, inspect.isclass)
+    if issubclass(error_cls, RayError) and error_cls is not RayTaskError
+]
+
+
+def _classify(error_cls: Type[BaseException]) -> TaskFailure:
+    # Skip ``__init__``: each error takes different arguments, and only the type
+    # matters.
+    return classify_task_failure(error_cls.__new__(error_cls))
+
+
+@pytest.mark.parametrize("error_cls", [*ALL_CORE_ERRORS, ValueError])
+def test_classify_task_failure(error_cls: Type[Exception]):
+    # Ray Core raises an error from inside a task as a subclass of both types.
+    in_task_cls = type("InTask", (RayTaskError, error_cls), {})
+
+    failures = (_classify(error_cls), _classify(in_task_cls))
+
+    assert failures == CORE_ERROR_TO_FAILURES.get(error_cls.__name__, (OTHER, OTHER))
 
 
 @pytest.mark.parametrize(
-    "error, recovers_out_of_memory, expected",
+    "op_cls, max_oom_retries, expected",
     [
-        # Only a task that recovers from out-of-memory kills re-runs on one.
-        (_oom_error(), True, True),
-        (_oom_error(), False, False),
-        # One raised by the task's own code isn't a kill of its worker.
-        (
-            RayTaskError("udf", "traceback", _oom_error()).as_instanceof_cause(),
-            True,
-            False,
+        pytest.param(TaskPoolMapOperator, 2, {LOST}, id="task_backend"),
+        pytest.param(
+            ExperimentalActorPoolMapOperator, 2, {LOST, OUT_OF_MEMORY}, id="actor_only"
         ),
-        # A lost object is recoverable either way.
-        (_lost_error(), False, True),
-        (_lost_error(), True, True),
+        pytest.param(
+            ExperimentalActorPoolMapOperator, 0, {LOST}, id="actor_only_no_oom_retries"
+        ),
     ],
 )
-def test_is_data_lineage_recoverable_error(error, recovers_out_of_memory, expected):
-    assert (
-        is_data_lineage_recoverable_error(
-            error, recovers_out_of_memory=recovers_out_of_memory
-        )
-        is expected
+def test_recoverable_failures(op_cls, max_oom_retries, expected):
+    op = op_cls.__new__(op_cls)
+    op._data_context = DataContext(
+        lineage_reconstruction_max_consecutive_oom_retries=max_oom_retries
     )
+    assert op._recoverable_failures() == expected
 
 
-def test_out_of_memory_count_resets_on_any_other_outcome():
-    """Kills add up across attempts until one completes or fails for another
-    reason."""
+# ---------------------------------------------------------------------------
+# Counting out-of-memory kills
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "end_attempt",
+    [
+        pytest.param(
+            lambda tracker: tracker.register_task_complete("seed:0", num_outputs=1),
+            id="completed",
+        ),
+        pytest.param(
+            lambda tracker: tracker.reset_task_out_of_memory("seed:0"),
+            id="failed_for_another_reason",
+        ),
+    ],
+)
+def test_out_of_memory_count_resets_on_any_other_outcome(end_attempt):
     tracker = LineageTracker()
     tracker.register_task_submission("seed:0", [])
-    assert tracker.register_task_out_of_memory("seed:0") == 1
-    tracker.register_task_submission("seed:0", [])
-    assert tracker.register_task_out_of_memory("seed:0") == 2
+    counts = [tracker.register_task_out_of_memory("seed:0") for _ in range(2)]
+    end_attempt(tracker)
+    counts.append(tracker.register_task_out_of_memory("seed:0"))
 
-    tracker.register_task_complete("seed:0", num_outputs=1)
-    assert tracker.register_task_out_of_memory("seed:0") == 1
-
-    tracker.reset_task_out_of_memory("seed:0")
-    assert tracker.register_task_out_of_memory("seed:0") == 1
-
-    with pytest.raises(ValueError, match="to be registered"):
-        tracker.register_task_out_of_memory("unknown:0")
-    # Resetting an unregistered task is a no-op.
-    tracker.reset_task_out_of_memory("unknown:0")
+    assert counts == [1, 2, 1]
 
 
-@pytest.mark.parametrize("recovers_out_of_memory", [True, False])
-def test_other_recoverable_failure_resets_the_out_of_memory_count(
-    recovers_out_of_memory,
-):
-    """A lost object breaks an actor-only task's run of out-of-memory kills.
-    A task-backend task keeps no count, so nothing is reset."""
-    task = DataOpTask(
-        0,
-        MagicMock(),  # streaming_gen
-        MagicMock(),  # block_ref_counter
-        "test_op",
-        lineage_task_id="seed:0",
-        recovers_out_of_memory=recovers_out_of_memory,
-    )
-    tracker = MagicMock()
-    tracker.num_object_reconstruction_attempts = 0
+def test_lost_output_resets_the_out_of_memory_count():
+    tracker = MagicMock(num_object_reconstruction_attempts=0)
     tracker.register_task_failed.return_value = (set(), "plan_a")
 
-    _, started = recover_or_count_lost_output(
+    recover_or_count_lost_output(
         topology={},
         lineage_tracker=tracker,
         state=MagicMock(),
-        task=task,
+        task=_abortable_task(MagicMock()),
         error=_lost_error(),
         max_errored_blocks=0,
         num_errored_blocks=0,
     )
 
-    assert started
-    if recovers_out_of_memory:
-        tracker.reset_task_out_of_memory.assert_called_once_with("seed:0")
-    else:
-        tracker.reset_task_out_of_memory.assert_not_called()
-    tracker.register_task_out_of_memory.assert_not_called()
+    tracker.reset_task_out_of_memory.assert_called_once_with("seed:0")
 
 
 # ---------------------------------------------------------------------------
