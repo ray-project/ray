@@ -635,9 +635,10 @@ def _decode_run(
     run, so it decodes forward through the keyframe, which keeps it, and if
     that fails too, from ``_MAX_REORDER_FRAMES`` further back, because in
     approximate seek mode FFmpeg can seek past the frame asked for onto the
-    keyframe after it. Only if that raises too does it start at the first
-    frame. ``from_first=False`` skips the attempt from ``first`` itself, for a
-    run that already came back wrong.
+    keyframe after it. Only if that raises too is the video decoded forward
+    from its first frame (see ``_decode_from_start``). ``from_first=False``
+    skips the attempt from ``first`` itself, for a run that already came back
+    wrong.
 
     Frames are taken by position, as torchcodec returns them; timestamps only
     decide whether to repeat the call. For variable frame rate video, whose
@@ -652,26 +653,51 @@ def _decode_run(
     wanted = set(range(first, last + 1))
     widest = max(first - 1 - _MAX_REORDER_FRAMES, 0)
     leads = [first] if from_first else []
-    leads += [max(first - 1, 0), widest, 0]
-    window, lead = None, 0
+    leads += [max(first - 1, 0), widest]
     for lead in dict.fromkeys(leads):
         try:
             window = decoder.get_frames_in_range(lead, last + 1)
         except RuntimeError as e:
             # A lost keyframe shifted the run past the last frame. Any other
-            # error is real.
+            # error, or one from the first frame, which needs no seek, is real.
             if "no more frames" not in str(e) or lead == 0:
                 raise
             continue
         found = _index_of(window.pts_seconds, begin=begin, period=period)
         if wanted <= set(found) or lead <= widest:
-            break
-    assert window is not None
-    rows = slice(first - lead, last - lead + 1)
+            rows = slice(first - lead, last - lead + 1)
+            return FrameBatch(
+                data=window.data[rows],
+                pts_seconds=window.pts_seconds[rows],
+                duration_seconds=window.duration_seconds[rows],
+            )
+    return _decode_from_start(decoder, first, last)
+
+
+def _decode_from_start(decoder: "VideoDecoder", first: int, last: int) -> "FrameBatch":
+    """Frames ``first`` through ``last``, decoded forward from the video's first
+    frame, which needs no seek, a target block of frames per call.
+
+    Only the run is kept, so GPU memory holds the run and one block however
+    late in a long video the run starts. torchcodec decides to seek frame by
+    frame from where its last decode stopped, so decoding in several calls
+    seeks no more than one call would.
+    """
+    import torch
+    from torchcodec import FrameBatch
+
+    step = default_frames_per_batch(decoder.metadata)
+    kept_from = first // step * step
+    parts = []
+    for start in range(0, last + 1, step):
+        batch = decoder.get_frames_in_range(start, min(start + step, last + 1))
+        if start >= kept_from:
+            parts.append(batch)
+    rows = slice(first - kept_from, None)
     return FrameBatch(
-        data=window.data[rows],
-        pts_seconds=window.pts_seconds[rows],
-        duration_seconds=window.duration_seconds[rows],
+        data=torch.cat([part.data for part in parts])[rows],
+        pts_seconds=torch.cat([part.pts_seconds for part in parts])[rows],
+        duration_seconds=torch.cat([part.duration_seconds for part in parts])[rows],
     )
 
 
