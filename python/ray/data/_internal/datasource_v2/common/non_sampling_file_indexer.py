@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 def _shuffle_file_infos(
     file_infos: List[FileInfo], seed: Optional[int]
 ) -> List[FileInfo]:
-    """Permute ``file_infos`` with the same seeded rule as ``FileManifest.shuffle``.
+    """Permute ``file_infos`` deterministically when ``seed`` is set.
 
     When ``seed`` is set, sort by path first so the permutation is independent
     of upstream listing order (the threaded indexer does not preserve order).

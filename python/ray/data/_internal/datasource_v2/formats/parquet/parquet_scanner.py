@@ -58,8 +58,8 @@ def _has_exact_statistics(dtype: pa.DataType) -> bool:
 class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     """Parquet-specific scanner implementation.
 
-    Inherits filter pushdown, column pruning, limit pushdown, and file
-    shuffle from ArrowFileScanner. Partition pruning retains files whose
+    Inherits filter pushdown, column pruning, and limit pushdown from
+    ArrowFileScanner. Partition pruning retains files whose
     path cannot determine the predicate. Reader creation keeps that predicate
     for row filtering, alongside adaptive batch sizing and the Parquet-only
     legacy-tensor-type schema check. Min/max pushdown answers a global

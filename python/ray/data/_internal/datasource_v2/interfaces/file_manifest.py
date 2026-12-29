@@ -4,7 +4,6 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import (
@@ -302,35 +301,6 @@ class FileManifest:
         if metadata.pop(CONSUMER_MEMORY_BYTES_METADATA_KEY, None) is not None:
             merged = merged.replace_schema_metadata(metadata)
         return cls(merged)
-
-    def shuffle(self, seed: Optional[int]) -> "FileManifest":
-        """Return a new `FileManifest` with rows permuted.
-
-        Args:
-            seed: Random seed. ``None`` for non-deterministic shuffling.
-                When set, input rows are first sorted by path so the shuffle
-                is reproducible regardless of upstream listing order
-                (the threaded ``FileIndexer`` doesn't preserve order).
-
-        Returns:
-            A new `FileManifest` with the same rows in a shuffled order. The
-            underlying row alignment between `paths` and `file_sizes` is
-            preserved because the permutation is applied to the block as a
-            whole.
-        """
-        n = len(self)
-        if n <= 1:
-            return self
-        block = self._block
-        if seed is not None:
-            # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
-            sort_indices = pc.sort_indices(
-                BlockAccessor.for_block(block).to_arrow(),
-                sort_keys=[(PATH_COLUMN_NAME, "ascending")],
-            )
-            block = block.take(sort_indices)
-        permutation = np.random.default_rng(seed).permutation(n)
-        return FileManifest(block.take(permutation))
 
     @classmethod
     def construct_manifest(

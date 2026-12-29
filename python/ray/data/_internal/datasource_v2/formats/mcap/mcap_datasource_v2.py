@@ -40,6 +40,9 @@ import pyarrow as pa
 from typing_extensions import override
 
 from ray._common.utils import env_integer
+from ray.data._internal.datasource_v2.common.file_datasource_base import (
+    _FileDatasourceBase,
+)
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.mcap.mcap_data_column import (
     infer_data_type,
@@ -79,7 +82,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
-from ray.data._internal.util import MiB, _check_import, _is_local_scheme
+from ray.data._internal.util import MiB, _check_import
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     Partitioning,
@@ -87,7 +90,6 @@ from ray.data.datasource.partitioning import (
     PathPartitionParser,
     _partition_field_types_to_pa_schema,
 )
-from ray.data.datasource.path_util import _resolve_paths_and_filesystem
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -106,7 +108,7 @@ _BIN_PACKING_MAX_SHARED_OPEN_BINS = env_integer(
 
 
 @DeveloperAPI
-class MCAPDatasourceV2(FileDataSourceV2):
+class MCAPDatasourceV2(_FileDatasourceBase):
     """V2 MCAP datasource: summary-driven listing, chunk-level read tasks."""
 
     def __init__(
@@ -138,7 +140,6 @@ class MCAPDatasourceV2(FileDataSourceV2):
         ``local_sample_files``, the files use the ``local://`` scheme, so the
         read tasks run on the driver's node.
         """
-        super().__init__(name="MCAP", category=DatasourceCategory.FILE_BASED)
         _check_import(self, module="mcap", package="mcap")
         self._samples_schema = samples_schema
         self._topic_plans: Tuple[TopicPlan, ...] = ()
@@ -147,18 +148,16 @@ class MCAPDatasourceV2(FileDataSourceV2):
             self._topic_plans = tuple(
                 TopicPlan.from_spec(topic, spec) for topic, spec in topics.items()
             )
+            FileDataSourceV2.__init__(
+                self, name="MCAP", category=DatasourceCategory.FILE_BASED
+            )
             self._supports_distributed_reads = not local_sample_files
             self._paths: List[str] = []
+            self._source_paths: List[str] = []
             self._filesystem = filesystem
         else:
-            # Captured against the original paths: resolution below strips the
-            # ``local://`` scheme (see ``ParquetDatasourceV2``).
-            self._supports_distributed_reads = not _is_local_scheme(paths)
-            resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
-                paths, filesystem
-            )
-            self._paths = resolved_paths
-            self._filesystem = resolved_filesystem
+            # MCAP retries through ``call_with_retry`` / ``iterate_with_retry``.
+            super().__init__(paths, filesystem, name="MCAP", wrap_retry=False)
         self._selection = MCAPSelection.create(topics, time_range, message_types)
         self._include_metadata = include_metadata
         self._log_time_order = log_time_order
@@ -175,22 +174,6 @@ class MCAPDatasourceV2(FileDataSourceV2):
         if include_paths:
             synthesized.append(PathColumn())
         self._synthesized_columns = tuple(synthesized)
-
-    @property
-    def paths(self) -> List[str]:
-        return self._paths
-
-    @property
-    def filesystem(self) -> "FileSystem":
-        return self._filesystem
-
-    @property
-    def file_extensions(self) -> Optional[List[str]]:
-        return self._file_extensions
-
-    @property
-    def shuffle(self) -> Optional[Union[Literal["files"], "FileShuffleConfig"]]:
-        return self._shuffle
 
     @property
     def selection(self) -> MCAPSelection:
@@ -239,11 +222,6 @@ class MCAPDatasourceV2(FileDataSourceV2):
             log_time_order=self._log_time_order,
         )
         return TaskSummaryPartitioner(cutter)
-
-    @property
-    @override
-    def schema_needs_file_sample(self) -> bool:
-        return True
 
     @override
     def resolve_partitioning(
@@ -347,7 +325,6 @@ class MCAPDatasourceV2(FileDataSourceV2):
             filesystem=filesystem or self._filesystem,
             partitioning=options.get("partitioning", self._partitioning),
             synthesized_columns=self._synthesized_columns,
-            shuffle=self._shuffle,
             target_block_size=DataContext.get_current().target_max_block_size,
             max_row_bytes=env_integer(
                 "RAY_DATA_MCAP_MAX_ROW_BYTES", DEFAULT_MAX_ROW_BYTES

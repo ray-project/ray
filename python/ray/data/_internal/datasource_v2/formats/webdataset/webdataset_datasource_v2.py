@@ -153,5 +153,4 @@ class WebDatasetDatasourceV2(_FileDatasourceBase):
             synthesized_columns=self._synthesized_columns,
             target_block_size=DataContext.get_current().target_max_block_size,
             partitioning=options.get("partitioning"),
-            shuffle=self._shuffle,
         )

@@ -80,15 +80,6 @@ class MCAPSelection:
         )
 
     @property
-    def is_empty(self) -> bool:
-        """``True`` when no filter is set, so every message of every file is read."""
-        return (
-            self.topics is None
-            and self.message_types is None
-            and self.time_range is None
-        )
-
-    @property
     def start_time(self) -> Optional[int]:
         return self.time_range.start_time if self.time_range is not None else None
 

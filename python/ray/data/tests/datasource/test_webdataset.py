@@ -38,6 +38,12 @@ class TarWriter:
         self.tar.addfile(f, io.BytesIO(data))
 
 
+@pytest.mark.parametrize("shuffle", [True, False, "bad"])
+def test_read_webdataset_invalid_shuffle_arg_raises_error(shuffle):
+    with pytest.raises(ValueError, match="Invalid value for 'shuffle'"):
+        ray.data.read_webdataset(["s3://bucket/shard-000000.tar"], shuffle=shuffle)
+
+
 def test_webdataset_read(ray_start_2_cpus, tmp_path):
     path = os.path.join(tmp_path, "bar_000000.tar")
     with TarWriter(path) as tf:

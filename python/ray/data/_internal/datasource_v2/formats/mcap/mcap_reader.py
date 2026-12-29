@@ -41,6 +41,9 @@ import pyarrow as pa
 from pyarrow.fs import FileSystem, LocalFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common.file_stream_reader import (
+    _append_synthesized_columns,
+)
 from ray.data._internal.datasource_v2.formats.mcap.mcap_chunks import (
     SelectedMessageReader,
     _Selected,
@@ -77,7 +80,11 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import iterate_with_retry
-from ray.data.datasource.partitioning import Partitioning, PathPartitionParser
+from ray.data.datasource.partitioning import (
+    Partitioning,
+    PathPartitionParser,
+    _broadcast_partition_value,
+)
 from ray.util.annotations import DeveloperAPI
 from ray.util.debug import log_once
 
@@ -417,7 +424,9 @@ class MCAPReader(Reader[FileManifest]):
         if self._partition_parser is not None:
             for name, value in self._partition_parser(path).items():
                 if wanted is None or name in wanted:
-                    total += self._partition_value_array(name, value, 1).nbytes
+                    total += _broadcast_partition_value(
+                        name, value, 1, self._schema
+                    ).nbytes
         position = ReadUnitPosition(unit=unit, rows_before=0)
         for column in self._synthesized_columns:
             if wanted is None or column.name in wanted:
@@ -430,7 +439,9 @@ class MCAPReader(Reader[FileManifest]):
         """Append partition and synthesized columns, then apply the projection."""
         wanted = set(self._columns) if self._columns is not None else None
         table = self._append_partition_columns(table, path, wanted)
-        table = self._append_synthesized_columns(table, unit, rows_before, wanted)
+        table = _append_synthesized_columns(
+            table, unit, rows_before, self._synthesized_columns, wanted
+        )
         return self._project(table)
 
     def _project(self, table: pa.Table) -> pa.Table:
@@ -474,37 +485,9 @@ class MCAPReader(Reader[FileManifest]):
                     )
                 continue
             table = table.append_column(
-                name, self._partition_value_array(name, value, num_rows)
+                name, _broadcast_partition_value(name, value, num_rows, self._schema)
             )
         return table
-
-    def _append_synthesized_columns(
-        self,
-        table: pa.Table,
-        unit: ReadUnit,
-        rows_before: int,
-        wanted: Optional[Set[str]],
-    ) -> pa.Table:
-        """Append the wanted synthesized columns, replacing any of the same name."""
-        num_rows = table.num_rows
-        position = ReadUnitPosition(unit=unit, rows_before=rows_before)
-        for column in self._synthesized_columns:
-            if wanted is not None and column.name not in wanted:
-                continue
-            if column.name in table.column_names:
-                table = table.drop([column.name])
-            table = table.append_column(column.name, column.compute(position, num_rows))
-        return table
-
-    def _partition_value_array(self, name: str, value: Any, num_rows: int) -> pa.Array:
-        """Broadcast one path-derived partition value, typed by the schema if known."""
-        as_str = None if value is None else str(value)
-        array = pa.repeat(pa.scalar(as_str, type=pa.string()), num_rows)
-        if self._schema is not None:
-            idx = self._schema.get_field_index(name)
-            if idx != -1 and self._schema.field(idx).type != pa.string():
-                array = array.cast(self._schema.field(idx).type)
-        return array
 
 
 @dataclass(frozen=True)

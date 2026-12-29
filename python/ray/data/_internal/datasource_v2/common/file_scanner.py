@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Literal, Optional, Sequence, Set, Union
+from typing import Optional, Sequence, Set
 
 import pyarrow as pa
 from typing_extensions import override
@@ -14,10 +14,6 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsPartitionPruning,
 )
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
-from ray.data.datasource.file_based_datasource import (
-    FileShuffleConfig,
-    _validate_shuffle_arg,
-)
 from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
@@ -61,14 +57,8 @@ class FileScanner(Scanner[FileManifest], SupportsPartitionPruning):
     # kw_only so subclass dataclasses can declare their own required fields
     # (like ``ArrowFileScanner.schema``) without running into the "non-default
     # argument follows default argument" dataclass inheritance rule.
-    shuffle: Union[Literal["files"], FileShuffleConfig, None] = field(
-        default=None, kw_only=True
-    )
     partitioning: Optional[Partitioning] = field(default=None, kw_only=True)
     partition_predicate: Optional[Expr] = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        _validate_shuffle_arg(self.shuffle)
 
     def _synthesized_column_names(self) -> Set[str]:
         return {column.name for column in getattr(self, "synthesized_columns", ())}

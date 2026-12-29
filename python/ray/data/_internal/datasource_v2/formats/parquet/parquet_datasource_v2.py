@@ -144,7 +144,6 @@ class ParquetDatasourceV2(_FileDatasourceBase):
             raise ValueError. Non-default names must not match partition fields.
         include_row_hash: Whether to add deterministic row hashes.
         shuffle: File or row-group shuffle configuration.
-        arrow_parquet_args: Parquet arguments retained by the datasource.
         schema: Optional schema override for file columns.
         parquet_format_kwargs: Options passed to the PyArrow Parquet format.
     """
@@ -161,7 +160,6 @@ class ParquetDatasourceV2(_FileDatasourceBase):
         include_paths: Union[bool, str] = False,
         include_row_hash: bool = False,
         shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]] = None,
-        arrow_parquet_args: Optional[dict] = None,
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[dict] = None,
     ):
@@ -219,7 +217,6 @@ class ParquetDatasourceV2(_FileDatasourceBase):
             synthesized_columns.append(RowHashColumn())
         self._synthesized_columns = tuple(synthesized_columns)
         self._shuffle = shuffle
-        self._arrow_parquet_args = arrow_parquet_args or {}
         # ``pds.ParquetFileFormat`` kwargs forwarded from the deprecated
         # ``read_parquet(dataset_kwargs=...)`` arg. Spread into the format
         # built by ``ParquetFileReader._make_format``.
@@ -498,7 +495,6 @@ class ParquetDatasourceV2(_FileDatasourceBase):
             filesystem=filesystem or self._filesystem,
             partitioning=partitioning,
             synthesized_columns=self._synthesized_columns,
-            shuffle=self._shuffle,
             ignore_prefixes=options.get("ignore_prefixes"),
             target_block_size=DataContext.get_current().target_max_block_size,
             parquet_format_kwargs=dict(self._parquet_format_kwargs),

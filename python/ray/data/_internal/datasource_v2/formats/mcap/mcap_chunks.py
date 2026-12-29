@@ -452,8 +452,6 @@ class SelectedMessageReader:
         summary does not list is checked here.
         """
         if channel.id not in selected:
-            if channel.id in summary.channels:
-                return False
             # A channel the summary does not list was unknown to the listing.
             return self._selection.accepts_channel(channel, schema)
         if channel.schema_id and channel.schema_id not in summary.schemas:

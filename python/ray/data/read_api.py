@@ -2153,7 +2153,6 @@ def read_parquet(
             include_paths=include_paths,
             include_row_hash=include_row_hash,
             shuffle=shuffle,
-            arrow_parquet_args=arrow_parquet_args,
             schema=schema,
             parquet_format_kwargs=parquet_format_kwargs,
         )
@@ -4440,6 +4439,7 @@ def read_webdataset(
 
     .. _tf.train.Example: https://www.tensorflow.org/api_docs/python/tf/train/Example
     """  # noqa: E501
+    _validate_shuffle_arg(shuffle)
 
     ctx = DataContext.get_current()
     if ctx.use_datasource_v2:

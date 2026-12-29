@@ -6,7 +6,10 @@ from typing import Optional, Tuple
 import pyarrow as pa
 from pyarrow.fs import FileSystem
 
-from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.file_scanner import (
+    FileScanner,
+    _project_schema,
+)
 from ray.data._internal.datasource_v2.formats.mcap.mcap_options import MCAPSelection
 from ray.data._internal.datasource_v2.formats.mcap.mcap_reader import MCAPReader
 from ray.data._internal.datasource_v2.formats.mcap.mcap_sample_rows import (
@@ -58,14 +61,7 @@ class MCAPScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdown):
         ``schema`` already includes the partition and synthesized columns, so a
         projection selects them like any other column.
         """
-        if self.columns is None:
-            return self.schema
-        fields = []
-        for name in self.columns:
-            idx = self.schema.get_field_index(name)
-            assert idx >= 0, f"Column {name} not found in schema"
-            fields.append(self.schema.field(idx))
-        return pa.schema(fields)
+        return _project_schema(self.schema, self.columns)
 
     @property
     def decodes_json(self) -> bool:

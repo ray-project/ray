@@ -90,10 +90,7 @@ class FileFormat(str, Enum):
     PARQUET = "parquet"
     ORC = "orc"
     CSV = "csv"
-    FEATHER = "feather"
     JSON = "json"
-    ARROW = "arrow"
-    IPC = "ipc"
 
 
 @DeveloperAPI
