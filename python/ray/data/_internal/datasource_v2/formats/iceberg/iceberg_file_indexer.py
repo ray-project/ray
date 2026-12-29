@@ -48,6 +48,7 @@ from typing import (
     Type,
 )
 
+import numpy as np
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (
@@ -61,7 +62,7 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     manifest_from_scan_tasks,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (
-    RowMatchCheck,
+    every_row_matches,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     filter_fields,
@@ -220,6 +221,7 @@ class IcebergFileIndexer(FileIndexer):
         ``plan_files()`` still plans the whole table first. The other arguments
         don't apply and are ignored.
         """
+        from pyiceberg.expressions import AlwaysTrue
         from pyiceberg.schema import index_by_id
 
         scan, filters_after_read = self._data_scan(predicate)
@@ -233,30 +235,36 @@ class IcebergFileIndexer(FileIndexer):
                 for field_id, nested in index_by_id(decoded).items()
                 if nested.field_type.is_primitive
             }
-        row_match = RowMatchCheck(
-            schema=self._table_metadata.schema(),
-            row_filter=scan.row_filter,
-            case_sensitive=scan.case_sensitive,
-            filters_after_read=filters_after_read,
-        )
         planned_on_server = self._planning_server() is not None
         reads_no_columns = projected_columns == []
         tasks: List["FileScanTask"] = []
-        matched: List[bool] = []
-        matched_rows = 0
         for task in scan.plan_files():
             if planned_on_server:
                 task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
                 continue
             tasks.append(task)
-            matched.append(row_match.every_row_matches(task))
-            if matched[-1]:
-                matched_rows += task.file.record_count
-            if limit is not None and matched_rows >= limit:
-                # Only exact counts are summed, so the files listed so far
-                # hold at least ``limit`` rows.
-                break
+        matches = every_row_matches(
+            tasks=tasks,
+            scan=scan,
+            row_filter=self._row_filter,
+            predicate=predicate,
+            filters_after_read=filters_after_read,
+        )
+        for task, match in zip(tasks, matches):
+            # The reader's ``count()`` goes by this; ``ArrowScan`` ignores it.
+            if match:
+                # pyrefly: ignore[missing-argument]  # pydantic fills ``root``.
+                task.residual = AlwaysTrue()
+            elif isinstance(task.residual, AlwaysTrue):
+                task.residual = scan.row_filter
+        fully_matched = [m and not t.delete_files for m, t in zip(matches, tasks)]
+        if limit is not None:
+            # Only exact counts are summed, so the files kept hold at least
+            # ``limit`` rows.
+            exact_rows = [t.file.record_count * m for t, m in zip(tasks, fully_matched)]
+            end = int(np.searchsorted(np.cumsum(exact_rows), limit)) + 1
+            tasks, fully_matched = tasks[:end], fully_matched[:end]
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
@@ -264,7 +272,7 @@ class IcebergFileIndexer(FileIndexer):
                 tasks=tasks[start:end],
                 projected_field_ids=field_ids,
                 sampled_bytes_per_row=bytes_per_row,
-                fully_matched=matched[start:end],
+                fully_matched=fully_matched[start:end],
                 reads_no_columns=reads_no_columns,
             )
 

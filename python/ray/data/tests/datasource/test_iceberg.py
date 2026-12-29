@@ -3550,7 +3550,7 @@ class TestIcebergDatasourceV2:
         )
 
     @classmethod
-    def _indexer(cls, reads_footers=False):
+    def _indexer(cls, reads_footers=False, row_filter=pyi_expr.AlwaysTrue()):
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
             IcebergFileIndexer,
         )
@@ -3561,7 +3561,7 @@ class TestIcebergDatasourceV2:
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
-            row_filter=pyi_expr.AlwaysTrue(),
+            row_filter=row_filter,
         )
         if not reads_footers:
             # Size files from Iceberg's metadata alone.
@@ -4214,19 +4214,33 @@ class TestIcebergDatasourceV2:
         assert read().count() == len(read().take_all()) == 4
 
     @pytest.mark.parametrize(
-        "row_filter,overrides,expected",
+        "predicate,overrides,expected",
         [
-            (pyi_expr.GreaterThanOrEqual("x", 2), {}, True),
-            (pyi_expr.GreaterThanOrEqual("x", 3), {}, False),
-            (pyi_expr.GreaterThanOrEqual("x", 2), {"null_value_counts": {1: 1}}, False),
-            (pyi_expr.GreaterThanOrEqual("x", 2), {"null_value_counts": {}}, False),
-            (pyi_expr.GreaterThanOrEqual("f", 1.0), {}, True),
-            (pyi_expr.GreaterThanOrEqual("f", 1.0), {"nan_value_counts": {}}, False),
-            (pyi_expr.NotEqualTo("x", 1), {}, False),
-            (pyi_expr.NotEqualTo("x", 1), {"residual": pyi_expr.AlwaysTrue()}, False),
-            (pyi_expr.EqualTo("x", 9), {"residual": pyi_expr.AlwaysTrue()}, True),
-            (pyi_expr.GreaterThanOrEqual("x", 2), {"delete_files": {"d"}}, False),
-            (pyi_expr.GreaterThanOrEqual("x", 2), {"filters_after_read": True}, False),
+            (col("x") >= 2, {}, True),
+            (col("x") >= 3, {}, False),
+            (col("x") >= 2, {"null_value_counts": {1: 1}}, False),
+            (col("x") >= 2, {"null_value_counts": {}}, False),
+            (col("f") >= 1.0, {}, True),
+            (col("f") >= 1.0, {"nan_value_counts": {}}, False),
+            (col("x") != 1, {}, True),
+            (col("w") > b"0" * 20, {}, True),
+            (col("x") >= 2, {"row_filter": pyi_expr.NotNull("x")}, False),
+            (col("x") >= 3, {"residual": pyi_expr.AlwaysTrue()}, True),
+            (
+                col("x") >= 3,
+                {"residual": pyi_expr.AlwaysTrue(), "filters_after_read": True},
+                False,
+            ),
+            (None, {"residual": pyi_expr.AlwaysTrue(), "partition": [None]}, True),
+            (
+                None,
+                {
+                    "residual": pyi_expr.AlwaysTrue(),
+                    "partition": [None],
+                    "row_filter": pyi_expr.NotEqualTo("x", 1),
+                },
+                False,
+            ),
         ],
         ids=[
             "bounds_prove",
@@ -4236,52 +4250,65 @@ class TestIcebergDatasourceV2:
             "float_with_nan_count",
             "float_without_nan_count",
             "not_equal",
-            "not_equal_with_true_residual",
-            "true_residual",
-            "delete_files",
-            "after_read_filter",
+            "fixed_with_cut_bounds",
+            "read_iceberg_row_filter",
+            "partition_proves",
+            "partition_proves_with_after_read_filter",
+            "null_partition",
+            "null_partition_with_row_filter",
         ],
     )
-    def test_every_row_matches(self, row_filter, overrides, expected):
-        """``RowMatchCheck`` proves a file only when nothing could drop a row.
+    def test_every_row_matches(self, predicate, overrides, expected):
+        """``every_row_matches`` is true only when nothing could drop a row.
 
-        ``!=`` fails closed even when PyIceberg's strict evaluator, or an
-        ``AlwaysTrue`` residual, says every row matches: Iceberg treats
+        A null partition value proves nothing for a ``row_filter``: Iceberg treats
         ``null != 1`` as true and PyArrow drops the row.
         """
         from pyiceberg.conversions import to_bytes
+        from pyiceberg.typedef import Record
 
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (  # noqa: E501
-            RowMatchCheck,
+            every_row_matches,
         )
 
         long_type, double_type = pyi_types.LongType(), pyi_types.DoubleType()
         schema = pyi_schema.Schema(
             pyi_types.NestedField(1, "x", long_type, required=False),
             pyi_types.NestedField(2, "f", double_type, required=False),
+            pyi_types.NestedField(3, "w", pyi_types.FixedType(20), required=False),
         )
         data_file = SimpleNamespace(
             file_path="data.parquet",
             record_count=4,
-            value_counts={1: 4, 2: 4},
-            null_value_counts=overrides.get("null_value_counts", {1: 0, 2: 0}),
+            value_counts={1: 4, 2: 4, 3: 4},
+            null_value_counts=overrides.get("null_value_counts", {1: 0, 2: 0, 3: 0}),
             nan_value_counts=overrides.get("nan_value_counts", {2: 0}),
-            lower_bounds={1: to_bytes(long_type, 2), 2: to_bytes(double_type, 1.0)},
-            upper_bounds={1: to_bytes(long_type, 5), 2: to_bytes(double_type, 3.0)},
+            lower_bounds={
+                1: to_bytes(long_type, 2),
+                2: to_bytes(double_type, 1.0),
+                3: b"a" * 16,
+            },
+            upper_bounds={
+                1: to_bytes(long_type, 5),
+                2: to_bytes(double_type, 3.0),
+                3: b"b" * 16,
+            },
+            partition=Record(*overrides.get("partition", [9])),
         )
         task = SimpleNamespace(
-            file=data_file,
-            residual=overrides.get("residual", row_filter),
-            delete_files=overrides.get("delete_files", set()),
+            file=data_file, residual=overrides.get("residual", pyi_expr.NotNull("x"))
         )
-        check = RowMatchCheck(
-            schema=schema,
-            row_filter=row_filter,
-            case_sensitive=True,
-            filters_after_read=overrides.get("filters_after_read", False),
+        scan = SimpleNamespace(
+            table_metadata=SimpleNamespace(schema=lambda: schema), case_sensitive=True
         )
 
-        assert check.every_row_matches(task) == expected
+        assert every_row_matches(
+            tasks=[task],
+            scan=scan,
+            row_filter=overrides.get("row_filter", pyi_expr.AlwaysTrue()),
+            predicate=predicate,
+            filters_after_read=overrides.get("filters_after_read", False),
+        ) == [expected]
 
     @pytest.mark.parametrize(
         "predicate,expected_files",
@@ -4464,7 +4491,7 @@ class TestIcebergDatasourceV2:
         ids=["not_equal", "not_of_equal"],
     )
     def test_count_from_deletes_agrees_with_the_read_on_a_null_partition(
-        self, clean_table, tmp_path, row_filter
+        self, clean_table, tmp_path, monkeypatch, row_filter
     ):
         """``count()`` doesn't count a null partition's file from its deletes under ``!=``.
 
@@ -4473,12 +4500,10 @@ class TestIcebergDatasourceV2:
         """
         from pyiceberg.io.pyarrow import ArrowScan
         from pyiceberg.manifest import DataFileContent
+        from pyiceberg.table import DataScan
 
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
             IcebergFileReader,
-        )
-        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
-            manifest_from_scan_tasks,
         )
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
             _get_empty_projection_schema,
@@ -4522,7 +4547,9 @@ class TestIcebergDatasourceV2:
             drop_all_columns=True,
         )
 
-        manifest = manifest_from_scan_tasks([dirty])
+        monkeypatch.setattr(DataScan, "plan_files", lambda scan: [dirty])
+        indexer = self._indexer(row_filter=row_filter)
+        (manifest,) = indexer.list_files(None, filesystem=None)
         count = sum(block.num_rows for block in reader.read(manifest))
         read = ArrowScan(table.metadata, table.io, table.schema(), row_filter)
         assert count == read.to_table([dirty]).num_rows == 0

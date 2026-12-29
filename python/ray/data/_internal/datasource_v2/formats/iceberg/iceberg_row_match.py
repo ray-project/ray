@@ -2,156 +2,144 @@
 
 When it does, the file's ``record_count`` is its exact row count after the
 filter, so the listing marks the file's chunk ``fully_matched`` and
-``count()`` takes the count without decoding the file.
+``count()`` takes the count without decoding the file. A file with delete files
+is never ``fully_matched``. The listing sets its task's ``residual`` to
+``AlwaysTrue`` instead, and the reader's ``count()`` subtracts the deletes.
 
-``RowMatchCheck`` is built once per listing from the scan's filter and asked
-once per planned ``FileScanTask``. A file qualifies in one of two ways:
+A file qualifies in one of two ways:
 
+- ``count_matching_rows`` proves the Ray predicate from the file's column
+  bounds and null and NaN counts. Not when ``read_iceberg``'s ``row_filter``
+  filters too, since it isn't a Ray expression.
 - its residual is ``AlwaysTrue``: the partition values alone satisfy the
-  filter;
-- PyIceberg's ``_StrictMetricsEvaluator`` proves it from the file's column
-  bounds and null and NaN counts.
-
-Both fail closed. Neither applies when part of the filter runs in Ray after
-the read, and a file with delete files is never ``fully_matched``: the
-reader's ``count()`` asks ``every_row_matches_before_deletes`` and subtracts
-the deletes. Both need the filter to treat null the same way in Iceberg and
-PyArrow (``_nulls_match_arrow``): Iceberg plans ``null != 3`` as true, but
-PyArrow drops the row.
-
-The strict evaluator treats a missing null or NaN count as zero, and PyIceberg
-writes no NaN counts, so it is trusted only for a file that has a null count
-for every column the filter names and a NaN count for every float column. It
-is a private PyIceberg class, so any error from it means "not proven".
+  filter. Not when part of the filter runs after the read, nor when
+  ``row_filter`` filters and a partition value is null: Iceberg plans
+  ``null != 3`` as true, but PyArrow drops the row.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, FrozenSet, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+
+import pyarrow as pa
+
+from ray.data._internal.datasource_v2.common.column_statistics import (
+    ColumnStatistics,
+    count_matching_rows,
+)
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
-    from pyiceberg.expressions.visitors import _StrictMetricsEvaluator
-    from pyiceberg.schema import Schema
-    from pyiceberg.table import FileScanTask
+    from pyiceberg.manifest import DataFile
+    from pyiceberg.table import DataScan, FileScanTask
+    from pyiceberg.types import NestedField
+
+    from ray.data.expressions import Expr
 
 logger = logging.getLogger(__name__)
 
 
-class RowMatchCheck:
-    """Whether every row of a planned file passes the scan's filter."""
+def every_row_matches(
+    *,
+    tasks: Sequence["FileScanTask"],
+    scan: "DataScan",
+    row_filter: "BooleanExpression",
+    predicate: Optional["Expr"],
+    filters_after_read: bool,
+) -> List[bool]:
+    """Whether every row of each task's file, deleted or not, passes the filter.
 
-    def __init__(
-        self,
-        *,
-        schema: "Schema",
-        row_filter: "BooleanExpression",
-        case_sensitive: bool,
-        filters_after_read: bool,
-    ):
-        self._enabled = not filters_after_read and _nulls_match_arrow(row_filter)
-        self._strict: Optional["_StrictMetricsEvaluator"] = None
-        self._field_ids: FrozenSet[int] = frozenset()
-        self._float_field_ids: FrozenSet[int] = frozenset()
-        if self._enabled:
-            self._build_strict_evaluator(schema, row_filter, case_sensitive)
+    Args:
+        tasks: The tasks ``scan`` planned for ``row_filter`` and ``predicate``.
+        scan: The planned scan.
+        row_filter: ``read_iceberg``'s own filter.
+        predicate: The Ray predicate, if any.
+        filters_after_read: Whether part of ``predicate`` runs after the read.
 
-    def every_row_matches(self, task: "FileScanTask") -> bool:
-        """Whether ``task.file.record_count`` is the file's count after the filter."""
-        return not task.delete_files and self.every_row_matches_before_deletes(task)
+    Returns:
+        A flag per task, in order.
+    """
+    from pyiceberg.expressions import AlwaysTrue
 
-    def every_row_matches_before_deletes(self, task: "FileScanTask") -> bool:
-        """Whether every row the file holds, deleted or not, passes the filter."""
-        from pyiceberg.expressions import AlwaysTrue
-
-        if not self._enabled or task.file.record_count < 0:
-            return False
-        if isinstance(task.residual, AlwaysTrue):
-            return True
-        if self._strict is None or not self._has_counts(task):
-            return False
+    counts: List[Optional[int]] = [None] * len(tasks)
+    only_ray_filters = isinstance(row_filter, AlwaysTrue)
+    if only_ray_filters and predicate is not None:
         try:
-            return self._strict.eval(task.file)
-        except Exception:
-            logger.debug("Strict metrics check failed on %s", task.file.file_path)
-            return False
-
-    def _build_strict_evaluator(
-        self, schema: "Schema", row_filter: "BooleanExpression", case_sensitive: bool
-    ) -> None:
-        from pyiceberg.expressions.visitors import (
-            _StrictMetricsEvaluator,
-            extract_field_ids,
-        )
-        from pyiceberg.types import DoubleType, FloatType
-
-        try:
-            strict = _StrictMetricsEvaluator(schema, row_filter, case_sensitive)
-            field_ids = frozenset(extract_field_ids(strict.expr))
-            float_field_ids = frozenset(
-                field_id
-                for field_id in field_ids
-                if isinstance(schema.find_type(field_id), (FloatType, DoubleType))
+            counts = _matching_rows(
+                files=[task.file for task in tasks], scan=scan, predicate=predicate
             )
         except Exception:
-            logger.debug("No strict metrics check for filter %s", row_filter)
-            return
-        self._strict = strict
-        self._field_ids = field_ids
-        self._float_field_ids = float_field_ids
+            # ``count()`` opens the files instead.
+            logger.debug("Can't check %s from statistics", predicate, exc_info=True)
 
-    def _has_counts(self, task: "FileScanTask") -> bool:
-        null_counts = task.file.null_value_counts or {}
-        nan_counts = task.file.nan_value_counts or {}
-        return all(field_id in null_counts for field_id in self._field_ids) and all(
-            field_id in nan_counts for field_id in self._float_field_ids
+    def partition_proves(task: "FileScanTask") -> bool:
+        """Whether the partition values alone satisfy the filter."""
+        return (
+            not filters_after_read
+            and isinstance(task.residual, AlwaysTrue)
+            # A Ray ``x != 3`` is planned with ``& is_not_null(x)``.
+            and (only_ray_filters or None not in task.file.partition)
         )
 
+    return [
+        # Old Avro imports have a count of -1.
+        task.file.record_count >= 0
+        and (count == task.file.record_count or partition_proves(task))
+        for task, count in zip(tasks, counts)
+    ]
 
-def _nulls_match_arrow(row_filter: "BooleanExpression") -> bool:
-    """Whether every operator in ``row_filter`` treats null the same in PyArrow.
 
-    Iceberg plans residuals from partition values with ``null != 3`` true, and
-    its strict evaluator gets ``!=`` and ``not in`` wrong on a column with
-    nulls, but PyArrow evaluates ``null != 3`` as null and drops the row. So
-    only filters built from operators that agree in both qualify.
-    """
-    from pyiceberg.expressions import (
-        AlwaysFalse,
-        AlwaysTrue,
-        And,
-        EqualTo,
-        GreaterThan,
-        GreaterThanOrEqual,
-        In,
-        IsNaN,
-        IsNull,
-        LessThan,
-        LessThanOrEqual,
-        NotNull,
-        Or,
+def _matching_rows(
+    files: List["DataFile"], scan: "DataScan", predicate: "Expr"
+) -> List[Optional[int]]:
+    """How many rows of each file ``predicate`` keeps, ``None`` if unknown."""
+    table = scan.table_metadata.schema().as_struct()
+    columns = {}
+    for name in get_column_references(predicate):
+        # ``None`` for a field inside a struct or list, which stays undecided.
+        field = table.field_by_name(name, case_sensitive=scan.case_sensitive)
+        if field is not None:
+            columns[name] = _column_statistics(field=field, files=files)
+    num_rows = pa.array([file.record_count for file in files], pa.int64())
+    return count_matching_rows(
+        predicate=predicate, columns=columns, num_rows=num_rows
+    ).to_pylist()
+
+
+def _column_statistics(
+    field: "NestedField", files: List["DataFile"]
+) -> ColumnStatistics:
+    """``field``'s bounds and null and NaN counts in each of ``files``."""
+    from pyiceberg.conversions import from_bytes
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from pyiceberg.types import FixedType, UUIDType
+
+    def of_field(by_id: Optional[Dict[int, Any]]) -> Any:
+        """``field``'s entry in one of a file's statistics, ``None`` if missing."""
+        return (by_id or {}).get(field.field_id)
+
+    def decode(bound: Optional[bytes]) -> Any:
+        """The value of ``bound``, ``None`` if missing or unreadable."""
+        try:
+            return None if bound is None else from_bytes(field.field_type, bound)
+        except Exception:
+            # Written before a type promotion, such as int to long.
+            return None
+
+    arrow_type = schema_to_pyarrow(field.field_type)
+    if isinstance(field.field_type, (FixedType, UUIDType)):
+        # Writers cut a ``fixed[20]``'s bounds to 16 bytes, and PyArrow can't
+        # compare its uuid type.
+        arrow_type = pa.binary()
+    return ColumnStatistics(
+        lows=pa.array([decode(of_field(f.lower_bounds)) for f in files], arrow_type),
+        highs=pa.array([decode(of_field(f.upper_bounds)) for f in files], arrow_type),
+        null_counts=pa.array(
+            [of_field(f.null_value_counts) for f in files], pa.int64()
+        ),
+        nan_counts=pa.array([of_field(f.nan_value_counts) for f in files], pa.int64()),
     )
-    from pyiceberg.expressions.visitors import rewrite_not
-
-    def agrees(expr: "BooleanExpression") -> bool:
-        if isinstance(expr, (And, Or)):
-            return agrees(expr.left) and agrees(expr.right)
-        return isinstance(
-            expr,
-            (
-                AlwaysTrue,
-                AlwaysFalse,
-                EqualTo,
-                GreaterThan,
-                GreaterThanOrEqual,
-                In,
-                IsNaN,
-                IsNull,
-                LessThan,
-                LessThanOrEqual,
-                NotNull,
-            ),
-        )
-
-    return agrees(rewrite_not(row_filter))
