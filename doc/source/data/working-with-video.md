@@ -44,11 +44,10 @@ ds = ray.data.read_videos(
     "s3://anonymous@ray-example-data/basketball.mp4",
     decode_device="cuda",
     num_gpus=0.25,
-    max_calls=0,
 )
 ```
 
-`num_gpus=0.25` runs four read tasks on each GPU. Ray starts a new worker for each task that reserves a GPU, so pass `max_calls=0` to reuse workers and keep each read task from initializing CUDA again. `fps` sampling and `resize` run on the GPU, so only the frames you keep are copied to host memory. The rows and columns are the same as with CPU decoding. The frames differ from CPU-decoded frames by a few levels per pixel, because the two convert YUV to RGB differently.
+`num_gpus=0.25` runs four read tasks on each GPU. Read tasks reuse their workers, so each worker initializes CUDA once; an idle worker keeps 400 to 500 MiB of GPU memory, and `max_calls=1` releases it after every task. `count()` takes the number of frames from the file without decoding them. `fps` sampling and `resize` run on the GPU, so only the frames you keep are copied to host memory. The rows and columns are the same as with CPU decoding. The frames differ from CPU-decoded frames by a few levels per pixel, because the two convert YUV to RGB differently.
 
 {func}`~ray.data.read_lerobot` takes the same `decode_device` and `num_gpus` arguments:
 
@@ -59,7 +58,6 @@ ds = ray.data.read_lerobot(
     "s3://anonymous@ray-example-data/lerobot/libero-mini",
     decode_device="cuda",
     num_gpus=0.25,
-    max_calls=0,
 )
 ```
 
