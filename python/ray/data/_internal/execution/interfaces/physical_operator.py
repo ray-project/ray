@@ -229,10 +229,12 @@ class TaskFailure(str, Enum):
     backend. See ``_recoverable_failures`` on each operator.
     """
 
-    # A block or the actor that worked on it is gone. Reconstruct without a limit.
-    LOST = "lost"
+    # A block is gone, or the actor died before it finished producing its blocks.
+    # Reconstruct without a limit.
+    LOST_OBJECT = "lost_object"
     # Ray killed the task's worker because its node ran out of memory. Kept apart from
-    # LOST because the task can run out of memory every time, so retries need a limit.
+    # LOST_OBJECT because the task can run out of memory every time, so retries need a
+    # limit.
     OUT_OF_MEMORY = "out_of_memory"
     # Any other error, such as an error from user code.
     OTHER = "other"
@@ -249,7 +251,7 @@ def classify_task_failure(error: BaseException) -> TaskFailure:
 
     NOTE: A ``RayTaskError`` wraps an error raised inside the task. A wrapped
     ``OutOfMemoryError`` comes from user code, so it is ``OTHER``. A wrapped
-    ``ObjectLostError`` can be a lost input block, so it is ``LOST``.
+    ``ObjectLostError`` can be a lost input block, so it is ``LOST_OBJECT``.
 
     NOTE: ``ActorUnavailableError`` is ``OTHER`` because the actor may still be
     alive. Ray Core raises ``ActorDiedError`` once the actor is dead.
@@ -257,7 +259,7 @@ def classify_task_failure(error: BaseException) -> TaskFailure:
     if isinstance(error, OutOfMemoryError) and not isinstance(error, RayTaskError):
         return TaskFailure.OUT_OF_MEMORY
     if isinstance(error, (ObjectLostError, ActorDiedError)):
-        return TaskFailure.LOST
+        return TaskFailure.LOST_OBJECT
     return TaskFailure.OTHER
 
 
@@ -286,7 +288,9 @@ class DataOpTask(OpTask):
         operator_name: str = "Unknown",
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
-        recoverable_failures: FrozenSet[TaskFailure] = frozenset({TaskFailure.LOST}),
+        recoverable_failures: FrozenSet[TaskFailure] = frozenset(
+            {TaskFailure.LOST_OBJECT}
+        ),
     ):
         """Create a DataOpTask
         Args:
@@ -486,10 +490,7 @@ class DataOpTask(OpTask):
                         # still live to abort it deliberately. Any other error,
                         # including an untracked task's loss, drains the task so
                         # its outputs already in flight still land.
-                        if (
-                            self.is_lineage_tracked
-                            and classify_task_failure(ex) in self._recoverable_failures
-                        ):
+                        if self.is_data_lineage_recoverable_error(ex):
                             raise
                         self._task_error = ex
                         self._state = TaskGeneratorState.DRAINED
@@ -578,10 +579,21 @@ class DataOpTask(OpTask):
         """
         return self._lineage_task_id is not None
 
-    @property
-    def recoverable_failures(self) -> FrozenSet[TaskFailure]:
-        """The failures that lineage reconstruction recovers this task from."""
-        return self._recoverable_failures
+    def is_data_lineage_recoverable_error(self, error: BaseException) -> bool:
+        """Whether lineage reconstruction can recover this task from an error.
+
+        Args:
+            error: The error of the failed task.
+
+        Returns:
+            True if the task is unfinished and lineage-tracked, and its operator
+            recovers from this kind of failure.
+        """
+        return (
+            self.is_lineage_tracked
+            and not self.has_finished
+            and classify_task_failure(error) in self._recoverable_failures
+        )
 
     @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:

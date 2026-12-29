@@ -975,19 +975,16 @@ def recover_or_count_lost_output(
     Returns:
         The updated number of errored blocks, and whether a reconstruction started.
 
-    NOTE: Only an unfinished, lineage-tracked task can be reconstructed, and only
-    from a failure in its ``recoverable_failures``.
+    NOTE: See ``DataOpTask.is_data_lineage_recoverable_error`` for which tasks and errors
+    reconstruction can recover.
 
     NOTE: ``_count_out_of_memory_failure`` limits how many times in a row a task
     that runs out of memory is reconstructed.
     """
-    failure = classify_task_failure(error)
     if (
         lineage_tracker is None
         or not isinstance(task, DataOpTask)
-        or not task.is_lineage_tracked
-        or task.has_finished
-        or failure not in task.recoverable_failures
+        or not task.is_data_lineage_recoverable_error(error)
     ):
         num_errored_blocks = _handle_data_op_task_exception(
             error, state.op.name, max_errored_blocks, num_errored_blocks
@@ -1001,7 +998,7 @@ def recover_or_count_lost_output(
         state.op.name,
     )
     try:
-        if failure is TaskFailure.OUT_OF_MEMORY:
+        if classify_task_failure(error) is TaskFailure.OUT_OF_MEMORY:
             _count_out_of_memory_failure(
                 lineage_tracker=lineage_tracker, state=state, task=task, error=error
             )
