@@ -1800,6 +1800,9 @@ class ActorClass(Generic[T]):
 
         The arguments are the same as those that can be passed
         to :obj:`ray.remote`.
+        For ``image_uri`` workers with :ref:`worker container limits
+        <worker-container-resource-limits>` enabled, overriding ``num_cpus``
+        or ``memory`` also changes the actor's container limits.
 
         Examples:
 

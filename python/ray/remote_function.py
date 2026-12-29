@@ -208,6 +208,9 @@ class RemoteFunction:
 
         The arguments are the same as those that can be passed to :obj:`ray.remote`.
         Overriding ``max_calls`` is not supported.
+        For ``image_uri`` workers with :ref:`worker container limits
+        <worker-container-resource-limits>` enabled, overriding ``num_cpus``
+        or ``memory`` also changes the task's container limits.
 
         Supported keyword arguments include:
 

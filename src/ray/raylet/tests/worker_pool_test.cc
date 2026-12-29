@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -154,8 +155,10 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
+                             const rpc::WorkerResourceLimits &worker_resource_limits,
                              GetOrCreateRuntimeEnvCallback callback,
                              const std::string &source_process) override {
+    last_worker_resource_limits = worker_resource_limits;
     if (hold_runtime_env_replies) {
       num_held_runtime_env_requests++;
       return;
@@ -183,6 +186,8 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
     RAY_CHECK(runtime_env_reference[serialized_runtime_env] >= 0);
     callback(true);
   };
+
+  rpc::WorkerResourceLimits last_worker_resource_limits;
 };
 
 class FakeWorkerPoolForTest : public WorkerPool {
@@ -456,6 +461,26 @@ class FakeWorkerPoolForTest : public WorkerPool {
     return popped_worker;
   }
 
+  std::shared_ptr<WorkerInterface> PopWorkerWithResourceLimitsSync(
+      const LeaseSpecification &lease_spec,
+      const rpc::WorkerResourceLimits &worker_resource_limits) {
+    std::shared_ptr<WorkerInterface> popped_worker = nullptr;
+    std::promise<bool> promise;
+    this->PopWorker(lease_spec,
+                    worker_resource_limits,
+                    [&popped_worker, &promise](
+                        const std::shared_ptr<WorkerInterface> worker,
+                        PopWorkerStatus status,
+                        const std::string &runtime_env_setup_error_message) -> bool {
+                      popped_worker = worker;
+                      promise.set_value(true);
+                      return true;
+                    });
+    PushWorkers(/*timeout_worker_number=*/0, lease_spec.JobId());
+    (void)promise.get_future().get();
+    return popped_worker;
+  }
+
   const NodeID &GetNodeId() const { return test_node_id_; }
 
   int num_available_cpus_ = POOL_SIZE_SOFT_LIMIT;
@@ -476,6 +501,8 @@ class FakeWorkerPoolForTest : public WorkerPool {
 
 class WorkerPoolTest : public ::testing::Test {
  public:
+  virtual bool WorkerResourceLimitsEnabled() const { return false; }
+
   void SetUp() override {
     RayConfig::instance().initialize(
         R"({"worker_register_timeout_seconds": )" +
@@ -483,6 +510,8 @@ class WorkerPoolTest : public ::testing::Test {
         R"(, "object_spilling_config": "dummy", "max_io_workers": )" +
         std::to_string(MAX_IO_WORKER_SIZE) + R"(, "kill_idle_workers_interval_ms": 0)" +
         R"(, "enable_worker_prestart": true)" + "}");
+    RayConfig::instance().worker_resource_limits_enabled() =
+        WorkerResourceLimitsEnabled();
     SetWorkerCommands({{Language::PYTHON, {"dummy_py_worker_command"}},
                        {Language::JAVA,
                         {"java", "RAY_WORKER_DYNAMIC_OPTION_PLACEHOLDER", "MainClass"}}});
@@ -494,7 +523,9 @@ class WorkerPoolTest : public ::testing::Test {
       io_service_.run();
     }));
     (void)promise.get_future().get();
-    worker_pool_->SetRuntimeEnvAgentClient(std::make_unique<FakeRuntimeEnvAgentClient>());
+    auto runtime_env_agent_client = std::make_unique<FakeRuntimeEnvAgentClient>();
+    runtime_env_agent_client_ = runtime_env_agent_client.get();
+    worker_pool_->SetRuntimeEnvAgentClient(std::move(runtime_env_agent_client));
   }
 
   void TearDown() override {
@@ -587,6 +618,7 @@ class WorkerPoolTest : public ::testing::Test {
   instrumented_io_context io_service_;
   std::unique_ptr<std::thread> thread_io_service_;
   std::unique_ptr<FakeWorkerPoolForTest> worker_pool_;
+  FakeRuntimeEnvAgentClient *runtime_env_agent_client_ = nullptr;
   std::unique_ptr<gcs::FakeGcsClient> fake_gcs_client_ =
       std::make_unique<gcs::FakeGcsClient>();
 
@@ -614,6 +646,11 @@ class WorkerPoolDriverRegisteredTest : public WorkerPoolTest {
     rpc::JobConfig job_config;
     RegisterDriver(Language::PYTHON, JOB_ID, job_config);
   }
+};
+
+class WorkerPoolResourceLimitsTest : public WorkerPoolDriverRegisteredTest {
+ public:
+  bool WorkerResourceLimitsEnabled() const override { return true; }
 };
 
 static inline rpc::RuntimeEnvInfo ExampleRuntimeEnvInfo(
@@ -774,7 +811,8 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithRuntimeEnv) {
   ASSERT_EQ(GetReferenceCount(serialized_env), POOL_SIZE_SOFT_LIMIT);
   // Rate-limited prestarts exceeding MAXIMUM_STARTUP_CONCURRENCY must release their
   // runtime_env references instead of leaking pins in RuntimeEnvAgent.
-  worker_pool_->PrestartWorkersInternal(lease_spec, MAXIMUM_STARTUP_CONCURRENCY + 3);
+  worker_pool_->PrestartWorkersInternal(
+      lease_spec, MAXIMUM_STARTUP_CONCURRENCY + 3, /*worker_resource_limits=*/{});
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), MAXIMUM_STARTUP_CONCURRENCY);
   ASSERT_EQ(GetReferenceCount(serialized_env), MAXIMUM_STARTUP_CONCURRENCY);
 }
@@ -795,6 +833,104 @@ TEST_F(WorkerPoolDriverRegisteredTest,
   ASSERT_EQ(num_held_runtime_env_requests, 2);
   worker_pool_->PrestartWorkers(lease_spec, 3);
   ASSERT_EQ(num_held_runtime_env_requests, 3);
+}
+
+static LeaseSpecification ImageLeaseSpec(double cpus, double memory_bytes) {
+  return ExampleLeaseSpec(
+      ActorID::Nil(),
+      Language::PYTHON,
+      JOB_ID,
+      {},
+      LeaseID::Nil(),
+      ExampleRuntimeEnvInfoFromString(R"({"image_uri":"podman://ray:latest"})"),
+      {{"CPU", cpus}, {"memory", memory_bytes}});
+}
+
+TEST_F(WorkerPoolResourceLimitsTest, SingleLeaseStartsOnlyOneContainerPerProfile) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  for (int cpus : {1, 2}) {
+    const auto processes_before = worker_pool_->GetProcessSize();
+    const auto lease = ImageLeaseSpec(cpus, kMemoryBytes);
+    rpc::WorkerResourceLimits limits;
+    limits.set_cpu_period_us(100000);
+    limits.set_cpu_quota_us(cpus * 100000);
+    limits.set_memory_bytes(kMemoryBytes);
+
+    // Mirror HandleRequestWorkerLease on a cold pool and after a profile change.
+    worker_pool_->PrestartWorkers(lease, /*backlog_size=*/1);
+    ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
+    auto worker = worker_pool_->PopWorkerWithResourceLimitsSync(lease, limits);
+    ASSERT_NE(worker, nullptr);
+    ASSERT_EQ(worker_pool_->GetProcessSize(), processes_before + 1);
+    worker_pool_->PushWorker(worker);
+  }
+}
+
+TEST_F(WorkerPoolResourceLimitsTest, PrestartsCountOnlyMatchingResourceLimits) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
+  const auto one_cpu = ImageLeaseSpec(1, kMemoryBytes);
+
+  // While registration is pending, each CPU quota needs its own worker.
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  const auto &limits = runtime_env_agent_client_->last_worker_resource_limits;
+  EXPECT_EQ(limits.cpu_period_us(), 100000);
+  EXPECT_EQ(limits.cpu_quota_us(), 50000);
+  EXPECT_EQ(limits.memory_bytes(), kMemoryBytes);
+
+  worker_pool_->PrestartWorkers(one_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
+
+  // Once idle, neither worker can satisfy the larger memory request.
+  worker_pool_->PushWorkers(/*timeout_worker_number=*/0, JOB_ID);
+  ASSERT_EQ(worker_pool_->GetIdleWorkerSize(), 2);
+  worker_pool_->PrestartWorkers(one_cpu, 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 2 * kMemoryBytes), 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  // A matching idle worker can serve the current lease, leaving one prestart.
+  worker_pool_->PrestartWorkers(one_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
+}
+
+TEST_F(WorkerPoolResourceLimitsTest, PendingRuntimeEnvPrestartsMatchResourceLimits) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
+  hold_runtime_env_replies = true;
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 2);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 2 * kMemoryBytes), 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
+}
+
+TEST_F(WorkerPoolResourceLimitsTest, LimitedPrestartsShareStartupConcurrency) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  hold_runtime_env_replies = true;
+  for (int i = 1; i <= MAXIMUM_STARTUP_CONCURRENCY; ++i) {
+    worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, i * kMemoryBytes), 2);
+  }
+  // One process is starting and one slot is reserved for the current lease.
+  EXPECT_EQ(num_held_runtime_env_requests, MAXIMUM_STARTUP_CONCURRENCY - 2);
+}
+
+TEST_F(WorkerPoolResourceLimitsTest, InvalidLimitsDoNotPrestartWorkers) {
+  hold_runtime_env_replies = true;
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0099, 0), 2);
+  EXPECT_EQ(num_held_runtime_env_requests, 0);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, PrestartsShareWorkersWhenLimitsDisabled) {
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 256 * 1024 * 1024), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 512 * 1024 * 1024), 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, HandleWorkerPushPop) {
@@ -947,6 +1083,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestWorkerStartupKeepAliveDuration) {
           /*actor_worker=*/std::nullopt,
           runtime_env_info,
           CalculateRuntimeEnvHash(runtime_env_info.serialized_runtime_env()),
+          /*worker_resource_limits=*/rpc::WorkerResourceLimits(),
           /*options=*/std::vector<std::string>{},
           keep_alive_duration,
           /*callback=*/
@@ -2303,6 +2440,43 @@ TEST_F(WorkerPoolDriverRegisteredTest, CacheWorkersByRuntimeEnvHash) {
   worker_pool_->ClearProcesses();
 }
 
+TEST_F(WorkerPoolResourceLimitsTest, WorkerResourceLimitsParticipateInReuse) {
+  const LeaseSpecification lease_spec = ExampleLeaseSpec();
+  rpc::WorkerResourceLimits one_cpu;
+  one_cpu.set_cpu_period_us(100000);
+  one_cpu.set_cpu_quota_us(100000);
+  one_cpu.set_memory_bytes(256 * 1024 * 1024);
+
+  rpc::WorkerResourceLimits four_cpus = one_cpu;
+  four_cpus.set_cpu_quota_us(400000);
+
+  auto one_cpu_worker =
+      worker_pool_->PopWorkerWithResourceLimitsSync(lease_spec, one_cpu);
+  ASSERT_NE(one_cpu_worker, nullptr);
+  ASSERT_EQ(worker_pool_->GetProcessSize(), 1);
+
+  worker_pool_->PushWorker(one_cpu_worker);
+  auto reused_worker = worker_pool_->PopWorkerWithResourceLimitsSync(lease_spec, one_cpu);
+  ASSERT_EQ(reused_worker, one_cpu_worker);
+  ASSERT_EQ(worker_pool_->GetProcessSize(), 1);
+
+  worker_pool_->PushWorker(reused_worker);
+  auto four_cpu_worker =
+      worker_pool_->PopWorkerWithResourceLimitsSync(lease_spec, four_cpus);
+  ASSERT_NE(four_cpu_worker, nullptr);
+  ASSERT_NE(four_cpu_worker, one_cpu_worker);
+  ASSERT_EQ(worker_pool_->GetProcessSize(), 2);
+  ASSERT_EQ(worker_pool_->GetIdleWorkerSize(), 1);
+
+  rpc::WorkerResourceLimits different_memory = one_cpu;
+  different_memory.set_memory_bytes(512 * 1024 * 1024);
+  auto different_memory_worker =
+      worker_pool_->PopWorkerWithResourceLimitsSync(lease_spec, different_memory);
+  ASSERT_NE(different_memory_worker, nullptr);
+  ASSERT_NE(different_memory_worker, one_cpu_worker);
+  ASSERT_EQ(worker_pool_->GetProcessSize(), 3);
+}
+
 TEST_F(WorkerPoolDriverRegisteredTest, WorkerNoLeaks) {
   std::shared_ptr<WorkerInterface> popped_worker;
   const LeaseSpecification lease_spec = ExampleLeaseSpec();
@@ -2422,6 +2596,32 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
   worker_pool_->ClearProcesses();
 }
 
+TEST_F(WorkerPoolResourceLimitsTest, CpuQuotaExtendsProcessAndRequestRegistration) {
+  rpc::WorkerResourceLimits limits;
+  limits.set_cpu_period_us(100000);
+  limits.set_cpu_quota_us(1000);
+  auto done = std::make_shared<std::promise<PopWorkerStatus>>();
+  auto result = done->get_future();
+  worker_pool_->PopWorker(
+      ImageLeaseSpec(0.01, 0),
+      limits,
+      [done](const auto &, PopWorkerStatus status, const std::string &) {
+        done->set_value(status);
+        return false;
+      });
+
+  // Let a later unrestricted request time out. Both the throttled process
+  // and its lease should still be waiting for registration at that point.
+  PopWorkerStatus status;
+  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  EXPECT_EQ(worker_pool_->NumPendingRegistrationRequests(), 1);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(result.get(), PopWorkerStatus::WorkerPendingRegistration);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
+}
+
 TEST_F(WorkerPoolDriverRegisteredTest, TestIOWorkerFailureAndSpawn) {
   std::unordered_set<std::shared_ptr<WorkerInterface>> spill_worker_set;
   auto spill_worker_callback =
@@ -2530,7 +2730,8 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestIOWorkerFailureAndSpawn) {
 
 TEST_F(WorkerPoolDriverRegisteredTest, WorkerReuseForPrestartedWorker) {
   const LeaseSpecification lease_spec = ExampleLeaseSpec();
-  worker_pool_->PrestartWorkersInternal(lease_spec, /*num_needed=*/1);
+  worker_pool_->PrestartWorkersInternal(
+      lease_spec, /*num_needed=*/1, /*worker_resource_limits=*/{});
   worker_pool_->PushWorkers(0, lease_spec.JobId());
   // One worker process has been prestarted.
   ASSERT_EQ(worker_pool_->GetProcessSize(), 1);

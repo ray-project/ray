@@ -14,7 +14,7 @@ These are some Frequently Asked Questions for Ray clusters. If you still have qu
 
 Yes, you can run multiple {ref}`jobs <jobs-overview>` from different users simultaneously in a Ray cluster but it's not recommended in production. Some Ray features are still missing for multi-tenancy in production:
 
-* Ray doesn't provide strong resource isolation: Ray {ref}`resources <core-resources>` are logical and they don't limit the physical resources a task or actor can use while running. This means simultaneous jobs can interfere with each other and makes them less reliable to run in production.
+* Ray doesn't provide strong resource isolation. Ray {ref}`resources <core-resources>` are logical and by default don't limit the physical resources a task or actor can use while running. This means simultaneous jobs can interfere with each other and makes them less reliable to run in production.
 
 * Ray doesn't support priorities: All jobs, tasks and actors have the same priority so there is no way to prioritize important jobs under load.
 

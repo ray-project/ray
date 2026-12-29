@@ -34,11 +34,10 @@ class RuntimeEnvConfig(dict):
     configs are considered the same for caching purposes.
 
     Args:
-        setup_timeout_seconds: The timeout of runtime environment
-            creation, timeout is in seconds. The value `-1` means disable
-            timeout logic, except `-1`, `setup_timeout_seconds` cannot be
-            less than or equal to 0. The default value of `setup_timeout_seconds`
-            is 600 seconds.
+        setup_timeout_seconds: Timeout in seconds for runtime environment
+            creation, including any Podman checks for worker container
+            limits. The default is 600 seconds. Specify a positive value
+            to change the timeout or ``-1`` to disable it.
         eager_install: Indicates whether to install the runtime environment
             on the cluster at `ray.init()` time, before the workers are leased.
             This flag is set to `True` by default.
@@ -319,6 +318,9 @@ class RuntimeEnv(dict):
         image_uri: URI to a container image. The Ray worker process runs
             in a container with this image. This parameter only works alone,
             or with the ``config`` or ``env_vars`` parameters.
+            On Linux, set ``RAY_worker_resource_limits_enabled=1`` before
+            starting Ray to enforce positive CPU and memory allocations
+            with Podman. See :ref:`worker-container-resource-limits`.
         uv: Either a list of pip packages, or a Python dictionary that has one field:
             1) ``packages`` (required, List[str]).
         preload_modules: (Experimental) List of Python module names to preload in the

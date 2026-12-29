@@ -598,6 +598,7 @@ steps:
         --python-version 3.11 --build-name corebuild-py3.11
         --install-mask all-ray-libraries
         --only-tags runtime_env_container
+        --test-env=RAY_TEST_REQUIRE_WORKER_LIMITS=1
     depends_on:
       - manylinux-x86_64
       - forge

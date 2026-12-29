@@ -194,15 +194,12 @@ void LocalResourceManager::MarkFootprintAsIdle(WorkFootprint item) {
 }
 
 void LocalResourceManager::AddResourceInstances(
-    scheduling::ResourceID resource_id, const std::vector<double> &resource_instances) {
-  std::vector<FixedPoint> resource_instances_fp =
-      FixedPointVectorFromDouble(resource_instances);
-
-  if (resource_instances.size() == 0) {
+    scheduling::ResourceID resource_id, const std::vector<FixedPoint> &instances) {
+  if (instances.empty()) {
     return;
   }
 
-  local_resources_.available.Free(resource_id, resource_instances_fp);
+  local_resources_.available.Free(resource_id, instances);
   const auto &available = local_resources_.available.Get(resource_id);
   const auto &total = local_resources_.total.Get(resource_id);
   bool is_idle = true;
@@ -218,23 +215,20 @@ void LocalResourceManager::AddResourceInstances(
   OnResourceOrStateChanged();
 }
 
-std::vector<double> LocalResourceManager::SubtractResourceInstances(
+std::vector<FixedPoint> LocalResourceManager::SubtractResourceInstances(
     scheduling::ResourceID resource_id,
-    const std::vector<double> &resource_instances,
+    const std::vector<FixedPoint> &instances,
     bool allow_going_negative) {
-  std::vector<FixedPoint> resource_instances_fp =
-      FixedPointVectorFromDouble(resource_instances);
-
-  if (resource_instances.size() == 0) {
-    return resource_instances;  // No underflow.
+  if (instances.empty()) {
+    return {};  // No underflow.
   }
 
-  auto underflow = local_resources_.available.Subtract(
-      resource_id, resource_instances_fp, allow_going_negative);
+  auto underflow =
+      local_resources_.available.Subtract(resource_id, instances, allow_going_negative);
 
   // If there's any non 0 instance delta to be subtracted, the source should be marked as
   // non-idle.
-  for (const auto &to_subtract_instance : resource_instances_fp) {
+  for (const auto &to_subtract_instance : instances) {
     if (to_subtract_instance > 0) {
       SetResourceNonIdle(resource_id);
       break;
@@ -242,7 +236,7 @@ std::vector<double> LocalResourceManager::SubtractResourceInstances(
   }
   OnResourceOrStateChanged();
 
-  return FixedPointVectorToDouble(underflow);
+  return underflow;
 }
 
 void LocalResourceManager::SetResourceNonIdle(const scheduling::ResourceID &resource_id) {

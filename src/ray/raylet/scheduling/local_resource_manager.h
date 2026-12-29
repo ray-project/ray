@@ -96,7 +96,7 @@ class LocalResourceManager : public syncer::ReporterInterface {
   /// \param instances instances to be added to available resources.
   ///
   void AddResourceInstances(scheduling::ResourceID resource_id,
-                            const std::vector<double> &cpu_instances);
+                            const std::vector<FixedPoint> &instances);
 
   /// Decrease the available resource instances of this node.
   ///
@@ -104,10 +104,11 @@ class LocalResourceManager : public syncer::ReporterInterface {
   /// \param instances instances to be removed from available resources.
   /// \param allow_going_negative Allow the values to go negative (disable underflow).
   ///
-  /// \return Underflow capacities of reousrce instances after subtracting the resources.
-  std::vector<double> SubtractResourceInstances(scheduling::ResourceID resource_id,
-                                                const std::vector<double> &instances,
-                                                bool allow_going_negative = false);
+  /// \return Underflow capacities of resource instances after subtracting the resources.
+  std::vector<FixedPoint> SubtractResourceInstances(
+      scheduling::ResourceID resource_id,
+      const std::vector<FixedPoint> &instances,
+      bool allow_going_negative = false);
 
   /// Subtract the resources required by a given resource request (resource_request) from
   /// the local node. This function also updates the local node resources at the instance
