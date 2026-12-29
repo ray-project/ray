@@ -1201,7 +1201,7 @@ def read_videos(
         Decode on GPUs, four read tasks to a GPU:
 
         >>> ds = ray.data.read_videos(  # doctest: +SKIP
-        ...     path, decode_device="cuda", num_gpus=0.25, max_calls=0
+        ...     path, decode_device="cuda", num_gpus=0.25
         ... )
 
     Args:
@@ -1246,11 +1246,11 @@ def read_videos(
             ``num_gpus``, the DataSourceV2 reader, torchcodec 0.14 or later
             built for your CUDA version, and a GPU that can decode the video's
             codec; otherwise the read raises an error that names the cause,
-            rather than falling back to the CPU. Ray starts a new worker for
-            each task that reserves a GPU; pass ``max_calls=0`` to reuse
-            workers, so each read task doesn't initialize CUDA again. Rows
-            and columns are the same as on the CPU, and frames differ from
-            CPU-decoded frames by a few levels per pixel.
+            rather than falling back to the CPU. Read tasks reuse their
+            workers unless you set ``max_calls``, so CUDA starts once per
+            worker; see ``max_calls``. Rows and columns are the same as on the
+            CPU, and frames differ from CPU-decoded frames by a few levels per
+            pixel.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
             that are not found. Defaults to False.
         file_extensions: A list of file extensions to filter files by.
@@ -1275,6 +1275,10 @@ def read_videos(
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
         max_calls: The maximum number of read tasks a worker runs before exiting.
+            With ``decode_device="cuda"``, it defaults to ``0``, no limit: Ray
+            would otherwise start a new worker, and CUDA again, for each read
+            task that reserves a GPU. Each idle worker keeps 400 to 500 MiB of
+            GPU memory; pass ``max_calls=1`` to release it after every task.
         resources: Custom resources to reserve for each read task, expressed as a
             mapping from resource name to quantity.
         accelerator_type: The accelerator type required for each read task.
@@ -1288,6 +1292,9 @@ def read_videos(
     video_decode.validate_decode_device(decode_device)
     video_decode.validate_decode_resources(
         decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
+    max_calls = video_decode.default_max_calls(
+        decode_device, max_calls=max_calls, ray_remote_args=ray_remote_args
     )
     if DataContext.get_current().use_datasource_v2:
         from ray.data._internal.datasource_v2.formats.video.video_datasource_v2 import (
