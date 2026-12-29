@@ -136,6 +136,15 @@ Delta Sharing
 
    read_delta_sharing_tables
 
+Files of a supported format
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. autosummary::
+   :nosignatures:
+   :toctree: doc/
+
+   read_files
+
 Hudi
 ^^^^
 
