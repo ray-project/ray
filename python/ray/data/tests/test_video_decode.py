@@ -312,6 +312,36 @@ def test_get_frames_in_runs_decodes_once_without_the_last_duration(video_path):
     get_frames_in_range.assert_called_once()
 
 
+def test_get_frames_in_runs_decodes_from_the_start_one_block_at_a_time(
+    video_path, restore_data_context
+):
+    # When no decode near a run returns it, as when NVDEC loses the open-GOP
+    # keyframe a seek lands on, the run is decoded forward from the first
+    # frame, a target block per call, not the whole prefix at once.
+    restore_data_context.target_max_block_size = 10 * HEIGHT * WIDTH * 3
+    decoder = video_decode.open_decoder(video_path, device="cpu")
+    get_frames_in_range = decoder.get_frames_in_range
+    decoded_spans = []
+
+    def lose_keyframes(start, stop):
+        if start == 45:
+            # Frame 45 is lost, and every later frame shifts by one.
+            return get_frames_in_range(46, stop)
+        if start % 10:
+            # Shifted past the last frame.
+            raise RuntimeError(
+                "Requested next frame while there are no more frames left to decode."
+            )
+        decoded_spans.append(stop - start)
+        return get_frames_in_range(start, stop)
+
+    with mock.patch.object(decoder, "get_frames_in_range", side_effect=lose_keyframes):
+        frames = video_decode.get_frames_in_runs(decoder, list(range(45, NUM_FRAMES)))
+
+    assert torch.equal(_identify(frames.data), torch.arange(45, NUM_FRAMES))
+    assert max(decoded_spans) == 10
+
+
 def test_iter_frames_batches_fit_target_block_size(video_path, restore_data_context):
     restore_data_context.target_max_block_size = 10 * HEIGHT * WIDTH * 3
     decoder = video_decode.open_decoder(video_path, device="cpu")
