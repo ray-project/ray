@@ -966,6 +966,7 @@ def read_audio(
     ignore_missing_paths: bool = False,
     file_extensions: Optional[List[str]] = AudioDatasource._FILE_EXTENSIONS,
     shuffle: Union[Literal["files"], None] = None,
+    dtype: Optional[Union[str, np.dtype]] = None,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     num_cpus: Optional[float] = None,
@@ -984,6 +985,17 @@ def read_audio(
 
     The column names default to "amplitude" and "sample_rate".
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. It types
+        ``amplitude`` as a variable-shaped tensor, because files differ in
+        length, and decodes the samples to the type the files store, such as
+        ``int16`` for 16-bit PCM, where the V1 reader converts them all to
+        ``float32`` in the range -1 to 1. To use the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray.
+
     Examples:
         >>> import ray
         >>> path = "s3://anonymous@air-example-data-2/6G-audio-data-LibriSpeech-train-clean-100-flac/train-clean-100/5022/29411/5022-29411-0000.flac"
@@ -991,7 +1003,7 @@ def read_audio(
         >>> ds.schema()
         Column       Type
         ------       ----
-        amplitude    ArrowTensorTypeV2(shape=(1, 191760), dtype=float)
+        amplitude    ArrowVariableShapedTensorType(ndim=2, dtype=int16)
         sample_rate  int64
 
     Args:
@@ -1014,13 +1026,22 @@ def read_audio(
             with a custom callback to read only selected partitions of a dataset.
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. Defaults to ``None``.
-        include_paths: If ``True``, include the path to each image. File paths are
+        include_paths: If ``True``, include the path to each audio file. File paths are
             stored in the ``'path'`` column.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
             that are not found. Defaults to False.
         file_extensions: A list of file extensions to filter files by.
         shuffle: If ``"files"``, randomly shuffle input files order before read.
             Defaults to ``None``.
+        dtype: The type to decode the samples of ``amplitude`` to: ``"float64"``,
+            ``"float32"``, ``"int32"`` or ``"int16"``. Integer types scale samples to the full range of
+            the type, so a 16-bit file read as ``"int32"`` is 65536 times larger than
+            its stored values, and float types scale them to the range -1 to 1.
+            By default, Ray reads the headers of a sample of the uncompressed files
+            and uses the widest type among them, or ``"float32"`` if there is none.
+            A file outside the sample that stores a wider type raises an error; pass
+            ``dtype`` to read it. Only the DataSourceV2 reader supports this
+            argument.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
@@ -1050,6 +1071,44 @@ def read_audio(
         A :class:`~ray.data.Dataset` containing audio amplitudes and associated
         metadata.
     """  # noqa: E501
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.audio.audio_datasource_v2 import (
+            AudioDatasourceV2,
+        )
+
+        datasource_v2 = AudioDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            filesystem=filesystem,
+            open_stream_args=arrow_open_stream_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+            dtype=dtype,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
+    if dtype is not None:
+        raise ValueError(
+            "`dtype` requires the DataSourceV2 reader. Set "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = True`."
+        )
     datasource = AudioDatasource(
         paths,
         filesystem=filesystem,
