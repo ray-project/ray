@@ -243,10 +243,6 @@ class ArrowConversionError(Exception):
         self.column_name = column_name
         self.pa_type = pa_type
 
-    @classmethod
-    def _from_column_values(cls, values, column_name, pa_type):
-        return cls(values, column_name, pa_type)
-
     @property
     def _has_lazy_message(self) -> bool:
         # Unpickling and explicit args assignments provide the final arguments.
@@ -459,8 +455,8 @@ def _convert_to_pyarrow_native_array(
 
         return pa.array(column_values, type=pa_type)
     except Exception as e:
-        raise ArrowConversionError._from_column_values(
-            column_values, column_name, pa_type
+        raise ArrowConversionError(
+            column_values, column_name=column_name, pa_type=pa_type
         ) from e
 
 

@@ -255,7 +255,7 @@ def test_arrow_conversion_error_renders_once(first_read):
 
     values = Values()
     ref = weakref.ref(values)
-    error = ArrowConversionError._from_column_values(values, "c", pa.string())
+    error = ArrowConversionError(values, "c", pa.string())
     assert values.calls == 0
     result = first_read(error)
     assert values.calls == 1
@@ -277,7 +277,7 @@ def test_arrow_conversion_error_pickle():
     class Column(list):
         pass
 
-    error = ArrowConversionError._from_column_values(Column([1]), "c", pa.string())
+    error = ArrowConversionError(Column([1]), "c", pa.string())
     restored = pickle.loads(pickle.dumps(error))
 
     assert type(restored) is ArrowConversionError
