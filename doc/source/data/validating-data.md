@@ -70,8 +70,6 @@ except DataQualityError:
 [{'amount': -3.0}]
 ```
 
-The preceding example finds the failing rows with `filter()`, which keeps rows where the rule is false or null.
-
 Keep the following in mind when you use `expect()`:
 
 - Ray Data checks only the rows the execution reads. For example, `ds.expect(rule).take(10)` checks about 10 rows.

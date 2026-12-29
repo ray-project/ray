@@ -28,9 +28,8 @@ class RayDataUserCodeException(UserCodeException):
 class DataQualityError(UserCodeException):
     """Raised when a row doesn't satisfy a :meth:`~ray.data.Dataset.expect` rule.
 
-    The error fails the Dataset execution. ``DataContext.max_errored_blocks``
-    doesn't skip it, because skipping the block would drop the rows that broke
-    the rule without a trace.
+    The error fails the Dataset execution, and ``DataContext.max_errored_blocks``
+    doesn't skip it.
     """
 
 
