@@ -149,6 +149,7 @@ from ray.serve._private.logging_utils import (
     format_client_address,
     format_grpc_peer_address,
     get_component_logger_file_path,
+    restore_component_logger,
 )
 from ray.serve._private.metrics_utils import InMemoryMetricsStore, MetricsPusher
 from ray.serve._private.proxy_request_response import ResponseStatus, gRPCStreamingType
@@ -1203,12 +1204,13 @@ class Replica:
         tracing_config = ray.get(
             self._controller_handle.get_tracing_config.remote()  # type: ignore[attr-defined]
         )
+        # Let a setup failure raise so it surfaces at startup.
         is_tracing_setup_successful = setup_tracing(
             component_type=ServeComponentType.REPLICA,
             component_name=self._component_name,
             component_id=self._component_id,
             # ray.get of the ActorHandle result is mistyped as list; it is a
-            # TracingConfig | None at runtime.
+            # TracingConfig at runtime (the controller never returns None).
             tracing_config=tracing_config,  # type: ignore[arg-type]
         )
         if is_tracing_setup_successful:
@@ -1928,6 +1930,8 @@ class Replica:
             await self.check_health()
         except Exception:
             raise RuntimeError(traceback.format_exc()) from None
+        finally:
+            restore_component_logger()
 
     async def reconfigure(
         self,

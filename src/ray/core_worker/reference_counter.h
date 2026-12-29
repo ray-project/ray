@@ -200,6 +200,10 @@ class ReferenceCounter : public ReferenceCounterInterface,
                                   const NodeID &node_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  std::optional<NodeID> UpdateObjectPrimaryMoved(const ObjectID &object_id,
+                                                 const NodeID &node_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
   bool IsPlasmaObjectPinnedOrSpilled(const ObjectID &object_id,
                                      bool *owned_by_us,
                                      NodeID *pinned_at,
@@ -209,6 +213,9 @@ class ReferenceCounter : public ReferenceCounterInterface,
   void ResetObjectsOnRemovedNode(const NodeID &node_id) override;
 
   std::vector<ObjectID> FlushObjectsToRecover() override;
+
+  void MarkObjectForRecovery(const ObjectID &object_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool HasReference(const ObjectID &object_id) const override ABSL_LOCKS_EXCLUDED(mutex_);
 
@@ -227,6 +234,9 @@ class ReferenceCounter : public ReferenceCounterInterface,
   std::optional<absl::flat_hash_set<NodeID>> GetObjectLocations(
       const ObjectID &object_id) override ABSL_LOCKS_EXCLUDED(mutex_);
 
+  std::optional<absl::flat_hash_set<NodeID>> GetObjectLocationsForRecovery(
+      const ObjectID &object_id) override ABSL_LOCKS_EXCLUDED(mutex_);
+
   void PublishObjectLocationSnapshot(const ObjectID &object_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
@@ -236,7 +246,8 @@ class ReferenceCounter : public ReferenceCounterInterface,
 
   bool HandleObjectSpilled(const ObjectID &object_id,
                            const std::string &spilled_url,
-                           const NodeID &spilled_node_id) override;
+                           const NodeID &spilled_node_id,
+                           const NodeID &reporter_node_id) override;
 
   std::optional<LocalityData> GetLocalityData(const ObjectID &object_id) const override;
 
@@ -269,8 +280,8 @@ class ReferenceCounter : public ReferenceCounterInterface,
   std::vector<std::optional<MoveState>> GetMoveStates(
       const std::vector<ObjectID> &object_ids) const override ABSL_LOCKS_EXCLUDED(mutex_);
 
-  Status TryCommitMoves(const std::vector<ObjectID> &object_ids) override
-      ABSL_LOCKS_EXCLUDED(mutex_);
+  StatusOr<std::vector<bool>> TryCommitMoves(
+      const std::vector<ObjectID> &object_ids) override ABSL_LOCKS_EXCLUDED(mutex_);
 
   void SetLineagePinningEnabled(bool lineage_pinning_enabled) override {
     lineage_pinning_enabled_.store(lineage_pinning_enabled);
@@ -449,6 +460,13 @@ class ReferenceCounter : public ReferenceCounterInterface,
     /// If this object is owned by us and stored in plasma, this contains all
     /// object locations.
     absl::flat_hash_set<NodeID> locations;
+    /// Nodes whose copy is being freed because the object's primary moved away
+    /// from them. Recovery must not pin these copies: the free can land right
+    /// after the pin and delete the copy that is then recorded as the primary.
+    /// A node leaves the set when it reports the copy removed, becomes the
+    /// primary again, or dies, and the set is cleared when the object goes out of
+    /// scope.
+    absl::flat_hash_set<NodeID> locations_being_freed;
     /// Set once a raylet subscribes to this object's locations. This acts like a
     /// prefilter. Inline objects would never have a subscription, so those objects
     /// that never had one could skip all subscriber related operations and
@@ -561,6 +579,10 @@ class ReferenceCounter : public ReferenceCounterInterface,
   /// Unsets the raylet address
   /// that the object was pinned at or spilled at, if the address was set.
   void UnsetObjectPrimaryCopy(ReferenceTable::iterator it)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  /// Queues the object for recovery if it is still in scope.
+  void MarkObjectForRecoveryInternal(ReferenceTable::iterator it)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   /// This should be called whenever the object is out of scope or manually freed.

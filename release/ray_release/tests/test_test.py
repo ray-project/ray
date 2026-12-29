@@ -78,8 +78,8 @@ def _stub_test_result(
 
 
 def test_get_python_version():
-    assert _stub_test({}).get_python_version() == "3.10"
-    assert _stub_test({"python": "3.11"}).get_python_version() == "3.11"
+    assert _stub_test({}).get_python_version() == "3.11"
+    assert _stub_test({"python": "3.12"}).get_python_version() == "3.12"
 
 
 def test_get_byod_runtime_env():

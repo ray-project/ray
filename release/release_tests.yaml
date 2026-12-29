@@ -78,7 +78,7 @@
 # Baseline test
 #######################
 - name: hello_world
-  python: "3.10"
+  python: "3.11"
   team: reef
   group: hello_world
   frequency: nightly
@@ -111,7 +111,7 @@
         ray_version: 2.50.0
 
 - name: hello_world_custom_byod
-  python: "3.10"
+  python: "3.11"
   team: reef
   group: hello_world
   frequency: nightly
@@ -141,7 +141,7 @@
         ray_version: 2.50.0
 
 - name: hello_world_custom_runtime_env
-  python: "3.10"
+  python: "3.11"
   team: reef
   group: hello_world
   frequency: nightly
@@ -309,7 +309,7 @@
 # Cluster scaling tests
 #######################
 - name: cluster_tune_scale_up_down
-  python: "3.10"
+  python: "3.11"
   group: Cluster tests
   working_dir: cluster_tests
 
@@ -484,7 +484,7 @@
 # Tune tests
 #######################
 - name: tune_with_frequent_pausing
-  python: "3.10"
+  python: "3.11"
   group: Tune tests
   working_dir: tune_tests
 
@@ -515,7 +515,7 @@
   alert: default
 
 - name: tune_cloud_long_running_cloud_storage
-  python: "3.10"
+  python: "3.11"
   group: Tune cloud tests
   working_dir: tune_tests/cloud_tests
   frequency: weekly
@@ -560,7 +560,7 @@
 ########################
 
 - name: tune_scalability_bookkeeping_overhead
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -593,7 +593,7 @@
         cluster_compute: kuberay.yaml
 
 - name: tune_scalability_durable_trainable
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -627,7 +627,7 @@
 
 
 - name: tune_scalability_durable_multifile_checkpoints
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -660,7 +660,7 @@
   alert: tune_tests
 
 - name: tune_scalability_long_running_large_checkpoints
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -695,7 +695,7 @@
         cluster_compute: tpl_gce_1x32_hd.yaml
 
 - name: tune_scalability_network_overhead
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -734,7 +734,7 @@
         cluster_compute: tpl_gce_100x2.yaml
 
 - name: tune_scalability_result_throughput_cluster
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -763,7 +763,7 @@
         cluster_compute: tpl_gce_16x64.yaml
 
 - name: tune_scalability_result_throughput_single_node
-  python: "3.10"
+  python: "3.11"
   group: Tune scalability tests
   working_dir: tune_tests/scalability_tests
 
@@ -793,7 +793,7 @@
 # Tune fault tolerance tests
 ############################
 - name: tune_worker_fault_tolerance
-  python: "3.10"
+  python: "3.11"
   group: Tune fault tolerance tests
   working_dir: tune_tests/fault_tolerance_tests
 
@@ -831,7 +831,7 @@
 #######################
 
 - name: long_running_actor_deaths
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -869,7 +869,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_many_actor_tasks
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -909,7 +909,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_many_drivers
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -951,7 +951,7 @@
         cluster_compute: tpl_cpu_4_gce.yaml
 
 - name: long_running_many_tasks
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -991,7 +991,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_many_tasks_serialized_ids
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -1031,7 +1031,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_node_failures
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -1071,7 +1071,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_serve
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -1111,7 +1111,7 @@
         cluster_compute: tpl_cpu_1_gce.yaml
 
 - name: long_running_serve_failure
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -1151,7 +1151,7 @@
         cluster_compute: tpl_cpu_1_c5_gce.yaml
 
 - name: long_running_many_jobs
-  python: "3.10"
+  python: "3.11"
   group: Long running tests
   working_dir: long_running_tests
 
@@ -1410,7 +1410,7 @@
 # Runtime env tests
 ########################
 - name: runtime_env_rte_many_tasks_actors
-  python: "3.10"
+  python: "3.11"
   group: Runtime env tests
   working_dir: runtime_env_tests
 
@@ -1440,7 +1440,7 @@
 
 
 - name: runtime_env_local_working_dir
-  python: "3.10"
+  python: "3.11"
   group: Runtime env tests
   working_dir: runtime_env_tests
 
@@ -1472,7 +1472,7 @@
 
 
 - name: runtime_env_wheel_urls
-  python: "3.10"
+  python: "3.11"
   group: Runtime env tests
   working_dir: runtime_env_tests
 
@@ -1526,7 +1526,7 @@
 ########################
 
 - name: pytest_serve_scale_replicas
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1555,7 +1555,7 @@
             RAY_SERVE_ENABLE_HA_PROXY: "1"
 
 - name: pytest_serve_multi_deployment_1k_noop_replica
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1624,7 +1624,7 @@
             RAY_SERVE_ENABLE_HA_PROXY: "1"
 
 - name: serve_controller_benchmark_haproxy
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1656,7 +1656,7 @@
     - __suffix__: aws
 
 - name: pytest_serve_microbenchmarks
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1687,7 +1687,7 @@
         cluster_compute: compute_tpl_single_node_gce.yaml
 
 - name: pytest_serve_throughput_optimized_microbenchmarks
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1728,7 +1728,7 @@
         cluster_compute: compute_tpl_single_node_gce.yaml
 
 - name: pytest_serve_router_benchmark
-  python: "3.10"
+  python: "3.11"
   group: Serve tests
   working_dir: serve_tests
 
@@ -1867,6 +1867,16 @@
         timeout: 4200
         script: RAY_TRAIN_V2_ENABLED=1 python compare_pull_push_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --image_classification_data_format=parquet
 
+    # Push runs with Ray Data lineage reconstruction, which needs an unequal split
+    # because an equal split slices blocks in tasks it doesn't track. Uneven shards
+    # would hang DDP, so every worker stops at 1953 batches (~1M rows) and
+    # validation is skipped.
+    - __suffix__: full_training.parquet.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 4200
+        script: RAY_TRAIN_V2_ENABLED=1 python compare_pull_push_benchmark.py --push_lineage_reconstruction --task=image_classification --dataloader_type=ray_data --num_workers=16 --image_classification_data_format=parquet --limit_training_rows=-1 --max_train_batches=1953 --skip_validation_at_epoch_end=True
+
     - __suffix__: full_training.parquet.torch_dataloader
       frequency: manual
       run:
@@ -1892,6 +1902,22 @@
         timeout: 2600
         script: RAY_TRAIN_V2_ENABLED=1 python compare_pull_push_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet
 
+    # Push runs with Ray Data lineage reconstruction, which needs an unequal split
+    # because an equal split slices blocks in tasks it doesn't track.
+    - __suffix__: skip_training.parquet.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 3200
+        script: RAY_TRAIN_V2_ENABLED=1 python compare_pull_push_benchmark.py --push_lineage_reconstruction --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet --limit_training_rows=-1
+
+    # Same comparison with mid-epoch resumption on for both the pull and the
+    # push split: each checkpoint also saves the data iterator state.
+    - __suffix__: skip_training.parquet.pull_vs_push.mid_epoch_resume
+      frequency: manual
+      run:
+        timeout: 2600
+        script: RAY_TRAIN_V2_ENABLED=1 python compare_pull_push_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet --ray_data_mid_epoch_resume=True --checkpoint_every_n_steps=500
+
     - __suffix__: skip_training.parquet.torch_dataloader
       frequency: manual
       run:
@@ -1915,6 +1941,52 @@
             # Only Ray OOM kills fail this test; workers are killed intentionally.
             RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
         cluster_compute: compute_configs/compute_mock_gpu_4x4_aws.yaml
+
+    # Node failures with lineage reconstruction done by Ray Core or by Ray Data.
+    # Chaos kills up to 8 raylets, one every ~60 s, only on nodes that host no
+    # actor, so Train survives and only data is lost. Each fails unless every
+    # epoch delivered every training row once. Pull vs push core_reconstruction
+    # isolates the iterator, and push core vs data isolates the reconstruction.
+    - __suffix__: skip_training.parquet.chaos.pull.core_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        prepare: python setup_chaos.py --no-start --max-to-kill 8 --kill-interval 60 --kill-delay 120 --exclude-nodes-with-actors
+        script: RAY_TRAIN_V2_ENABLED=1 python train_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet --limit_training_rows=-1 --num_epochs=8 --chaos=True --verify_training_rows=True
+      cluster:
+        byod:
+          runtime_env:
+            # Raylets are killed on purpose.
+            RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        cluster_compute: compute_configs/heterogenous_fixed_size_gpu_4x4_aws.yaml
+
+    - __suffix__: skip_training.parquet.chaos.push.core_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        prepare: python setup_chaos.py --no-start --max-to-kill 8 --kill-interval 60 --kill-delay 120 --exclude-nodes-with-actors
+        script: RAY_TRAIN_V2_ENABLED=1 python train_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet --limit_training_rows=-1 --num_epochs=8 --chaos=True --verify_training_rows=True --ray_data_push_based_split=True
+      cluster:
+        byod:
+          runtime_env:
+            # Raylets are killed on purpose.
+            RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        cluster_compute: compute_configs/heterogenous_fixed_size_gpu_4x4_aws.yaml
+
+    # Ray Data lineage reconstruction needs an unequal split, because an equal
+    # split slices blocks in tasks it doesn't track.
+    - __suffix__: skip_training.parquet.chaos.push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        prepare: python setup_chaos.py --no-start --max-to-kill 8 --kill-interval 60 --kill-delay 120 --exclude-nodes-with-actors
+        script: RAY_TRAIN_V2_ENABLED=1 python train_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --skip_train_step=True --skip_validation_at_epoch_end=True --image_classification_data_format=parquet --limit_training_rows=-1 --num_epochs=8 --chaos=True --verify_training_rows=True --ray_data_push_based_split=True --ray_data_push_split_equal=False --ray_data_lineage_reconstruction=True
+      cluster:
+        byod:
+          runtime_env:
+            # Raylets are killed on purpose.
+            RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        cluster_compute: compute_configs/heterogenous_fixed_size_gpu_4x4_aws.yaml
 
     - __suffix__: full_training.s3_url
       run:
@@ -2120,8 +2192,8 @@
 # P0 LLM perf-regression test (Qwen3-0.6B + DeepSpeed on 4x L40S).
 # See train_tests/benchmark/core/README.md for the harness details.
 - name: train_benchmark-qwen3_06b_deepspeed
-  # Matches the gpu_cu130_py3.10.lock depset below.
-  python: "3.10"
+  # Matches the gpu_cu130_py3.11.lock depset below.
+  python: "3.11"
   group: Train tests
   working_dir: train_tests/benchmark
 
@@ -2134,7 +2206,7 @@
       # depset pins the CUDA-matched torch; the post-build script layers the
       # benchmark deps (transformers/datasets/deepspeed) on top.
       type: gpu-cu130
-      python_depset: gpu_cu130_py3.10.lock
+      python_depset: gpu_cu130_py3.11.lock
       post_build_script: byod_train_benchmark_deepspeed.sh
     anyscale_sdk_2026: true
     cluster_compute: compute_configs/compute_gpu_4xL40S_aws.yaml
@@ -2176,7 +2248,7 @@
     script: RAY_TRAIN_V2_ENABLED=1 python train_benchmark.py --task=image_classification --dataloader_type=ray_data --num_workers=16 --image_classification_data_format=parquet --num_epochs=50
 
 - name: train_multinode_persistence
-  python: "3.10"
+  python: "3.11"
   group: Train tests
   working_dir: train_tests/multinode_persistence
 
@@ -2274,7 +2346,7 @@
     script: RAY_TRAIN_V2_ENABLED=1 python microbenchmark.py --num_rows={{scale}} --generate_id_column --error_at=0.9 --num_epochs=1
 
 - name: train_colocate_trainer
-  python: "3.10"
+  python: "3.11"
   group: Train tests
   working_dir: train_tests/colocate_trainer
 
@@ -2296,45 +2368,6 @@
 
   alert: default
 
-
-- name: torch_local_mode
-  python: "3.11"
-  group: Train tests
-  working_dir: train_tests/local_mode
-
-  frequency: nightly
-  team: ml
-
-  cluster:
-    byod:
-      type: torch-cu128
-    anyscale_sdk_2026: true
-    cluster_compute: compute_gpu_2x4_aws.yaml
-
-  run:
-    timeout: 1800
-    script: python torch_local_mode_launcher.py
-
-# Variant of torch_local_mode on the anyscale/ray-torch release test image
-# (py3.14, cu12.8), which replaces ray-ml on Python versions where the ml
-# image is not available. Exercises the torch-cu128 BYOD type end to end.
-- name: torch_local_mode_ray_torch
-  python: "3.14"
-  group: Train tests
-  working_dir: train_tests/local_mode
-
-  frequency: manual
-  team: ml
-
-  cluster:
-    byod:
-      type: torch-cu128
-    anyscale_sdk_2026: true
-    cluster_compute: compute_gpu_2x4_aws.yaml
-
-  run:
-    timeout: 1800
-    script: python torch_local_mode_launcher.py
 
 # Reference: how to run a release test on the torchft Ray ML image variant.
 # The custom BYOD image is the core Ray CUDA image (py3.13) with the torchft ML
@@ -2742,12 +2775,36 @@
     timeout: 3600
     script: python example_algorithms/sac/halfcheetah_sac.py --num-learners=4 --num-env-runners=8 --stop-reward=1000.0 --as-release-test
 
+# --------------------------------------------------------------------------
+# RLlib - Weekly memory tests (multi-node)
+# --------------------------------------------------------------------------
+- name: rllib_footsies_appo_memory_multi_node
+  python: "3.11"
+  group: RLlib tests
+  working_dir: rllib_tests
+
+  frequency: weekly
+  team: rllib
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      # The ray-torch cu133 image already has everything Footsies needs.
+      type: torch-cu133
+    cluster_compute: multi_node_2x1gpu_2x16cpus.yaml
+
+  run:
+    timeout: 1500  # expected ~900 seconds
+    script: python footsies_appo_memory.py
+    wait_for_nodes:
+      num_nodes: 4
+
 ########################
 # Core Nightly Tests
 ########################
 
 - name: shuffle_100gb
-  python: "3.10"
+  python: "3.11"
   group: core-multi-test
   working_dir: nightly_tests
 
@@ -2774,7 +2831,7 @@
 
 
 - name: stress_test_placement_group
-  python: "3.10"
+  python: "3.11"
   group: core-multi-test
   working_dir: nightly_tests
   env: aws_perf
@@ -2800,7 +2857,7 @@
         cluster_compute: stress_tests/placement_group_tests_compute_gce.yaml
 
 - name: autoscaling_shuffle_1tb_1000_partitions
-  python: "3.10"
+  python: "3.11"
   group: core-multi-test
   working_dir: nightly_tests
 
@@ -2825,7 +2882,7 @@
         cluster_compute: shuffle/shuffle_compute_autoscaling_gce.yaml
 
 - name: microbenchmark
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   team: core
   frequency: nightly
@@ -2854,7 +2911,7 @@
       python: "3.12"
 
 - name: compiled_graphs
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   team: core
   frequency: manual
@@ -3019,7 +3076,7 @@
         cluster_compute: only_head_node_1gpu_64cpu_gce.yaml
 
 - name: stress_test_state_api_scale
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3072,7 +3129,7 @@
 
 
 - name: shuffle_20gb_with_state_api
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3100,7 +3157,7 @@
         cluster_compute: shuffle/shuffle_compute_single_gce.yaml
 
 - name: stress_test_many_tasks
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
   env: aws_perf
@@ -3145,7 +3202,7 @@
           cluster_compute: stress_tests/smoke_test_compute_gce.yaml
 
 - name: stress_test_dead_actors
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
   env: aws_perf
@@ -3193,7 +3250,7 @@
 # The full test is not stable, so run the smoke test only.
 # See https://github.com/ray-project/ray/issues/23244.
 - name: threaded_actors_stress_test
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3254,7 +3311,7 @@
 #         timeout: 600
 
 - name: stress_test_many_runtime_envs
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3283,7 +3340,7 @@
         frequency: manual
 
 - name: single_node_oom
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3317,7 +3374,7 @@
 
 
 - name: many_nodes_actor_test_on_v2
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: benchmarks
 
@@ -3361,7 +3418,7 @@
 #
 
 - name: pg_autoscaling_regression_test
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3385,7 +3442,7 @@
         cluster_compute: placement_group_tests/compute_gce.yaml
 
 - name: placement_group_performance_test
-  python: "3.10"
+  python: "3.11"
   group: core-daily-test
   working_dir: nightly_tests
 
@@ -3416,7 +3473,7 @@
 #########################
 
 - name: single_node
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3444,7 +3501,7 @@
         cluster_compute: single_node_gce.yaml
 
 - name: object_store
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3473,7 +3530,7 @@
         cluster_compute: object_store_gce.yaml
 
 - name: callback_throughput
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3497,7 +3554,7 @@
     - __suffix__: aws
 
 - name: small_objects
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3521,7 +3578,7 @@
     - __suffix__: aws
 
 - name: large_objects
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3545,7 +3602,7 @@
     - __suffix__: aws
 
 - name: many_actors
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3575,7 +3632,7 @@
         cluster_compute: distributed_gce.yaml
 
 - name: many_actors_smoke_test
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3596,7 +3653,7 @@
 
 
 - name: many_tasks
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3626,7 +3683,7 @@
         cluster_compute: distributed_gce.yaml
 
 - name: many_pgs
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3657,7 +3714,7 @@
 
 
 - name: many_pgs_smoke_test
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3678,7 +3735,7 @@
 
 
 - name: many_nodes
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3707,7 +3764,7 @@
         cluster_compute: many_nodes_gce.yaml
 
 - name: scheduling_test_many_0s_tasks_many_nodes
-  python: "3.10"
+  python: "3.11"
   group: core-scalability-test
   working_dir: benchmarks
 
@@ -3779,7 +3836,7 @@
 ##################
 
 - name: chaos_many_tasks_baseline
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3804,7 +3861,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_many_tasks_kill_raylet
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3830,7 +3887,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_many_tasks_terminate_instance
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3851,7 +3908,7 @@
     - __suffix__: aws
 
 - name: chaos_many_tasks_iptable_failure_injection
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3883,7 +3940,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_many_actors_baseline
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3908,7 +3965,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_many_actors_kill_raylet
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3934,7 +3991,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_many_actors_terminate_instance
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3955,7 +4012,7 @@
     - __suffix__: aws
 
 - name: chaos_many_actors_iptable_failure_injection
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -3987,7 +4044,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_streaming_generator_baseline
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4012,7 +4069,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_streaming_generator_kill_raylet
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4038,7 +4095,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_streaming_generator_terminate_instance
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4059,7 +4116,7 @@
     - __suffix__: aws
 
 - name: chaos_streaming_generator_iptable_failure_injection
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4091,7 +4148,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_object_ref_borrowing_baseline
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4116,7 +4173,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_object_ref_borrowing_kill_raylet
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4142,7 +4199,7 @@
         cluster_compute: chaos_test/compute_template_gce.yaml
 
 - name: chaos_object_ref_borrowing_terminate_instance
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4163,7 +4220,7 @@
     - __suffix__: aws
 
 - name: chaos_object_ref_borrowing_iptable_failure_injection
-  python: "3.10"
+  python: "3.11"
   group: core-nightly-test
   working_dir: nightly_tests
 
@@ -4226,7 +4283,7 @@
         cluster_compute: agent_stress_compute_gce.yaml
 
 - name: azure_cluster_launcher
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
   # TODO: the test seems to be leaking resources, and will
@@ -4239,18 +4296,18 @@
     cluster_compute: azure/tests/azure_compute.yaml
   run:
     timeout: 2400
-    script: bash release/azure_docker_login.sh && python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10
+    script: bash release/azure_docker_login.sh && python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10 --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10
+        script: RAY_UP_enable_autoscaler_v2=0 python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10 --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10
+        script: RAY_UP_enable_autoscaler_v2=1 python -I launch_and_verify_cluster.py azure/tests/azure-cluster.yaml --num-expected-nodes 3 --retries 10 --wheel-override commit
 
 - name: aws_cluster_launcher
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4262,18 +4319,18 @@
 
   run:
     timeout: 2400
-    script: python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10
+    script: python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10
+        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10
+        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --wheel-override commit
 
 - name: aws_cluster_launcher_nightly_image
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4295,7 +4352,7 @@
         script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override nightly
 
 - name: aws_cluster_launcher_latest_image
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4306,18 +4363,18 @@
 
   run:
     timeout: 2400
-    script: python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest
+    script: python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/tests/aws_cluster.yaml --num-expected-nodes 2 --retries 10 --docker-override latest --wheel-override commit
 
 - name: aws_cluster_launcher_release_image
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4340,7 +4397,7 @@
 
 
 - name: aws_cluster_launcher_minimal
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4351,18 +4408,18 @@
 
   run:
     timeout: 1200
-    script: python launch_and_verify_cluster.py aws/example-minimal.yaml
+    script: python launch_and_verify_cluster.py aws/example-minimal.yaml --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/example-minimal.yaml
+        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/example-minimal.yaml --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/example-minimal.yaml
+        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/example-minimal.yaml --wheel-override commit
 
 - name: aws_cluster_launcher_full
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4373,18 +4430,18 @@
 
   run:
     timeout: 3000
-    script: python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest
+    script: python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=0 python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=1 python launch_and_verify_cluster.py aws/example-full.yaml --num-expected-nodes 2 --retries 20 --docker-override latest --wheel-override commit
 
 - name: gcp_cluster_launcher_minimal
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4396,18 +4453,18 @@
 
   run:
     timeout: 1200
-    script: python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml
+    script: python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml
+        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml
+        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-minimal-pinned.yaml --wheel-override commit
 
 - name: gcp_cluster_launcher_full
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4419,15 +4476,15 @@
 
   run:
     timeout: 4800
-    script: python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30
+    script: python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30 --docker-override latest --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30 --docker-override latest --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30 --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 30 --docker-override latest --wheel-override commit
 
 - name: gcp_cluster_launcher_latest_image
   group: cluster-launcher-test
@@ -4441,18 +4498,18 @@
 
   run:
     timeout: 3600
-    script: python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest
+    script: python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest
+        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override latest --wheel-override commit
 
 - name: gcp_cluster_launcher_nightly_image
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4475,7 +4532,7 @@
         script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override nightly
 
 - name: gcp_cluster_launcher_release_image
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4498,7 +4555,7 @@
         script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-full.yaml --num-expected-nodes 2 --retries 20  --docker-override commit
 
 - name: gcp_cluster_launcher_gpu_docker
-  python: "3.10"
+  python: "3.11"
   group: cluster-launcher-test
   working_dir: ../python/ray/autoscaler/
 
@@ -4510,18 +4567,18 @@
 
   run:
     timeout: 1200
-    script: python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml
+    script: python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml --docker-override latest-gpu --wheel-override commit
 
   variations:
     - __suffix__: v1
       run:
-        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml
+        script: RAY_UP_enable_autoscaler_v2=0 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml --docker-override latest-gpu --wheel-override commit
     - __suffix__: v2
       run:
-        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml
+        script: RAY_UP_enable_autoscaler_v2=1 RAY_TRIM_AUTOSCALER_SSH_KEYS=1 python launch_and_verify_cluster.py gcp/example-gpu-docker.yaml --docker-override latest-gpu --wheel-override commit
 
 - name: autoscaler_aws
-  python: "3.10"
+  python: "3.11"
   group: autoscaler-test
   working_dir: autoscaling_tests
 
@@ -5431,7 +5488,27 @@
     timeout: 7200
     prepare: pip install --no-deps source/llm/doc_code/serve/custom_vllm
     prepare_timeout: 300
-    script: pytest -vs test_llm_examples.py -m "not requires_2GPU and not requires_4GPU"
+    script: pytest -vs test_llm_examples.py -m "not requires_2GPU and not requires_4GPU and not sglang"
+
+- name: llm_doc_sglang_tests
+  frequency: nightly
+  python: "3.12"
+  group: llm-doc
+  team: llm
+  working_dir: "//doc"
+
+  cluster:
+    byod:
+      type: llm-cu130
+      post_build_script: byod_llm_sglang_test.sh
+    anyscale_sdk_2026: true
+    cloud_id: cld_82np1njz31y9lwk56mc2xcc23x
+    project_id: prj_69fd51u496ygpnaza62xsmis64
+    cluster_compute: ../release/llm_tests/cluster_compute/1xh100.yaml
+
+  run:
+    timeout: 3600
+    script: pytest -vs test_llm_examples.py -m "sglang"
 
 - name: llm_doc_2GPU_tests
   frequency: nightly
@@ -5598,7 +5675,7 @@
 
 - name: video_analysis_pipeline  # do not use dashes (regex sensitive)
   frequency: weekly
-  python: "3.10"
+  python: "3.11"
   group: ray-examples
   team: serve
   working_dir: //doc/source/serve/tutorials/video-analysis

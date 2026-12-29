@@ -21,7 +21,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PYTHONS = [(3, 10), (3, 11), (3, 12), (3, 13), (3, 14)]
+SUPPORTED_PYTHONS = [(3, 10), (3, 11), (3, 12), (3, 13), (3, 14), (3, 15)]
 # When the bazel version is updated, make sure to update it
 # in WORKSPACE file as well.
 
@@ -239,7 +239,7 @@ if setup_spec.type == SetupType.RAY:
 
     setup_spec.extras = {
         "cgraph": [
-            "cupy-cuda12x; sys_platform != 'darwin'",
+            "cupy-cuda12x; sys_platform != 'darwin' and python_version < '3.15'",
         ],
         "client": [
             # The Ray client needs a specific range of gRPC to work:
@@ -331,9 +331,9 @@ if setup_spec.type == SetupType.RAY:
     setup_spec.extras["cpp"] = ["ray-cpp==" + setup_spec.version]
 
     setup_spec.extras["rllib"] = setup_spec.extras["tune"] + [
-        "dm_tree",
+        "optree>=0.12.0",
         "gymnasium==1.2.2",
-        "lz4",
+        "lz4; python_version < '3.15'",
         "ormsgpack>=1.7.0",
         "pyyaml",
         "scipy",
@@ -385,9 +385,9 @@ if setup_spec.type == SetupType.RAY:
     setup_spec.extras["llm"] = list(
         set(
             [
-                "vllm[audio]==0.33.0",
-                "nixl==1.5.0",
-                "nixl-cu13==1.5.0",
+                "vllm[audio]==0.34.0",
+                "nixl==1.5.2",
+                "nixl-cu13==1.5.2",
                 "jsonref>=1.1.0",
                 "jsonschema",
                 "ninja",
@@ -759,6 +759,7 @@ if __name__ == "__main__":
             "Programming Language :: Python :: 3.12",
             "Programming Language :: Python :: 3.13",
             "Programming Language :: Python :: 3.14",
+            "Programming Language :: Python :: 3.15",
         ],
         packages=setup_spec.get_packages(),
         cmdclass=cmdclass,

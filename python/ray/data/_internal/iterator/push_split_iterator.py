@@ -11,7 +11,6 @@ import threading
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Any,
     Dict,
     Iterator,
     List,
@@ -23,13 +22,13 @@ from typing import (
 
 import ray
 from ray.data._internal.block_batching.interfaces import ResolvedBlock
-from ray.data._internal.block_batching.iter_batches import BatchIterator
 from ray.data._internal.iterator.push_split_coordinator import (
     PushSplitCoordinator,
     ReceiverKey,
     _BlockPush,
     _EndOfEpoch,
     _ExecutorError,
+    _LostBlock,
     _SequencedItem,
 )
 from ray.data._internal.stats import DatasetStats
@@ -54,7 +53,7 @@ class _BlockDelivery:
     num_rows: int
 
 
-_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError]
+_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError, _LostBlock]
 
 
 def streaming_split_push_based(
@@ -159,7 +158,11 @@ class _PushReceiver:
                 self.reorder_pending = {}
             self.reorder_pending[seq] = queue_item
             while self.reorder_next_seq in self.reorder_pending:
-                self.queue.put(self.reorder_pending.pop(self.reorder_next_seq))
+                released = self.reorder_pending.pop(self.reorder_next_seq)
+                # A lost block only fills its seq. Its replacement arrives later
+                # under a new seq.
+                if not isinstance(released, _LostBlock):
+                    self.queue.put(released)
                 self.reorder_next_seq += 1
 
     def deliver_error(self, epoch_id: int, error: _ExecutorError) -> None:
@@ -201,24 +204,6 @@ class PushSplitReceiverMixin:
         # None for stale deliveries; see _push_split_deliver.
         if receiver is not None:
             receiver.deliver_error(epoch_id, error)
-
-
-class _MaterializedBatchIterator(BatchIterator):
-    """BatchIterator over already-materialized blocks: skips the ref-level
-    prefetch/resolve stages, inherits everything else unchanged."""
-
-    def __init__(self, blocks: Iterator[ResolvedBlock], **kwargs):
-        # BatchIterator stores its input and hands it to _pipeline, which
-        # this class overrides to consume blocks instead of RefBundles.
-        super().__init__(cast(Any, blocks), **kwargs)
-
-    def _pipeline(self, ref_bundles: Iterator[Any]):
-        batch_iter = self._blocks_to_batches(ref_bundles)
-        batch_iter = self._format_batches(batch_iter)
-        if self._preserve_order:
-            batch_iter = self._restore_original_batch_order(batch_iter)
-        batch_iter = self._finalize_batches(batch_iter)
-        yield from batch_iter
 
 
 class PushBasedDataIterator(DataIterator):
@@ -293,22 +278,34 @@ class PushBasedDataIterator(DataIterator):
                 "from a background thread (as Ray Train does) or give the "
                 "actor max_concurrency > 1."
             )
-        if self._checkpointer is not None:
-            raise NotImplementedError(
-                "Data checkpointing isn't supported for push-based streaming "
-                "splits yet."
-            )
         # Capture the prefetch window before iteration starts; _iter_blocks
         # reads it lazily on its first next().
         self._prefetch_batches = batch_iterator_kwargs.get("prefetch_batches", 1)
         self._prefetch_batch_size = batch_iterator_kwargs.get("batch_size")
         dataset_tags = self._get_dataset_tag()
-        batch_iterator = _MaterializedBatchIterator(
-            self._iter_blocks(),
-            stats=self._iter_stats,
-            dataset_tags=dataset_tags,
-            **batch_iterator_kwargs,
+        # Lazy import: this module loads with ``import ray.train``, and the
+        # batch iterator module loads ``ray.data.checkpoint`` submodules that
+        # Ray otherwise loads only when a dataset has a checkpoint config.
+        from ray.data._internal.iterator.push_split_batch_iterator import (
+            _MaterializedBatchIterator,
+            _MaterializedCheckpointingBatchIterator,
         )
+
+        if self._checkpointer is not None:
+            batch_iterator = _MaterializedCheckpointingBatchIterator(
+                self._iter_blocks(),
+                checkpointer=self._checkpointer,
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
+        else:
+            batch_iterator = _MaterializedBatchIterator(
+                self._iter_blocks(),
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
         return _BatchSource(batch_iterator, self._iter_stats, None, dataset_tags)
 
     def _iter_blocks(self) -> Iterator[ResolvedBlock]:

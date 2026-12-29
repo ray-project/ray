@@ -85,9 +85,9 @@ def test_build_anyscale_custom_byod_image() -> None:
         assert (" ".join(cmds[0])).startswith(
             "docker build --progress=plain . "
             "--build-arg BASE_IMAGE=029272617770.dkr.ecr.us-west-2."
-            "amazonaws.com/anyscale/ray:a1b2c3d4-py310-cpu "
+            "amazonaws.com/anyscale/ray:a1b2c3d4-py311-cpu "
             "-t 029272617770.dkr.ecr.us-west-2."
-            "amazonaws.com/anyscale/ray:a1b2c3d4-py310-cpu-"
+            "amazonaws.com/anyscale/ray:a1b2c3d4-py311-cpu-"
         )
 
 
@@ -116,10 +116,10 @@ def test_build_anyscale_base_byod_images() -> None:
                 # This is a duplicate of the default.
                 name="aws",
                 env="aws",
-                python="3.10",
+                python="3.11",
                 cluster={"byod": {"type": "cpu"}},
             ),
-            Test(name="aws", env="aws", python="3.11", cluster={"byod": {}}),
+            Test(name="aws", env="aws", python="3.12", cluster={"byod": {}}),
             Test(name="aws", env="aws", cluster={"byod": {"type": "cu121"}}),
             Test(
                 name="aws",
@@ -141,12 +141,12 @@ def test_build_anyscale_base_byod_images() -> None:
         # Base images are always from AWS ECR (see get_anyscale_base_byod_image),
         # so GCE and AWS CPU tests resolve to the same image (6 unique, not 7).
         assert set(images) == {
-            f"{aws_cr}/anyscale/ray:a1b2c3d4-py310-cpu",
+            f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cpu",
             f"{aws_cr}/anyscale/ray:a1b2c3d4-py310-cu116",
-            f"{aws_cr}/anyscale/ray:a1b2c3d4-py310-cu121",
+            f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cu121",
             f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cu118",
             f"{aws_cr}/anyscale/ray-torch:a1b2c3d4-py311-cu128",
-            f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cpu",
+            f"{aws_cr}/anyscale/ray:a1b2c3d4-py312-cpu",
         }
 
 
@@ -162,7 +162,7 @@ def test_get_anyscale_base_byod_image_always_uses_aws_ecr() -> None:
             "RAYCI_BUILD_ID": "a1b2c3d4",
         },
     ):
-        expected_cpu = f"{aws_cr}/anyscale/ray:a1b2c3d4-py310-cpu"
+        expected_cpu = f"{aws_cr}/anyscale/ray:a1b2c3d4-py311-cpu"
         for env in ("aws", "gce", "azure", "kuberay"):
             test = Test(name="t", env=env, cluster={"byod": {}})
             assert test.get_anyscale_base_byod_image() == expected_cpu, env
@@ -191,7 +191,7 @@ def test_get_anyscale_base_byod_image_always_uses_aws_ecr() -> None:
             cluster={"byod": {"type": "gpu-cu130"}, "ray_version": "2.50.0"},
         )
         assert versioned_cpu_test.get_anyscale_base_byod_image() == (
-            "anyscale/ray:2.50.0-py310-cpu"
+            "anyscale/ray:2.50.0-py311-cpu"
         )
         assert versioned_gpu_test.get_anyscale_base_byod_image() == (
             "anyscale/ray:2.50.0-py312-cu130"

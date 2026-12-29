@@ -67,20 +67,20 @@ def mock_deployment_state_manager(
 
         def create_deployment_state_manager(
             actor_names=None,
-            placement_group_names=None,
+            live_pg_names_by_id=None,
             create_placement_group_fn_override=None,
         ):
             if actor_names is None:
                 actor_names = []
 
-            if placement_group_names is None:
-                placement_group_names = []
+            if live_pg_names_by_id is None:
+                live_pg_names_by_id = {}
 
             return DeploymentStateManager(
                 kv_store,
                 mock_long_poll,
                 actor_names,
-                placement_group_names,
+                live_pg_names_by_id,
                 cluster_node_info_cache,
                 autoscaling_state_manager,
                 head_node_id_override="fake-head-node-id",

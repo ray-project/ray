@@ -1638,6 +1638,10 @@ class NodeKillerBase(ResourceKillerActor):
             # Collect nodes to kill, limited by batch size.
             for candidate in candidates[: self.batch_size_to_kill]:
                 nodes_to_kill.append(_resource_from_node_info(candidate))
+            if not nodes_to_kill:
+                # Without an await, this loop would block the actor's event loop,
+                # so stop_run could never run.
+                await asyncio.sleep(1)
 
         return nodes_to_kill
 
