@@ -255,7 +255,12 @@ class FileStreamReader(Reader[FileManifest], ABC):
     def _fill_missing_planned_columns(
         self, table: pa.Table, wanted: Optional[Set[str]]
     ) -> pa.Table:
-        """Null-fill planned columns this file's path lacks, in schema order."""
+        """Null-fill planned columns this file's path lacks, in schema order.
+
+        Columns the schema doesn't plan come first. They are data columns of a
+        format whose columns come from the file, as XML's do, so they stay
+        ahead of the partition and synthesized columns, as in other readers.
+        """
         schema = self._schema
         if schema is None:
             return table
@@ -268,7 +273,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
             table = table.append_column(field.name, pa.nulls(num_rows, type=field.type))
         planned = [name for name in schema.names if name in table.column_names]
         extra = [name for name in table.column_names if name not in schema.names]
-        return table.select(planned + extra)
+        return table.select(extra + planned)
 
     def _append_partition_columns(
         self, table: pa.Table, path: str, wanted: Optional[Set[str]]
