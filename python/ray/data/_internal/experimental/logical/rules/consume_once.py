@@ -27,7 +27,7 @@ __all__ = ["ConfigureConsumeOnceOutputs"]
 class ConfigureConsumeOnceOutputs(Rule):
     """Mark the actor-only ops whose outputs Ray Core should move into their
     consumer (produce them with ``_consume_once=True``), and mark that consumer
-    so its pool withdraws moved inputs from the producer at submit time.
+    so its pool counts its inputs against its own object store budget.
 
     A no-op unless the plan's DataContext enables both the actor-only backend
     and move (``actor_backend_move_enabled``).
