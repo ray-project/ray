@@ -1019,9 +1019,9 @@ class BottleneckObserver:
             start, end = history[0], history[-1]
             if end.t - start.t < self._long_window_s:
                 continue
-            shares[op] = (end.no_input_ready_s - start.no_input_ready_s) / (
-                end.t - start.t
-            )
+            share = (end.no_input_ready_s - start.no_input_ready_s) / (end.t - start.t)
+            # The two durations come from separate clock reads.
+            shares[op] = min(1.0, share)
         return shares
 
     def tick(self) -> Snapshot["EAPMO"]:
