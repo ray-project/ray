@@ -27,6 +27,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TOKEN_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
     RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S,
+    SCORING_WEIGHT_KWARG_ENV,
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
     SESSION_AFFINITY_MODE,
@@ -50,6 +51,11 @@ _REPLICA_SYNC_BIND_ATTEMPTS = 3
 # Backoff bounds for retrying a failed endpoint update.
 _ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
 _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
+
+# Status codes of the selection service's errors for booking a request that is
+# already booked, and for freeing one that isn't booked.
+_ALREADY_BOOKED_STATUS_CODE = 409
+_NOT_BOOKED_STATUS_CODE = 404
 
 
 @contextlib.contextmanager
@@ -649,7 +655,7 @@ class KVTokenTracker:
             "lora_name": lora_name,
             "session_id": session_id,
         }
-        reserve = asyncio.ensure_future(self._svc.select_and_reserve(request))
+        reserve = asyncio.ensure_future(self._select_and_reserve(request))
         try:
             selection = await asyncio.shield(reserve)
         except asyncio.CancelledError:
@@ -666,6 +672,21 @@ class KVTokenTracker:
             "effective_prefill_tokens": selection["effective_prefill_tokens"],
         }
 
+    async def _select_and_reserve(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Pick a worker for ``request`` and book the request on it.
+
+        Serve asks for another pick when the first one can't take the request,
+        for example because that replica died. The request is still booked on
+        the first pick, so move its booking to the new one.
+        """
+        try:
+            return await self._svc.select_and_reserve(request)
+        except Exception as e:
+            if getattr(e, "status_code", None) != _ALREADY_BOOKED_STATUS_CODE:
+                raise
+        await self._free_reservation(request["selection_id"])
+        return await self._svc.select_and_reserve(request)
+
     async def _free_abandoned_reservation(
         self, request_id: str, reserve: "asyncio.Future"
     ) -> None:
@@ -676,11 +697,23 @@ class KVTokenTracker:
             return  # The selection failed, so nothing was booked.
         # Assumes request ids are unique among in-flight requests, so freeing by
         # id can't release a later request's booking that reused this id.
+        await self._free_reservation(request_id)
+
+    def release_request(self, request_id: str) -> None:
+        """Free ``request_id``'s booking without waiting. For a request the
+        engine may never report, e.g. one that failed before reaching it."""
+        self._schedule(self._free_reservation(request_id))
+
+    async def _free_reservation(self, request_id: str) -> None:
         try:
             await self._svc.free_reservation(request_id)
-        except Exception:
+        except Exception as e:
+            # The engine reported the request, another path freed it first, or
+            # the booking expired.
+            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
+                return
             logger.warning(
-                "Failed to free the reservation of abandoned request %s.",
+                "Failed to free the reservation of request %s.",
                 request_id,
                 exc_info=True,
             )
@@ -692,6 +725,19 @@ _KV_TOKEN_TRACKERS: Dict[DeploymentID, "KVTokenTracker"] = {}
 
 def get_kv_token_tracker(deployment_id: DeploymentID) -> Optional["KVTokenTracker"]:
     return _KV_TOKEN_TRACKERS.get(deployment_id)
+
+
+def get_selection_svc_env(
+    router_kwargs: Dict[str, Any], stage_env: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    """The DYN_ROUTER_* config of a deployment's selection service: its P/D
+    stage's defaults, overridden by the scoring weights in its
+    request_router_kwargs."""
+    env = dict(stage_env or {})
+    for kwarg, name in SCORING_WEIGHT_KWARG_ENV.items():
+        if router_kwargs.get(kwarg) is not None:
+            env[name] = str(router_kwargs[kwarg])
+    return env
 
 
 def build_kv_token_tracker(
@@ -718,7 +764,7 @@ def build_kv_token_tracker(
             KV_INDEXER_THREADS_KEY, DEFAULT_KV_INDEXER_THREADS
         ),
         serve_deployment_id=serve_deployment_id,
-        selection_svc_env=selection_svc_env,
+        selection_svc_env=get_selection_svc_env(router_kwargs, selection_svc_env),
     )
     _KV_TOKEN_TRACKERS[serve_deployment_id] = tracker
     return tracker

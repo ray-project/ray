@@ -53,6 +53,7 @@ torch-geometric==2.5.3
 
 cupy-cuda12x==13.6.0; sys_platform != 'darwin' and python_version < '3.14'
 cupy-cuda12x==14.0.1; sys_platform != 'darwin' and python_version >= '3.14' and python_version < '3.15'
+cupy-cuda12x==14.3.0; sys_platform != 'darwin' and python_version >= '3.15'
 
 # Keep JAX version consistent with dl-gpu-requirements.txt
 jax==0.4.33; sys_platform != 'darwin' and python_version < '3.14'

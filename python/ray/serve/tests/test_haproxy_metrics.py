@@ -11,6 +11,7 @@ lives in the integration suite alongside `test_haproxy_api.py`.
 import asyncio
 import os
 import socket as stdlib_socket
+import stat
 import tempfile
 from typing import Optional
 
@@ -888,8 +889,9 @@ async def test_start_polls_and_binds_dgram_reader(tmp_path) -> None:
     )
     try:
         assert attach_task is not None
-        await attach_task  # bind completes; makedirs created the parent dir
+        await attach_task  # bind completes; the parent dir was created
         assert sock_path.exists()
+        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
         assert collector._node_metrics_task is not None
     finally:
         collector.close()

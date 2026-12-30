@@ -84,8 +84,11 @@ fi
 # locks, so leave it untouched.
 if [[ ("${IMAGE_TYPE}" == "ray" || "${IMAGE_TYPE}" == "ray-torch") && "${PLATFORM}" == cu13* ]]; then
     # cupy-cuda13x 13.6.0 ships wheels only up to cp313, so py3.14 needs 14.0.1
-    # (the first cu13 build with a cp314 wheel). Keep py3.10-3.13 on 13.6.0.
-    if [[ "${PYTHON_VERSION}" == "3.14" ]]; then
+    # (the first cu13 build with a cp314 wheel) and py3.15 needs 14.3.0 (the
+    # first with a cp315 wheel). Keep py3.10-3.13 on 13.6.0.
+    if [[ "${PYTHON_VERSION}" == "3.15" ]]; then
+        CUPY_CUDA13X_VERSION="14.3.0"
+    elif [[ "${PYTHON_VERSION}" == "3.14" ]]; then
         CUPY_CUDA13X_VERSION="14.0.1"
     else
         CUPY_CUDA13X_VERSION="13.6.0"

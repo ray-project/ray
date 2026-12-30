@@ -244,6 +244,17 @@ When HAProxy mode is enabled:
 
 HAProxy must be available on every node that runs a Serve proxy. On Linux, `pip install "ray[serve]"` installs the [`ray-haproxy`](https://pypi.org/project/ray-haproxy/) package, which ships a prebuilt HAProxy binary that Serve uses automatically. To use a different binary, set `RAY_SERVE_HAPROXY_BINARY_PATH` to its absolute path.
 
+#### Runtime directory permissions
+
+Serve keeps HAProxy's configuration, Lua scripts and sockets under `/tmp/haproxy-serve/<node_id>/` by default, and refuses to start HAProxy if another user could alter them:
+
+- The runtime directory, and any configuration files already in it, must be owned by the user running Ray and must not be group- or world-writable. Serve creates new directories with mode `0700` and new files with mode `0600`.
+- Every directory above it must be owned by that user or by root. A directory that other users can write to, such as `/tmp`, must have the sticky bit set.
+- If Serve rejects an existing HAProxy runtime directory with `Refusing to use ... for HAProxy runtime files`, for example after an upgrade on a host whose umask is `002`, stop the affected Serve processes and recreate the dedicated HAProxy runtime directory. Changing its permissions isn't enough, because its contents may already have been modified.
+- If the rejected path is a shared ancestor such as `/tmp`, correct its permissions or configure an alternative secure runtime location with the `RAY_SERVE_HAPROXY_*` path variables. Don't remove shared system directories.
+- A Kubernetes volume mounted at `/tmp` must have suitable permissions before Serve starts. An `emptyDir` is world-writable without the sticky bit by default.
+- HAProxy starts with only `PATH`, `LD_LIBRARY_PATH` and `TZ` from the environment. A custom binary set with `RAY_SERVE_HAPROXY_BINARY_PATH` can't rely on other variables.
+
 #### Enabling HAProxy
 
 Set the `RAY_SERVE_ENABLE_HA_PROXY` environment variable to `1` on all nodes before starting Ray:
