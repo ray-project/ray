@@ -192,6 +192,7 @@ ray_cc_test(
     srcs = ["lease_policy_test.cc"],
     tags = ["team:core"],
     deps = [
+        "//src/ray/common:constants",
         "//src/ray/core_worker:lease_policy",
     ],
 )
