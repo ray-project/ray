@@ -80,9 +80,12 @@ def decode_video(
     Args:
         source: The encoded video: ``bytes`` (for example a row of
             :func:`~ray.data.read_binary_files`), a local file path, or a
-            seekable binary file object. The decoder reads the whole video
-            once when it opens, to index its frames exactly, so a time window
-            saves decoding but not reading.
+            seekable binary file object. Without a time window, the decoder
+            reads the whole video once when it opens, to index its frames
+            exactly. With one, it reads only the header and the frames around
+            the window if the header shows a constant frame rate, as in most
+            MP4; otherwise, as for variable frame rate video, MKV or MPEG-TS,
+            it reads the whole video too.
         device: Where to decode: ``"cuda"`` (the default) for the GPU's video
             decoder, or ``"cpu"``. All returned tensors are on this device.
         fps: If specified, keep about this many frames per second: every
@@ -134,24 +137,46 @@ def decode_video(
             f"`end_seconds` ({end_seconds})."
         )
 
-    decoder = video_decode.open_decoder(source, device=device)
+    windowed = start_seconds is not None or end_seconds is not None
     # Without `resize`, the result holds every frame it keeps at full size, so
     # decode in one batch and skip the copy that joining batches makes. A time
     # window with `fps` decodes every frame in the window and keeps only some,
     # so it still decodes in small batches.
-    windowed = start_seconds is not None or end_seconds is not None
     one_batch = resize is None and not (fps and windowed)
-    batches = list(
-        video_decode.iter_frames(
-            decoder,
-            fps=fps,
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-            resize=resize,
-            include_timestamps=include_timestamps,
-            frames_per_batch=max(1, len(decoder)) if one_batch else None,
+
+    def decode(decoder, check_positions=False):
+        return list(
+            video_decode.iter_frames(
+                decoder,
+                fps=fps,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                resize=resize,
+                include_timestamps=include_timestamps,
+                frames_per_batch=max(1, len(decoder)) if one_batch else None,
+                check_positions=check_positions,
+            )
         )
-    )
+
+    def open_and_decode():
+        if windowed:
+            # Approximate seek mode doesn't read the whole video to index it.
+            # It's kept only if the frames come back where their indices put
+            # them.
+            decoder = video_decode.open_decoder(
+                source, device=device, seek_mode="approximate"
+            )
+            if video_decode.seeks_like_exact_mode(decoder):
+                try:
+                    return decoder, decode(decoder, check_positions=True)
+                except video_decode.SeekMissedError:
+                    pass
+            if hasattr(source, "seek"):
+                source.seek(0)
+        decoder = video_decode.open_decoder(source, device=device)
+        return decoder, decode(decoder)
+
+    decoder, batches = open_and_decode()
     if not batches:
         return video_decode.empty_frames(
             decoder, resize=resize, include_timestamps=include_timestamps
