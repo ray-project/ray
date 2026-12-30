@@ -2,6 +2,8 @@ import os
 from copy import deepcopy
 from typing import Any, Dict, Optional
 
+from ray.serve._private.constants import RAY_SERVE_GRPC_MAX_MESSAGE_SIZE
+
 ALLOW_NEW_PLACEMENT_GROUPS_IN_DEPLOYMENT = int(
     os.getenv("RAYLLM_ALLOW_NEW_PLACEMENT_GROUPS_IN_DEPLOYMENT", "1")
 )
@@ -80,6 +82,8 @@ CORS_ALLOWED_ORIGINS = [
 _RAY_SERVE_LLM_REPLICA_ENV_DEFAULTS = {
     "RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD": "0",
     "RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP": "0",
+    # Serve's default of 4 MiB is too small for base64 images and large embeddings.
+    "RAY_SERVE_REPLICA_GRPC_MAX_MESSAGE_LENGTH": str(RAY_SERVE_GRPC_MAX_MESSAGE_SIZE),
 }
 
 
