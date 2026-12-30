@@ -178,6 +178,19 @@ class TestReadImages:
         with pytest.raises(ValueError):
             ray.data.read_images(paths=file.name).materialize()
 
+    def test_truncated_image_error_names_the_file(
+        self, ray_start_regular_shared, tmp_path
+    ):
+        good, bad = tmp_path / "good.jpg", tmp_path / "bad.jpg"
+        pixels = np.random.default_rng(0).integers(256, size=(64, 64, 3), dtype="uint8")
+        Image.fromarray(pixels).save(good)
+        bad.write_bytes(good.read_bytes()[: good.stat().st_size // 2])
+
+        # Pillow opens the file and fails only when it decodes the pixels.
+        with pytest.raises(OSError, match="truncated") as exc_info:
+            ray.data.read_images([str(good), str(bad)]).materialize()
+        assert f"Failed to read {bad}" in str(exc_info.value)
+
     def test_disallowed_format_not_decoded(ray_start_regular_shared, tmp_path):
         # EPS bytes named `.jpg`. PIL selects a plugin by file signature, not
         # extension, and the EPS plugin shells out to Ghostscript. The reader

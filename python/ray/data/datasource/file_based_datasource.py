@@ -331,7 +331,7 @@ class FileBasedDatasource(Datasource):
 
                 for block in iterate_with_retry(
                     open_and_read_stream,
-                    description="read stream iteratively",
+                    description=f"read {read_path}",
                     match=self._data_context.retried_io_errors,
                     max_attempts=self._data_context.io_retry_max_attempts,
                 ):
