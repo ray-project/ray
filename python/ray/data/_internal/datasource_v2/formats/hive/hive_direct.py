@@ -44,9 +44,11 @@ from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
 from ray.data._internal.datasource_v2.formats.hive.hive_orc import (
     ORC_FORMAT,
     apply_orc_settings,
+    has_unsupported_orc_mapping,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_parquet import (
     PARQUET_FORMAT,
+    has_unsupported_parquet_mapping,
     validate_parquet_settings,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
@@ -103,6 +105,30 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
             connection.close()
 
 
+def _resolve_file_format(
+    details: Dict[str, str],
+    table_properties: Dict[str, str],
+    serde_properties: Dict[str, str],
+) -> str:
+    """Identify the format by its InputFormat/SerDe pair, independent of provider."""
+    provider = table_properties.get("spark.sql.sources.provider", "hive").lower()
+    if provider not in ("hive", "parquet", "orc"):
+        raise ValueError("Hive direct-read does not support this table provider")
+    file_format = _FORMATS.get(
+        (details.get("InputFormat:", ""), details.get("SerDe Library:", ""))
+    )
+    # Both namespaces can contain mapping options from a different format.
+    if any(
+        has_unsupported_parquet_mapping(properties)
+        or has_unsupported_orc_mapping(properties, file_format)
+        for properties in (table_properties, serde_properties)
+    ):
+        raise ValueError("Hive direct-read does not support positional column access")
+    if file_format is None:
+        raise ValueError("Hive direct-read requires a supported Parquet or ORC SerDe")
+    return file_format
+
+
 def _parse_file_table(rows: List[Tuple[Any, ...]]) -> HiveFileTable:
     metadata = parse_describe_formatted(rows)
     columns = metadata.columns
@@ -120,25 +146,7 @@ def _parse_file_table(rows: List[Tuple[Any, ...]]) -> HiveFileTable:
         "table_type", ""
     ).lower() in ("iceberg", "delta", "hudi"):
         raise ValueError("Hive table formats require their dedicated reader")
-    provider = table_properties.get("spark.sql.sources.provider", "hive").lower()
-    if provider not in ("hive", "parquet", "orc"):
-        raise ValueError("Hive direct-read does not support this table provider")
-    file_format = _FORMATS.get(
-        (details.get("InputFormat:", ""), details.get("SerDe Library:", ""))
-    )
-    positional_options = ("parquet.column.index.access",)
-    if file_format != "orc":
-        positional_options += ("orc.force.positional.evolution",)
-    for option in positional_options:
-        if any(
-            properties.get(option, "false").lower() != "false"
-            for properties in (table_properties, serde_properties)
-        ):
-            raise ValueError(
-                "Hive direct-read does not support positional column access"
-            )
-    if file_format is None:
-        raise ValueError("Hive direct-read requires a supported Parquet or ORC SerDe")
+    file_format = _resolve_file_format(details, table_properties, serde_properties)
     location = details.get("Location:")
     if not location or not columns:
         raise ValueError("Hive direct-read requires a location and complete schema")

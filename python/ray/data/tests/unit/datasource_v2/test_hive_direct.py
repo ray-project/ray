@@ -125,19 +125,44 @@ def test_serde_transactional_key_is_not_a_table_transaction_flag():
     assert _parse_file_table(rows).file_format == "parquet"
 
 
-@pytest.mark.parametrize("section", ["table", "serde"])
-def test_positional_options_are_checked_in_both_namespaces(section):
-    rows = _metadata(
-        properties={"parquet.column.index.access": str(section == "table")}
-    )
+@pytest.mark.parametrize(
+    "file_format,option,section",
+    [
+        pytest.param("parquet", "parquet.column.index.access", "table", id="table"),
+        pytest.param("parquet", "parquet.column.index.access", "serde", id="serde"),
+        pytest.param(
+            "orc", "parquet.column.index.access", "table", id="parquet_on_orc"
+        ),
+        pytest.param(
+            "parquet", "orc.force.positional.evolution", "serde", id="orc_on_parquet"
+        ),
+    ],
+)
+def test_positional_options_are_checked_in_both_namespaces(
+    file_format, option, section
+):
+    rows = _metadata(file_format, properties={option: str(section == "table")})
     rows.extend(
         [
             ("Storage Desc Params:", None, None),
-            ("", "parquet.column.index.access", str(section == "serde")),
+            ("", option, str(section == "serde")),
         ]
     )
     with pytest.raises(ValueError, match="positional"):
         _parse_file_table(rows)
+
+
+def test_parquet_provider_does_not_override_orc_format_or_mapping():
+    rows = _metadata(
+        "orc",
+        properties={
+            "spark.sql.sources.provider": "parquet",
+            "orc.force.positional.evolution": "true",
+        },
+    )
+    table = _parse_file_table(rows)
+    assert table.file_format == "orc"
+    assert not table.force_positional_evolution
 
 
 @pytest.mark.parametrize(
