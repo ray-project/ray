@@ -21,6 +21,7 @@ from ray.rllib.utils.metrics import (
     ENV_RUNNER_RESULTS,
     EPISODE_RETURN_MEAN,
     EVALUATION_RESULTS,
+    NUM_EPISODES,
 )
 from ray.tune.registry import register_env
 
@@ -830,6 +831,52 @@ class TestEnvRunnerFailures(unittest.TestCase):
         # Only 1 successful restore, since EnvRunner 2 is stuck in indefinite init
         # and can not be properly restored.
         self.assertEqual(algo.env_runner_group.num_remote_worker_restarts(), 1)
+
+    def test_eval_continues_without_dead_env_runner(self):
+        """Tests whether the other eval EnvRunners do the work of a dead one."""
+        config = (
+            PPOConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=0)
+            .rl_module(model_config=DefaultModelConfig(fcnet_hiddens=[4]))
+            # With 7 episodes and 3 EnvRunners, there is a round with only 1 episode
+            # left to do, no matter when EnvRunner 1 gets marked as unhealthy.
+            .evaluation(evaluation_num_env_runners=3, evaluation_duration=7)
+        )
+        algo = config.build()
+        ray.kill(algo.eval_env_runner_group._worker_manager.actors()[1])
+
+        results = algo.evaluate()
+        self.assertEqual(results[ENV_RUNNER_RESULTS][NUM_EPISODES], 7)
+        self.assertEqual(algo.eval_env_runner_group.healthy_worker_ids(), [2, 3])
+
+    def test_eval_times_out_on_stuck_env_runner(self):
+        """Tests whether evaluation ends if one of the eval EnvRunners is stuck."""
+        config = (
+            PPOConfig()
+            .environment("fault_env")
+            .env_runners(num_env_runners=0)
+            .rl_module(model_config=DefaultModelConfig(fcnet_hiddens=[4]))
+            .evaluation(
+                evaluation_num_env_runners=3,
+                evaluation_duration=7,
+                evaluation_sample_timeout_s=5.0,
+                evaluation_config=PPOConfig.overrides(
+                    env_config={
+                        # EnvRunner 1 will hang in env.step().
+                        "step_delay": 3600,
+                        "step_delay_indices": [1],
+                        "init_delay_indices": [1],
+                    },
+                ),
+            )
+        )
+        algo = config.build()
+
+        # EnvRunners 2 and 3 do all episodes but the last one, which always goes to
+        # EnvRunner 1.
+        results = algo.evaluate()
+        self.assertEqual(results[ENV_RUNNER_RESULTS][NUM_EPISODES], 6)
 
     def test_eval_env_runners_on_infinite_episodes(self):
         """Tests whether eval EnvRunners warn appropriately after episode timeout."""
