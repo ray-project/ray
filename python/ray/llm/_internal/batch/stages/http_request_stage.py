@@ -202,7 +202,9 @@ class HttpRequestUDF(StatefulStageUDF):
                 ]
             try:
                 for i, row in enumerate(batch):
-                    response = tasks[i] if tasks else self._send(session, row["payload"])
+                    response = (
+                        tasks[i] if tasks else self._send(session, row["payload"])
+                    )
                     yield {
                         self.IDX_IN_BATCH_COLUMN: row[self.IDX_IN_BATCH_COLUMN],
                         "http_response": await response,
