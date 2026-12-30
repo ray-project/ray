@@ -953,8 +953,11 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
     // Initialize metrics agent client.
     // Port > 0 means valid port, -1 means metrics agent not available (minimal install).
     if (options_.metrics_agent_port > 0) {
-      // Initialize exporters synchronously to avoid a getenv/setenv race condition.
-      // POSIX setenv is MT-Unsafe.
+      // Create the exporters synchronously to reduce getenv/setenv races, since POSIX
+      // setenv is MT-Unsafe. This doesn't cover the getenv calls that gRPC makes when it
+      // connects, which happen on background threads during the first export. Python
+      // workers avoid those by adding env vars before any thread starts. See
+      // reserve_worker_env_vars in python/ray/_private/utils.py.
       stats::ConnectOpenCensusExporter(options_.metrics_agent_port);
       stats::InitOpenTelemetryExporter(options_.metrics_agent_port);
     } else {

@@ -214,6 +214,11 @@ def initialize_default_worker(argv=None):
     else:
         raise ValueError("Unknown worker type: " + args.worker_type)
 
+    if mode == ray.WORKER_MODE:
+        # Do this before creating the Node, whose GCS client starts gRPC threads. Both
+        # exec'd and forked workers get here with their runtime_env env_vars applied.
+        ray._private.utils.reserve_worker_env_vars()
+
     # Try installing uvloop as default event-loop implementation
     # for asyncio
     try_install_uvloop()
