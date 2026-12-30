@@ -441,7 +441,7 @@ def test_failed_placement_asks_for_recompute_and_holds_sizing(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
-        send_output_grants=lambda topology: None,
+        send_output_grants=lambda topology: {},
         launch_tasks=lambda: launches.append("launch") or 0,
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=_finalize_step,

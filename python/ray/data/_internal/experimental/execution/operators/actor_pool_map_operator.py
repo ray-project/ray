@@ -49,6 +49,7 @@ from typing import (
     Dict,
     FrozenSet,
     List,
+    NamedTuple,
     NoReturn,
     Optional,
     Set,
@@ -307,6 +308,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._output_grants = ExecutorGrantLedger(
             first_room=self.actor_pool.first_output_room()
         )
+        # Benchmark only: the actors that got a task in this scheduling step.
+        self._actors_given_task: Set[ActorId] = set()
         # The consumer of moved outputs, or None if this operator copies outputs.
         # ``ConfigureConsumeOnceOutputs`` sets the consumer.
         self._moved_outputs_consumer: Optional[ExperimentalActorPoolMapOperator] = None
@@ -680,10 +683,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         else:
             self._output_grants.on_task_completed(actor_id=actor_id, task_id=task_id)
 
-    def send_output_grants(self) -> None:
+    def send_output_grants(self) -> GrantStepStats:
         """Grant more output room to the actors that can use more room.
 
         The executor calls this method once per scheduling step.
+
+        Returns:
+            Counts for this step, for the benchmark logs.
 
         NOTE: This method skips an actor without tasks in flight, because the actor
         yields nothing. The actor gets a grant in the step that submits a task.
@@ -693,7 +699,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """
         pool = self.actor_pool
         grants: List[Tuple[ActorHandle, OutputRoom]] = []
+        num_with_task = 0
+        num_grants_with_new_task = 0
+        given_task, self._actors_given_task = self._actors_given_task, set()
         for actor_id, actor in pool.actors_with_tasks_in_flight():
+            num_with_task += 1
             counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
             grant = self._output_grants.next_grant(
                 actor_id=actor_id,
@@ -708,10 +718,18 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             if grant is not None:
                 grants.append((actor, grant))
+                num_grants_with_new_task += actor_id in given_task
         if grants:
             self._send_to_actors(functools.partial(_send_grants, grants))
         if self._output_grants.num_actors() > pool.num_running_actors():
             self._output_grants.keep_only(set(pool.running_actor_ids()))
+        return GrantStepStats(
+            num_running=pool.num_running_actors(),
+            num_with_task=num_with_task,
+            num_given_task=len(given_task),
+            num_grants=len(grants),
+            num_grants_with_new_task=num_grants_with_new_task,
+        )
 
     @override
     def _apply_default_actor_task_remote_args(
@@ -1229,6 +1247,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
 
         self._dequeue_bundle_for_dispatch(bundle)
+        self._actors_given_task.add(actor_logical_id)
         self.actor_pool.on_task_submitted(actor, input_bundle=bundle)
         # _submit_data_task below assigns this task index, then increments.
         task_index = self._next_data_task_idx
@@ -1896,14 +1915,33 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         return not working
 
 
+class GrantStepStats(NamedTuple):
+    """Benchmark only: what one operator did in one scheduling step."""
+
+    # Actors that are running, and those that have tasks in flight.
+    num_running: int
+    num_with_task: int
+    # Actors that got a new task in this step.
+    num_given_task: int
+    # Actors that got a grant in this step, and those that also got a new task.
+    num_grants: int
+    num_grants_with_new_task: int
+
+
 def _send_grants(grants: List[Tuple[ActorHandle, OutputRoom]]) -> None:
     """Send each grant to the grant's actor.
 
     Args:
         grants: The actors and their new totals.
     """
+    start_s = time.perf_counter()
     for actor, total in grants:
         actor.grant_object_store_output_room.remote(total)
+    logger.debug(
+        "GrantSendStats: grants=%d seconds=%.4f",
+        len(grants),
+        time.perf_counter() - start_s,
+    )
 
 
 def next_actor_pool_ops(

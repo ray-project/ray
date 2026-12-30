@@ -28,8 +28,9 @@ loop's dispatch model:
 
 from __future__ import annotations
 
+import logging
 import time
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from typing_extensions import override
 
@@ -56,6 +57,7 @@ from ray.data._internal.experimental.execution.actor_only_resource_reporter impo
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
+    GrantStepStats,
 )
 from ray.data._internal.experimental.execution.output_limit_escape_hatch import (
     relieve_output_deadlock,
@@ -68,6 +70,34 @@ from ray.data._internal.experimental.execution.streaming_executor_state import (
 )
 
 __all__ = ["ExperimentalStreamingExecutor"]
+
+
+logger = logging.getLogger(__name__)
+
+
+def _mark(part: str) -> Tuple[str, float, float]:
+    """Benchmark only: the wall and CPU time at which a part of a step ended."""
+    return part, time.perf_counter(), time.thread_time()
+
+
+def _log_step_stats(
+    marks: List[Tuple[str, float, float]],
+    num_launched: int,
+    grant_stats: Dict[str, GrantStepStats],
+) -> None:
+    """Benchmark only: log how long each part of a step took, as wall/CPU seconds,
+    and how many actors got tasks and grants."""
+    parts = " ".join(
+        f"{part}={wall - prev_wall:.4f}/{cpu - prev_cpu:.4f}"
+        for (_, prev_wall, prev_cpu), (part, wall, cpu) in zip(marks, marks[1:])
+    )
+    ops = " | ".join(
+        f"{name}: running={s.num_running} with_task={s.num_with_task} "
+        f"given_task={s.num_given_task} grants={s.num_grants} "
+        f"grants_with_new_task={s.num_grants_with_new_task}"
+        for name, s in grant_stats.items()
+    )
+    logger.debug("StepStats: %s launched=%d | %s", parts, num_launched, ops)
 
 
 class ExperimentalStreamingExecutor(StreamingExecutor):
@@ -166,6 +196,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # queues), so consumer activity from here on cuts the end-of-step wait
         # short.
         self._scheduler_wakeup.clear()
+        marks: List[Tuple[str, float, float]] = [_mark("start")]
 
         # 1. Get the cluster snapshot view. This holds current, pending
         # pg, and other node resource usage. A failed actor placement (step 3)
@@ -186,6 +217,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         if self._max_errored_blocks > 0:
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
+        marks.append(_mark("complete"))
 
         # 3. If an actor placement failed, ask for a recomputed
         # reservation. The step doesn't wait for it.
@@ -217,12 +249,15 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._release_drained_actors_of_completed_ops(topology)
         self._resource_bank.drain_consumed_blocks()
 
+        marks.append(_mark("size"))
         # 6. Launch tasks
         num_launched = self._launch_tasks()
+        marks.append(_mark("launch"))
 
         # 7. Grant output room. The steps above can consume outputs, raise limits
         # and submit tasks, so grants come after those steps.
-        self._send_output_grants(topology)
+        grant_stats = self._send_output_grants(topology)
+        marks.append(_mark("grant"))
 
         # 8. Update metrics and logs
         self._sizer.observe_after_launch()
@@ -234,7 +269,13 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # 9. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
 
-        return self._finalize_scheduling_loop_step(topology, completed, num_launched)
+        keep_running = self._finalize_scheduling_loop_step(
+            topology, completed, num_launched
+        )
+        marks.append(_mark("finish"))
+        if num_launched > 0 or any(s.num_grants > 0 for s in grant_stats.values()):
+            _log_step_stats(marks, num_launched, grant_stats)
+        return keep_running
 
     @staticmethod
     def _any_placement_failed(topology: Topology) -> bool:
@@ -382,15 +423,21 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         return num_launched
 
     @staticmethod
-    def _send_output_grants(topology: Topology) -> None:
+    def _send_output_grants(topology: Topology) -> Dict[str, GrantStepStats]:
         """Send output grants to the actors of every actor-pool operator.
 
         Args:
             topology: The operators of the running dataset.
+
+        Returns:
+            Each operator's counts for this step, for the benchmark logs. The key
+            has the operator's position, because names can repeat.
         """
-        for op in topology:
-            if isinstance(op, ExperimentalActorPoolMapOperator):
-                op.send_output_grants()
+        return {
+            f"{index}:{op.name}": op.send_output_grants()
+            for index, op in enumerate(topology)
+            if isinstance(op, ExperimentalActorPoolMapOperator)
+        }
 
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
