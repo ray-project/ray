@@ -429,6 +429,19 @@ class VLLMEngine(LLMEngine):
             logger.info("Skipping engine restart because the engine is already running")
             return
 
+        try:
+            await self._start()
+        except BaseException:
+            # Release the ZMQ sockets, engine client, and any accelerator-owned placement group.
+            try:
+                await self.shutdown()
+            except Exception:
+                logger.warning(
+                    "Failed to clean up after engine start failure.", exc_info=True
+                )
+            raise
+
+    async def _start(self) -> None:
         from vllm.entrypoints.openai.api_server import init_app_state
 
         if is_model_express(self.llm_config):
@@ -533,12 +546,38 @@ class VLLMEngine(LLMEngine):
 
         logger.info("Started vLLM engine.")
 
+    def _shutdown_engine_client(self) -> None:
+        """Stop the vLLM engine client before removing any placement group."""
+        engine_client = self._engine_client
+        self._engine_client = None
+        self._running = False
+        if engine_client is not None:
+            # Call synchronously on the event-loop thread so vLLM's AsyncLLM
+            # cancels output_handler before yielding back to the loop.
+            engine_client.shutdown()
+
+    def _shutdown_accelerator(self) -> None:
+        """Release any accelerator-owned placement groups and clear cached callback."""
+        engine_config = self.llm_config._engine_config
+        if engine_config is not None:
+            engine_config.accelerator.shutdown()
+        self.llm_config._callback_instance = None
+
     async def shutdown(self) -> None:
-        """Release the prompt-token and lifecycle ZMQ sockets."""
-        if self._token_receiver is not None:
-            await self._token_receiver.close()
-        if self._lifecycle_publisher is not None:
-            self._lifecycle_publisher.close()
+        """Release ZMQ sockets, the vLLM engine client, and accelerator resources."""
+        try:
+            try:
+                try:
+                    if self._token_receiver is not None:
+                        await self._token_receiver.close()
+                finally:
+                    if self._lifecycle_publisher is not None:
+                        self._lifecycle_publisher.close()
+            finally:
+                # Stop the engine client before removing any deferred PG.
+                self._shutdown_engine_client()
+        finally:
+            self._shutdown_accelerator()
 
     def routing_stats(self) -> Dict[str, Any]:
         """Returns KV event and prompt-token endpoints for KV-aware routing."""
