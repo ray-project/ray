@@ -1,4 +1,5 @@
 import asyncio
+import gc
 from typing import AsyncIterator, Tuple
 
 import pytest
@@ -415,6 +416,56 @@ class TestStreaming:
 
         assert await signal_actor.cur_num_waiters.remote() == 1
         await signal_actor.send.remote()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_caller_cancelled(serve_instance, stream: bool):
+    """gRPC cancels the caller if its client cancels or passes its deadline.
+
+    The task awaiting the result must finish without an unretrieved exception, which
+    asyncio logs with a traceback.
+    """
+    signal_actor = SignalActor.remote()
+
+    @serve.deployment
+    class D:
+        async def unary(self):
+            await signal_actor.wait.remote()
+
+        async def streaming(self) -> AsyncIterator[str]:
+            await signal_actor.wait.remote()
+            yield "hi"
+
+    h = serve.run(D.bind()).options(
+        stream=stream, method_name="streaming" if stream else "unary"
+    )
+
+    errors = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: errors.append(context["message"])
+    )
+    tasks_before = asyncio.all_tasks()
+
+    gen = ProxyResponseGenerator(h.remote())
+    gen_next = asyncio.ensure_future(gen.__anext__())
+    await wait_for_one_waiter(signal_actor)
+
+    gen_next.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await gen_next
+    assert gen.cancelled()
+
+    async def no_tasks_left():
+        return asyncio.all_tasks() <= tasks_before
+
+    await async_wait_for_condition(no_tasks_left)
+    # Its traceback keeps the inner task alive, and asyncio logs when that's freed.
+    del gen_next
+    gc.collect()
+    assert errors == []
+
+    await signal_actor.send.remote()
 
 
 if __name__ == "__main__":
