@@ -1306,7 +1306,7 @@ def test_start_actor_timeout(ray_start_regular_shared, restore_data_context):
             "Timed out while starting actors. This may mean that the cluster "
             "does not have enough resources for the requested actor pool."
         ),
-    ):
+    ) as exc_info:
         # Specify an unachievable resource requirement to ensure
         # we timeout while waiting for actors.
         ray.data.range(10).map_batches(
@@ -1315,6 +1315,11 @@ def test_start_actor_timeout(ray_start_regular_shared, restore_data_context):
             compute=ray.data.ActorPoolStrategy(size=5),
             num_gpus=100,
         ).take_all()
+
+    message = str(exc_info.value)
+    assert "MapBatches(UDFClass): 0/5 actors started in 1s" in message
+    assert "'GPU': 100" in message
+    assert "wait_for_min_actors_s" in message
 
 
 def make_map_transformer(block_fn: Callable[[Block], Block]):
