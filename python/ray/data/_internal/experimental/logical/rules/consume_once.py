@@ -1,7 +1,8 @@
-"""Actor-only-backend rule that decides which ops move their outputs.
+"""Optimizer rule that decides which operators move their outputs.
 
-The last rule of the physical ruleset
-(``ray.data._internal.logical.optimizers``), so it sees the final, fused DAG.
+The rule applies only to the actor-only backend. The rule runs last in the physical
+ruleset (``ray.data._internal.logical.optimizers``), so the rule sees the final,
+fused DAG.
 """
 from typing import Dict, List, Optional, Type
 
@@ -13,6 +14,7 @@ from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.union_operator import UnionOperator
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
+    prev_actor_pool_ops,
 )
 from ray.data._internal.logical.interfaces import Plan, Rule
 from ray.data._internal.logical.interfaces.physical_plan import PhysicalPlan
@@ -25,15 +27,23 @@ __all__ = ["ConfigureConsumeOnceOutputs"]
 
 
 class ConfigureConsumeOnceOutputs(Rule):
-    """Mark the actor-only ops whose outputs Ray Core should move into their
-    consumer (produce them with ``_consume_once=True``), and mark that consumer
-    so its pool withdraws moved inputs from the producer at submit time.
+    """Choose the operators whose outputs Ray Core moves into their consumer.
 
-    A no-op unless the plan's DataContext enables both the actor-only backend
-    and move (``actor_backend_move_enabled``).
+    The tasks of a chosen operator run with ``_consume_once=True``.
+
+    NOTE: The rule does nothing unless the plan's ``DataContext`` enables both the
+    actor-only backend and moves (``actor_backend_move_enabled``).
     """
 
     def apply(self, plan: Plan) -> Plan:
+        """Set the consumer of moved outputs on every actor-pool operator.
+
+        Args:
+            plan: The physical plan.
+
+        Returns:
+            The same plan, with the operators updated in place.
+        """
         assert isinstance(plan, PhysicalPlan), plan
         if not (
             actor_only_backend_enabled(plan.context)
@@ -48,57 +58,59 @@ class ConfigureConsumeOnceOutputs(Rule):
         consumer_of: Dict[
             PhysicalOperator, Optional[ExperimentalActorPoolMapOperator]
         ] = {op: _move_consumer(op) for op in ops}
-        # A consumer takes either only moved inputs or only copied ones, so
-        # its pool accounts for every input the same way. If any op feeding it
-        # can't move its outputs, none of them do.
+        # If one actor-pool producer of a consumer can't move outputs, every
+        # actor-pool producer of that consumer copies.
         for consumer in {c for c in consumer_of.values() if c is not None}:
-            producers = _producers(consumer)
-            if not all(consumer_of.get(p) is consumer for p in producers):
+            producers = prev_actor_pool_ops(consumer)
+            if not all(consumer_of[producer] is consumer for producer in producers):
                 for producer in producers:
-                    if producer in consumer_of:
-                        consumer_of[producer] = None
-        # Set every flag, not just the true ones: the optimizer reruns the
-        # ruleset until the DAG stops changing, so a flag from an earlier pass
-        # may be stale.
+                    consumer_of[producer] = None
+        # Update every operator, including operators that copy. The optimizer
+        # reruns the ruleset until the DAG stops changing, so an operator may
+        # hold a stale consumer from an earlier pass.
         for op in ops:
             op.set_moved_outputs_consumer(consumer_of[op])
-            op.set_inputs_moved(any(consumer_of.get(p) is op for p in _producers(op)))
         return plan
 
     @classmethod
     def dependencies(cls) -> List[Type[Rule]]:
-        # Every built-in physical rule that rewrites the DAG (the others run
-        # before these). Without them a dependency-free rule sorts first.
+        # These rules are the last built-in rules that rewrite the DAG. Without
+        # dependencies, this rule would run first.
         return [FuseOperators, EnsureLocalAggregateReadsWholePartitions]
 
 
 def _move_consumer(
     op: ExperimentalActorPoolMapOperator,
 ) -> Optional[ExperimentalActorPoolMapOperator]:
-    """The actor op ``op`` can move its outputs into, or None if it can't
-    produce them with ``_consume_once=True``.
+    """Find the operator that can take the moved outputs of ``op``.
 
-    A moved block is spent once it is passed to an actor task: Ray Core rejects
-    a second submission, a normal task, or a borrow of it. So ``op`` moves its
-    outputs only when each one is passed, whole, to exactly one actor task:
+    Ray Core lets exactly one actor task use a moved block. Ray Core rejects a
+    second task, a normal task and a borrow. An operator can therefore move outputs
+    only if both conditions hold:
 
-    - ``op`` has one consumer, looking through ``Union`` ops, which only
-      forward bundles, and that consumer is an actor-pool map op. This rules
-      out the last op (its outputs leave Ray Data through ``materialize`` or
-      an iterator), ``Limit`` (it slices the block at the limit in a normal
-      task) and ``OutputSplitter`` (it splits blocks in normal tasks and hands
-      them to iterators).
-    - Neither ``op`` nor its consumer is a streaming repartition. A strict
-      repartition slices a block across two bundles, so its inputs can't move,
-      and its outputs are usually handed outside Ray Data (e.g. to Train).
+    - The operator has exactly one consumer, and the consumer is an actor-pool map
+      operator. ``Union`` only forwards blocks, so the search skips ``Union``.
+    - Neither the operator nor the consumer runs a streaming repartition. A strict
+      repartition can pass one input block to two tasks. The outputs of a
+      repartition often leave Ray Data, for example to Ray Train.
 
-    A consumer with an ``on_start`` hook (a ``Datasink`` write) is allowed: the
-    op copies its outputs until the hook has run on the first input
+    Args:
+        op: The operator that produces the outputs.
+
+    Returns:
+        The consumer, or None if ``op`` must copy outputs.
+
+    NOTE: The first condition excludes three cases. The outputs of the last
+    operator leave Ray Data. ``Limit`` and ``OutputSplitter`` pass blocks to normal
+    tasks.
+
+    NOTE: A consumer may have an ``on_start`` hook, for example a ``Datasink``
+    write. The producer copies outputs until the hook has run
     (``ExperimentalActorPoolMapOperator.accepts_moved_inputs``).
 
-    Ray Data lineage reconstruction stays correct: it rebuilds a failed task's
-    inputs from the seed tasks rather than resubmitting them, and seed inputs
-    come from an ``InputDataBuffer`` (``ray.put``), which are never movable.
+    NOTE: Lineage reconstruction still works with moved blocks. Lineage
+    reconstruction rebuilds the inputs of a failed task from the seed tasks. The
+    inputs of seed tasks come from ``ray.put``, and Ray Core never moves those.
     """
     if op.runs_streaming_repartition():
         return None
@@ -115,15 +127,3 @@ def _move_consumer(
     ):
         return None
     return consumer
-
-
-def _producers(op: PhysicalOperator) -> List[PhysicalOperator]:
-    """The ops whose outputs reach ``op`` as inputs, looking through ``Union``
-    ops."""
-    producers: List[PhysicalOperator] = []
-    for upstream in op.input_dependencies:
-        if isinstance(upstream, UnionOperator):
-            producers.extend(_producers(upstream))
-        else:
-            producers.append(upstream)
-    return producers

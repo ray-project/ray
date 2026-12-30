@@ -8,11 +8,12 @@
   (``_ExperimentalActorRank``: fewest tasks in flight, earliest last
   submission).
 
-- **Per-actor budgets**: on the input side, an actor accepts tasks while it
-  has fewer than ``current_tasks_in_flight_limit`` in flight
-  (``_is_available_for_scheduling``). On the output side each actor carries
-  bytes/blocks budgets that bound how much of its generator output may be
-  pulled; the bytes budget is derived per node from object-store capacity,
+- **Per-actor budgets**: on the input side, an actor accepts a task while the
+  actor has fewer than ``current_tasks_in_flight_limit`` tasks in flight, and
+  the inputs of those tasks use less than the actor's byte budget
+  (``_is_available_for_scheduling``). On the output side, each actor has a byte
+  budget and a block budget, which bound how much generator output the executor
+  may pull. The byte budget is derived per node from object-store capacity,
   clamped into
   [``PER_ACTOR_OBJECT_STORE_MIN_BYTES``, ``PER_ACTOR_OBJECT_STORE_MAX_BYTES``],
   and can be raised at runtime by ``grant_backpressure_deadlock_headroom`` -- the deadlock
@@ -104,6 +105,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
     _HeadroomGrant,
     _PendingActorInfo,
 )
+from ray.data._internal.experimental.execution.output_grants import OutputRoom
 from ray.data._internal.util import MiB
 from ray.data._internal.utils.cached_ray_internals import get_draining_nodes
 from ray.data._internal.utils.heapdict import heapdict
@@ -162,11 +164,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._metrics_op_tag: Optional[str] = None
         self._resource_bank: Optional[ResourceBankBase] = None
         # Kills drained actors off the scheduling loop. The executor owns it and
-        # injects it via ``set_actor_killer``.
-        self._actor_killer: Optional[FireAndForgetRunner] = None
-        # Whether this pool's inputs were produced with ``_consume_once=True``
-        # (moved by Ray Core). Set by the operator via ``set_inputs_moved``.
-        self._inputs_moved: bool = False
+        # injects it via ``set_background_runner``.
+        self._background_runner: Optional[FireAndForgetRunner] = None
         self._create_actor_fn = create_actor_fn
         self._map_worker_cls_name = map_worker_cls_name
         self._debounce_period_s = debounce_period_s
@@ -288,25 +287,20 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # schedulable again.
         resource_bank.add_output_consumed_listener(self.on_output_budget_changed)
 
-    def set_inputs_moved(self, inputs_moved: bool) -> None:
-        """Set whether this pool's inputs are moved by Ray Core (produced with
-        ``_consume_once=True``). See ``on_task_submitted``."""
-        self._inputs_moved = inputs_moved
-
     def set_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         """Inject the actor-only metrics the pool records drain outcomes on."""
         self._metrics = metrics
         self._metrics_op_tag = op_tag
 
-    def set_actor_killer(self, actor_killer: FireAndForgetRunner) -> None:
+    def set_background_runner(self, runner: FireAndForgetRunner) -> None:
         """Set the background runner that kills this pool's drained actors.
 
         NOTE: Without a runner, the pool kills drained actors inline.
 
         Args:
-            actor_killer: The runner. The caller owns it and shuts it down.
+            runner: The runner. The caller owns it and shuts it down.
         """
-        self._actor_killer = actor_killer
+        self._background_runner = runner
 
     @property
     def _op_tag(self) -> str:
@@ -396,8 +390,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
-        is admitted while it has fewer than ``current_tasks_in_flight_limit`` tasks
-        in flight.
+        is admitted while it has fewer than ``current_tasks_in_flight_limit``
+        tasks in flight and the inputs of those tasks use less than the actor's byte
+        budget.
+
+        Inputs and outputs don't share the byte budget. Each side gets the full
+        budget. In a shared budget, inputs could use all the room, and the tasks
+        could then never yield the outputs they need to finish.
+
+        NOTE: The input limit is soft. The actor accepts the task that crosses the
+        limit, so an idle actor always accepts a task.
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled or consumed, and when an
@@ -411,6 +413,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         if state.status == ActorStatus.DRAINING:
             return False
         if output_backpressured:
+            return False
+        if state.num_input_bytes_in_flight >= state.default_max_num_output_bytes:
             return False
         return state.num_tasks_in_flight < self._current_tasks_in_flight_limit
 
@@ -463,8 +467,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             - pulled_bytes
             - counts.prebuffered_bytes,
         )
-        # NOTE: This can go below 0 when the user specified a max_output_per_actor
-        # less than _generator_backpressure_num_objects
         max_blocks_to_read = max(
             0.0,
             self.output_count_limit(actor_id=actor_id)
@@ -713,24 +715,21 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._set_status(state, ActorStatus.ACTIVE)
         self._update_busy_slots(state)
 
-        # Transfer ownership of primary (local) inputs to this actor by
+        # Transfer ownership of local and moved inputs to this actor by
         # withdrawing them from the ResourceBank now: the producing actor's
         # outstanding output stats drop immediately rather than waiting for
         # the bundle to be fully consumed when the downstream task is done.
         # The withdraw at task-done is idempotent, so it'll be a no-op
         # for these refs.
-        #
-        # Moved inputs are withdrawn now even when remote: Ray Core frees the
-        # producer's copy once this actor's node pulls the block, so the
-        # producer's budget is released at submit time, ahead of the actual
-        # free. The bank is eventually consistent with the object store here;
-        # the window is the cross-node pull, which grows while the consumer
-        # node's object store is full.
+        # Ray Core frees the producer's copy of a moved input once the block
+        # reaches this actor's node, even if the task is still queued. The
+        # producer may exceed its budget during the transfer. A copied remote
+        # input counts against the producer until this task is done.
         target_node_id = state.actor_location
         for entry in input_bundle.blocks:
-            if self._inputs_moved or not is_cross_node_transfer(
+            if not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
-            ):
+            ) or self.resource_bank.is_block_moved(ref=entry.ref):
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
 
         # Selected by `select_actors`, so it must have been available and thus
@@ -1406,7 +1405,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         safe here: nothing is in flight and every output has been consumed.
 
         The kill runs on the executor's background thread (see
-        ``set_actor_killer``), because ``ray.kill`` can stall the scheduling loop.
+        ``set_background_runner``), because ``ray.kill`` can stall the scheduling loop.
         Deferring it is safe: the release above already drops the actor's
         usage and indexes, so no decision waits on the kill, and the pool never
         hands the actor another task. The only effect is that the actor holds
@@ -1418,8 +1417,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 self._op_tag, info.reason.value, time.time() - info.since
             )
         self._release_running_actor(actor, force=False)
-        if self._actor_killer is not None:
-            self._actor_killer.submit(functools.partial(ray.kill, actor))
+        if self._background_runner is not None:
+            self._background_runner.submit(functools.partial(ray.kill, actor))
         else:
             ray.kill(actor)
 
@@ -1780,6 +1779,25 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return actor
 
         return None
+
+    def first_output_room(self) -> OutputRoom:
+        """Get the output room of an actor before the first grant.
+
+        Returns:
+            The configured limits. Without a configured byte limit, the smallest
+            byte budget an actor can get.
+
+        NOTE: The byte budget of an actor depends on the node, and the node is
+        unknown until the actor starts. The first grant raises the room to the
+        actor's budget.
+        """
+        num_bytes = self._config.max_num_output_bytes_per_actor
+        if num_bytes is None:
+            num_bytes = PER_ACTOR_OBJECT_STORE_MIN_BYTES
+        return OutputRoom(
+            blocks=safe_or(self._config.max_num_outputs_per_actor, float("inf")),
+            num_bytes=num_bytes,
+        )
 
     def _derive_default_max_num_output_bytes(self, actor_location: NodeIdStr) -> int:
         """Derive the per-actor output-bytes budget for an actor on
@@ -2161,6 +2179,18 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     def running_actor_ids(self) -> List[ActorId]:
         """Ray actor ids of running actors, draining ones included."""
         return [state.actor_id for state in self._running_actors.values()]
+
+    def actors_with_tasks_in_flight(self) -> List[Tuple[ActorId, ActorHandle]]:
+        """Get the running actors that have tasks in flight.
+
+        Returns:
+            The id and handle of each actor, including draining actors.
+        """
+        return [
+            (state.actor_id, actor)
+            for actor, state in self._running_actors.items()
+            if state.num_tasks_in_flight > 0
+        ]
 
     def block_bytes(self, output_limit: float) -> float:
         """Expected size of one output block from an actor whose output

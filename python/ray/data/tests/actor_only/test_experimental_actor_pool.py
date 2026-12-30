@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 from unittest import mock
 
 import pyarrow as pa
@@ -62,6 +62,10 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
     ScaleDownRequest,
     ScaleUpRequest,
 )
+from ray.data._internal.experimental.execution.output_grants import (
+    ExecutorGrantLedger,
+    OutputRoom,
+)
 from ray.data._internal.util import MiB
 from ray.data.block import UNKNOWN_NODE_ID, Block, BlockMetadata
 from ray.data.context import DataContext
@@ -95,6 +99,7 @@ class _RecordingResourceBank(ResourceBankBase):
         self.deregistered: List[str] = []
         # Refs reported consumed through ``on_block_consumed``, in order.
         self.consumed: List[ObjectRef[Any]] = []
+        self.moved: Set[ObjectRef[Any]] = set()
         self._node_resources = node_resources or ExecutionResources(
             cpu=4, object_store_memory=1024**3
         )
@@ -131,6 +136,10 @@ class _RecordingResourceBank(ResourceBankBase):
     @override
     def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
         self.consumed.append(input_ref)
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Any]) -> bool:
+        return ref in self.moved
 
     @override
     def node_capacity(self, node_id: NodeIdStr) -> ExecutionResources:
@@ -556,23 +565,24 @@ class TestExperimentalActorPool(unittest.TestCase):
 
     def test_submit_releases_moved_remote_inputs_from_producer(self):
         """A local input is released from its producer at submit time. A
-        remote input is too when the pool's inputs are moved; otherwise it
-        stays charged until the task completes."""
-        for inputs_moved in (False, True):
-            with self.subTest(inputs_moved=inputs_moved):
+        remote input is too when its block is moved; otherwise it stays
+        charged until the task completes."""
+        for moved in (False, True):
+            with self.subTest(moved=moved):
                 pool = self._create_pool()
-                pool.set_inputs_moved(inputs_moved)
                 self._add_ready_actor(pool, node_id="node1")
                 local = _make_bundle(100, node_id="node1")
                 remote = _make_bundle(100, node_id="node2")
                 bank = cast(_RecordingResourceBank, pool.resource_bank)
+                if moved:
+                    bank.moved.update(remote.block_refs)
 
                 assert self._select_and_submit(pool, local) is not None
                 assert bank.consumed == list(local.block_refs)
 
                 bank.consumed.clear()
                 assert self._select_and_submit(pool, remote) is not None
-                expected = list(remote.block_refs) if inputs_moved else []
+                expected = list(remote.block_refs) if moved else []
                 assert bank.consumed == expected
 
     # ---- max_tasks_in_flight tests ----
@@ -1916,16 +1926,14 @@ def _make_actor_op(
 
 
 @pytest.mark.parametrize(
-    "on_start, on_start_called, consume_once",
+    "on_start, on_start_called, moves",
     [
         pytest.param(None, False, True, id="no-hook-moves"),
         pytest.param(lambda schema: None, False, False, id="before-hook-copies"),
         pytest.param(lambda schema: None, True, True, id="after-hook-moves"),
     ],
 )
-def test_moves_into_a_write_only_after_its_on_start(
-    on_start, on_start_called, consume_once
-):
+def test_moves_into_a_write_only_after_its_on_start(on_start, on_start_called, moves):
     """A write's ``on_start`` may probe its first input in a normal task, which
     can't take a moved block, so the producer copies until the hook has run."""
     op = _make_actor_op({"num_cpus": 1})
@@ -1933,13 +1941,8 @@ def test_moves_into_a_write_only_after_its_on_start(
     write._on_start = on_start
     write._on_start_called = on_start_called
     op.set_moved_outputs_consumer(write)
-    op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
-    actor = mock.Mock()
 
-    op._submit_to_actor(actor, _make_bundle(100), mock.Mock())
-
-    options = actor.submit.options.call_args.kwargs
-    assert options.get("_consume_once", False) is consume_once
+    assert op._should_move_outputs() is moves
 
 
 @pytest.mark.parametrize("uses_fn", [False, True])
@@ -1978,17 +1981,6 @@ def test_system_output_bytes_limit_env_setting():
             op_override.actor_pool._config.max_num_output_bytes_per_actor
             == strategy_limit
         )
-
-
-def test_generator_backpressure_disabled_suppresses_actor_wide_default():
-    """The opt-out kwarg must suppress the experimental operator's actor-wide
-    generator cap: no backpressure keys at all (absent means disabled)."""
-    op = _make_actor_op({"num_cpus": 1})
-    assert "_actor_generator_backpressure_num_objects" in op._ray_remote_args
-
-    op = _make_actor_op({"num_cpus": 1}, generator_backpressure_disabled=True)
-    assert "_actor_generator_backpressure_num_objects" not in op._ray_remote_args
-    assert "_generator_backpressure_num_objects" not in op._ray_actor_task_remote_args
 
 
 def test_max_tasks_in_flight_defaults_and_overrides():
@@ -2322,6 +2314,38 @@ def test_failed_task_releases_a_dead_actor_first(exception, expected_calls):
     )
 
     assert calls == expected_calls
+
+
+def test_output_grants_are_sent_off_the_scheduling_loop():
+    """An actor call can wait for a lock in Ray Core, so ``send_output_grants`` only
+    queues the calls."""
+    op = _make_actor_op({"num_cpus": 1})
+    actors = {f"actor_{i}": mock.Mock() for i in range(2)}
+    pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
+    pool.actors_with_tasks_in_flight.return_value = list(actors.items())
+    pool.output_count_limit.return_value = 10
+    pool.output_bytes_limit.return_value = 100
+    pool.num_running_actors.return_value = len(actors)
+    op._actor_pool = pool
+    op._resource_bank = mock.Mock()
+    op._resource_bank.get_actor_output_counts.return_value = mock.Mock(
+        pulled_blocks=0, pulled_bytes=0
+    )
+    op._output_grants = ExecutorGrantLedger(
+        first_room=OutputRoom(blocks=0, num_bytes=0)
+    )
+    queued = []
+    op.set_background_runner(mock.Mock(submit=queued.append))
+
+    op.send_output_grants()
+
+    sends = [actor.grant_object_store_output_room.remote for actor in actors.values()]
+    assert [send.call_count for send in sends] == [0, 0]
+    # One queued call covers every actor of the operator.
+    (send_all,) = queued
+    send_all()
+    for send in sends:
+        send.assert_called_once_with(OutputRoom(blocks=10, num_bytes=100))
 
 
 def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
@@ -2760,23 +2784,17 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
     assert pool.get_resource_requests() == []
 
 
-@pytest.mark.parametrize(
-    "configured, backpressure_disabled, expected",
-    [(2, False, 3), (3, False, 3), (1, True, 1)],
-)
-def test_output_count_limit_clamped_above_prebuffer_reserve(
-    configured, backpressure_disabled, expected
-):
-    """A cap at or below the 2-block prebuffer reserve is raised to one block
-    above it; with generator backpressure off there is no reserve."""
+@pytest.mark.parametrize("configured", [1, 2])
+def test_output_count_limit_is_used_as_configured(configured):
+    """Output grants need no reserve for unread blocks, so even a limit of one
+    block takes effect."""
     op = _make_actor_op(
         {"num_cpus": 1},
         compute_strategy=ActorPoolStrategy(
             size=1, max_num_outputs_per_actor=configured
         ),
-        generator_backpressure_disabled=backpressure_disabled,
     )
-    assert op.actor_pool._config.max_num_outputs_per_actor == expected
+    assert op.actor_pool._config.max_num_outputs_per_actor == configured
 
 
 if __name__ == "__main__":

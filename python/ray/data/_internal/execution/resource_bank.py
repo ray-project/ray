@@ -39,7 +39,6 @@ import threading
 from abc import ABC
 from dataclasses import dataclass, field
 from typing import (
-    Any,
     Callable,
     Dict,
     List,
@@ -56,7 +55,6 @@ from typing_extensions import override
 import ray
 from ray._private.worker import global_worker
 from ray.data._internal.execution.execution_flags import (
-    CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
     actor_only_backend_enabled,
 )
 from ray.data._internal.execution.interfaces import (
@@ -99,10 +97,7 @@ def get_alive_nodes_uncached() -> Dict[NodeIdStr, ExecutionResources]:
 @runtime_checkable
 class ActorPoolAccounting(Protocol):
     """The part of an actor pool that ``ResourceBank`` needs in order to size
-    how much object store its prebuffered outputs uses."""
-
-    def max_actor_concurrency(self) -> int:
-        ...
+    an operator's output blocks before any is measured."""
 
     def estimate_bytes_per_output(self, node_id: NodeIdStr) -> float | None:
         """Expected bytes per output block from the pool's actors on
@@ -115,12 +110,8 @@ class ActorPoolOperator(Protocol):
     """An operator that submits its tasks to a pool of actors.
 
     A protocol rather than a base class, so operators that don't run on actors
-    (read / input / limit) simply fail the `isinstance` check and get no
-    prebuffer term.
+    (read / input / limit) simply fail the `isinstance` check.
     """
-
-    _ray_remote_args: Dict[str, Any]
-    _ray_actor_task_remote_args: Dict[str, Any]
 
     @property
     def actor_pool(self) -> ActorPoolAccounting:
@@ -136,6 +127,9 @@ class UniqueBlockMetadata:
     # Held back by Ray Data lineage reconstruction until the child task's whole
     # input set is re-produced (see ``ResourceBank.on_output_withheld``).
     withheld_for_reconstruction: bool = False
+    # Whether Ray Core moves the block into the consumer. True if the producing
+    # task ran with ``_consume_once=True``.
+    moved: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -228,9 +222,12 @@ class LiveObjStore:
     consumed (`on_block_consumed`) at the same time the task's input is counted.
     When the block goes to a task on another node, Ray really does make a second
     copy, so both are counted and the block shows up twice cluster-wide. The
-    exception is a moved block (produced with ``_consume_once=True``): Ray Core
-    frees the producer's copy once the consumer's node pulls it, so the caller
-    reports it consumed at submit time too.
+    producer's copy goes away when the consumer's task finishes.
+
+    NOTE: The caller reports a moved block (``_consume_once=True``) as consumed when
+    submitting the consumer's task, as for a block on the same node. Ray Core frees
+    the producer's copy later, once the block reaches the consumer's node. Until
+    then, the producer's node holds more than this snapshot counts.
     """
 
     # Inputs (blocks being consumed in tasks, aka in-flight)
@@ -868,7 +865,10 @@ class PerNodeStats(PerScopeStats):
 class PerOpStats(PerScopeStats):
 
     op: PhysicalOperator
-    # Num_Prebuffered_Objects, static
+    # The estimated number of unread blocks per actor. Always 0, because output
+    # grants limit unread blocks in the actor (see ``output_grants.py``).
+    # TODO: Remove this field and the prebuffered counts if output grants replace
+    # the estimate for good.
     npo: int
 
     def estimate_npo_per_actor(
@@ -947,7 +947,7 @@ class ClusterStats:
         if op_stats is None:
             op_stats = PerOpStats(
                 op=op,
-                npo=num_prebuffered_objects(op=op),
+                npo=0,
             )
             self.per_operator[op] = op_stats
         return op_stats
@@ -961,7 +961,7 @@ class ClusterStats:
             op_node_stats = PerOpNodeStats(
                 op=op,
                 node_id=node_id,
-                npo=num_prebuffered_objects(op=op),
+                npo=0,
             )
             self.per_op_node[key] = op_node_stats
         return op_node_stats
@@ -1218,6 +1218,7 @@ class ResourceBankBase(ABC):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -1235,6 +1236,17 @@ class ResourceBankBase(ABC):
         raise NotImplementedError
 
     def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
+        raise NotImplementedError
+
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Return whether Ray Core moves a block into the consumer.
+
+        Args:
+            ref: The ref of the block.
+
+        Returns:
+            True if the producing task ran with ``_consume_once=True``.
+        """
         raise NotImplementedError
 
     def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
@@ -1358,6 +1370,8 @@ class ResourceBank(ResourceBankBase):
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
         self.live_block_refs: Dict[str, UniqueBlockMetadata] = {}
+        # The tasks in flight that run with ``_consume_once=True``.
+        self._tasks_with_moved_outputs: Set[ray.TaskID] = set()
         # Only the executor thread writes `stats` and `live_block_refs`. Consumer
         # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
@@ -1407,11 +1421,21 @@ class ResourceBank(ResourceBankBase):
         actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
+        outputs_moved: bool = False,
     ) -> None:
-        """Keep track of which task belongs to which actor."""
+        """Record a submitted task and the actor that runs the task.
+
+        Args:
+            actor_id: The actor that runs the task.
+            task_id: The submitted task.
+            input_bms: The metadata of the task's input blocks.
+            outputs_moved: Whether the task runs with ``_consume_once=True``.
+        """
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        if outputs_moved:
+            self._tasks_with_moved_outputs.add(task_id)
         self.stats.on_task_submitted(
             actor_id=actor_id,
             task_id=task_id,
@@ -1444,7 +1468,25 @@ class ResourceBank(ResourceBankBase):
             op=op,
             bm=bm,
             task_id=task_id,
+            moved=task_id in self._tasks_with_moved_outputs,
         )
+
+    @override
+    def is_block_moved(self, *, ref: ObjectRef[Block]) -> bool:
+        """Return whether Ray Core moves a block into the consumer.
+
+        Args:
+            ref: The ref of the block.
+
+        Returns:
+            True if the producing task ran with ``_consume_once=True``.
+
+        NOTE: Returns False for a block that the bank doesn't track.
+        """
+        unique_bm = self.live_block_refs.get(
+            ref.hex()  # pyrefly: ignore[missing-attribute]
+        )
+        return unique_bm is not None and unique_bm.moved
 
     @override
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID):
@@ -1452,6 +1494,7 @@ class ResourceBank(ResourceBankBase):
         if not self._actor_only_backend:
             raise NotImplementedError
 
+        self._tasks_with_moved_outputs.discard(task_id)
         op_stats = self.stats.per_operator.get(op)
         if op_stats is None or not op_stats.actors.has_task_info(task_id=task_id):
             return
@@ -1467,7 +1510,7 @@ class ResourceBank(ResourceBankBase):
         the executor thread.
 
         Safe to call twice for the same ref, which happens normally: once when
-        an actor takes over a local input at submit time, and again when the
+        an actor takes over a local or moved input at submit time, and again when the
         task finishes. The second report is ignored.
         """
         if not self._actor_only_backend:
@@ -1849,6 +1892,7 @@ class ResourceBank(ResourceBankBase):
         # all tracked stats and refs regardless of which operators are passed in.
         self.stats.clear()
         self.live_block_refs = {}
+        self._tasks_with_moved_outputs = set()
         self._reserved_headroom_bytes = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
@@ -1885,33 +1929,6 @@ def is_cross_node_transfer(*, bm: BlockMetadata, target_node_id: str) -> bool:
     return bm.node_id != target_node_id
 
 
-def _prebuffer_blocks_from_object_cap(*, raw: Any) -> int:
-    """Convert a Ray generator backpressure cap from object units to blocks.
-
-    Both ``_actor_generator_backpressure_num_objects`` and
-    ``_generator_backpressure_num_objects`` are stored in Ray Core as object
-    counts. Map actors with grouped yields emit one logical block as
-    ``objects_per_yield`` objects (block + metadata).
-    """
-    if raw is None:
-        return -1
-    raw = int(raw)
-    if raw < 0:
-        return -1
-    objects_per_yield = CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD
-    if raw % objects_per_yield != 0:
-        # The cap comes from user-supplied `ray_remote_args`, so a value that is
-        # not a whole number of yields is a misconfiguration, not a broken
-        # invariant. Over-reserving prebuffer space is safe; crashing the
-        # executor over an accounting hint is not.
-        logger.warning(
-            f"Generator backpressure cap ({raw}) is not a multiple of "
-            f"{objects_per_yield}, the number of objects Ray Data yields per "
-            "block. Rounding up to the next whole block."
-        )
-    return math.ceil(raw / objects_per_yield)
-
-
 def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
     """Expected bytes of one output block of ``op`` on ``node_id`` before any
     output is measured.
@@ -1929,29 +1946,3 @@ def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
         or op.data_context.target_max_block_size
         or DEFAULT_BYTES_PER_OUTPUT
     )
-
-
-def num_prebuffered_objects(*, op: PhysicalOperator) -> int:
-    ray_remote_args = {}
-    ray_actor_task_remote_args = {}
-    max_concurrency = 0
-    if isinstance(op, ActorPoolOperator):
-        ray_remote_args = op._ray_remote_args
-        ray_actor_task_remote_args = op._ray_actor_task_remote_args
-        max_concurrency = op.actor_pool.max_actor_concurrency()
-
-    agbno = _prebuffer_blocks_from_object_cap(
-        raw=ray_remote_args.get("_actor_generator_backpressure_num_objects")
-    )
-    gbno = _prebuffer_blocks_from_object_cap(
-        raw=ray_actor_task_remote_args.get("_generator_backpressure_num_objects")
-    )
-
-    if agbno >= 0 and gbno >= 0:
-        return min(agbno, gbno * max_concurrency)
-    elif agbno >= 0:
-        return agbno
-    elif gbno >= 0:
-        return gbno * max_concurrency
-
-    return -1

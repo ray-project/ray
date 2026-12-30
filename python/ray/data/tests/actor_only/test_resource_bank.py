@@ -18,7 +18,6 @@ from ray.data._internal.execution.resource_bank import (
     ActorPoolOperator,
     LiveObjStore,
     ResourceBank,
-    num_prebuffered_objects,
 )
 from ray.data.block import Block, BlockExecStats, BlockMetadata
 from ray.data.context import DataContext
@@ -55,15 +54,13 @@ class _FakeActorPool:
     def __init__(
         self,
         *,
-        max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
         bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
-        self._max_concurrency = max_concurrency
         self._bytes_per_output_by_node = bytes_per_output_by_node or {}
         # Shaped like the real pool's index, since the fake op's
         # ``actor_counts_by_node`` derives its per-node status breakdown from
-        # it -- the (op, node) scope's prebuffer estimate reads that.
+        # it.
         self._node_to_actor_states: Dict[str, Dict[str, _FakeActorState]] = {
             node_id: {
                 f"{node_id}-active-{i}": _FakeActorState(ActorStatus.ACTIVE)
@@ -71,9 +68,6 @@ class _FakeActorPool:
             }
             for node_id, count in (active_actors_by_node or {}).items()
         }
-
-    def max_actor_concurrency(self) -> int:
-        return self._max_concurrency
 
     def num_active_actors(self) -> int:
         return sum(len(states) for states in self._node_to_actor_states.values())
@@ -88,29 +82,20 @@ class _FakeActorOp:
     """Structural stand-in for an ``ActorPoolOperator``.
 
     Subclasses nothing on purpose, so these tests stay independent of any
-    particular actor-pool operator. Not a ``PhysicalOperator``, so it has no
-    ``.metrics`` -- fine, because ``_ray_remote_args`` always carries a
-    non-negative cap, short-circuiting ``estimate_npo_per_actor``.
+    particular actor-pool operator.
     """
 
     def __init__(
         self,
         *,
-        prebuffered_outputs: int = 0,
-        max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
         bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
-        self._ray_remote_args = {
-            "_actor_generator_backpressure_num_objects": prebuffered_outputs * 2,
-        }
-        self._ray_actor_task_remote_args = {}
         # No target block size, so the cold estimate falls through to the
         # 128 MiB default unless a test sets one.
         self.target_max_block_size_override: int | None = None
         self.data_context = DataContext(target_max_block_size=None)
         self._actor_pool = _FakeActorPool(
-            max_concurrency=max_concurrency,
             active_actors_by_node=active_actors_by_node,
             bytes_per_output_by_node=bytes_per_output_by_node,
         )
@@ -132,7 +117,6 @@ class _FakeActorOp:
 
 
 def _make_op(
-    prebuffered_outputs: int = 0,
     *,
     num_active_actors: int = 0,
     active_actors_by_node: Dict[str, int] | None = None,
@@ -141,7 +125,6 @@ def _make_op(
     """Build a fake actor operator, typed as ``PhysicalOperator``.
 
     Args:
-        prebuffered_outputs: Generator backpressure cap, in outputs per actor.
         num_active_actors: Actors the pool reports as active, all on ``NODE``.
         active_actors_by_node: Per-node counts; overrides ``num_active_actors``.
         bytes_per_output_by_node: The pool's per-node block-size estimates.
@@ -154,7 +137,6 @@ def _make_op(
     return cast(
         PhysicalOperator,
         _FakeActorOp(
-            prebuffered_outputs=prebuffered_outputs,
             active_actors_by_node=active_actors_by_node,
             bytes_per_output_by_node=bytes_per_output_by_node,
         ),
@@ -264,40 +246,7 @@ def test_fake_actor_op_satisfies_the_actor_pool_protocol():
     meaningful, rather than failing.
     """
     assert isinstance(_make_op(), ActorPoolOperator)
-    assert isinstance(
-        _make_op(prebuffered_outputs=2, num_active_actors=1), ActorPoolOperator
-    )
-
-
-def test_prebuffer_estimate_treats_absent_backpressure_keys_as_disabled():
-    """Operators opted out of generator backpressure emit NO backpressure keys
-    (``generator_backpressure_disabled=True``); the prebuffer estimate must
-    read an absent key exactly like an explicit -1: disabled (-1)."""
-    op_absent = cast(Any, _make_op())
-    op_absent._ray_remote_args = {}
-    op_absent._ray_actor_task_remote_args = {}
-    assert num_prebuffered_objects(op=op_absent) == -1
-
-    op_disabled = cast(Any, _make_op())
-    op_disabled._ray_remote_args = {"_actor_generator_backpressure_num_objects": -1}
-    op_disabled._ray_actor_task_remote_args = {
-        "_generator_backpressure_num_objects": -1
-    }
-    assert num_prebuffered_objects(op=op_disabled) == -1
-
-    # And a real cap still converts (object count -> blocks, grouped yields).
-    op_capped = _make_op(prebuffered_outputs=3)
-    assert num_prebuffered_objects(op=op_capped) == 3
-
-
-def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOperator:
-    """A fake actor operator with generator backpressure disabled, whose
-    finished tasks averaged ``outputs_per_finished_task`` outputs."""
-    op = cast(Any, _make_op())
-    op._ray_remote_args = {}
-    op._ray_actor_task_remote_args = {}
-    op.metrics = MagicMock(average_num_outputs_per_task=outputs_per_finished_task)
-    return cast(PhysicalOperator, op)
+    assert isinstance(_make_op(num_active_actors=1), ActorPoolOperator)
 
 
 def test_output_consumed_listener_hears_the_producer_at_drain():
@@ -305,7 +254,7 @@ def test_output_consumed_listener_hears_the_producer_at_drain():
     ``drain_consumed_blocks`` applies it: that is when the actor's output
     budget frees, not when the consumption is queued."""
     bank = ResourceBank(data_context=DataContext.get_current())
-    op = _make_uncapped_op(outputs_per_finished_task=None)
+    op = _make_op()
     bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
     heard: List[str] = []
@@ -318,52 +267,6 @@ def test_output_consumed_listener_hears_the_producer_at_drain():
     assert heard == [ACTOR]
 
 
-def test_uncapped_prebuffer_estimate_excludes_outputs_already_produced():
-    """Without a generator cap, an actor's prebuffer is what its tasks in
-    flight have left to produce. A single long task (e.g. file listing) that
-    has produced far more blocks than the per-actor output limit, all of them
-    consumed, must not be charged for them as prebuffered."""
-    bank = ResourceBank(data_context=DataContext.get_current())
-    op = _make_uncapped_op(outputs_per_finished_task=None)
-    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
-    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
-    refs = [_new_output(bank, op, f"out-{i}", task_id=TASK) for i in range(500)]
-    _consume(bank, *refs)
-
-    # No finished task to learn from: assume one block is buffered.
-    usage = bank.live_object_store(actor_id=ACTOR)
-    assert usage.num_pulled_output_blocks == 0
-    assert usage.num_prebuffered_output_blocks == 1
-
-
-@pytest.mark.parametrize(
-    "outputs_per_finished_task, produced, expected",
-    [
-        pytest.param(10, 3, 7, id="remaining-outputs"),
-        pytest.param(10, 25, 1, id="overran-the-average"),
-    ],
-)
-def test_uncapped_prebuffer_estimate_uses_finished_task_average(
-    outputs_per_finished_task, produced, expected
-):
-    bank = ResourceBank(data_context=DataContext.get_current())
-    op = _make_uncapped_op(outputs_per_finished_task=outputs_per_finished_task)
-    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
-
-    # A finished task's outputs no longer count toward the in-flight ones.
-    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(1), input_bms=[])
-    done = [_new_output(bank, op, f"done-{i}", task_id=_tid(1)) for i in range(10)]
-    bank.on_task_completed(op=op, task_id=_tid(1))
-    _consume(bank, *done)
-
-    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(2), input_bms=[])
-    for i in range(produced):
-        _new_output(bank, op, f"live-{i}", task_id=_tid(2))
-
-    usage = bank.live_object_store(actor_id=ACTOR)
-    assert usage.num_prebuffered_output_blocks == expected
-
-
 @pytest.mark.parametrize(
     "pool_estimate, target_override, context_target, expected_bytes_per_block",
     [
@@ -373,18 +276,17 @@ def test_uncapped_prebuffer_estimate_uses_finished_task_average(
         pytest.param(None, None, None, DEFAULT_BYTES_PER_OUTPUT, id="default"),
     ],
 )
-def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
+def test_bytes_per_output_before_any_output_use_the_cold_estimate(
     pool_estimate: float | None,
     target_override: int | None,
     context_target: int | None,
     expected_bytes_per_block: int,
 ):
-    """Before any output is measured, an actor's prebuffer is charged at the
-    pool's estimate for its node. Without one (every actor on the node has an
-    unlimited budget), the operator's target block size, then 128 MiB."""
+    """Before any output is measured, the bank uses the pool's estimate for the
+    node. Without a pool estimate, the bank uses the operator's target block size,
+    then 128 MiB."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_op(
-        prebuffered_outputs=2,
         bytes_per_output_by_node={NODE: pool_estimate} if pool_estimate else None,
     )
     fake_op = cast(_FakeActorOp, op)
@@ -393,19 +295,16 @@ def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
     bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
 
-    usage = bank.live_object_store(actor_id=ACTOR)
-    assert usage.num_prebuffered_output_bytes == 2 * expected_bytes_per_block
     assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == (
         expected_bytes_per_block
     )
 
 
-def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
+def test_bytes_per_output_use_the_mean_measured_on_the_node():
     """A block size measured on one node must not stand in for another node's,
     whose actors have a different output budget."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_op(
-        prebuffered_outputs=2,
         bytes_per_output_by_node={NODE: 4 << 20, NODE_B: 8 << 20},
     )
     bank.maybe_register_actor(op=op, actor_id="actor-a", node_id=NODE)
@@ -415,10 +314,6 @@ def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
 
     _new_output(bank, op, "out-a", task_id=_tid(1), node=NODE, size_bytes=300)
 
-    usage_a = bank.live_object_store(actor_id="actor-a")
-    usage_b = bank.live_object_store(actor_id="actor-b")
-    assert usage_a.num_prebuffered_output_bytes == 2 * 300
-    assert usage_b.num_prebuffered_output_bytes == 2 * (8 << 20)
     assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == 300
     assert bank.bytes_per_output_estimate(op=op, node_id=NODE_B) == 8 << 20
 
@@ -545,11 +440,9 @@ def test_local_input_transfers_primary_copy_without_double_count_after_drain():
     _assert_empty(bank.live_object_store())
 
 
-def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
+def test_pulled_and_actorless_usage_are_correct_by_scope():
     bank = ResourceBank(data_context=DataContext.get_current())
-    # One actor stays busy (a single in-flight task), so its pool reports one
-    # active actor for the op-scope prebuffer estimate.
-    actor_op = _make_op(prebuffered_outputs=2, num_active_actors=1)
+    actor_op = _make_op(num_active_actors=1)
     source_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -562,20 +455,20 @@ def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
     actor_usage = bank.live_object_store(actor_id=ACTOR)
     assert actor_usage.num_pulled_output_blocks == 2
     assert actor_usage.num_pulled_output_bytes == 200
-    assert actor_usage.num_prebuffered_output_blocks == 2
-    assert actor_usage.num_prebuffered_output_bytes == 200
+    # Output grants limit unread blocks in the actor, so the bank estimates none.
+    assert actor_usage.num_prebuffered_output_blocks == 0
     # The copy-free per-actor read agrees with the estimate.
     assert bank.get_actor_output_counts(actor_id=ACTOR) == ActorOutputCounts.from_live(
         actor_usage
     )
 
-    assert _total_blocks_bytes(bank.live_object_store(op=actor_op)) == (4, 400)
+    assert _total_blocks_bytes(bank.live_object_store(op=actor_op)) == (2, 200)
     assert _total_blocks_bytes(bank.live_object_store(op=source_op)) == (2, 120)
-    assert _total_blocks_bytes(bank.live_object_store(node_id=NODE)) == (5, 450)
+    assert _total_blocks_bytes(bank.live_object_store(node_id=NODE)) == (3, 250)
     assert _total_blocks_bytes(bank.live_object_store(node_id=NODE_B)) == (1, 70)
     assert _total_blocks_bytes(bank.live_object_store(op=actor_op, node_id=NODE)) == (
-        4,
-        400,
+        2,
+        200,
     )
     assert _total_blocks_bytes(bank.live_object_store(op=source_op, node_id=NODE)) == (
         1,
@@ -584,7 +477,7 @@ def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
     assert _total_blocks_bytes(
         bank.live_object_store(op=source_op, node_id=NODE_B)
     ) == (1, 70)
-    assert _total_blocks_bytes(bank.live_object_store()) == (6, 520)
+    assert _total_blocks_bytes(bank.live_object_store()) == (4, 320)
 
 
 def test_downscaling_an_actor_stops_counting_its_outputs():
@@ -884,7 +777,7 @@ def test_real_actor_pool_operator_satisfies_the_actor_pool_protocol(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """A protocol member no real operator implements makes ``isinstance``
-    silently return False, turning the prebuffer term off everywhere instead of
+    silently return False, turning off the pool's block size estimate instead of
     failing. Pin the real operator so it cannot drift from the fake."""
     data_context = DataContext.get_current()
     op = MapOperator.create(
@@ -895,8 +788,7 @@ def test_real_actor_pool_operator_satisfies_the_actor_pool_protocol(
     )
     assert isinstance(op, ActorPoolOperator)
     assert isinstance(op.actor_pool, ActorPoolAccounting)
-    # And a task-based operator must NOT match, or it would be charged a
-    # prebuffer it has no actors to fill. The actor-only backend promotes every
+    # A task-based operator has no actor pool, so it must NOT match. The actor-only backend promotes every
     # task pool to an actor pool (``maybe_promote_compute_strategy``), so this
     # half only has a task operator to check with the backend switched off.
     monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
@@ -1038,12 +930,9 @@ def test_a_draining_task_can_still_produce_outputs_after_downscale():
 
 
 def test_operator_estimate_equals_the_sum_of_its_per_node_estimates():
-    """Every scope has to derive the prebuffer from the same actor rows, or an
-    operator's total stops agreeing with the nodes it is spread over."""
+    """The total of an operator must equal the sum over the operator's nodes."""
     bank = ResourceBank(data_context=DataContext.get_current())
-    actor_op = _make_op(
-        prebuffered_outputs=2, active_actors_by_node={NODE: 1, NODE_B: 1}
-    )
+    actor_op = _make_op(active_actors_by_node={NODE: 1, NODE_B: 1})
     placements = {"actor-a": NODE, "actor-b": NODE_B}
 
     for actor_id, node in placements.items():
@@ -1063,11 +952,6 @@ def test_operator_estimate_equals_the_sum_of_its_per_node_estimates():
 
     assert op_usage.total_blocks() == per_node_total.total_blocks()
     assert op_usage.total_bytes() == per_node_total.total_bytes()
-    assert (
-        op_usage.num_prebuffered_output_blocks
-        == per_node_total.num_prebuffered_output_blocks
-        == 4
-    )
 
 
 def test_finalize_dataset_releases_everything_it_tracked():
@@ -1116,24 +1000,6 @@ def test_query_apis_hand_back_detached_snapshots():
     assert bank.cumulative_object_store() is not (
         bank.stats.per_operator[actor_op].cumulative
     )
-
-
-@pytest.mark.parametrize(
-    "cap,expected_blocks",
-    [
-        (0, 0),
-        (2, 1),
-        (4, 2),
-        # A cap that is not a whole number of yields is a user misconfiguration.
-        # Round up rather than crashing the executor over an accounting hint.
-        (3, 2),
-        (1, 1),
-    ],
-)
-def test_backpressure_cap_converts_objects_to_blocks(cap: int, expected_blocks: int):
-    op = _make_op()
-    cast(Any, op)._ray_remote_args = {"_actor_generator_backpressure_num_objects": cap}
-    assert num_prebuffered_objects(op=op) == expected_blocks
 
 
 @pytest.mark.parametrize(

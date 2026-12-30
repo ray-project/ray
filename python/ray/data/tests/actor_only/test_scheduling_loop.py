@@ -82,24 +82,24 @@ def test_shutdown_flushes_metrics_after_the_loop_stops():
     assert calls == ["base_shutdown", "flush", "finalize"]
 
 
-def test_shutdown_runs_queued_actor_kills():
-    """Kills queued by the scheduling loop, up to its last step, run before
-    shutdown returns, and the killer thread stops with the execution."""
-    killed = []
-    killer = FireAndForgetRunner(name="test-actor-killer")
+def test_shutdown_runs_queued_background_calls():
+    """Calls queued by the scheduling loop, up to its last step, run before
+    shutdown returns, and the runner's thread stops with the execution."""
+    calls = []
+    runner = FireAndForgetRunner(name="test-runner")
     executor = _bare_executor(
-        base_shutdown=lambda force, exception=None: killer.submit(
-            lambda: killed.append("actor")
+        base_shutdown=lambda force, exception=None: runner.submit(
+            lambda: calls.append("actor")
         ),
         resource_bank=MagicMock(),
         metrics=MagicMock(),
     )
-    executor._actor_killer = killer
+    executor._background_runner = runner
 
     executor.shutdown(force=False)
 
-    assert killed == ["actor"]
-    assert killer._thread is not None and not killer._thread.is_alive()
+    assert calls == ["actor"]
+    assert runner._thread is not None and not runner._thread.is_alive()
 
 
 def test_progress_resources_use_logical_usage_under_actor_only():
@@ -441,6 +441,7 @@ def test_failed_placement_asks_for_recompute_and_holds_sizing(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
+        send_output_grants=lambda topology: None,
         launch_tasks=lambda: launches.append("launch") or 0,
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=_finalize_step,
