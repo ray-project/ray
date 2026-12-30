@@ -8,8 +8,7 @@ class CheckpointUploadMode(Enum):
     """The manner in which we want to upload the checkpoint.
 
     Members:
-        ASYNC: Upload checkpoint asynchronously. Ray Train uploads one checkpoint
-            at a time, so reporting the next one waits for this upload to finish.
+        ASYNC: Upload checkpoint asynchronously. The next upload waits for this one.
         SYNC: Upload checkpoint synchronously.
         NO_UPLOAD: Do not upload checkpoint.
     """
