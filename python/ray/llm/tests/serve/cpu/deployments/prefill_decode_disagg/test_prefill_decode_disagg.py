@@ -46,20 +46,32 @@ from ray.serve._private.constants import (
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
 )
 from ray.serve._private.http_util import SERVE_SESSION_ID
+from ray.serve.exceptions import BackPressureError
 
 
 async def _aiter(items):
     for item in items:
+        if isinstance(item, Exception):
+            raise item
         yield item
 
 
 class _FakePrefillHandle:
     """Fake prefill DeploymentHandle that records request-routing options."""
 
-    def __init__(self, calls=None, session_id=None, multiplexed_model_id=None):
+    def __init__(
+        self,
+        calls=None,
+        session_id=None,
+        multiplexed_model_id=None,
+        prefill_chunk=None,
+    ):
         self.calls = calls if calls is not None else []
         self.session_id = session_id
         self.multiplexed_model_id = multiplexed_model_id
+        self.prefill_chunk = prefill_chunk or SimpleNamespace(
+            kv_transfer_params={"remote_engine_id": "prefill-1"}
+        )
 
     def options(self, **kwargs):
         return _FakePrefillHandle(
@@ -68,6 +80,7 @@ class _FakePrefillHandle:
             multiplexed_model_id=kwargs.get(
                 "multiplexed_model_id", self.multiplexed_model_id
             ),
+            prefill_chunk=self.prefill_chunk,
         )
 
     def _method(self, name):
@@ -80,9 +93,7 @@ class _FakePrefillHandle:
                     "multiplexed_model_id": self.multiplexed_model_id,
                 }
             )
-            return _aiter(
-                [SimpleNamespace(kv_transfer_params={"remote_engine_id": "prefill-1"})]
-            )
+            return _aiter([self.prefill_chunk])
 
         return SimpleNamespace(remote=remote)
 
@@ -776,6 +787,90 @@ class TestPDOrchestratorMixin:
         assert server._prefill_handle.calls[0]["method"] == method
         assert server._prefill_handle.calls[0]["session_id"] == "session-a"
         assert decode_calls[0].kv_transfer_params == {"remote_engine_id": "prefill-1"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prefill_outcome", ["ok", "error", "backpressure"])
+    async def test_direct_streaming_anthropic_messages_runs_remote_prefill(
+        self, prefill_outcome
+    ):
+        """vLLM's /v1/messages handler generates through create_chat_completion,
+        which the decode server wraps to run remote prefill first and decode with
+        the prefill's kv_transfer_params."""
+        from fastapi import FastAPI
+
+        from ray.llm._internal.serve.core.configs.openai_api_models import (
+            ErrorInfo,
+            ErrorResponse,
+        )
+        from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
+            DefaultConnectorBackend,
+        )
+        from ray.llm.tests.serve.mocks.mock_vllm_engine import MockVLLMEngine
+
+        error = ErrorResponse(error=ErrorInfo(message="prefill", type="x", code=500))
+        backpressure = BackPressureError(
+            num_queued_requests=32, max_queued_requests=32, status_code=429
+        )
+        server = PDDecodeServer.__new__(PDDecodeServer)
+        server._prefill_handle = _FakePrefillHandle(
+            prefill_chunk={"ok": None, "error": error, "backpressure": backpressure}[
+                prefill_outcome
+            ]
+        )
+        server._llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test-model")
+        )
+        server._llm_config._kv_connector_backend = DefaultConnectorBackend(
+            server._llm_config
+        )
+        server.engine = MockVLLMEngine(server._llm_config)
+
+        decode_calls = []
+
+        async def _engine_chat(request, raw_request=None):
+            decode_calls.append(request)
+            return "decoded"
+
+        engine_app = FastAPI()
+        engine_app.state.anthropic_serving_messages = SimpleNamespace(
+            create_chat_completion=_engine_chat
+        )
+
+        async def _build_asgi_app():
+            return engine_app
+
+        server.engine.build_asgi_app = _build_asgi_app
+        app = await server.__serve_build_asgi_app__()
+
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=32,
+            stream=True,
+        )
+        result = await app.state.anthropic_serving_messages.create_chat_completion(
+            request
+        )
+
+        prefill_request = server._prefill_handle.calls[0]["request"]
+        assert server._prefill_handle.calls[0]["method"] == "chat"
+        assert prefill_request.max_tokens == 1
+        assert prefill_request.stream is False
+        if prefill_outcome == "error":
+            assert result is error
+            assert decode_calls == []
+        elif prefill_outcome == "backpressure":
+            assert (result.error.code, result.error.message) == (
+                429,
+                str(backpressure),
+            )
+            assert decode_calls == []
+        else:
+            assert result == "decoded"
+            assert decode_calls[0].kv_transfer_params == {
+                "remote_engine_id": "prefill-1"
+            }
+            assert decode_calls[0].stream is True
 
 
 class _ChooseReplicaPrefillHandle:
