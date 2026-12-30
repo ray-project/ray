@@ -1550,6 +1550,44 @@ def test_read_lerobot_delta_video(ray_start_regular_shared, lerobot_dataset):
             np.testing.assert_array_equal(frames[2], frames[1])
 
 
+def test_read_lerobot_delta_video_decodes_each_frame_once(
+    ray_start_regular_shared, lerobot_dataset, monkeypatch
+):
+    """Windows that overlap, repeat an offset or clamp to an episode's edge share
+    frames. A task requests each frame once, and still returns in every slot the
+    frame that a read without windows returns."""
+    from lerobot.datasets import video_utils
+
+    from ray.data.datasource import LeRobotDatasource
+
+    frames = [
+        row["observation.image"]
+        for row in _run_read_tasks(LeRobotDatasource(lerobot_dataset), 1).to_pylist()
+    ]
+
+    requested = []
+    real = video_utils.decode_video_frames_torchcodec
+
+    def recording_decode(video_path, timestamps, *args, **kwargs):
+        requested.extend((video_path, timestamp) for timestamp in timestamps)
+        return real(video_path, timestamps, *args, **kwargs)
+
+    monkeypatch.setattr(video_utils, "decode_video_frames_torchcodec", recording_decode)
+    source = LeRobotDatasource(
+        lerobot_dataset,
+        delta_timestamps={"observation.image": [-0.2, 0.0, 0.0, 0.1]},
+    )
+    rows = _run_read_tasks(source, 1).to_pylist()
+
+    assert len(requested) == len(set(requested)) == 15  # 3 files of 5 frames each
+    for i, row in enumerate(rows):
+        first = i // 5 * 5
+        window = [max(i - 2, first), i, i, min(i + 1, first + 4)]
+        np.testing.assert_array_equal(
+            row["observation.image"], [frames[j] for j in window]
+        )
+
+
 def test_read_lerobot_delta_image(ray_start_regular_shared, lerobot_dataset_image):
     """Image-camera windows gather T decoded frames per row (lossless PNG), so
     exact pixel values and episode clamping are assertable. Fixture encodes row
