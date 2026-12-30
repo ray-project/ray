@@ -147,3 +147,16 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # transient lint-tag GPU smoke: 1 step, reverted after measurement
+  - label: 'lint: gpu smoke 1'
+    key: lint-gpu-smoke-1
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/gpu_smoke_probe.sh 1"
