@@ -30,7 +30,8 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
     Snapshot,
 )
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
-    _actors_to_fit,
+    _num_removals_to_fit_one,
+    _RemovalBudget,
 )
 from ray.data._internal.experimental.execution.sizer.common import SizeChange
 from ray.data._internal.experimental.execution.sizer.models import (
@@ -1158,15 +1159,20 @@ def test_decide_makes_room_without_the_drains_upscales_reclaim():
         (ExecutionResources(cpu=0, gpu=0, memory=10 * GiB), None),
     ],
 )
-def test_actors_to_fit_counts_only_what_the_node_lacks(room, expected):
-    assert (
-        _actors_to_fit(
-            room=room,
-            per_actor=ExecutionResources(cpu=1, memory=25 * MiB),
-            unmet_per_actor=ExecutionResources(cpu=1, gpu=1, memory=2 * GiB),
-        )
-        == expected
+def test_num_removals_to_fit_one_counts_only_missing_resources(room, expected):
+    blocked_op = _op("blocked", current=5)
+    budget = _RemovalBudget(
+        per_actor=ExecutionResources(cpu=1, memory=25 * MiB),
+        num_removable=5,
+        num_removable_by_node={"n1": 5},
     )
+    num_to_remove_by_op = _num_removals_to_fit_one(
+        free=room,
+        budgets={blocked_op: budget},
+        node_id="n1",
+        unmet_per_actor=ExecutionResources(cpu=1, gpu=1, memory=2 * GiB),
+    )
+    assert num_to_remove_by_op == (None if expected is None else {blocked_op: expected})
 
 
 if __name__ == "__main__":
