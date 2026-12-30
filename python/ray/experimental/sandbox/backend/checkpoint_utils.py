@@ -35,6 +35,11 @@ def _copy_ownership(src: str, dst: str) -> None:
     """
     if os.geteuid() != 0:
         return
+    # An EROFS sandbox's rootfs holds only the gVisor filestore, which the
+    # copy leaves out, so dst is empty. Its owner doesn't matter, and setting
+    # it would fail on root-squashed storage.
+    if not os.listdir(dst):
+        return
     for dirpath, dirnames, filenames in os.walk(dst):
         rel = os.path.relpath(dirpath, dst)
         for name in [None, *dirnames, *filenames]:
@@ -44,9 +49,17 @@ def _copy_ownership(src: str, dst: str) -> None:
             )
             try:
                 st = os.lstat(src_path)
-                os.lchown(dst_path, st.st_uid, st.st_gid)
             except FileNotFoundError:
                 continue
+            try:
+                os.lchown(dst_path, st.st_uid, st.st_gid)
+            except PermissionError as err:
+                raise SandboxError(
+                    f"Can't give '{dst_path}' its owner {st.st_uid}:{st.st_gid} "
+                    f"({err}). Checkpoints keep the owners of the sandbox's files, "
+                    "so they need storage where root can set owners: an NFS "
+                    "export needs no_root_squash."
+                ) from err
 
 
 def copy_fs_tree(
@@ -104,12 +117,13 @@ class CheckpointPath(str):
 
     Subclasses ``str`` for 100% backward compatibility with filesystem path
     operations (``os.path``, ``open``, equality with ``str``), while carrying
-    ``node_id``, ``cpu``, and ``memory`` so ``sandbox.restore()`` can schedule
-    the restored actor onto the node that holds the checkpoint with the right
-    resources, even when the driver is on a different node.
+    ``node_id``, ``remote``, ``cpu``, and ``memory`` so ``sandbox.restore()``
+    can schedule the restored actor onto the right node with the right resources
+    even when the driver is on a different node than a node-local checkpoint.
     """
 
     node_id: Optional[str]
+    remote: bool
     cpu: Optional[float]
     memory: Optional[Any]
 
@@ -118,11 +132,13 @@ class CheckpointPath(str):
         path: str,
         *,
         node_id: Optional[str] = None,
+        remote: bool = False,
         cpu: Optional[float] = None,
         memory: Optional[Any] = None,
     ):
         obj = super().__new__(cls, path)
         obj.node_id = node_id
+        obj.remote = bool(remote)
         obj.cpu = cpu
         obj.memory = memory
         return obj
@@ -133,6 +149,7 @@ class CheckpointPath(str):
             (str(self),),
             {
                 "node_id": self.node_id,
+                "remote": self.remote,
                 "cpu": self.cpu,
                 "memory": self.memory,
             },
@@ -144,6 +161,7 @@ def create_manifest(
     config: SandboxConfig,
     cwd: str,
     leave_running: bool,
+    remote: bool = False,
     node_id: Optional[str] = None,
     compression: str = "none",
     cidr_allowlist: Optional[List[str]] = None,
@@ -156,6 +174,7 @@ def create_manifest(
         config: The checkpointed sandbox's configuration.
         cwd: The sandbox's working directory.
         leave_running: Whether the source kept running.
+        remote: Whether the checkpoint is on storage that every node shares.
         node_id: The node the checkpoint was taken on; the current one if
             None.
         compression: The memory image's compression.
@@ -175,6 +194,7 @@ def create_manifest(
         "created_at": time.time(),
         "sandbox_id": sandbox_id,
         "node_id": node_id or get_current_node_id(),
+        "remote": bool(remote),
         # How the memory image is compressed: restore can load memory in
         # the background only from an uncompressed one.
         "compression": compression,

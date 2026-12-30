@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import socketserver
 import stat
 import subprocess
@@ -59,7 +60,7 @@ from ray.serve._private.routing_config import (
     RoutingConfigSnapshot,
     RoutingConfigVersion,
 )
-from ray.serve.config import HTTPOptions
+from ray.serve.config import HTTPOptions, gRPCOptions
 from ray.serve.context import _get_global_client
 from ray.serve.schema import ServeDeploySchema, Target, TargetGroup
 
@@ -222,8 +223,11 @@ async def haproxy_api_cleanup():
 def test_generate_config_file_internal(haproxy_api_cleanup):
     """Test that initialize writes the correct config_stub file content using the actual template."""
     with tempfile.TemporaryDirectory() as temp_dir:
+        # HAProxyApi resolves symlinks above its directory (/var on macOS).
+        temp_dir = os.path.realpath(temp_dir)
         config_file_path = os.path.join(temp_dir, "haproxy.cfg")
         socket_path = os.path.join(temp_dir, "admin.sock")
+        default_dir = os.path.join(os.path.realpath("/tmp"), "haproxy-serve")
 
         config_stub = HAProxyConfig(
             socket_path=socket_path,
@@ -312,13 +316,13 @@ global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log 127.0.0.1:514 local0 info
-    stats socket {socket_path} mode 666 level admin expose-fd listeners
+    stats socket {socket_path} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn 1000
     nbthread 2
     tune.bufsize 16384
     server-state-base /tmp/haproxy-serve
-    server-state-file /tmp/haproxy-serve/server-state
+    server-state-file {default_dir}/server-state
     hard-stop-after 120s
 defaults
     mode http
@@ -369,7 +373,7 @@ frontend http_frontend
     # Python proxy's client-disconnect convention. When ingress-request-router
     # metrics are also enabled, the router-specific fields are appended to the same
     # line.
-    log /tmp/haproxy-serve/metrics.sock len 8192 format rfc5424 local1 debug
+    log {default_dir}/metrics.sock len 8192 format rfc5424 local1 debug
     log-format-sd "%{{+Q,+E}}o [serve@1 app=%[var(txn.serve_app)] route=%[var(txn.serve_route)] method=%HM status=%ST latency_ms=%Ta deployment=%[var(txn.serve_deployment)] term_state=%ts]"
     # Health check endpoint
     acl healthcheck path -i /-/healthz
@@ -540,6 +544,124 @@ def test_generate_config_close_spread_time(haproxy_api_cleanup):
 
         assert "close-spread-time 60s" in generate_config(60)
         assert "close-spread-time" not in generate_config(None)
+
+
+_GRPC_SERVICER = (
+    "ray.serve.generated.serve_pb2_grpc.add_UserDefinedServiceServicer_to_server"
+)
+
+
+def _grpc_frontend_section(cfg: str) -> str:
+    """The `frontend grpc_frontend` block: its header up to the next section."""
+    lines = cfg.split("frontend grpc_frontend\n", 1)[1].splitlines()
+    end = next(
+        (i for i, line in enumerate(lines) if line and not line[0].isspace()),
+        len(lines),
+    )
+    return "\n".join(lines[:end])
+
+
+@pytest.mark.parametrize("client_fin_ms", [100, 0])
+def test_generate_config_grpc_timeout_client_fin(client_fin_ms):
+    """`timeout client-fin` is rendered in the gRPC frontend only, and omitted at 0."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config_file_path = os.path.join(temp_dir, "haproxy.cfg")
+        config_stub = HAProxyConfig(
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+            grpc_timeout_client_fin_ms=client_fin_ms,
+            http_options=HTTPOptions(host="0.0.0.0", port=8000),
+            grpc_options=gRPCOptions(
+                port=9000, grpc_servicer_functions=[_GRPC_SERVICER]
+            ),
+            has_received_routes=True,
+            has_received_servers=True,
+        )
+        with mock.patch(
+            "ray.serve._private.constants.RAY_SERVE_HAPROXY_CONFIG_FILE_LOC",
+            config_file_path,
+        ):
+            api = HAProxyApi(
+                cfg=config_stub, backend_configs={}, config_file_path=config_file_path
+            )
+            api._generate_config_file_internal()
+        with open(config_file_path, "r") as f:
+            cfg = f.read()
+
+    if client_fin_ms:
+        assert f"timeout client-fin {client_fin_ms}ms" in _grpc_frontend_section(cfg)
+        assert cfg.count("timeout client-fin") == 1
+    else:
+        assert "timeout client-fin" not in cfg
+
+
+_H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_H2_SETTINGS = 0x4
+_H2_GOAWAY = 0x7
+_H2_FLAG_ACK = 0x1
+
+
+def _h2_empty_frame(frame_type: int, flags: int = 0) -> bytes:
+    return bytes([0, 0, 0, frame_type, flags, 0, 0, 0, 0])
+
+
+def _h2_frames(data: bytes) -> list:
+    """(type, flags) of the complete HTTP/2 frames in data."""
+    frames, i = [], 0
+    while i + 9 <= len(data):
+        length = int.from_bytes(data[i : i + 3], "big")
+        frames.append((data[i + 3], data[i + 4]))
+        i += 9 + length
+    return frames
+
+
+def _read_until_closed(sock: socket.socket, timeout_s: float) -> bytes:
+    """Read until the peer closes, acking its SETTINGS like a real client
+    (HAProxy keeps the connection open until then). Raises socket.timeout if
+    it stays open."""
+    sock.settimeout(timeout_s)
+    data, acked = b"", False
+    while chunk := sock.recv(65536):
+        data += chunk
+        if not acked and (_H2_SETTINGS, 0) in _h2_frames(data):
+            sock.sendall(_h2_empty_frame(_H2_SETTINGS, _H2_FLAG_ACK))
+            acked = True
+    return data
+
+
+@pytest.mark.asyncio
+async def test_grpc_goaway_connection_closed_after_reload(haproxy_api_cleanup):
+    """A gRPC connection the old worker accepted, but first reads while
+    soft-stopping, gets GOAWAY and must then be closed. grpcio >= 1.83 never
+    sends a pending call on such a connection, so left open it hangs."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        grpc_port = find_free_port()
+        config = HAProxyConfig(
+            http_options=HTTPOptions(host="127.0.0.1", port=find_free_port()),
+            grpc_options=gRPCOptions(
+                port=grpc_port, grpc_servicer_functions=[_GRPC_SERVICER]
+            ),
+            stats_port=find_free_port(),
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+        )
+        api = HAProxyApi(
+            cfg=config,
+            backend_configs={},
+            config_file_path=os.path.join(temp_dir, "haproxy.cfg"),
+        )
+        haproxy_api_cleanup(api)
+        await api.start()
+
+        # Accepted by the current worker; it sees no bytes until it soft-stops.
+        sock = socket.create_connection(("127.0.0.1", grpc_port))
+        try:
+            await asyncio.sleep(0.2)
+            await api._graceful_reload()
+            sock.sendall(_H2_PREFACE + _h2_empty_frame(_H2_SETTINGS))
+            received = await asyncio.to_thread(_read_until_closed, sock, 5)
+        finally:
+            sock.close()
+
+        assert _H2_GOAWAY in [frame_type for frame_type, _ in _h2_frames(received)]
 
 
 def test_generate_backends_in_order(haproxy_api_cleanup):
@@ -1445,7 +1567,7 @@ async def ingress_router_pool(haproxy_api_cleanup, monkeypatch, tmp_path):
 
     async def start_proxy(name, reverse=False, nbthread=1):
         directory = tmp_path / name
-        directory.mkdir()
+        directory.mkdir(mode=0o700)
         port = find_free_port()
         backend = BackendConfig(
             name="llm",
@@ -2117,6 +2239,9 @@ async def test_start(haproxy_api_cleanup):
         assert api._proc is not None, "HAProxy process should exist"
         assert api._is_running(), "HAProxy should be running"
 
+        # The admin socket should only be accessible to its owner.
+        assert stat.S_IMODE(os.stat(socket_path).st_mode) == 0o600
+
         # Verify config file contains expected content
         with open(config_file_path, "r") as f:
             config_content = f.read()
@@ -2134,6 +2259,146 @@ async def test_start(haproxy_api_cleanup):
         await api.stop()
         assert api._proc is None
         assert not api._is_running()
+
+
+def _proc_environ(pid: int) -> dict:
+    with open(f"/proc/{pid}/environ", "rb") as f:
+        entries = f.read().decode().split("\0")
+    return dict(entry.split("=", 1) for entry in entries if entry)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Reads /proc/<pid>/environ.")
+@pytest.mark.asyncio
+async def test_start_and_reload_in_private_dir(haproxy_api_cleanup, monkeypatch):
+    """Start and reload work with owner-only files, and HAProxy never inherits
+    the Serve actor's secrets."""
+    monkeypatch.setenv("RAY_AUTH_TOKEN", "secret")
+    monkeypatch.setenv("HF_TOKEN", "secret")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config = HAProxyConfig(
+            http_options=HTTPOptions(host="127.0.0.1", port=find_free_port()),
+            stats_port=find_free_port(),
+            pass_health_checks=True,
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+            metrics_socket_path=os.path.join(temp_dir, "metrics.sock"),
+            server_state_base=temp_dir,
+            server_state_file=os.path.join(temp_dir, "server-state"),
+            has_received_routes=True,
+            has_received_servers=True,
+        )
+        backend = BackendConfig(
+            name="test_backend",
+            path_prefix="/",
+            app_name="test_app",
+            servers=[ServerConfig(name="server", host="127.0.0.1", port=9999)],
+        )
+        api = HAProxyApi(
+            cfg=config,
+            backend_configs={"test_backend": backend},
+            config_file_path=os.path.join(temp_dir, "haproxy.cfg"),
+        )
+        haproxy_api_cleanup(api)
+
+        await api.start()
+        started_pid = api._proc.pid
+        assert _proc_environ(started_pid).keys() <= {"PATH", "LD_LIBRARY_PATH", "TZ"}
+
+        await api._graceful_reload()
+        assert api._proc.pid != started_pid
+        assert _proc_environ(api._proc.pid).keys() <= {"PATH", "LD_LIBRARY_PATH", "TZ"}
+
+        for name in os.listdir(temp_dir):
+            assert stat.S_IMODE(os.stat(os.path.join(temp_dir, name)).st_mode) == 0o600
+
+        # A restarted manager reuses the directory it left behind.
+        HAProxyApi(cfg=config, config_file_path=api.config_file_path)
+
+
+def test_relative_path_overrides(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    HAProxyApi(
+        cfg=HAProxyConfig(
+            socket_path="node/admin.sock",
+            metrics_socket_path="node/metrics.sock",
+        ),
+        config_file_path="node/haproxy.cfg",
+    )
+
+    assert stat.S_IMODE(os.stat(tmp_path / "node").st_mode) == 0o700
+    assert os.path.exists(tmp_path / "node" / "500.http")
+
+
+def test_symlinked_parent_is_resolved_once(tmp_path):
+    """A symlink above the runtime directory (/tmp on macOS) is followed once and
+    the resolved path kept, so repointing it later changes nothing."""
+    real = tmp_path / "real"
+    real.mkdir(0o700)
+    (tmp_path / "link").symlink_to(real)
+
+    api = HAProxyApi(
+        cfg=HAProxyConfig(
+            socket_path=str(tmp_path / "link" / "node" / "admin.sock"),
+            metrics_socket_path=str(tmp_path / "link" / "node" / "metrics.sock"),
+        ),
+        config_file_path=str(tmp_path / "link" / "node" / "haproxy.cfg"),
+    )
+
+    resolved = os.path.realpath(real)
+    assert api.config_file_path == os.path.join(resolved, "node", "haproxy.cfg")
+    assert api.cfg.socket_path == os.path.join(resolved, "node", "admin.sock")
+
+
+@pytest.mark.parametrize(
+    "name, accepted",
+    [
+        ("haproxy.cfg", False),
+        ("haproxy.cfg.lock", False),
+        ("500.http", False),
+        ("ingress_request_router.lua", False),
+        ("router_application.lua", False),
+        ("notes.txt", True),
+    ],
+)
+def test_existing_runtime_files_are_checked_at_init(tmp_path, name, accepted):
+    """A group-writable file HAProxy would load is refused; an unrelated one in
+    the same directory is not HAProxy's business."""
+    existing = tmp_path / name
+    existing.write_text("left behind")
+    existing.chmod(0o664)
+
+    def make_api():
+        return HAProxyApi(
+            cfg=HAProxyConfig(
+                socket_path=str(tmp_path / "admin.sock"),
+                metrics_socket_path=str(tmp_path / "metrics.sock"),
+            ),
+            config_file_path=str(tmp_path / "haproxy.cfg"),
+        )
+
+    if accepted:
+        make_api()
+    else:
+        with pytest.raises(PermissionError, match="Refusing to use"):
+            make_api()
+
+
+def test_unsafe_metrics_socket_dir_is_rejected_at_init(tmp_path):
+    """The metrics directory is validated with the rest, so HAProxy never starts
+    with a config that logs to a directory another user controls."""
+    unsafe = tmp_path / "shared"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    private = tmp_path / "private"
+
+    config = HAProxyConfig(
+        socket_path=str(private / "admin.sock"),
+        metrics_enabled=True,
+        metrics_socket_path=str(unsafe / "metrics.sock"),
+    )
+    with pytest.raises(PermissionError, match="Refusing to use"):
+        HAProxyApi(cfg=config, config_file_path=str(private / "haproxy.cfg"))
 
 
 def _call_wsgi(app, path: str, method: str = "GET") -> Tuple[str, bytes]:
@@ -2840,6 +3105,8 @@ async def test_health_endpoint_or_logic_multiple_backends(haproxy_api_cleanup):
 async def test_errorfile_creation_and_config(haproxy_api_cleanup):
     """Test that the errorfile is created and configured correctly for both 502 and 504."""
     with tempfile.TemporaryDirectory() as temp_dir:
+        # HAProxyApi resolves symlinks above its directory (/var on macOS).
+        temp_dir = os.path.realpath(temp_dir)
         config_file_path = os.path.join(temp_dir, "haproxy.cfg")
         socket_path = os.path.join(temp_dir, "admin.sock")
 

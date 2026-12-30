@@ -1,9 +1,11 @@
 import contextlib
+import ctypes
 import functools
 import glob
 import logging
 import math
 import os
+import re
 import threading
 import time
 import traceback
@@ -60,6 +62,79 @@ def _is_efa_available() -> bool:
         if os.path.basename(driver) == "efa":
             return True
     return False
+
+
+# The ``fi_type`` value that makes ``fi_tostr`` return the libfabric build version.
+_FI_TYPE_VERSION = 18
+
+
+def _libfabric_version() -> Optional[str]:
+    """Returns the build version of the ``libfabric.so.1`` that the loader resolves.
+
+    This is the library that the NIXL LIBFABRIC plugin loads. ``fi_tostr`` only
+    formats a string; it does not initialize a provider.
+
+    Returns:
+        The version string (for example ``2.1.0amzn3.0``), or None if the
+        library or the version cannot be read.
+    """
+    try:
+        lib = ctypes.CDLL("libfabric.so.1")
+        lib.fi_tostr.restype = ctypes.c_char_p
+        lib.fi_tostr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        # fi_tostr rejects a NULL data pointer, also for the version.
+        unused = ctypes.c_int(0)
+        raw = lib.fi_tostr(ctypes.byref(unused), _FI_TYPE_VERSION)
+    except (OSError, AttributeError):
+        return None
+    text = raw.decode(errors="replace").strip() if raw else ""
+    return text if re.match(r"\d+\.\d+\.\d+", text) else None
+
+
+def _libfabric_has_async_cuda_ipc_copy(version: str) -> bool:
+    """Returns whether this libfabric waits for a same-host CUDA copy to finish.
+
+    The change is https://github.com/ofiwg/libfabric/pull/12451. Upstream
+    libfabric has it from 2.7.0. The AWS builds (``amzn`` suffix) have it from
+    2.6.0amzn1.0. Upstream 2.6.0 does not have it.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.\d+(.*)", version)
+    if not match:
+        return False
+    release = (int(match.group(1)), int(match.group(2)))
+    if release == (2, 6):
+        return "amzn" in match.group(3)
+    return release >= (2, 7)
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_if_libfabric_completes_reads_early() -> None:
+    """Logs a warning, once per process, if a same-host read can return stale data.
+
+    libfabric before 2.6.0amzn1.0 sends a read between two processes on one EFA
+    host through its shm provider. That provider reports the read complete while
+    its GPU-to-GPU copy still runs. NIXL then reports DONE and the caller reads
+    the destination tensor before the bytes arrive, with no error. See
+    https://github.com/ai-dynamo/nixl/issues/2838.
+
+    ``FI_EFA_ENABLE_SHM_TRANSFER=0`` keeps same-host reads off the shm provider,
+    so no warning is logged when it is set.
+    """
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER", "").strip() == "0":
+        return
+    version = _libfabric_version()
+    if version is None or _libfabric_has_async_cuda_ipc_copy(version):
+        return
+    logger.warning(
+        "libfabric %s can report a GPU tensor transfer between two processes on "
+        "the same node complete before the data arrives. The receiver can then "
+        "read stale data, with no error "
+        "(https://github.com/ai-dynamo/nixl/issues/2838). To fix this, install "
+        "aws-efa-installer >= 1.50.0 (libfabric >= 2.6.0amzn1.0) in the node "
+        "image. As a workaround, set FI_EFA_ENABLE_SHM_TRANSFER=0 in the "
+        "environment of every process that uses the NIXL tensor transport.",
+        version,
+    )
 
 
 def _nixl_transport_available_in_process() -> bool:
@@ -297,6 +372,8 @@ class NixlTensorTransport(TensorTransportManager):
     def _init_nixl_agent(self):
         """Builds the NIXL agent for the selected backend."""
         backend = self.select_backend()
+        if backend == "LIBFABRIC":
+            _warn_if_libfabric_completes_reads_early()
         agent = self._make_nixl_agent(backend)
         self._backend = backend
         logger.info("Using NIXL backend: %s", backend)

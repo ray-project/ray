@@ -121,8 +121,8 @@ pip install -U "ray[default] @ LINK_TO_WHEEL.whl"
   - [Linux Python 3.12 (aarch64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp312-cp312-manylinux2014_aarch64.whl)
 * - [Linux Python 3.13 (x86_64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp313-cp313-manylinux2014_x86_64.whl)
   - [Linux Python 3.13 (aarch64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp313-cp313-manylinux2014_aarch64.whl)
-* - [Linux Python 3.14 (x86_64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-manylinux2014_x86_64.whl) (experimental)
-  - [Linux Python 3.14 (aarch64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-manylinux2014_aarch64.whl) (experimental)
+* - [Linux Python 3.14 (x86_64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-manylinux2014_x86_64.whl)
+  - [Linux Python 3.14 (aarch64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-manylinux2014_aarch64.whl)
 * - [Linux Python 3.15 (x86_64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp315-cp315-manylinux2014_x86_64.whl) (experimental)
   - [Linux Python 3.15 (aarch64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp315-cp315-manylinux2014_aarch64.whl) (experimental)
 ```
@@ -137,7 +137,7 @@ pip install -U "ray[default] @ LINK_TO_WHEEL.whl"
 * - [MacOS Python 3.11 (arm64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp311-cp311-macosx_12_0_arm64.whl)
 * - [MacOS Python 3.12 (arm64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp312-cp312-macosx_12_0_arm64.whl)
 * - [MacOS Python 3.13 (arm64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp313-cp313-macosx_12_0_arm64.whl)
-* - [MacOS Python 3.14 (arm64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-macosx_12_0_arm64.whl) (experimental)
+* - [MacOS Python 3.14 (arm64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-macosx_12_0_arm64.whl)
 ```
 ::::
 
@@ -150,7 +150,7 @@ pip install -U "ray[default] @ LINK_TO_WHEEL.whl"
 * - [Windows Python 3.11 (amd64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp311-cp311-win_amd64.whl)
 * - [Windows Python 3.12 (amd64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp312-cp312-win_amd64.whl)
 * - [Windows Python 3.13 (amd64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp313-cp313-win_amd64.whl)
-* - [Windows Python 3.14 (amd64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-win_amd64.whl) (experimental)
+* - [Windows Python 3.14 (amd64)](https://s3-us-west-2.amazonaws.com/ray-wheels/latest/ray-3.0.0.dev0-cp314-cp314-win_amd64.whl)
 ```
 ::::
 
@@ -264,7 +264,7 @@ Users can pull a Docker image from the `rayproject/ray` [Docker Hub repository](
 :::{note}
 The `rayproject/ray-ml` images are deprecated. Ray no longer publishes them: the last standard release tag is `2.30.0`, and publishing stopped entirely as of Ray 2.50. The `latest` and `latest-gpu` tags still resolve, but they haven't moved since Ray 2.30.0, so a build that pulls them gets an old Ray without any error. See [Deprecating ray-ml images](https://github.com/ray-project/ray/issues/46378) for the reasoning.
 
-The `rayproject/ray` images don't ship machine learning libraries such as PyTorch, TensorFlow, or XGBoost. To get them, either build an image on a `rayproject/ray` base:
+Non-TPU `rayproject/ray` images don't ship machine learning libraries such as PyTorch, TensorFlow, or XGBoost. To get them, either build an image on a `rayproject/ray` base:
 
 ```dockerfile
 FROM rayproject/ray:2.57.0-py311-gpu
@@ -294,7 +294,7 @@ Images are `tagged` with the format `{Ray version}[-{Python version}][-{Platform
   - The most recent Ray development build (a recent commit from Github `master`)
 ```
 
-The optional `Python version` tag specifies the Python version in the image. All Python versions that Ray publishes images for are available, e.g. `py311`, `py312` and `py313`. If unspecified, the tag points to an image using `Python 3.11`. Starting with Ray 2.61, Ray doesn't publish `py310` images.
+The optional `Python version` tag specifies the Python version in the image. All Python versions that Ray publishes images for are available, such as `py311`, `py312`, and `py313`. If unspecified, non-TPU tags point to an image using `Python 3.11`, and TPU tags point to an image using `Python 3.12`. When pairing a CPU head node with TPU worker nodes, match Python versions (for example, `-py312-cpu` with `-py312-tpu-jax`), or use the same TPU image on both. Starting with Ray 2.61, Ray doesn't publish `py310` images.
 
 The optional `Platform` tag specifies the platform where the image is intended for:
 
@@ -306,6 +306,12 @@ The optional `Platform` tag specifies the platform where the image is intended f
   - Description
 * - -cpu
   - These are based off of an Ubuntu image.
+* - -tpu-jax
+  - Based on an Ubuntu image with Google Cloud TPU dependencies for JAX, including JAX, `libtpu`, Flax, Optax, and Orbax. Published for `nightly` builds (`x86_64` only).
+* - -tpu-torch
+  - Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch, including PyTorch, `torchvision`, TorchTPU, and `libtpu`. Published for `nightly` builds (`x86_64` only). Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU workers to enable tcmalloc.
+* - -tpu
+  - Aliases to `-tpu-jax` tagged images.
 * - -cuXX
   - These are based off of an NVIDIA CUDA image with the specified CUDA version. They require the NVIDIA Docker Runtime.
 * - -gpu
@@ -381,7 +387,7 @@ We publish the dependencies that are installed in our `ray` Docker images for Py
 :::{tab-item} ray (Python 3.11)
 :sync: ray (Python 3.11)
 
-Ray version: nightly ([6fe11a7](https://github.com/ray-project/ray/commit/6fe11a7b4cc762dc3615ec1eaf216220e37c42b9))
+Ray version: nightly ([3d01499](https://github.com/ray-project/ray/commit/3d014998da515caffbe4b2656528cfbc0c06a909))
 
 ```{literalinclude} ./pip_freeze_ray-py311-cpu.txt
 ```

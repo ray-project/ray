@@ -932,6 +932,14 @@ RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = int(
     os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", "3600")
 )
 
+# HAProxy `timeout client-fin` on the gRPC frontend, in ms. After a reload the old
+# worker sends GOAWAY to idle gRPC connections but keeps them open; grpcio >= 1.83
+# then never sends a pending call. Closing them makes clients reconnect. Calls
+# still running are not affected. 0 omits it.
+RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS = get_env_int_non_negative(
+    "RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS", 100
+)
+
 # Number of consecutive failed server health checks that must occur
 # before haproxy marks the server as down.
 RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL = int(
@@ -1005,9 +1013,12 @@ RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S = get_env_int_non_negative(
 # active. Bodies longer than this are truncated; the Lua forwards what it has
 # with an `X-Body-Truncated: <bytes>/<content-length>` header so the router can
 # do best-effort prefix matching. Memory cost is ~2 * bufsize * maxconn.
-# Only consulted when RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY=1.
+# 16 MiB holds a 1M-token prompt, even one whose non-ASCII text the client
+# escapes as \uXXXX, plus the headers a router adds to it.
+# Used when the cluster has a router application, or when
+# RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY=1.
 RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE = get_env_int(
-    "RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE", 8 * 1024 * 1024
+    "RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE", 16 * 1024 * 1024
 )
 
 # HAProxy tuning flags

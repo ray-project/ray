@@ -132,19 +132,25 @@ class DiskShuffleMap(AbstractMap):
     user-facing: it never appears in a logical plan.
     """
 
+    shuffle_id: str
+
     def __init__(
         self,
         name: str,
         input_op: Optional[LogicalOperator],
         ray_remote_args: Optional[Dict[str, Any]] = None,
+        *,
+        shuffle_id: str,
     ):
         super().__init__(
             name,
             [input_op] if input_op is not None else [],
-            # The writer emits one handle row per task, unrelated to its input.
+            # The writer reports the rows it wrote, which a map-side combiner
+            # can make fewer than it read.
             can_modify_num_rows=True,
             ray_remote_args=ray_remote_args,
         )
+        object.__setattr__(self, "shuffle_id", shuffle_id)
 
     def _get_args(self) -> Dict[str, Any]:
         args = super()._get_args()

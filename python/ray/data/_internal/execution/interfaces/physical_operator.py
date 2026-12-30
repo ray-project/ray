@@ -47,10 +47,11 @@ from ray.data.block import (
 )
 from ray.data.context import DataContext
 from ray.exceptions import (
-    ActorUnavailableError,
+    ActorDiedError,
     GetTimeoutError,
     ObjectLostError,
-    RayActorError,
+    OutOfMemoryError,
+    RayTaskError,
 )
 
 if TYPE_CHECKING:
@@ -221,16 +222,44 @@ class TaskGeneratorState(Enum):
     FINISHED = auto()
 
 
-def is_data_lineage_recoverable_error(error: BaseException) -> bool:
-    """Whether Ray Data lineage reconstruction can recover from ``error``: a
-    lost object, or the death of the actor that was producing it (actors are
-    never restarted by Ray core under Data reconstruction). A temporarily
-    unavailable actor is neither: with ``max_task_retries=-1`` (the actor-only
-    default) core retries the task, and fails it with ``ActorDiedError`` once
-    the actor is declared dead, so a real death still lands here."""
-    if isinstance(error, ActorUnavailableError):
-        return False
-    return isinstance(error, (ObjectLostError, RayActorError))
+class TaskFailure(str, Enum):
+    """What a data task's error says happened to the task.
+
+    NOTE: The backends handle ``OUT_OF_MEMORY`` differently. Ray Core retries the
+    task on the task backend, and Ray Data reconstructs it on the actor-only
+    backend. See ``_recoverable_failures`` on each operator.
+    """
+
+    # A block or the actor that worked on it is gone. Reconstruct without a limit.
+    LOST = "lost"
+    # Ray killed the task's worker because its node ran out of memory. Kept apart from
+    # LOST because the task can run out of memory every time, so retries need a limit.
+    OUT_OF_MEMORY = "out_of_memory"
+    # Any other error, such as an error from user code.
+    OTHER = "other"
+
+
+def classify_task_failure(error: BaseException) -> TaskFailure:
+    """Classify the error of a failed data task.
+
+    Args:
+        error: The error of the failed task.
+
+    Returns:
+        The failure that ``error`` reports.
+
+    NOTE: A ``RayTaskError`` wraps an error raised inside the task. A wrapped
+    ``OutOfMemoryError`` comes from user code, so it is ``OTHER``. A wrapped
+    ``ObjectLostError`` can be a lost input block, so it is ``LOST``.
+
+    NOTE: ``ActorUnavailableError`` is ``OTHER`` because the actor may still be
+    alive. Ray Core raises ``ActorDiedError`` once the actor is dead.
+    """
+    if isinstance(error, OutOfMemoryError) and not isinstance(error, RayTaskError):
+        return TaskFailure.OUT_OF_MEMORY
+    if isinstance(error, (ObjectLostError, ActorDiedError)):
+        return TaskFailure.LOST
+    return TaskFailure.OTHER
 
 
 class DataOpTask(OpTask):
@@ -258,6 +287,7 @@ class DataOpTask(OpTask):
         operator_name: str = "Unknown",
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
+        recoverable_failures: FrozenSet[TaskFailure] = frozenset({TaskFailure.LOST}),
     ):
         """Create a DataOpTask
         Args:
@@ -286,6 +316,8 @@ class DataOpTask(OpTask):
             reconstruction_plan_ids: The reconstruction plans this attempt serves; empty
                 for a fresh attempt. Carried here because the output and completion
                 callbacks need them after submission.
+            recoverable_failures: The failures that lineage reconstruction recovers
+                this task from.
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
@@ -303,6 +335,7 @@ class DataOpTask(OpTask):
         self._producer_id: str = producer_id
         self._lineage_task_id = lineage_task_id
         self._reconstruction_plan_ids: FrozenSet[str] = reconstruction_plan_ids
+        self._recoverable_failures: FrozenSet[TaskFailure] = recoverable_failures
 
         # If the generator hasn't produced block metadata yet, or if the block metadata
         # object isn't available after we get a reference, we need store the pending
@@ -463,7 +496,7 @@ class DataOpTask(OpTask):
                         # its outputs already in flight still land.
                         if (
                             self.is_lineage_tracked
-                            and is_data_lineage_recoverable_error(ex)
+                            and classify_task_failure(ex) in self._recoverable_failures
                         ):
                             raise
                         self._task_error = ex
@@ -482,7 +515,14 @@ class DataOpTask(OpTask):
             # ``pending_meta_ref``). A None result means the metadata isn't
             # available yet: leave the pair pending (refs stay set) and retry
             # next call.
-            object_size = metadata_fetcher.in_data_ready_get_object_size(self)
+            try:
+                object_size = metadata_fetcher.in_data_ready_get_object_size(self)
+            except Exception:
+                # Consume the failed pair so a later poll can't count it again
+                # if the executor tolerates the error.
+                self._pending_block_ref = ray.ObjectRef.nil()
+                self._pending_meta_ref = ray.ObjectRef.nil()
+                raise
             if object_size is None:
                 break
             self._object_size_ready_callback(self._pending_block_ref, object_size)
@@ -530,7 +570,10 @@ class DataOpTask(OpTask):
             # Match terminal error accounting in the normal block/metadata loop.
             self._pending_block_ref = terminal_ref
             self._block_ready_callback(terminal_ref)
-            if self.is_lineage_tracked and is_data_lineage_recoverable_error(ex):
+            if (
+                self.is_lineage_tracked
+                and classify_task_failure(ex) in self._recoverable_failures
+            ):
                 raise
             self._task_error = ex
         self._state = TaskGeneratorState.DRAINED
@@ -576,6 +619,11 @@ class DataOpTask(OpTask):
         derived from the id rather than stored separately.
         """
         return self._lineage_task_id is not None
+
+    @property
+    def recoverable_failures(self) -> FrozenSet[TaskFailure]:
+        """The failures that lineage reconstruction recovers this task from."""
+        return self._recoverable_failures
 
     @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:
@@ -985,10 +1033,14 @@ class PhysicalOperator(Operator):
         """Manually mark that this operator has finished execution."""
         self._is_execution_marked_finished = True
 
-    def has_execution_finished(self) -> bool:
-        """Return True when this operator has finished execution.
+    def will_launch_no_more_tasks(self) -> bool:
+        """Return True when this operator will not launch any more tasks.
 
-        The outputs may or may not have been taken.
+        Unlike ``has_execution_finished()``, this ignores tasks still in
+        flight. It usually goes from False to True once. Lineage
+        reconstruction can reopen the operator and turn it back to False.
+        Subclasses that override ``has_execution_finished()`` with extra
+        conditions don't update this method.
         """
         from ..operators.base_physical_operator import InternalQueueOperatorMixin
 
@@ -996,16 +1048,27 @@ class PhysicalOperator(Operator):
         if isinstance(self, InternalQueueOperatorMixin):
             internal_input_queue_num_blocks = self.internal_input_queue_num_blocks()
 
-        # NOTE: Execution is considered finished if
+        # NOTE: This operator will not launch more tasks if:
         #   - The operator was explicitly marked finished OR
         #   - The following auto-completion conditions are met
         #       - All input blocks have been ingested
         #       - Internal queue is empty
-        #       - There are no active or pending tasks
         return self._is_execution_marked_finished or (
-            self._inputs_complete
-            and self.num_active_tasks() == 0
-            and internal_input_queue_num_blocks == 0
+            self._inputs_complete and internal_input_queue_num_blocks == 0
+        )
+
+    def has_execution_finished(self) -> bool:
+        """Return True when this operator has finished execution.
+
+        The outputs may or may not have been taken. An operator marked
+        finished counts as finished even while tasks are still in flight:
+        nothing reads their outputs, and shutdown cancels them.
+        """
+        # NOTE: Execution is considered finished if
+        #   - The operator was explicitly marked finished OR
+        #   - It will launch no more tasks and has no active or pending tasks
+        return self._is_execution_marked_finished or (
+            self.will_launch_no_more_tasks() and self.num_active_tasks() == 0
         )
 
     def has_completed(self) -> bool:
@@ -1361,7 +1424,11 @@ class PhysicalOperator(Operator):
         - Maximum: upper bound (max) of how many resources this operator could
         utilize.
         """
-        return ExecutionResources.zero(), ExecutionResources.inf()
+        min_resources = self.min_scheduling_resources()
+        max_resource_usage = ExecutionResources.for_limits(
+            gpu=0 if min_resources.gpu == 0 else None
+        )
+        return ExecutionResources.zero(), max_resource_usage
 
     def incremental_resource_usage(self) -> ExecutionResources:
         """Returns the incremental resources required for processing another input.

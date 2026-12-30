@@ -67,6 +67,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     MetadataOpTask,
     OpTask,
     TaskExecDriverStats,
+    TaskFailure,
     estimate_total_num_of_blocks,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import (
@@ -406,6 +407,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         generator_backpressure_disabled: bool = False,
         is_read_op: bool = False,
         output_partitioning: Optional[HashPartitioning] = None,
+        memory_from_input_estimate: bool = False,
     ) -> "MapOperator":
         """Create a MapOperator.
 
@@ -452,6 +454,10 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                 that default backpressure would starve downstream of inputs.
             is_read_op: Whether this op reads from a datasource.
             output_partitioning: See ``PhysicalOperator.output_partitioning``.
+            memory_from_input_estimate: If ``True``, each task requests as its
+                logical ``memory`` the estimate its input blocks carry in
+                ``BlockMetadata.consumer_memory_bytes``. Task pools only, since an
+                actor's memory is fixed when it is created.
 
         Returns:
             A ``MapOperator`` instance whose concrete subclass depends on the
@@ -502,6 +508,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                 isolate_workers=isolate_workers,
                 default_logical_memory_enabled=data_context.default_map_logical_memory_enabled,
                 generator_backpressure_disabled=generator_backpressure_disabled,
+                memory_from_input_estimate=memory_from_input_estimate,
             )
             op.is_read_op = is_read_op
         elif isinstance(compute_strategy, ActorPoolStrategy):
@@ -929,11 +936,23 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             operator_name=self.name,
             lineage_task_id=lineage_task_id,
             reconstruction_plan_ids=reconstruction_plan_ids,
+            recoverable_failures=self._recoverable_failures(),
         )
         self._metrics.on_task_submitted(
             task_index, inputs, task_id=data_task.get_task_id()
         )
         self._data_tasks[task_index] = data_task
+
+    def _recoverable_failures(self) -> FrozenSet[TaskFailure]:
+        """Get the failures that lineage reconstruction recovers a task from.
+
+        Returns:
+            The recoverable failures of this operator's tasks.
+
+        NOTE: ``OUT_OF_MEMORY`` is not included because Ray Core retries those
+        tasks on the task backend.
+        """
+        return frozenset({TaskFailure.LOST})
 
     def _submit_metadata_task(
         self, result_ref: ObjectRef, task_done_callback: Callable[[], None]
@@ -1148,11 +1167,19 @@ def _map_task(
             blocks_iter = (
                 _iter_sliced_blocks(blocks, slices) if slices else iter(blocks)
             )
-            return map_transformer.apply_transform(
+            output_blocks = map_transformer.apply_transform(
                 blocks_iter,
                 ctx,
                 op_stats_reporter.report,
                 clock=clock,
+            )
+            # Pair each block with the override reported just before it as it
+            # leaves the chain. A retry replays the chain and skips the blocks
+            # an earlier attempt yielded; pairing here drops a skipped block's
+            # override with it instead of leaving it for the next block.
+            return (
+                (block, op_stats_reporter.pop_block_stats_override())
+                for block in output_blocks
             )
 
         block_iter = iterate_with_retry(
@@ -1164,7 +1191,7 @@ def _map_task(
         )
 
         with MemoryProfiler(data_context.memory_usage_poll_interval_s) as profiler:
-            for block in block_iter:
+            for block, stats_override in block_iter:
                 block_meta = BlockAccessor.for_block(block).get_metadata()
                 block_schema = BlockAccessor.for_block(block).schema()
 
@@ -1198,6 +1225,7 @@ def _map_task(
                                 # per-task reporter; empty if the op reports nothing.
                                 custom_op_stats=op_stats_reporter.get_stats(),
                             ),
+                            stats_override=stats_override,
                         ),
                         schema=block_schema if not yielded_schema else None,
                     )
@@ -1207,6 +1235,15 @@ def _map_task(
                 # Reset trackers
                 yielded_schema = True
                 blk_exec_stats_builder = BlockExecStats.builder()
+
+            # Each block takes the override reported before it, so one left
+            # over was reported for a block the transform never yielded.
+            if op_stats_reporter.pop_block_stats_override() is not None:
+                raise RuntimeError(
+                    "A BlockStatsOverride was reported after the task's last "
+                    "block. Report it immediately before yielding the block it "
+                    "describes."
+                )
 
 
 def _canonicalize_ray_remote_args(ray_remote_args: Dict[str, Any]) -> Dict[str, Any]:

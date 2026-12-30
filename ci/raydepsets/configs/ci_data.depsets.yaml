@@ -1,7 +1,4 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
   py311:
     PYTHON_VERSION: "3.11"
     PYTHON_SHORT: "311"
@@ -28,7 +25,6 @@ depsets:
       - --unsafe-package ray
       - --override python/requirements/ml/lerobot_overrides.txt
     build_arg_sets:
-      - py310
       - py311
       - py312
     pre_hooks:
@@ -56,7 +52,6 @@ depsets:
       - multiprocess
     output: python/deplocks/ci/relaxed_data-ci_depset_py${PYTHON_VERSION}.lock
     build_arg_sets:
-      - py310
       - py311
       - py312
 
@@ -74,7 +69,6 @@ depsets:
       - --unsafe-package ray
       - --override python/requirements/ml/lerobot_overrides.txt
     build_arg_sets:
-      - py310
       - py311
       - py312
 
@@ -91,7 +85,6 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
       - py311
 
   - name: data_mongo_depset_${PYTHON_SHORT}
@@ -107,7 +100,6 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
       - py311
 
   - name: data_pyarrow_nightly_depset_${PYTHON_SHORT}
@@ -122,5 +114,4 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
       - py311

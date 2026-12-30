@@ -135,6 +135,11 @@ def test_file_source_full_schema_defaults_to_infer_schema(mocker):
     infer_schema.assert_called_once()
     assert infer_schema.call_args.args[0] is sample
     assert result is _SCHEMA
+    hook = mocker.patch.object(source, "infer_full_schema", return_value=_SCHEMA)
+    args = {"num_cpus": 0}
+    result = source.infer_full_schema_with_metadata(sample, ray_remote_args=args)
+    hook.assert_called_once_with(sample, ray_remote_args=args)
+    assert result.schema is _SCHEMA and result.num_rows is None
 
 
 def test_parquet_is_a_file_source():
@@ -157,6 +162,16 @@ def test_read_forwards_file_source_members():
     list_files_op = ds._logical_plan.dag.input_dependencies[0]
     assert isinstance(list_files_op.filesystem, pafs.LocalFileSystem)
     assert isinstance(source.scanner.filesystem, pafs.LocalFileSystem)
+
+
+def test_read_captures_unknown_file_size_override(restore_data_context, mocker):
+    restore_data_context.unknown_file_size_estimate_bytes = 8 * 1024**2
+    source = _FileSource()
+    get_partitioner = mocker.spy(source, "get_file_partitioner")
+    _plan_read(source)
+
+    hints = get_partitioner.call_args.kwargs["hints"]
+    assert hints.unknown_file_size_estimate_bytes == 8 * 1024**2
 
 
 def test_read_rejects_direct_base_subclass():

@@ -18,12 +18,43 @@ from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
 from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 from ray.data.expressions import col
 
 
 def _write_orc(path, table):
     with pa.OSFile(path, "wb") as sink:
         orc.write_table(table, sink)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zip_preserves_orc_file_order(
+    ray_start_regular_shared: object,
+    tmp_path: Path,
+    restore_data_context: DataContext,
+    datasource_v2: bool,
+) -> None:
+    restore_data_context.execution_options.preserve_order = False
+    restore_data_context.read_op_min_num_blocks = 4
+    restore_data_context.target_min_block_size = 1
+    ids = []
+    for index in range(16):
+        # The first file is larger so the files don't weigh the same.
+        num_rows = 100 if index == 0 else 1
+        path = tmp_path / f"{index:02d}" / "data.orc"
+        path.parent.mkdir(exist_ok=True)
+        _write_orc(str(path), pa.table({"id": [index] * num_rows}))
+        ids += [index] * num_rows
+
+    # ``zip()`` turns on ordering at execution time. Listing a nested directory
+    # depends on it during planning, so this also covers when it's enabled.
+    ds = ray.data.read_orc(str(tmp_path)).zip(
+        ray.data.range(len(ids)).rename_columns({"id": "expected_id"})
+    )
+
+    assert ds.take_all() == [
+        {"id": id_, "expected_id": index} for index, id_ in enumerate(ids)
+    ]
 
 
 @pytest.mark.parametrize("explicit_type", [False, True])

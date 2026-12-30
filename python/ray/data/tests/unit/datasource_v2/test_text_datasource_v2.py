@@ -12,8 +12,8 @@ from pyarrow.fs import HadoopFileSystem, LocalFileSystem
 
 import ray.data.read_api as read_api
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common.open_stream import decompress_snappy
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
-from ray.data._internal.datasource_v2.formats.text import text_reader as text_reader_mod
 from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
     TextDatasourceV2,
 )
@@ -28,6 +28,7 @@ from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 TEXT_SCHEMA = pa.schema([(TEXT_COLUMN_NAME, pa.string())])
 
@@ -38,16 +39,8 @@ def _write(path: Path, content: str, encoding: str = "utf-8") -> Path:
     return path
 
 
-def _manifest(*paths: Path) -> FileManifest:
-    return FileManifest.construct_manifest(
-        paths=[str(path) for path in paths],
-        sizes=[path.stat().st_size for path in paths],
-        chunk_metadatas=[None] * len(paths),
-    )
-
-
 def _read(reader: TextReader, *paths: Path) -> pa.Table:
-    tables = list(reader.read(_manifest(*paths)))
+    tables = list(reader.read(manifest_of(*paths)))
     if not tables:
         return TEXT_SCHEMA.empty_table()
     return pa.concat_tables(tables)
@@ -64,7 +57,7 @@ def test_reader_yields_one_table_per_file_in_manifest_order(tmp_path):
     first = _write(tmp_path / "a.txt", "hello\nworld\n")
     second = _write(tmp_path / "b.txt", "goodbye")
 
-    tables = list(TextReader().read(_manifest(first, second)))
+    tables = list(TextReader().read(manifest_of(first, second)))
 
     assert [table.column(TEXT_COLUMN_NAME).to_pylist() for table in tables] == [
         ["hello", "world"],
@@ -102,7 +95,7 @@ def test_reader_decodes_with_the_requested_encoding(tmp_path):
 
 def test_reader_empty_file_yields_no_tables(tmp_path):
     path = _write(tmp_path / "empty.txt", "")
-    assert list(TextReader().read(_manifest(path))) == []
+    assert list(TextReader().read(manifest_of(path))) == []
 
 
 def test_reader_limit_stops_within_and_across_files(tmp_path):
@@ -130,7 +123,7 @@ def test_reader_empty_projection_preserves_rows(tmp_path):
     path = _write(tmp_path / "data.txt", "a\nb\nc\n")
 
     scanner = TextScanner(schema=TEXT_SCHEMA).prune_columns([])
-    tables = list(scanner.create_reader().read(_manifest(path)))
+    tables = list(scanner.create_reader().read(manifest_of(path)))
 
     assert scanner.read_schema().names == []
     assert sum(table.num_rows for table in tables) == 3
@@ -185,7 +178,7 @@ def test_reader_null_fills_partition_columns_of_root_files(tmp_path):
         schema=schema,
     )
 
-    tables = list(reader.read(_manifest(root, nested)))
+    tables = list(reader.read(manifest_of(root, nested)))
 
     assert [table.schema for table in tables] == [schema, schema]
     assert pa.concat_tables(tables).to_pylist() == [
@@ -202,7 +195,7 @@ def test_reader_rejects_partition_field_named_text(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Partition field 'text'"):
-        list(reader.read(_manifest(path)))
+        list(reader.read(manifest_of(path)))
 
 
 def test_reader_rejects_root_file_when_partition_type_is_declared(tmp_path):
@@ -214,7 +207,7 @@ def test_reader_rejects_root_file_when_partition_type_is_declared(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Expected partition field 'year'"):
-        list(reader.read(_manifest(root)))
+        list(reader.read(manifest_of(root)))
 
 
 def test_reader_applies_partition_predicate_before_opening(tmp_path):
@@ -256,6 +249,24 @@ def test_reader_decompresses_by_extension(tmp_path, suffix, compress):
     assert _lines(TextReader(), path) == ["a", "b"]
 
 
+def test_reader_decompresses_snappy_named_in_open_stream_args(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_bytes(_snappy_stream_compress("a\nb\n".encode("utf-8")))
+
+    reader = TextReader(open_stream_args={"compression": "snappy"})
+
+    assert _lines(reader, path) == ["a", "b"]
+
+
+def test_reader_open_stream_args_compression_wins_over_extension(tmp_path):
+    path = tmp_path / "data.txt.bz2"
+    path.write_bytes(gzip.compress("a\nb\n".encode("utf-8")))
+
+    reader = TextReader(open_stream_args={"compression": "gzip"})
+
+    assert _lines(reader, path) == ["a", "b"]
+
+
 def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     data = b"a\nb\n"
     framed = io.BytesIO()
@@ -264,9 +275,9 @@ def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     )
     hdfs = Mock(spec=HadoopFileSystem)
 
-    assert (
-        text_reader_mod._decompress_snappy(io.BytesIO(framed.getvalue()), hdfs) == data
-    )
+    decompressed = decompress_snappy(io.BytesIO(framed.getvalue()), hdfs)
+
+    assert decompressed.to_pybytes() == data
 
 
 def test_reader_retries_transient_errors(tmp_path, monkeypatch):
@@ -289,6 +300,27 @@ def test_reader_retries_transient_errors(tmp_path, monkeypatch):
 
     assert _lines(TextReader(), path) == ["a"]
     assert len(attempts) == 2
+
+
+def test_reader_respects_io_retry_max_attempts(tmp_path, monkeypatch):
+    path = _write(tmp_path / "data.txt", "a\n")
+    attempts = []
+
+    def flaky(self, file_path, limit):
+        attempts.append(file_path)
+        raise OSError("flaky storage")
+
+    monkeypatch.setattr(TextReader, "_read_file", flaky)
+    # ``tests/unit/conftest.py`` makes ``time.sleep`` raise.
+    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
+    ctx = DataContext(io_retry_max_attempts=3)
+    monkeypatch.setattr(ctx, "retried_io_errors", ["flaky storage"])
+
+    with DataContext.current(ctx):
+        with pytest.raises(OSError, match="flaky storage"):
+            list(TextReader().read(manifest_of(path)))
+
+    assert len(attempts) == 3
 
 
 # -- scanner -------------------------------------------------------------------
@@ -315,7 +347,7 @@ def test_scanner_options_and_pushdowns_reach_the_reader(tmp_path):
         .push_limit(9)
     )
 
-    tables = list(scanner.create_reader().read(_manifest(path)))
+    tables = list(scanner.create_reader().read(manifest_of(path)))
 
     assert pa.concat_tables(tables).column(TEXT_COLUMN_NAME).to_pylist() == [
         "café",
@@ -337,7 +369,7 @@ def test_scanner_prunes_partitions_by_typed_path_values_and_keeps_root_files(
         ),
     ).prune_partitions(col("year") == 2024)
 
-    pruned = scanner.prune_input_split(_manifest(kept, dropped, root))
+    pruned = scanner.prune_input_split(manifest_of(kept, dropped, root))
     rows = pa.concat_tables(list(scanner.create_reader().read(pruned))).to_pylist()
 
     assert pruned.paths.tolist() == [str(kept), str(root)]
@@ -371,7 +403,7 @@ def test_datasource_infer_schema_adds_partition_and_path_columns(tmp_path):
         include_paths=True,
     )
 
-    schema = datasource.infer_schema(_manifest(first, second))
+    schema = datasource.infer_schema(manifest_of(first, second))
 
     assert schema == pa.schema(
         [(TEXT_COLUMN_NAME, pa.string()), ("year", pa.int64()), ("path", pa.string())]
@@ -386,7 +418,7 @@ def test_datasource_infer_schema_with_untyped_root_file(tmp_path):
         partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
     )
 
-    schema = datasource.infer_schema(_manifest(root, nested))
+    schema = datasource.infer_schema(manifest_of(root, nested))
 
     assert schema == pa.schema([(TEXT_COLUMN_NAME, pa.string()), ("year", pa.string())])
 
@@ -399,7 +431,7 @@ def test_datasource_infer_schema_rejects_partition_field_named_text(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Partition field 'text'"):
-        datasource.infer_schema(_manifest(path))
+        datasource.infer_schema(manifest_of(path))
 
 
 def test_datasource_filesystem_retries_listing_errors(tmp_path):
@@ -463,6 +495,7 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
         concurrency=4,
         parallelism=2,
         override_num_blocks=3,
+        arrow_open_stream_args={"compression": "gzip"},
     )
 
     datasource = captured["datasource"]
@@ -472,9 +505,10 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
     assert datasource.file_extensions == ["txt"]
     schema = datasource.infer_schema(None)
     assert schema.names == [TEXT_COLUMN_NAME, "path"]
-    path = _write(tmp_path / "data.txt", "café\n\n", encoding="latin-1")
+    path = tmp_path / "data.txt"
+    path.write_bytes(gzip.compress("café\n\n".encode("latin-1")))
     reader = datasource.create_scanner(schema).create_reader()
-    assert pa.concat_tables(list(reader.read(_manifest(path)))).to_pylist() == [
+    assert pa.concat_tables(list(reader.read(manifest_of(path)))).to_pylist() == [
         {TEXT_COLUMN_NAME: "café", "path": str(path)},
         {TEXT_COLUMN_NAME: "", "path": str(path)},
     ]
@@ -483,12 +517,8 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
     assert captured["kwargs"]["partition_filter"] is partition_filter
 
 
-@pytest.mark.parametrize(
-    "use_v2, open_stream_args",
-    [(False, None), (True, {"compression": "gzip"})],
-    ids=["v2_disabled", "open_stream_args"],
-)
-def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args):
+def test_read_text_routes_to_v1_when_v2_is_disabled(monkeypatch, tmp_path):
+    open_stream_args = {"compression": "gzip"}
     result = object()
     captured = {}
     path = str(tmp_path)
@@ -509,7 +539,7 @@ def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args)
     monkeypatch.setattr(read_api, "TextDatasource", FakeTextDatasource)
     monkeypatch.setattr(read_api, "read_datasource", _read_datasource)
     monkeypatch.setattr(read_api, "_read_datasource_v2", _unexpected_v2)
-    monkeypatch.setattr(read_api.DataContext.get_current(), "use_datasource_v2", use_v2)
+    monkeypatch.setattr(read_api.DataContext.get_current(), "use_datasource_v2", False)
 
     actual = read_api.read_text(
         path,

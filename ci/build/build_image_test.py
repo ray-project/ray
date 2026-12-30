@@ -16,6 +16,8 @@ from build_image import (
     ImageBuildConfig,
     RayImage,
     RayImageError,
+    _build_examples,
+    _image_type_table,
     main,
 )
 
@@ -113,10 +115,11 @@ class TestGetWandaSpecPath(unittest.TestCase):
             self._spec("ray-llm", "cpu")
 
     def test_ray_tpu(self):
-        self.assertEqual(
-            self._spec("ray", "tpu"),
-            "ci/docker/ray-image-tpu.wanda.yaml",
-        )
+        for platform in ("tpu-jax", "tpu-torch"):
+            self.assertEqual(
+                self._spec("ray", platform),
+                "ci/docker/ray-image-tpu.wanda.yaml",
+            )
 
 
 class TestValidation(unittest.TestCase):
@@ -182,6 +185,8 @@ def _config(**kwargs):
     }
     if ray_image.platform.startswith("cu"):
         build_env["CUDA_VERSION"] = ray_image.platform.removeprefix("cu")
+    elif ray_image.platform.startswith("tpu-"):
+        build_env["TPU_PLATFORM"] = ray_image.platform
 
     defaults = dict(
         ray_image=ray_image,
@@ -273,22 +278,48 @@ def _make_ray_root(tmpdir):
 class TestBuildEnv(unittest.TestCase):
     """Test build_env returns correct environment variables."""
 
+    def _from_args_env(self, **kwargs):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ray_root = _make_ray_root(tmpdir)
+            with (
+                mock.patch(
+                    "ci.build.build_common._platform.system", return_value="Linux"
+                ),
+                mock.patch(
+                    "ci.build.build_common._platform.machine",
+                    return_value="x86_64",
+                ),
+                mock.patch("build_image.find_ray_root", return_value=ray_root),
+                mock.patch("build_image.get_git_commit", return_value="deadbeef"),
+            ):
+                return ImageBuildConfig.from_args(**kwargs).build_env
+
     def test_cpu_env(self):
-        env = _config().build_env
+        env = self._from_args_env(
+            image_type="ray", python_version="3.11", image_platform="cpu"
+        )
         self.assertEqual(env["PYTHON_VERSION"], "3.11")
         self.assertEqual(env["HOSTTYPE"], "x86_64")
         self.assertEqual(env["ARCH_SUFFIX"], "")
         self.assertEqual(env["IS_LOCAL_BUILD"], "true")
         self.assertEqual(env["IMAGE_TYPE"], "ray")
         self.assertNotIn("CUDA_VERSION", env)
+        self.assertNotIn("TPU_PLATFORM", env)
 
     def test_cuda_env(self):
-        env = _config(platform="cu12.8.1-cudnn").build_env
+        env = self._from_args_env(
+            image_type="ray", python_version="3.11", image_platform="cu12.8.1-cudnn"
+        )
         self.assertEqual(env["CUDA_VERSION"], "12.8.1-cudnn")
+        self.assertNotIn("TPU_PLATFORM", env)
 
     def test_tpu_env(self):
-        env = _config(platform="tpu").build_env
-        self.assertNotIn("CUDA_VERSION", env)
+        for platform in ("tpu-jax", "tpu-torch"):
+            env = self._from_args_env(
+                image_type="ray", python_version="3.12", image_platform=platform
+            )
+            self.assertNotIn("CUDA_VERSION", env)
+            self.assertEqual(env["TPU_PLATFORM"], platform)
 
     def test_ray_extra_image_type(self):
         env = _config(image_type="ray-extra").build_env
@@ -390,7 +421,7 @@ class TestFromArgs(unittest.TestCase):
                 ImageBuildConfig.from_args("ray-llm", "3.10", "cpu")
 
     def test_from_args_rejects_missing_wanda_spec(self):
-        """ray-extra + tpu passes validate() but has no wanda spec."""
+        """ray-extra + tpu-jax passes validate() but has no wanda spec."""
         with (
             mock.patch("ci.build.build_common._platform.system", return_value="Linux"),
             mock.patch(
@@ -398,7 +429,7 @@ class TestFromArgs(unittest.TestCase):
             ),
         ):
             with self.assertRaises(BuildError):
-                ImageBuildConfig.from_args("ray-extra", "3.11", "tpu")
+                ImageBuildConfig.from_args("ray-extra", "3.11", "tpu-jax")
 
     def test_from_args_accepts_aarch64(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -447,6 +478,91 @@ class TestHelpOutput(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 main()
         self.assertEqual(ctx.exception.code, 0)
+
+    def test_tpu_platform_defaults_to_python_312(self):
+        for platform in ("tpu-jax", "tpu-torch"):
+            with (
+                mock.patch(
+                    "build_image.sys.argv",
+                    ["build_image", "ray", "--platform", platform],
+                ),
+                mock.patch("build_image.ImageBuildConfig.from_args") as mock_from_args,
+                mock.patch("build_image.ImageBuilder") as mock_builder,
+            ):
+                mock_from_args.return_value = _config(
+                    python_version="3.12", platform=platform
+                )
+                mock_builder.return_value.build.return_value = (
+                    f"cr.ray.io/rayproject/ray-py3.12-{platform}"
+                )
+                main()
+            mock_from_args.assert_called_once_with(
+                "ray",
+                "3.12",
+                platform,
+                no_java=False,
+                no_dashboard=False,
+            )
+
+    def test_cpu_platform_defaults_to_python_311(self):
+        with (
+            mock.patch("build_image.sys.argv", ["build_image", "ray"]),
+            mock.patch("build_image.ImageBuildConfig.from_args") as mock_from_args,
+            mock.patch("build_image.ImageBuilder") as mock_builder,
+        ):
+            mock_from_args.return_value = _config(python_version="3.11", platform="cpu")
+            mock_builder.return_value.build.return_value = (
+                "cr.ray.io/rayproject/ray-py3.11-cpu"
+            )
+            main()
+        mock_from_args.assert_called_once_with(
+            "ray",
+            "3.11",
+            "cpu",
+            no_java=False,
+            no_dashboard=False,
+        )
+
+    def test_tpu_explicit_python_overrides_default(self):
+        for platform in ("tpu-jax", "tpu-torch"):
+            with (
+                mock.patch(
+                    "build_image.sys.argv",
+                    ["build_image", "ray", "-p", "3.11", "--platform", platform],
+                ),
+                mock.patch("build_image.ImageBuildConfig.from_args") as mock_from_args,
+                mock.patch("build_image.ImageBuilder") as mock_builder,
+            ):
+                mock_from_args.return_value = _config(
+                    python_version="3.11", platform=platform
+                )
+                mock_builder.return_value.build.return_value = (
+                    f"cr.ray.io/rayproject/ray-py3.11-{platform}"
+                )
+                main()
+            mock_from_args.assert_called_once_with(
+                "ray",
+                "3.11",
+                platform,
+                no_java=False,
+                no_dashboard=False,
+            )
+
+    def test_help_table_and_examples_reflect_tpu_default_python(self):
+        table = _image_type_table()
+        ray_row = next(line for line in table.splitlines() if line.startswith("ray "))
+        ray_extra_row = next(
+            line for line in table.splitlines() if line.startswith("ray-extra ")
+        )
+        self.assertIn("3.11 (default)", ray_row)
+        self.assertIn("3.12 (tpu default)", ray_row)
+        self.assertNotIn("(tpu default)", ray_extra_row)
+
+        examples = _build_examples()
+        self.assertIn("./build-image.sh ray --platform tpu-jax", examples)
+        self.assertIn("# ray tpu-jax py3.12", examples)
+        self.assertIn("./build-image.sh ray -p 3.11 --platform tpu-jax", examples)
+        self.assertIn("# ray tpu-jax py3.11", examples)
 
 
 if __name__ == "__main__":

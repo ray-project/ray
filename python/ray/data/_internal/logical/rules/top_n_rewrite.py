@@ -22,7 +22,10 @@ class TopNRewriteRule(Rule):
 
     def apply(self, plan: Plan) -> Plan:
         assert isinstance(plan, LogicalPlan)
-        if plan.context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2:
+        if plan.context.shuffle_strategy not in (
+            ShuffleStrategy.SHUFFLE_V2,
+            ShuffleStrategy.GPU_SHUFFLE,
+        ):
             return plan
         if not plan.context.enable_top_n_rewrite:
             return plan

@@ -78,6 +78,7 @@ class ReducingAggregation(ShuffleAggregation):
         return SortKey(key=list(key_columns), descending=False)
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class HashAggregateOperator(HashShufflingOperatorBase):
 
     _DEFAULT_MIN_NUM_SHARDS_COMPACTION_THRESHOLD = 100
