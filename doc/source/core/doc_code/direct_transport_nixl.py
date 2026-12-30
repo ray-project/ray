@@ -23,7 +23,7 @@ class MyActor:
     def consume_with_nixl(self, refs):
         # ray.get will also use NIXL to retrieve the
         # result.
-        tensors = [ray.get(ref) for ref in refs]
+        tensors = ray.get(refs)
         sum = 0
         for t in tensors:
             assert t.device.type == "cuda"

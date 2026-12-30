@@ -246,6 +246,19 @@ py_test(
 )
 
 py_test(
+    name = "doc_code_direct_transport_cuda_ipc",
+    size = "small",
+    srcs = ["source/core/doc_code/direct_transport_cuda_ipc.py"],
+    main = "source/core/doc_code/direct_transport_cuda_ipc.py",
+    tags = [
+        "custom_setup",
+        "exclusive",
+        "multi_gpu",
+        "team:core",
+    ],
+)
+
+py_test(
     name = "doc_code_direct_transport_gloo",
     size = "small",
     srcs = ["source/core/doc_code/direct_transport_gloo.py"],
@@ -296,6 +309,7 @@ py_test_run_all_subdirectory(
         "source/core/doc_code/cgraph_visualize.py",
         # not testing this as it purposefully segfaults
         "source/core/doc_code/cgraph_troubleshooting.py",
+        "source/core/doc_code/direct_transport_cuda_ipc.py",
         "source/core/doc_code/direct_transport_nccl.py",
         "source/core/doc_code/direct_transport_nixl.py",
     ],
