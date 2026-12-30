@@ -4,7 +4,12 @@
 
 set -exo pipefail
 # Remove flashinfer along with vllm. vllm and sglang may have conflicting flashinfer versions.
-pip3 uninstall -y vllm flashinfer-python flashinfer-cubin flashinfer-jit-cache
+mapfile -t FLASHINFER_JIT_CACHE_PACKAGES < <(pip3 list --format=freeze | grep -ioE '^flashinfer[-_]jit[-_]cache[^=]*')
+pip3 uninstall -y vllm flashinfer-python flashinfer-cubin "${FLASHINFER_JIT_CACHE_PACKAGES[@]}"
+# flashinfer-jit-cache's per-architecture packages share its flashinfer_jit_cache
+# directory, and uninstalling them leaves it behind. flashinfer would import that
+# leftover without __version__ and fail.
+rm -rf "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/flashinfer_jit_cache"
 pip3 install "sglang[all,ray]==0.5.23"
 # Reinstall opentelemetry-proto to regenerate _pb2.py files compatible with
 # the protobuf version that sglang pulls in (protobuf 4.x+ removed old-style
