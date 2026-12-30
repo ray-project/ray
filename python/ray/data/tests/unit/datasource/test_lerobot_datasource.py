@@ -87,6 +87,21 @@ def test_read_lerobot_segment_allows_plain_columns(tmp_path):
     assert tables[0].column("task").to_pylist() == ["test_task"] * N_ROWS
 
 
+@pytest.mark.parametrize("evil_col", ["evil", "task_index"])
+def test_read_lerobot_segment_rejects_pickle_object_columns(tmp_path, evil_col):
+    """A tampered data shard must be rejected before anything is unpickled, even
+    when the evil column shadows ``task_index``, which the reader materializes."""
+    marker = tmp_path / "exploit_marker"
+    shard = tmp_path / "shard.parquet"
+    columns = {**_shard_columns(), evil_col: _exploit_column(marker, N_ROWS)}
+    pq.write_table(pa.table(columns), shard)
+
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        _read_segment(_make_root(tmp_path), shard)
+
+    assert not marker.exists(), "pickle.load executed attacker code"
+
+
 def test_read_lerobot_segment_stores_stats_once(tmp_path):
     """The stats JSON is several KB, so writing it out for every row before
     deduplicating it takes far more memory than the rows do."""
@@ -113,21 +128,6 @@ def test_read_lerobot_segment_stores_stats_once(tmp_path):
     assert stats.indices.to_pylist() == [0] * n_rows
     [task] = table.column("task").chunks
     assert task.equals(pa.array(["place", "pick"] * (n_rows // 2)).dictionary_encode())
-
-
-@pytest.mark.parametrize("evil_col", ["evil", "task_index"])
-def test_read_lerobot_segment_rejects_pickle_object_columns(tmp_path, evil_col):
-    """A tampered data shard must be rejected before anything is unpickled, even
-    when the evil column shadows ``task_index``, which the reader materializes."""
-    marker = tmp_path / "exploit_marker"
-    shard = tmp_path / "shard.parquet"
-    columns = {**_shard_columns(), evil_col: _exploit_column(marker, N_ROWS)}
-    pq.write_table(pa.table(columns), shard)
-
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        _read_segment(_make_root(tmp_path), shard)
-
-    assert not marker.exists(), "pickle.load executed attacker code"
 
 
 def test_read_lerobot_segment_allows_pickle_object_columns_with_env_var(
