@@ -122,6 +122,18 @@ def test_try_combine_chunked_columns_min_chunks_to_combine():
             np.array([None, None], dtype=object),
             id="all_null_empty_dictionary",
         ),
+        pytest.param(
+            [pa.array([0, None, 1], type=pa.int8())],
+            pa.array(["red", "blue"], type=pa.large_string()),
+            np.array(["red", None, "blue"], dtype=object),
+            id="large_string_values",
+        ),
+        pytest.param(
+            [pa.array([0, None, 1], type=pa.int8())],
+            pa.array([b"red", b"blue"]),
+            np.array([b"red", None, b"blue"], dtype=object),
+            id="binary_values",
+        ),
     ],
 )
 def test_to_numpy_chunked_dictionary_preserves_nulls(
@@ -134,6 +146,24 @@ def test_to_numpy_chunked_dictionary_preserves_nulls(
         ]
     )
     actual = to_numpy(array, zero_copy_only=False)
+
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_to_numpy_chunked_dictionary_multiple_dictionaries():
+    array = pa.chunked_array(
+        [
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, None], type=pa.int8()), pa.array(["red"])
+            ),
+            pa.DictionaryArray.from_arrays(
+                pa.array([1], type=pa.int8()), pa.array(["green", "blue"])
+            ),
+        ]
+    )
+    actual = to_numpy(array, zero_copy_only=False)
+    expected = np.array(["red", None, "blue"], dtype=object)
 
     assert actual.dtype == expected.dtype
     np.testing.assert_array_equal(actual, expected)

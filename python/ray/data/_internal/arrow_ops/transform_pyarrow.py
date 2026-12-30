@@ -1507,6 +1507,29 @@ def to_numpy(
                 )
             return np.vstack(numpy_chunks)
         if pa.types.is_dictionary(array.type) and array.null_count > 0:
+            value_type = array.type.value_type
+            if not zero_copy_only and (
+                pa.types.is_string(value_type)
+                or pa.types.is_large_string(value_type)
+                or pa.types.is_binary(value_type)
+                or pa.types.is_large_binary(value_type)
+            ):
+                # Decoding a large dictionary of strings or bytes into a single
+                # contiguous NumPy array can exceed PyArrow's 2 GiB string/bytes
+                # limit. Look values up through the dictionary instead; null
+                # indices map to a trailing None entry.
+                import pyarrow.compute as pac
+
+                result_chunks = []
+                for chunk in array.chunks:
+                    dictionary = chunk.dictionary.to_numpy(zero_copy_only=False)
+                    indices = pac.fill_null(
+                        chunk.indices.cast(pa.int64()), -1
+                    ).to_numpy()
+                    result_chunks.append(np.append(dictionary, None)[indices])
+                if len(result_chunks) == 1:
+                    return result_chunks[0]
+                return np.concatenate(result_chunks)
             # `ChunkedArray.to_numpy()` maps null dictionary indices to the last
             # dictionary value (https://github.com/apache/arrow/issues/56237),
             # while `Array.to_numpy()` preserves them as null. Convert through
