@@ -113,6 +113,7 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
         batch_length_T: int = 1,
         alpha: float = 1.0,
         metrics_num_episodes_for_smoothing: int = 100,
+        seed: Optional[int] = None,
         **kwargs,
     ):
         """Initializes a `PrioritizedEpisodeReplayBuffer` object
@@ -127,6 +128,8 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
                 prioritization, `alpha=0.0` means no prioritization.
             metrics_num_episodes_for_smoothing: The number of episodes to use for
                 smoothing (windowed averaging) of this buffer's metrics.
+            seed: The seed for sampling from this buffer. If None (default), each
+                buffer samples differently.
             **kwargs: Forward compatibility kwargs. Ignored by this buffer.
         """
         super().__init__(
@@ -134,6 +137,7 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
             batch_size_B=batch_size_B,
             batch_length_T=batch_length_T,
             metrics_num_episodes_for_smoothing=metrics_num_episodes_for_smoothing,
+            seed=seed,
         )
 
         # `alpha` should be non-negative.

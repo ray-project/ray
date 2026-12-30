@@ -124,6 +124,7 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
         batch_size_B: int = 16,
         batch_length_T: int = 64,
         metrics_num_episodes_for_smoothing: int = 100,
+        seed: Optional[int] = None,
         **kwargs,
     ):
         """Initializes an EpisodeReplayBuffer instance.
@@ -136,6 +137,8 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
                 `sample()`.
             metrics_num_episodes_for_smoothing: The number of episodes to use for
                 smoothing (windowed averaging) of this buffer's metrics.
+            seed: The seed for sampling from this buffer. If None (default), each
+                buffer samples differently.
             **kwargs: Forward compatibility kwargs. Ignored by this buffer.
         """
         self.capacity = capacity
@@ -173,7 +176,7 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
         # How many timesteps have been sampled from the buffer in total?
         self.sampled_timesteps = 0
 
-        self.rng = np.random.default_rng(seed=None)
+        self.rng = np.random.default_rng(seed=seed)
 
         # Initialize the metrics.
         self.metrics = MetricsLogger(root=False)

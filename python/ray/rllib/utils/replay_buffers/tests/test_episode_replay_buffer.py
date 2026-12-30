@@ -2,9 +2,19 @@ import unittest
 
 import numpy as np
 
+from ray.rllib.env.multi_agent_episode import MultiAgentEpisode
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
 from ray.rllib.utils.replay_buffers.episode_replay_buffer import (
     EpisodeReplayBuffer,
+)
+from ray.rllib.utils.replay_buffers.multi_agent_episode_buffer import (
+    MultiAgentEpisodeReplayBuffer,
+)
+from ray.rllib.utils.replay_buffers.multi_agent_prioritized_episode_buffer import (
+    MultiAgentPrioritizedEpisodeReplayBuffer,
+)
+from ray.rllib.utils.replay_buffers.prioritized_episode_buffer import (
+    PrioritizedEpisodeReplayBuffer,
 )
 from ray.rllib.utils.test_utils import check
 
@@ -85,6 +95,33 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             {eps.id_ for eps in buffer.episodes}
             == {"3", "4", "5", "6", "7", "8", "9", "G"}
         )
+
+    def test_seed(self):
+        """Tests whether buffers with the same seed sample the same timesteps."""
+        episode = self._get_episode(id_="0", episode_len=100)
+        ma_episode = MultiAgentEpisode(
+            observations=[{"a": t, "b": t} for t in range(101)],
+            actions=[{"a": t, "b": t} for t in range(100)],
+            rewards=[{"a": t, "b": t} for t in range(100)],
+            agent_module_ids={"a": "module_a", "b": "module_b"},
+            len_lookback_buffer=0,
+        )
+
+        def sample(cls, seed):
+            buffer = cls(seed=seed)
+            is_multi_agent = issubclass(cls, MultiAgentEpisodeReplayBuffer)
+            buffer.add(ma_episode if is_multi_agent else episode)
+            samples = buffer.sample(num_items=32, n_step=1, sample_episodes=True)
+            return [(eps.module_id, eps.t_started) for eps in samples]
+
+        for cls in (
+            EpisodeReplayBuffer,
+            PrioritizedEpisodeReplayBuffer,
+            MultiAgentEpisodeReplayBuffer,
+            MultiAgentPrioritizedEpisodeReplayBuffer,
+        ):
+            self.assertEqual(sample(cls, seed=0), sample(cls, seed=0))
+            self.assertNotEqual(sample(cls, seed=0), sample(cls, seed=1))
 
     def test_episode_replay_buffer_sample_logic(self):
         """Tests whether batches are correctly formed when sampling from the buffer."""

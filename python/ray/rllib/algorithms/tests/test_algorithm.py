@@ -12,6 +12,8 @@ import ray.rllib.algorithms.dqn as dqn
 import ray.rllib.algorithms.ppo as ppo
 from ray.rllib.algorithms.algorithm import Algorithm
 from ray.rllib.algorithms.bc import BCConfig
+from ray.rllib.algorithms.dqn.dqn_learner import QF_LOSS_KEY
+from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
@@ -547,6 +549,23 @@ class TestAlgorithm(unittest.TestCase):
         bc = offline_rl_config.build()
         bc.train()
         bc.stop()
+
+    def test_seeded_replay(self):
+        """Tests whether two runs with the same seed learn from the same samples."""
+        config = (
+            dqn.DQNConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=0)
+            .training(num_steps_sampled_before_learning_starts=500)
+            .debugging(seed=42)
+        )
+        losses = []
+        for _ in range(2):
+            algo = config.build()
+            results = [algo.train()[LEARNER_RESULTS] for _ in range(3)]
+            losses.append([res[DEFAULT_MODULE_ID][QF_LOSS_KEY] for res in results])
+            algo.stop()
+        self.assertEqual(losses[0], losses[1])
 
     def test_counters_after_checkpoint(self):
         # We expect algorithm to no start counters from zero after loading a

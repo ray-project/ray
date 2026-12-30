@@ -4535,6 +4535,11 @@ class Algorithm(Checkpointable, Trainable):
             config["replay_buffer_config"][
                 "metrics_num_episodes_for_smoothing"
             ] = self.config.metrics_num_episodes_for_smoothing
+            # A seed in the `replay_buffer_config` has priority.
+            return from_config(
+                ReplayBuffer,
+                {"seed": self.config.seed, **config["replay_buffer_config"]},
+            )
 
         return from_config(ReplayBuffer, config["replay_buffer_config"])
 
