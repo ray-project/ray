@@ -41,7 +41,10 @@ class HttpRequestProcessorConfig(ProcessorConfig):
     )
     qps: Optional[int] = Field(
         default=None,
-        description="The maximum number of requests per second to avoid rate limit. "
+        description="The maximum number of requests per second to avoid rate limit, "
+        "retries included. Requests overlap when a response takes longer than "
+        "1 / qps seconds. The limit applies to each actor, so with `concurrency` "
+        "above 1 the total can reach `qps` times the number of actors. "
         "If None, the request will be sent sequentially.",
     )
     max_retries: int = Field(
