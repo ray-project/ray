@@ -43,6 +43,7 @@
 #endif
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "nlohmann/json.hpp"
 #include "ray/asio/asio_util.h"
@@ -149,6 +150,11 @@ static int GetReferenceCount(const std::string &serialized_runtime_env) {
 static bool hold_runtime_env_replies = false;
 static int num_held_runtime_env_requests = 0;
 
+// Written on the io thread, read on the test thread.
+static absl::Mutex removed_container_worker_ids_mutex;
+static std::vector<WorkerID> removed_container_worker_ids
+    ABSL_GUARDED_BY(removed_container_worker_ids_mutex);
+
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
   void GetOrCreateRuntimeEnv(const JobID &job_id,
@@ -182,6 +188,12 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
     runtime_env_reference[serialized_runtime_env] -= 1;
     RAY_CHECK(runtime_env_reference[serialized_runtime_env] >= 0);
     callback(true);
+  };
+
+  void RemoveWorkerContainer(const WorkerID &worker_id,
+                             const std::string &serialized_runtime_env) override {
+    absl::MutexLock lock(&removed_container_worker_ids_mutex);
+    removed_container_worker_ids.push_back(worker_id);
   };
 };
 
@@ -2419,6 +2431,40 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
   ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
   // The request should be erased.
   ASSERT_EQ(worker_pool_->NumPendingRegistrationRequests(), 0);
+  worker_pool_->ClearProcesses();
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer) {
+  {
+    absl::MutexLock lock(&removed_container_worker_ids_mutex);
+    removed_container_worker_ids.clear();
+  }
+  PopWorkerStatus status;
+  // A worker without a runtime env never runs in a container. It starts first, so its
+  // registration timeout has already fired when the container worker's removal is
+  // recorded, and the single recorded ID below shows it asked for no removal.
+  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  const LeaseSpecification container_lease_spec =
+      ExampleLeaseSpec(ActorID::Nil(),
+                       Language::PYTHON,
+                       JOB_ID,
+                       {},
+                       LeaseID::FromRandom(),
+                       ExampleRuntimeEnvInfoFromString(R"({"image_uri": "fake"})"));
+  ASSERT_EQ(worker_pool_->PopWorkerSync(container_lease_spec, false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  const WorkerID container_worker_id =
+      worker_pool_->GetWorkerId(worker_pool_->LastStartedWorkerProcess()->GetId());
+
+  // The pop request's timer can fire before the worker's registration timer.
+  absl::MutexLock lock(&removed_container_worker_ids_mutex);
+  ASSERT_TRUE(removed_container_worker_ids_mutex.AwaitWithTimeout(
+      absl::Condition(
+          +[](std::vector<WorkerID> *ids) { return !ids->empty(); },
+          &removed_container_worker_ids),
+      absl::Seconds(10)));
+  ASSERT_EQ(removed_container_worker_ids, std::vector<WorkerID>{container_worker_id});
   worker_pool_->ClearProcesses();
 }
 
