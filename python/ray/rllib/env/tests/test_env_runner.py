@@ -1125,8 +1125,7 @@ class TestEnvRunnerSeeding:
     def _get_start_states(episodes):
         """Returns the set of the first observations (as tuples) of all episodes."""
         return {
-            tuple(tree.flatten(eps.get_observations(0))[0].tolist())
-            for eps in episodes
+            tuple(tree.flatten(eps.get_observations(0))[0].tolist()) for eps in episodes
         }
 
     def test_envs_are_seeded_once(self, runner_type, env_runner_cls, ray_init):
