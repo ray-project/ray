@@ -21,6 +21,7 @@ from ray.serve.config import (
     GangPlacementStrategy,
     GangRuntimeFailurePolicy,
     GangSchedulingConfig,
+    RequestRouterConfig,
     gRPCOptions,
 )
 from ray.serve.deployment import Deployment, deployment_to_schema, schema_to_deployment
@@ -643,6 +644,78 @@ class TestDeploymentSchema:
 
         schema = DeploymentSchema.model_validate(deployment_schema)
         assert schema.deployment_actors is None
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            (
+                "autoscaling_config",
+                {"max_replicas": 2, "policy": {"policy_function": "missing_mod:fn"}},
+            ),
+            ("request_router_config", {"request_router_class": "missing_mod:Cls"}),
+        ],
+    )
+    def test_custom_class_is_not_imported(self, field, value):
+        """The schema is validated in processes without the app's runtime_env.
+
+        A policy or router that only exists in the runtime_env can't be imported
+        there, so validation must keep the config as a dict.
+        """
+        config = {
+            "applications": [
+                {
+                    "import_path": "module.app",
+                    "deployments": [{"name": "d", field: value}],
+                }
+            ]
+        }
+        for schema in (
+            ServeDeploySchema.model_validate(config),
+            ServeDeploySchema.model_validate_json(json.dumps(config)),
+        ):
+            assert getattr(schema.applications[0].deployments[0], field) == value
+
+    def test_autoscaling_and_router_config_accepted_types(self):
+        autoscaling_config = AutoscalingConfig(max_replicas=2)
+        router_config = RequestRouterConfig()
+        schema = DeploymentSchema(
+            name="d",
+            autoscaling_config=autoscaling_config,
+            request_router_config=router_config,
+        )
+        assert schema.autoscaling_config is autoscaling_config
+        assert schema.request_router_config is router_config
+
+        schema = DeploymentSchema(name="d")
+        assert schema.autoscaling_config is DEFAULT.VALUE
+        assert schema.request_router_config is DEFAULT.VALUE
+
+        assert (
+            DeploymentSchema(name="d", autoscaling_config=None).autoscaling_config
+            is None
+        )
+
+        for field, value in [
+            ("autoscaling_config", 5),
+            ("autoscaling_config", router_config),
+            ("request_router_config", "missing_mod:Cls"),
+            ("request_router_config", None),
+        ]:
+            with pytest.raises(ValidationError, match=field):
+                DeploymentSchema(name="d", **{field: value})
+
+    @pytest.mark.parametrize(
+        "field,model",
+        [
+            ("autoscaling_config", "AutoscalingConfig"),
+            ("request_router_config", "RequestRouterConfig"),
+        ],
+    )
+    def test_autoscaling_and_router_config_json_schema(self, field, model):
+        """The published schema offers both a plain object and the typed config."""
+        any_of = DeploymentSchema.model_json_schema()["properties"][field]["anyOf"]
+        assert {"type": "object", "additionalProperties": True} in any_of
+        assert {"$ref": f"#/$defs/{model}"} in any_of
 
 
 class TestServeApplicationSchema:
@@ -1426,6 +1499,57 @@ def test_get_app_code_version_includes_deployment_actors():
         ServeApplicationSchema.model_validate(reordered_actors)
     )
     assert added_version != reordered_version
+
+
+def _app_code_version(*deployments: Dict) -> str:
+    return get_app_code_version(
+        ServeApplicationSchema.model_validate(
+            {"import_path": "module.graph", "deployments": list(deployments)}
+        )
+    )
+
+
+def _with_policy(name: str, policy_function: Optional[str]) -> Dict:
+    autoscaling_config = {"max_replicas": 2}
+    if policy_function:
+        autoscaling_config["policy"] = {"policy_function": policy_function}
+    return {"name": name, "autoscaling_config": autoscaling_config}
+
+
+def _with_router(name: str, request_router_class: Optional[str]) -> Dict:
+    router_config = {"request_routing_stats_period_s": 5}
+    if request_router_class:
+        router_config["request_router_class"] = request_router_class
+    return {"name": name, "request_router_config": router_config}
+
+
+@pytest.mark.parametrize("with_class", [_with_policy, _with_router])
+def test_get_app_code_version_ties_custom_class_to_deployment(with_class):
+    """The build pickles custom classes per deployment.
+
+    A class that changes deployments therefore needs a new build, even if the
+    list of classes in the config stays the same.
+    """
+    version = _app_code_version(with_class("a", "mod:X"), with_class("b", "mod:Y"))
+    assert version == _app_code_version(
+        with_class("a", "mod:X"), with_class("b", "mod:Y")
+    )
+    # The deployment names are swapped.
+    assert version != _app_code_version(
+        with_class("b", "mod:X"), with_class("a", "mod:Y")
+    )
+    # The class moves to the other deployment.
+    assert _app_code_version(
+        with_class("a", "mod:X"), with_class("b", None)
+    ) != _app_code_version(with_class("b", "mod:X"), with_class("a", None))
+
+
+@pytest.mark.parametrize("without_class", [_with_policy, _with_router])
+def test_get_app_code_version_ignores_name_without_custom_class(without_class):
+    """Nothing is pickled for these deployments, so their names don't matter."""
+    assert _app_code_version(without_class("a", None)) == _app_code_version(
+        without_class("b", None)
+    )
 
 
 def test_serve_instance_details_is_json_serializable():

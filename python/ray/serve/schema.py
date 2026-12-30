@@ -447,8 +447,12 @@ class DeploymentSchema(BaseModel):
             "without restarting replicas"
         ),
     )
+    # `left_to_right` keeps a dict as a dict. The default union mode also tries the
+    # model, whose constructor imports the user's policy or request router. That
+    # fails in processes without the app's runtime_env, such as the controller.
     autoscaling_config: Optional[Union[Dict, AutoscalingConfig]] = Field(
         default=DEFAULT.VALUE,
+        union_mode="left_to_right",
         description=(
             "Config specifying autoscaling "
             "parameters for the deployment's number of replicas. "
@@ -540,8 +544,10 @@ class DeploymentSchema(BaseModel):
         default=DEFAULT.VALUE,
         description="Logging config for configuring serve deployment logs.",
     )
+    # See `autoscaling_config` for why this needs `left_to_right`.
     request_router_config: Union[Dict, RequestRouterConfig] = Field(
         default=DEFAULT.VALUE,
+        union_mode="left_to_right",
         description="Config for the request router used for this deployment.",
     )
     gang_scheduling_config: Optional[Union[Dict, GangSchedulingConfig]] = Field(

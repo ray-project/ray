@@ -176,15 +176,21 @@ def get_app_code_version(app_config: ServeApplicationSchema) -> str:
         str: A hash of the import path and (application level) runtime env
             representing the code version of the application.
     """
+    # The build's pickled routers and policies are stored by deployment name, so a
+    # custom one is hashed with its deployment's name. Entries without one keep
+    # their old form, so the code version of those apps does not change.
     request_router_configs = [
-        deployment.request_router_config
+        {"deployment": deployment.name, "config": deployment.request_router_config}
+        if deployment.request_router_config.get("request_router_class")
+        else deployment.request_router_config
         for deployment in app_config.deployments
         if isinstance(deployment.request_router_config, dict)
     ]
     deployment_autoscaling_policies = [
-        deployment_config.autoscaling_config.get("policy", None)
-        for deployment_config in app_config.deployments
-        if isinstance(deployment_config.autoscaling_config, dict)
+        {"deployment": deployment.name, "policy": policy} if policy else policy
+        for deployment in app_config.deployments
+        if isinstance(deployment.autoscaling_config, dict)
+        for policy in [deployment.autoscaling_config.get("policy", None)]
     ]
     deployment_actors_configs = [
         deployment.deployment_actors

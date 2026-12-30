@@ -1780,6 +1780,75 @@ def test_multi_deployment_overrides_revert_independently(serve_instance):
     check({"D1": (2, 3), "D2": code_defined["D2"]})
 
 
+@pytest.mark.parametrize("num_replicas", [{}, {"num_replicas": "auto"}])
+def test_custom_autoscaling_policy_only_in_runtime_env(
+    serve_instance, tmp_path, num_replicas
+):
+    """The controller can't import the policy, but the app deploys and recovers.
+
+    Only the app's runtime_env has the policy's module on its PYTHONPATH.
+    """
+    client = serve_instance
+    module = "app_only_in_runtime_env"
+    (tmp_path / f"{module}.py").write_text(
+        "from ray import serve\n"
+        "\n"
+        "def two_replicas(ctx):\n"
+        "    return 2, {}\n"
+        "\n"
+        "@serve.deployment\n"
+        "def hello():\n"
+        "    return 'hello'\n"
+        "\n"
+        "app = hello.bind()\n"
+    )
+    config = ServeDeploySchema.model_validate(
+        {
+            "applications": [
+                {
+                    "name": SERVE_DEFAULT_APP_NAME,
+                    "import_path": f"{module}:app",
+                    "runtime_env": {"env_vars": {"PYTHONPATH": str(tmp_path)}},
+                    "deployments": [
+                        {
+                            "name": "hello",
+                            **num_replicas,
+                            "autoscaling_config": {
+                                "min_replicas": 1,
+                                "max_replicas": 3,
+                                "upscale_delay_s": 0,
+                                "policy": {"policy_function": f"{module}:two_replicas"},
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    def check_two_replicas():
+        # `serve.status()` also makes the controller load the config again.
+        app = serve.status().applications[SERVE_DEFAULT_APP_NAME]
+        assert app.status == ApplicationStatus.RUNNING, app.message
+        assert app.deployments["hello"].replica_states == {"RUNNING": 2}
+        return True
+
+    client.deploy_apps(config)
+    wait_for_condition(check_two_replicas, timeout=60)
+    pids = _running_replica_pids(client, "hello")
+
+    old_pid = ray.get(client._controller.get_pid.remote())
+    ray.kill(client._controller, no_restart=False)
+    wait_for_condition(lambda: ray.get(client._controller.get_pid.remote()) != old_pid)
+    wait_for_condition(check_two_replicas, timeout=60)
+    assert _running_replica_pids(client, "hello") == pids
+
+    # Applying the same config again doesn't replace any replica.
+    client.deploy_apps(config, _blocking=True)
+    check_two_replicas()
+    assert _running_replica_pids(client, "hello") == pids
+
+
 if __name__ == "__main__":
     # Forward bazel `args` (the -k filter in BUILD.bazel) through to pytest.
     sys.exit(pytest.main(["-v", "-s", __file__] + sys.argv[1:]))
