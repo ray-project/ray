@@ -9,7 +9,7 @@
   submission).
 
 - **Per-actor budgets**: on the input side, an actor accepts tasks while it
-  has fewer than ``max_tasks_in_flight`` in flight
+  has fewer than ``current_tasks_in_flight_limit`` in flight
   (``_is_available_for_scheduling``). On the output side each actor carries
   bytes/blocks budgets that bound how much of its generator output may be
   pulled; the bytes budget is derived per node from object-store capacity,
@@ -244,6 +244,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # counting them never scans budgets. It's cached here because we check
         # this pretty frequently.
         self._output_backpressured_ids: Set[ActorId] = set()
+        # The most tasks each actor may have in flight now, at most
+        # ``max_tasks_in_flight_per_actor``.
+        self._current_tasks_in_flight_limit: int = self.max_tasks_in_flight_per_actor()
         # The same, leaving out outputs that lineage reconstruction withholds,
         # for the sizer (``is_output_backpressured(count_withheld=False)``).
         self._output_backpressured_ids_without_withheld: Set[ActorId] = set()
@@ -393,8 +396,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
-        is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
-        flight.
+        is admitted while it has fewer than ``current_tasks_in_flight_limit`` tasks
+        in flight.
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled or consumed, and when an
@@ -409,7 +412,24 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return False
         if output_backpressured:
             return False
-        return state.num_tasks_in_flight < state.max_tasks_in_flight
+        return state.num_tasks_in_flight < self._current_tasks_in_flight_limit
+
+    def current_tasks_in_flight_limit(self) -> int:
+        """Return the most tasks each actor may have in flight now."""
+        return self._current_tasks_in_flight_limit
+
+    def set_current_tasks_in_flight_limit(self, num_tasks: int) -> None:
+        """Set the most tasks each actor may have in flight from now on. Tasks
+        already submitted stay on their actors.
+
+        Args:
+            num_tasks: The new limit, from 1 to ``max_tasks_in_flight_per_actor``.
+        """
+        assert 1 <= num_tasks <= self.max_tasks_in_flight_per_actor(), num_tasks
+        self._current_tasks_in_flight_limit = num_tasks
+        # The scheduling heaps cache which actors may take another task.
+        for actor, state in self._running_actors.items():
+            self._sync_actor_to_heaps(actor, state)
 
     def output_pull_budget(
         self, actor_id: ActorId, *, count_withheld: bool = True
@@ -1022,7 +1042,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             max_num_outputs=max_num_outputs,
             max_num_output_bytes=default_max_num_output_bytes,
             default_max_num_output_bytes=default_max_num_output_bytes,
-            max_tasks_in_flight=self.max_tasks_in_flight_per_actor(),
             # NOTE: We assume any actor that goes from pending to running is IDLE
             status=ActorStatus.IDLE,
             latest_task_submission_ts=0,

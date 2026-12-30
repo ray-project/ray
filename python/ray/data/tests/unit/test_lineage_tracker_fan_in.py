@@ -1115,5 +1115,46 @@ def test_re_execution_without_queued_input_for_a_finished_plan_raises():
         tracker.register_task_submission("split", _SEED_OUTPUT, plan)
 
 
+def test_plans_owing_child_list_each_plans_still_owed_inputs():
+    """``get_plans_owing_child`` names every plan a parent still owes the child's
+    input under, with the inputs still owed, in the child's input order.
+
+    Graph: ``seed_task_0 -> child_task <- seed_task_1``, with two leaves under
+    the child whose losses open two plans.
+    """
+    tracker = LineageTracker()
+    seeds = _SEED_TASK_IDS
+    child_input = [
+        ParentBlockOutput(parent_lineage_task_id=seed, output_index=0) for seed in seeds
+    ]
+    for seed in seeds:
+        tracker.register_task_submission(seed, [])
+    tracker.register_task_submission(_CHILD_TASK_ID, child_input)
+    for leaf_index in range(2):
+        tracker.register_task_submission(
+            f"leaf_{leaf_index}",
+            [
+                ParentBlockOutput(
+                    parent_lineage_task_id=_CHILD_TASK_ID, output_index=leaf_index
+                )
+            ],
+        )
+    _, plan_a = tracker.register_task_failed("leaf_0")
+    _, plan_b = tracker.register_task_failed("leaf_1")
+    assert tracker.get_plans_owing_child(_CHILD_TASK_ID) == {
+        plan_a: child_input,
+        plan_b: child_input,
+    }
+
+    # The first seed queues its block for the first plan only.
+    tracker.register_task_submission(seeds[0], [], plan_a)
+    tracker.register_block_queued(seeds[0], 0, plan_a)
+
+    assert tracker.get_plans_owing_child(_CHILD_TASK_ID) == {
+        plan_a: child_input[1:],
+        plan_b: child_input,
+    }
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
