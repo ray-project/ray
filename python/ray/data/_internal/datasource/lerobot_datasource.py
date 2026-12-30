@@ -903,7 +903,6 @@ def _read_lerobot_segment(
     if full is None or full.num_rows == 0:
         return
     n_rows = full.num_rows
-    camera_keys = root.video_keys + root.image_keys
 
     task_idx_col = full.column("task_index")
     unique_task_indices = pc.unique(task_idx_col).to_pylist()
@@ -914,7 +913,6 @@ def _read_lerobot_segment(
             f"dataset's tasks metadata (meta/tasks.parquet); the data and "
             f"tasks metadata are inconsistent."
         )
-    task_idx_pylist = task_idx_col.to_pylist()
 
     if root.video_keys:
         video_meta = _video_episode_meta(ep_slice, root.video_keys)
@@ -944,17 +942,12 @@ def _read_lerobot_segment(
         for batch_start in range(0, n_rows, rows_per_batch):
             batch_end = min(batch_start + rows_per_batch, n_rows)
             batch = full.slice(batch_start, batch_end - batch_start)
-            task_list = [
-                root.tasks_dict[task_idx_pylist[i]]
-                for i in range(batch_start, batch_end)
-            ]
             if root.delta_steps:
                 yield _build_delta_batch(
                     root,
                     batch,
                     batch_start,
                     dataset_index,
-                    task_list,
                     video_meta,
                     tolerance_s,
                     cache,
@@ -965,14 +958,7 @@ def _read_lerobot_segment(
                     **_decode_video_batch(root, batch, video_meta, tolerance_s, cache),
                     **_decode_image_frames(root, batch),
                 }
-                yield _build_batch(
-                    camera_keys,
-                    batch,
-                    frame_buffers,
-                    task_list,
-                    dataset_index,
-                    root.stats_json,
-                )
+                yield _build_batch(root, batch, frame_buffers, dataset_index)
     finally:
         if cache is not None:
             cache.clear()
@@ -1077,7 +1063,6 @@ def _build_delta_batch(
     batch: pa.Table,
     batch_start: int,
     dataset_index: int,
-    task_list: List[str],
     video_meta: dict,
     tolerance_s: Optional[float],
     cache: Any,
@@ -1183,13 +1168,7 @@ def _build_delta_batch(
         columns[vk] = ArrowVariableShapedTensorArray.from_numpy(video_frames)
 
     # 3. Per-dataset constants.
-    columns["task"] = pa.array(task_list, type=pa.string()).dictionary_encode()
-    columns["dataset_index"] = pa.array(
-        [dataset_index] * len(task_list), type=pa.int32()
-    )
-    columns["stats"] = pa.array(
-        [root.stats_json] * len(task_list), type=pa.string()
-    ).dictionary_encode()
+    columns.update(_dataset_columns(root, batch, dataset_index))
 
     # 4. Pad masks, in the schema's fixed order.
     for name in delta_segment.pad_order:
@@ -1478,16 +1457,34 @@ def _episodes_for_row_range(
     return (positions[0], positions[-1] + 1)
 
 
+def _dataset_columns(
+    root: _LeRobotRoot, batch: pa.Table, dataset_index: int
+) -> Dict[str, pa.Array]:
+    """The ``task``, ``dataset_index`` and ``stats`` columns of one batch.
+
+    ``task`` and ``stats`` are dictionary-encoded, built from their indices so that
+    a (multi-KB) stats JSON is never repeated once per row."""
+    n = batch.num_rows
+    tasks = batch.column("task_index").combine_chunks().dictionary_encode()
+    return {
+        "task": pa.DictionaryArray.from_arrays(
+            tasks.indices, [root.tasks_dict[i] for i in tasks.dictionary.to_pylist()]
+        ),
+        "dataset_index": pa.array(np.full(n, dataset_index, np.int32)),
+        "stats": pa.DictionaryArray.from_arrays(
+            np.zeros(n, np.int32), [root.stats_json]
+        ),
+    }
+
+
 def _build_batch(
-    camera_keys: List[str],
+    root: _LeRobotRoot,
     table: pa.Table,
     frame_buffers: dict,
-    task_list: List[str],
     dataset_index: int,
-    stats_json: str,
 ) -> pa.Table:
     """Assemble one Arrow batch from a parquet-row table, decoded camera
-    frames, tasks, and per-dataset stats.  ``camera_keys`` covers both video
+    frames, tasks, and per-dataset stats.  ``frame_buffers`` holds both video
     and image cameras: image columns already exist in the parquet rows as
     encoded-byte structs and are overwritten in place by their decoded
     tensors, while video columns are added."""
@@ -1496,18 +1493,9 @@ def _build_batch(
     columns: dict = {
         table.schema.field(i).name: table.column(i) for i in range(table.num_columns)
     }
-    for k in camera_keys:
-        columns[k] = ArrowVariableShapedTensorArray.from_numpy(frame_buffers[k])
-    # Dictionary-encode the per-dataset-constant string columns so the
-    # (multi-KB) stats JSON and the task label are stored once per block
-    # rather than copied onto every row.
-    columns["task"] = pa.array(task_list, type=pa.string()).dictionary_encode()
-    columns["dataset_index"] = pa.array(
-        [dataset_index] * len(task_list), type=pa.int32()
-    )
-    columns["stats"] = pa.array(
-        [stats_json] * len(task_list), type=pa.string()
-    ).dictionary_encode()
+    for k, frames in frame_buffers.items():
+        columns[k] = ArrowVariableShapedTensorArray.from_numpy(frames)
+    columns.update(_dataset_columns(root, table, dataset_index))
     return pa.table(columns)
 
 

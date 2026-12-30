@@ -87,6 +87,34 @@ def test_read_lerobot_segment_allows_plain_columns(tmp_path):
     assert tables[0].column("task").to_pylist() == ["test_task"] * N_ROWS
 
 
+def test_read_lerobot_segment_stores_stats_once(tmp_path):
+    """The stats JSON is several KB, so writing it out for every row before
+    deduplicating it takes far more memory than the rows do."""
+    n_rows = 100_000
+    shard = tmp_path / "shard.parquet"
+    task_index = pa.array([1, 0] * (n_rows // 2), pa.int64())
+    pq.write_table(
+        pa.table({**_shard_columns(n_rows), "task_index": task_index}), shard
+    )
+    root = _make_root(tmp_path)._replace(
+        stats_json="x" * 8000, tasks_dict={0: "pick", 1: "place"}
+    )
+
+    pool = pa.default_memory_pool()
+    peak_before = pool.max_memory()
+    [table] = _read_lerobot_segment(
+        root, 0, n_rows, 0, [str(shard)], pa.table({}), 1 << 30
+    )
+
+    # 100,000 copies of the JSON are 800 MB.
+    assert pool.max_memory() - peak_before < 100_000_000
+    [stats] = table.column("stats").chunks
+    assert stats.dictionary.to_pylist() == [root.stats_json]
+    assert stats.indices.to_pylist() == [0] * n_rows
+    [task] = table.column("task").chunks
+    assert task.equals(pa.array(["place", "pick"] * (n_rows // 2)).dictionary_encode())
+
+
 @pytest.mark.parametrize("evil_col", ["evil", "task_index"])
 def test_read_lerobot_segment_rejects_pickle_object_columns(tmp_path, evil_col):
     """A tampered data shard must be rejected before anything is unpickled, even
