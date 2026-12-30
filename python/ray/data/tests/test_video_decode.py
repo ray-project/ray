@@ -12,7 +12,11 @@ import ray
 from ray.data._internal import video_decode
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
-from ray.data.tests.util import video_decode_skip_reason, write_video
+from ray.data.tests.util import (
+    CountingBytesIO,
+    video_decode_skip_reason,
+    write_video,
+)
 from ray.data.util.video import decode_video
 from ray.tests.conftest import *  # noqa
 
@@ -92,6 +96,14 @@ def late_start_video_path(tmp_path_factory):
         time_base=Fraction(1, 90000),
         start_times=start_times,
     )
+    return path
+
+
+@pytest.fixture(scope="module")
+def mkv_video_path(tmp_path_factory):
+    """``video_path``'s frames in Matroska, whose header has no frame count."""
+    path = str(tmp_path_factory.mktemp("video") / "gray.mkv")
+    write_video(path, _gray_frames(), fps=FPS)
     return path
 
 
@@ -180,7 +192,14 @@ def test_decode_video_fps_with_uneven_frame_times(uneven_video_path):
 
 @pytest.mark.parametrize("fps", [None, 10])
 @pytest.mark.parametrize(
-    "video", ["video_path", "no_last_duration_video_path", "late_start_video_path"]
+    "video",
+    [
+        "video_path",
+        "no_last_duration_video_path",
+        "uneven_video_path",
+        "late_start_video_path",
+        "mkv_video_path",
+    ],
 )
 def test_decode_video_windows_tile_the_video(request, video, fps):
     video_path = request.getfixturevalue(video)
@@ -204,6 +223,64 @@ def test_decode_video_windows_tile_the_video(request, video, fps):
         torch.equal(torch.cat([w[name] for w in windows]), expected[name])
         for name in expected
     )
+
+
+@pytest.mark.parametrize(
+    "video, expected",
+    [
+        pytest.param("video_path", True, id="constant_frame_rate_mp4"),
+        pytest.param("uneven_video_path", False, id="uneven_frame_times"),
+        pytest.param("mkv_video_path", False, id="no_frame_count"),
+    ],
+)
+def test_seeks_like_exact_mode(request, video, expected):
+    decoder = video_decode.open_decoder(
+        request.getfixturevalue(video), device="cpu", seek_mode="approximate"
+    )
+
+    assert video_decode.seeks_like_exact_mode(decoder) == expected
+
+
+def test_decode_video_window_reads_part_of_the_video(tmp_path):
+    # A window of constant frame rate MP4 reads the header and the frames near
+    # the window, not the whole video.
+    path = tmp_path / "noise.mp4"
+    rng = np.random.default_rng(0)
+    frames = rng.integers(0, 256, (10 * FPS, HEIGHT, WIDTH, 3), np.uint8)
+    write_video(str(path), frames, fps=FPS, options={"g": str(FPS)})
+    source = CountingBytesIO(path.read_bytes())
+
+    out = decode_video(source, device="cpu", start_seconds=9.0)
+
+    assert out["frame_index"].tolist() == list(range(9 * FPS, 10 * FPS))
+    assert source.bytes_read < len(source.getvalue()) / 2
+
+
+def test_decode_video_window_falls_back_to_exact_mode_when_frames_shift(
+    video_path, monkeypatch
+):
+    # In approximate seek mode, NVDEC can lose an open-GOP keyframe and shift
+    # every later frame; the window is then decoded again in exact mode.
+    from torchcodec.decoders import VideoDecoder
+
+    init, get_frames_in_range = VideoDecoder.__init__, VideoDecoder.get_frames_in_range
+
+    def record_seek_mode(self, *args, seek_mode="exact", **kwargs):
+        init(self, *args, seek_mode=seek_mode, **kwargs)
+        self.loses_keyframes = seek_mode == "approximate"
+
+    def lose_keyframe_30(self, start, stop, step=1):
+        if self.loses_keyframes and start <= 30 < stop:
+            start += 1
+        return get_frames_in_range(self, start, stop, step)
+
+    monkeypatch.setattr(VideoDecoder, "__init__", record_seek_mode)
+    monkeypatch.setattr(VideoDecoder, "get_frames_in_range", lose_keyframe_30)
+
+    out = decode_video(video_path, device="cpu", start_seconds=0.5, end_seconds=1.5)
+
+    assert out["frame_index"].tolist() == list(range(15, 45))
+    assert torch.equal(_identify(out["frame"]), torch.arange(15, 45))
 
 
 @pytest.mark.parametrize("to_source", SOURCES)
