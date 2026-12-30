@@ -577,6 +577,7 @@ py_test_module_list(
         "test_reconstruction_stress.py",
         "test_reconstruction_stress_spill.py",
         "test_reference_counting.py",
+        "test_runtime_env_cnperf.py",
         "test_runtime_env_fork_process.py",
         "test_runtime_env_get_wheel_names.py",
         "test_runtime_env_py_executable.py",

@@ -17,6 +17,7 @@ from ray._private.ray_constants import (
 )
 from ray._private.ray_logging import setup_component_logger
 from ray._private.runtime_env.agent.fork_server_manager import ForkServerManager
+from ray._private.runtime_env.cnperf import CNPerfPlugin
 from ray._private.runtime_env.conda import CondaPlugin
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.runtime_env.default_impl import get_image_uri_plugin_cls
@@ -422,6 +423,7 @@ class RuntimeEnvAgent:
         # and unify with nsight and other profilers.
         self._nsight_plugin = NsightPlugin(self._runtime_env_dir)
         self._rocprof_sys_plugin = RocProfSysPlugin(self._runtime_env_dir)
+        self._cnperf_plugin = CNPerfPlugin(self._runtime_env_dir)
         self._image_uri_plugin = get_image_uri_plugin_cls()(temp_dir)
 
         # TODO(architkulkarni): "base plugins" and third-party plugins should all go
@@ -438,6 +440,7 @@ class RuntimeEnvAgent:
             self._container_plugin,
             self._nsight_plugin,
             self._rocprof_sys_plugin,
+            self._cnperf_plugin,
             self._image_uri_plugin,
         ]
         self._plugin_manager = RuntimeEnvPluginManager()
