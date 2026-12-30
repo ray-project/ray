@@ -5498,9 +5498,10 @@ class Dataset:
                   written to the table like any other.
 
                 Keys, sequence values and change types can't be null. The write
-                commits once, so another commit to the branch while it runs makes it
-                fail with nothing committed; run it again. Changes are ordered only
-                within one write, so apply batches in order.
+                commits once. At the table's default serializable isolation level,
+                another commit to the branch while it runs makes it fail with
+                nothing committed; run it again. Changes are ordered only within one
+                write, so apply batches in order.
             overwrite_kwargs: Optional arguments to pass through to PyIceberg's table.overwrite() method.
                 Supported parameters: case_sensitive (bool), branch (str). See PyIceberg documentation
                 for details.

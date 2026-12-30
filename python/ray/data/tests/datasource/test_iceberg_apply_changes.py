@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Tuple
 import pyarrow as pa
 import pytest
 from pyiceberg.catalog import load_catalog
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.table import Table
 
 import ray
@@ -212,7 +212,9 @@ def test_fails_when_another_write_commits_first(iceberg_table, monkeypatch):
     monkeypatch.setattr(
         IcebergDatasink, "_commit_upsert_scan_merge", commit_after_another_write
     )
-    with pytest.raises(CommitFailedException, match="has changed"):
+    # PyIceberg 0.11 rejects the commit; 0.12 retries it, and its check for files
+    # added in the meantime fails it at the default serializable isolation.
+    with pytest.raises((CommitFailedException, ValidationException)):
         _apply(catalog_kwargs, [_change(1, "DELETE", 1)])
     # Only the other write committed.
     assert _rows(table) == [

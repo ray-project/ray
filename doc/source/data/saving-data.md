@@ -270,7 +270,7 @@ print(ds.sort("id").take_all())
 [{'id': 1, 'email': 'ana@example.org', 'lsn': 3}, {'id': 3, 'email': 'cy@example.org', 'lsn': 6}]
 ```
 
-Ray Data orders changes only within one write, so apply batches of the feed in order. If another write commits to the table while the change feed applies, the write fails without committing anything, and you can run it again.
+Ray Data orders changes only within one write, so apply batches of the feed in order. If another write commits to the table while the change feed applies, the write fails without committing anything, and you can run it again. This holds at the table's default serializable isolation level.
 
 (converting-datasets-to-other-python-libraries)=
 
