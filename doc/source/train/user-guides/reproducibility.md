@@ -22,6 +22,12 @@ To limit sources of nondeterministic behavior, add {func}`ray.train.torch.enable
      ...
 ```
 
+Every worker gets the same seed, so every worker also draws the same random numbers. If your training step uses random numbers, such as the noise and timesteps of a diffusion model, set a different seed on each worker after you create the model:
+
+```python
+torch.manual_seed(seed + ray.train.get_context().get_world_rank())
+```
+
 :::{warning}
 {func}`ray.train.torch.enable_reproducibility` can't guarantee completely reproducible results across executions. To learn more, read the [PyTorch notes on randomness](https://docs.pytorch.org/docs/stable/notes/randomness.html).
 :::

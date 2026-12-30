@@ -199,6 +199,10 @@ def prepare_data_loader(
         Otherwise, the same ordering will be always used.
         See: https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.distributed.DistributedSampler  # noqa: E501
 
+        A `DataLoader` that wraps an `IterableDataset` doesn't get a
+        `DistributedSampler`. Every worker reads the whole dataset, unless the
+        dataset itself yields different data on each worker.
+
     Examples:
         >>> import torch  # doctest: +SKIP_EXAMPLE
         >>> import ray.train.torch
