@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import unittest
+import weakref
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -1599,7 +1600,12 @@ def test_actor_init_failure_retry(
     init_counter = Counter.remote()
 
     class FailingInitMapper:
+        last_attempt = staticmethod(lambda: None)
+
         def __init__(self):
+            # A failed attempt must be freed before the next one allocates.
+            assert self.last_attempt() is None, "last attempt is still in memory"
+            type(self).last_attempt = weakref.ref(self)
             # Fail the first 3 initialization attempts, succeed on 4th
             count = ray.get(init_counter.increment.remote())
             if count <= 3:
