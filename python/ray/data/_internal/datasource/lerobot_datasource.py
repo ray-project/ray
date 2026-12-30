@@ -539,6 +539,12 @@ def _load_lerobot_metadata(
             f"No LeRobot dataset found at {root_uri!r}: meta/info.json is missing. "
             "Make sure the path points to the dataset root."
         )
+    # A recording stopped before its first episode has no other metadata files.
+    # lerobot would look for them on the Hugging Face Hub.
+    with fs.open(f"{fs_root}/meta/info.json", "rb") as f:
+        total_episodes = json.load(f).get("total_episodes")
+    if total_episodes == 0:
+        raise ValueError(f"The LeRobot dataset at {root_uri!r} has no episodes.")
 
     # repo_id is decorative for read-only use (error messages / HF Hub fallback
     # target); we pass the root itself so any fallback fails clearly.
