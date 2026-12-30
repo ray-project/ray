@@ -1000,8 +1000,8 @@ class Expr(ABC):
             >>> import ray
             >>>
             >>> ds = ray.data.range(10)
-            >>> # Cast float result to int64
-            >>> ds = ds.with_column("part", (col("id") % 2).cast(DataType.int64()))
+            >>> # Cast to int32
+            >>> ds = ds.with_column("part", (col("id") % 2).cast(DataType.int32()))
             >>> # Cast to float64
             >>> ds = ds.with_column("id_float", col("id").cast(DataType.float64()))
             >>> # Cast to string

@@ -243,6 +243,12 @@ def test_arithmetic_filter_matches_in_memory_filter(
             (col("n") // 3) == (2**53 + 4) // 3,
             None,
         ),
+        # Neither do the values or the quotients here.
+        (
+            pa.table({"n": [2**60 + 1, 2**60 + 2, 7]}),
+            (col("n") % 10) == 7,
+            None,
+        ),
         # The pushed read keeps float32, as the in-memory filter does.
         (
             pa.table(
@@ -255,7 +261,7 @@ def test_arithmetic_filter_matches_in_memory_filter(
             None,
         ),
     ],
-    ids=["zero_divisor", "beyond_float64", "float32_mod"],
+    ids=["zero_divisor", "beyond_float64", "beyond_float64_mod", "float32_mod"],
 )
 def test_floordiv_mod_filter_matches_in_memory_filter(
     ray_start_regular_shared, tmp_path, monkeypatch, table, predicate, error
