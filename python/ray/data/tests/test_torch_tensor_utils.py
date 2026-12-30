@@ -5,8 +5,10 @@ import pyarrow as pa
 import pytest
 import torch
 
+from ray.data._internal.tensor_extensions.arrow import ArrowTensorArray
 from ray.data._internal.tensor_extensions.utils import create_ragged_ndarray
 from ray.data.util.torch_utils import (
+    arrow_batch_to_tensors,
     concat_tensors_to_device,
     convert_ndarray_to_torch_tensor,
     convert_table_to_torch_tensor,
@@ -230,6 +232,34 @@ def test_concat_tensors_to_device_no_copy():
     # Should return the same tensor object, not a copy
     assert result is tensor
     assert torch.equal(result, tensor)
+
+
+def test_arrow_batch_to_tensors_combines_small_chunks():
+    """Small chunks become one tensor. Large ones stay apart to avoid a copy."""
+    state = np.arange(12, dtype=np.float32).reshape(4, 3)
+    image = np.arange(4 * 2**19, dtype=np.uint8).reshape(4, 2**19)
+    batch = pa.table(
+        {
+            "reward": pa.chunked_array([[0.0], [1.0], [2.0], [3.0]]),
+            "state": pa.chunked_array(
+                [ArrowTensorArray.from_numpy(state[i : i + 1]) for i in range(4)]
+            ),
+            "image": pa.chunked_array(
+                [ArrowTensorArray.from_numpy(image[i : i + 1]) for i in range(4)]
+            ),
+        }
+    )
+
+    tensors = arrow_batch_to_tensors(batch, combine_chunks=False)
+
+    assert {name: len(chunks) for name, chunks in tensors.items()} == {
+        "reward": 1,
+        "state": 1,
+        "image": 4,
+    }
+    assert torch.equal(torch.cat(tensors["reward"]), torch.arange(4.0).double())
+    assert torch.equal(torch.cat(tensors["state"]), torch.from_numpy(state))
+    assert torch.equal(torch.cat(tensors["image"]), torch.from_numpy(image))
 
 
 if __name__ == "__main__":

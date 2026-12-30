@@ -24,6 +24,10 @@ DEFAULT_TENSOR_NON_BLOCKING_TRANSFER = env_bool(
     True,
 )
 
+# Below this average size, combining a column's chunks on the CPU is faster than
+# converting each chunk to a tensor and copying it to the GPU by itself.
+_MAX_CHUNK_BYTES_TO_COMBINE = 256 * 1024
+
 
 def convert_table_to_torch_tensor(
     data_batch: pyarrow.Table,
@@ -248,6 +252,20 @@ def convert_ndarray_list_to_torch_tensor_list(
     }
 
 
+def _combine_small_chunks(table: pyarrow.Table) -> pyarrow.Table:
+    """Combine the chunks of each column whose chunks are small."""
+    from ray.data._internal.arrow_ops import transform_pyarrow
+
+    columns = [
+        transform_pyarrow.combine_chunked_array(column)
+        if column.num_chunks > 1
+        and column.nbytes < column.num_chunks * _MAX_CHUNK_BYTES_TO_COMBINE
+        else column
+        for column in table.columns
+    ]
+    return pyarrow.Table.from_arrays(columns, schema=table.schema)
+
+
 def arrow_batch_to_tensors(
     batch: pyarrow.Table,
     dtypes: Optional[Union[torch.dtype, Dict[str, torch.dtype]]] = None,
@@ -262,7 +280,8 @@ def arrow_batch_to_tensors(
         dtypes: A (dict of) Torch dtype(s) for the created tensors; if None, the dtype
             will be inferred from the NumPy ndarray data.
         combine_chunks: If True, combine chunks in Arrow batch before converting to
-            tensors.
+            tensors. If False, only combine the chunks of columns whose chunks are
+            small, because many small tensors are slow to create and to copy.
         pin_memory: Whether to pin the memory of the created tensors.
         threadpool: Optional ThreadPoolExecutor for parallel processing. If provided,
             columns/arrays will be processed in parallel. If None, processing is
@@ -306,7 +325,7 @@ def arrow_batch_to_tensors(
             }
     else:
         numpy_list = transform_pyarrow.table_to_numpy_dict_chunked(
-            batch,
+            _combine_small_chunks(batch),
         )
         # Count total number of arrays across all columns
         total_arrays = sum(len(arrays) for arrays in numpy_list.values())

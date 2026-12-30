@@ -245,8 +245,8 @@ class DefaultCollateFn(ArrowBatchCollateFn):
             combine_chunks: If True, combine chunks in the Arrow batch before
                 converting to tensors, producing a single tensor per column.
                 If False, each column is converted to a list of tensors (one per
-                chunk), which are combined during GPU transfer in
-                `move_tensors_to_device`.
+                chunk, after combining small chunks), which are combined during GPU
+                transfer in `move_tensors_to_device`.
             num_workers: Number of worker threads for parallel tensor conversion.
                 Defaults to `RAY_DATA_DEFAULT_COLLATE_FN_THREADPOOL_MAX_WORKERS`.
         """
