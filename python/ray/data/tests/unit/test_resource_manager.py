@@ -448,9 +448,10 @@ def test_starvation_warning_names_the_short_resource(
     resource_manager = ResourceManager(
         topo, ExecutionOptions(), MagicMock(), ctx, counter
     )
-    resource_manager._op_resource_allocator.update_budgets(
-        limits=ExecutionResources(cpu=2, object_store_memory=1000, memory=1000)
+    resource_manager.get_global_limits = lambda: ExecutionResources(
+        cpu=2, object_store_memory=1000, memory=1000
     )
+    resource_manager.update_usages()
 
     assert f"run any task from {op}: short by {short_by}." in caplog.text
 
