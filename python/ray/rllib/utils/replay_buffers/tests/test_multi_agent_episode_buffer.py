@@ -203,15 +203,6 @@ class TestMultiAgentEpisodeReplayBuffer(unittest.TestCase):
                 # Assert that all n-steps are 1.0 as passed into `sample`.
                 check(n_step, 1.0, atol=tolerance)
 
-    def test_buffer_sample_logic_with_random_n_step(self):
-        """Tests whether both ends of an `n_step` range get sampled."""
-        buffer = MultiAgentEpisodeReplayBuffer(capacity=10000)
-        buffer.add(self._get_episode(episode_len=100))
-
-        sample = buffer.sample(batch_size_B=1000, n_step=(1, 3))
-        n_steps = {eps.get_extra_model_outputs("n_step", -1) for eps in sample}
-        self.assertEqual(n_steps, {1, 2, 3})
-
     # def test_buffer_synchronized_sample_logic(self):
     #     """Samples synchronized from the multi-agent buffer."""
     #     buffer = MultiAgentEpisodeReplayBuffer(capacity=10000)

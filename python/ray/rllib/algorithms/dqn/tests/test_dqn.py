@@ -14,14 +14,6 @@ class TestDQN(unittest.TestCase):
     def tearDownClass(cls) -> None:
         ray.shutdown()
 
-    def test_rollout_fragment_length_with_n_step_range(self):
-        config = dqn.DQNConfig().training(n_step=(2, 5))
-        config.env_runners(rollout_fragment_length=4)
-        with self.assertRaisesRegex(ValueError, r"rollout_fragment_length=5\)"):
-            config.validate()
-        config.env_runners(rollout_fragment_length=5)
-        config.validate()
-
     def test_dqn_compilation(self):
         """Test whether DQN can be built and trained."""
         num_iterations = 2

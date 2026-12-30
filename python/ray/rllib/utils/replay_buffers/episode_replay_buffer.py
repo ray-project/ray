@@ -935,15 +935,16 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
             )
             episode = self.episodes[episode_idx]
 
+            # If we use random n-step sampling, draw the n-step for this item.
+            if not batch_length_T and random_n_step:
+                actual_n_step = int(self.rng.integers(n_step[0], n_step[1]))
+
+            # Fewer than n steps left in the episode: Only use these.
             if not batch_length_T:
-                # If we use random n-step sampling, draw the n-step for this item.
-                actual_n_step = (
-                    int(self.rng.integers(*n_step, endpoint=True))
-                    if random_n_step
-                    else n_step
+                actual_n_step = min(
+                    actual_n_step if random_n_step else n_step,
+                    len(episode) - episode_ts,
                 )
-                # Fewer than n steps left in the episode: Only use these.
-                actual_n_step = min(actual_n_step, len(episode) - episode_ts)
 
             # Skip, if we are too far to the end and `episode_ts` + n_step would go
             # beyond the episode's end.
@@ -995,7 +996,7 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
                     extra_model_outputs={
                         **(
                             {
-                                k: [episode.get_extra_model_outputs(k, episode_ts)]
+                                k: [episode.get_extra_model_outputs(k, 0)]
                                 for k in episode.extra_model_outputs.keys()
                             }
                             if include_extra_model_outputs

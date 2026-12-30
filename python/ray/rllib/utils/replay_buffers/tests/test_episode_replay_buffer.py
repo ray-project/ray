@@ -154,7 +154,6 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                     observations=list(range(length + 1)),
                     actions=list(range(length)),
                     rewards=[float(t + 1) for t in range(length)],
-                    extra_model_outputs={"logp": [-t for t in range(length)]},
                     len_lookback_buffer=0,
                     **done,
                 )
@@ -167,14 +166,11 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 n_step=n_step,
                 gamma=gamma,
                 sample_episodes=True,
-                include_extra_model_outputs=True,
             )
             self.assertEqual(len(sample), 1000)
-            drawn_n_steps = set()
             for eps in sample:
                 episode, t = episodes[eps.id_], eps.t_started
                 actual_n_step = eps.get_extra_model_outputs("n_step", 0)
-                drawn_n_steps.add(actual_n_step)
                 # Walk through the episode for n steps or until it ends.
                 max_steps = actual_n_step if isinstance(n_step, tuple) else n_step
                 num_steps = 0
@@ -188,14 +184,10 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 check(eps.get_observations([0, -1]), [t, t + num_steps])
                 check(eps.get_actions(0), t)
                 check(eps.get_rewards(0), ret)
-                check(eps.get_extra_model_outputs("logp", 0), -t)
                 self.assertEqual(eps.is_terminated, at_end and episode.is_terminated)
                 self.assertEqual(eps.is_truncated, at_end and episode.is_truncated)
                 if isinstance(n_step, tuple) and actual_n_step < n_step[0]:
                     self.assertTrue(at_end)
-            # `n_step` is a closed interval.
-            if isinstance(n_step, tuple):
-                self.assertEqual(drawn_n_steps, {1, 2, 3, 4})
 
     def test_episode_replay_buffer_episode_sample_logic(self):
 

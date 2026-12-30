@@ -915,7 +915,7 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
 
                 # If we use random n-step sampling, draw the n-step for this item.
                 if random_n_step:
-                    actual_n_step = int(self.rng.integers(*n_step, endpoint=True))
+                    actual_n_step = int(self.rng.integers(n_step[0], n_step[1]))
                 # If we cannnot make the n-step, we resample.
                 if sa_episode_ts + actual_n_step > len(sa_episode):
                     num_resamples += 1
