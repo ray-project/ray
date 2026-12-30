@@ -948,7 +948,9 @@ class RDTManager:
                     object_id
                 ), f"No metadata found for {object_id}"
 
-                fetch_requests[object_id] = self._trigger_fetch(object_id, use_object_store)
+                fetch_requests[object_id] = self._trigger_fetch(
+                    object_id, use_object_store
+                )
 
             # Wait for all in-flight fetches to complete.
             while fetch_requests:
