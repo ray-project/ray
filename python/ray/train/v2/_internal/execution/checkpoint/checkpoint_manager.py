@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import ray
 from ray._common.pydantic_compat import BaseModel
+from ray._common.retry import retry
 from ray._private.ray_constants import env_float
 from ray.air.config import CheckpointConfig
 from ray.train._checkpoint import Checkpoint
@@ -14,6 +15,7 @@ from ray.train._internal.checkpoint_manager import (
 )
 from ray.train._internal.session import _TrainingResult
 from ray.train.v2._internal.constants import (
+    AWS_RETRYABLE_TOKENS,
     COLLECTIVE_WARN_INTERVAL_S_ENV_VAR,
     DEFAULT_COLLECTIVE_WARN_INTERVAL_S,
 )
@@ -322,7 +324,11 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
         for checkpoint_result in results_to_delete:
             checkpoint = checkpoint_result.checkpoint
             logger.debug("Deleting checkpoint: %s", checkpoint)
-            delete_fs_path(fs=checkpoint.filesystem, fs_path=checkpoint.path)
+            try:
+                delete_fs_path(fs=checkpoint.filesystem, fs_path=checkpoint.path)
+            except Exception:
+                # It may already be gone, for example if the user deleted it.
+                logger.exception(f"Failed to delete the old checkpoint: {checkpoint}")
 
     # --------------------------
     # CheckpointManager state
@@ -513,6 +519,11 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
             json_state = f.read().decode("utf-8")
         self._load_state(json_state)
 
+    @retry(
+        description="write the checkpoint manager state",
+        max_attempts=3,
+        match=AWS_RETRYABLE_TOKENS,
+    )
     def _write_state_to_storage(self):
         """Write the checkpoint manager state to storage."""
         checkpoint_manager_snapshot = self._save_state()
