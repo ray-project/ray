@@ -391,7 +391,7 @@ my_trainer.fit()
 
 ### Split by episode
 
-{meth}`Dataset.train_test_split <ray.data.Dataset.train_test_split>` splits by row. If your rows belong to groups, such as the frames of robot episodes or videos, a group can end up in both datasets. If you shuffle the rows first, most groups do, and validation then rewards a model for memorizing them. To keep each group whole, call {meth}`Dataset.streaming_train_test_split <ray.data.Dataset.streaming_train_test_split>` with `split_type="hash"` and the column that identifies the group.
+{meth}`Dataset.train_test_split <ray.data.Dataset.train_test_split>` splits by row. If your rows belong to groups, such as the frames of a video, a group can end up in both datasets. If you shuffle the rows first, most groups do, and validation then rewards a model for memorizing them. To keep each group whole, call {meth}`Dataset.streaming_train_test_split <ray.data.Dataset.streaming_train_test_split>` with `split_type="hash"` and the column that identifies the group.
 
 Episode numbers often restart in every recording, so the following example first builds a key from both:
 
