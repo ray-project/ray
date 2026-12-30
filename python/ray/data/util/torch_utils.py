@@ -88,13 +88,7 @@ def _columns_to_tensor(
 
     tensors = []
     for col in column_names:
-        try:
-            t = convert_ndarray_to_torch_tensor(numpy_batch[col], dtype)
-        except Exception as e:
-            raise ValueError(
-                f"Failed to convert column {col} to a Torch Tensor of dtype "
-                f"{dtype}. See above exception chain for the exact failure."
-            ) from e
+        t = _convert_column_to_torch_tensor(col, numpy_batch[col], dtype)
 
         if unsqueeze:
             t = t.unsqueeze(1)
@@ -165,6 +159,28 @@ def convert_ndarray_to_torch_tensor(
     return result
 
 
+def _convert_column_to_torch_tensor(
+    col_name: str,
+    ndarray: np.ndarray,
+    dtypes: Optional[Union[torch.dtype, Dict[str, torch.dtype]]],
+    device: Optional[Union[str, "torch.device"]] = None,
+    pin_memory: bool = False,
+) -> torch.Tensor:
+    """Convert a column, or one chunk of it, and name the column if that fails."""
+    try:
+        return convert_ndarray_to_torch_tensor(
+            ndarray,
+            dtype=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
+            device=device,
+            pin_memory=pin_memory,
+        )
+    except Exception as e:
+        raise ValueError(
+            f"Failed to convert column {col_name} to a Torch Tensor of dtype "
+            f"{dtypes}. See above exception chain for the exact failure."
+        ) from e
+
+
 def convert_ndarray_batch_to_torch_tensor_batch(
     ndarrays: Union[np.ndarray, Dict[str, np.ndarray]],
     dtypes: Optional[Union[torch.dtype, Dict[str, torch.dtype]]] = None,
@@ -202,11 +218,8 @@ def convert_ndarray_batch_to_torch_tensor_batch(
     else:
         # Multi-tensor case.
         batch = {
-            col_name: convert_ndarray_to_torch_tensor(
-                col_ndarray,
-                dtype=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
-                device=device,
-                pin_memory=pin_memory,
+            col_name: _convert_column_to_torch_tensor(
+                col_name, col_ndarray, dtypes, device, pin_memory
             )
             for col_name, col_ndarray in ndarrays.items()
         }
@@ -236,11 +249,8 @@ def convert_ndarray_list_to_torch_tensor_list(
     """
     return {
         col_name: [
-            convert_ndarray_batch_to_torch_tensor_batch(
-                ndarray,
-                dtypes=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
-                device=device,
-                pin_memory=pin_memory,
+            _convert_column_to_torch_tensor(
+                col_name, ndarray, dtypes, device, pin_memory
             )
             for ndarray in col_ndarrays
         ]
@@ -285,10 +295,8 @@ def arrow_batch_to_tensors(
                 col_name_col_array: Tuple[str, np.ndarray]
             ) -> Tuple[str, torch.Tensor]:
                 col_name, col_array = col_name_col_array
-                return col_name, convert_ndarray_batch_to_torch_tensor_batch(
-                    col_array,
-                    dtypes=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
-                    pin_memory=pin_memory,
+                return col_name, _convert_column_to_torch_tensor(
+                    col_name, col_array, dtypes, pin_memory=pin_memory
                 )
 
             # Submit all columns to threadpool and collect results
@@ -297,10 +305,8 @@ def arrow_batch_to_tensors(
         else:
             # Sequential processing for single column or single worker
             return {
-                col_name: convert_ndarray_batch_to_torch_tensor_batch(
-                    col_array,
-                    dtypes=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
-                    pin_memory=pin_memory,
+                col_name: _convert_column_to_torch_tensor(
+                    col_name, col_array, dtypes, pin_memory=pin_memory
                 )
                 for col_name, col_array in numpy_batch.items()
             }
@@ -321,10 +327,8 @@ def arrow_batch_to_tensors(
                 return (
                     col_name,
                     array_index,
-                    convert_ndarray_batch_to_torch_tensor_batch(
-                        array,
-                        dtypes=dtypes[col_name] if isinstance(dtypes, dict) else dtypes,
-                        pin_memory=pin_memory,
+                    _convert_column_to_torch_tensor(
+                        col_name, array, dtypes, pin_memory=pin_memory
                     ),
                 )
 
@@ -532,10 +536,13 @@ def move_tensors_to_device(
                 k: move_tensors_to_device(v, device, non_blocking, concat=False)
                 for k, v in batch.items()
             }
-        return {
-            k: concat_tensors_to_device(v, device, non_blocking)
-            for k, v in batch.items()
-        }
+        moved = {}
+        for k, v in batch.items():
+            try:
+                moved[k] = concat_tensors_to_device(v, device, non_blocking)
+            except AssertionError as e:
+                raise AssertionError(f"Failed to combine the tensors of {k}: {e}") from e
+        return moved
     else:
         raise ValueError(
             f"Invalid input type: {_get_type_str(batch)}.\n"
