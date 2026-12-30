@@ -828,8 +828,8 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         Each task kept its own last change per key; a key changed by several tasks
         may still have rows that a later change replaced in this write's data files.
         Only the files that hold such rows are rewritten without them, as files of
-        the table are; the keys and the list of those files are all that are read
-        here.
+        the table are. Only the list of those files reaches the driver; the keys
+        stay in the object store.
 
         Args:
             data_files: The data files the write tasks wrote.
