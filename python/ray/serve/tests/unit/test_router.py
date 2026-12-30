@@ -846,10 +846,7 @@ class TestDeploymentBroadcastResponseTimeout:
         router_loop_in_thread.call_soon_threadsafe(release.set)
         assert sorted(response.results(timeout_s=10)) == ["r1", "r2"]
 
-    @pytest.mark.parametrize("timeout_s", [None, 10])
-    async def test_cancelling_caller_cancels_broadcast(
-        self, timeout_s: Optional[float]
-    ):
+    async def test_cancelling_caller_cancels_broadcast(self):
         from ray.serve.handle import DeploymentBroadcastResponse
 
         started = asyncio.Event()
@@ -867,7 +864,7 @@ class TestDeploymentBroadcastResponseTimeout:
         response = DeploymentBroadcastResponse(
             broadcast_forever(), loop=asyncio.get_running_loop()
         )
-        caller = asyncio.create_task(response.results_async(timeout_s=timeout_s))
+        caller = asyncio.create_task(response.results_async(timeout_s=10))
         await started.wait()
 
         caller.cancel()

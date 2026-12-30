@@ -921,7 +921,7 @@ class DeploymentBroadcastResponse:
 
         A timeout stops the wait but not the broadcast, as in
         `_fetch_replica_results_sync`, so a later call waits for the same
-        broadcast. Cancelling the caller still cancels the broadcast.
+        broadcast. Cancelling the caller cancels the broadcast.
 
         Args:
             timeout_s: Seconds to wait. Waits indefinitely if None.
@@ -1040,9 +1040,7 @@ class DeploymentBroadcastResponse:
             A list of results, one per replica.
 
         Raises:
-            TimeoutError: If the timeout is exceeded. The timeout doesn't
-                cancel the broadcast, so calling ``results_async()`` again on
-                the same response keeps waiting for it.
+            TimeoutError: If the timeout is exceeded.
         """
         if timeout_s is not None and timeout_s < 0:
             raise ValueError("timeout_s must be None or non-negative.")
