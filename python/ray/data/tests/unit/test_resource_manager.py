@@ -27,6 +27,7 @@ from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
 from ray.data.tests.conftest import *  # noqa
 from ray.util.annotations import RayDeprecationWarning
+from ray.util.debug import reset_log_once
 
 
 class StubBlockRefCounter(BlockRefCounter):
@@ -420,6 +421,38 @@ def test_union_operator_not_allocated_resources(restore_data_context):
     )
     allocation = allocator.get_allocation(union_op)
     assert allocation is None
+
+
+@pytest.mark.parametrize(
+    "needed, short_by",
+    [
+        (ExecutionResources(cpu=4), {"CPU": 2.0}),
+        (ExecutionResources(cpu=1, gpu=1), {"GPU": 1.0}),
+        (ExecutionResources(memory=3000), {"memory": 2000}),
+    ],
+)
+def test_starvation_warning_names_the_short_resource(
+    needed, short_by, restore_data_context, monkeypatch, propagate_logs, caplog
+):
+    monkeypatch.setattr(
+        "ray.data._internal.execution.resource_manager.STARVATION_WARNING_DELAY_S", 0
+    )
+    reset_log_once()
+    ctx = DataContext.get_current()
+    ctx.op_resource_reservation_enabled = True
+    op = PhysicalOperator("map", [], ctx)
+    op.min_max_resource_requirements = lambda: (needed, ExecutionResources.inf())
+
+    counter = StubBlockRefCounter()
+    topo = build_streaming_topology(op, ExecutionOptions(), counter)
+    resource_manager = ResourceManager(
+        topo, ExecutionOptions(), MagicMock(), ctx, counter
+    )
+    resource_manager._op_resource_allocator.update_budgets(
+        limits=ExecutionResources(cpu=2, object_store_memory=1000, memory=1000)
+    )
+
+    assert f"run any task from {op}: short by {short_by}." in caplog.text
 
 
 if __name__ == "__main__":

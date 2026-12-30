@@ -855,7 +855,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
             # Log a warning if even the first operator cannot reserve the minimum
             # resources.
             if index == 0:
-                self._warn_if_op_starved_too_long(op)
+                self._warn_if_op_starved_too_long(op, min_resource_usage, limits)
 
             self._op_reserved[op] = reserved_for_tasks
             self._reserved_for_op_outputs[op] = reserved_for_outputs.object_store_memory
@@ -866,7 +866,12 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         self._total_shared = remaining
 
-    def _warn_if_op_starved_too_long(self, op: PhysicalOperator) -> None:
+    def _warn_if_op_starved_too_long(
+        self,
+        op: PhysicalOperator,
+        needed: ExecutionResources,
+        limits: ExecutionResources,
+    ) -> None:
         # The operator isn't starved. Return early.
         if self._op_starved_since.get(op) is None:
             return
@@ -878,8 +883,14 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
             # execution.
             and log_once(f"starvation_warning_{id(self)}")
         ):
+            short_by = {
+                name: amount
+                for name, amount in needed.subtract(limits).to_resource_dict().items()
+                if amount > 0 and name != "object_store_memory"
+            }
             logger.warning(
-                f"Cluster resources are not enough to run any task from {op}."
+                f"Cluster resources are not enough to run any task from {op}:"
+                f" short by {short_by}."
                 " The job may hang forever unless the cluster scales up."
             )
 
