@@ -103,7 +103,7 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
             connection.close()
 
 
-def _parse_file_table(rows: Iterable[Tuple[Any, ...]]) -> HiveFileTable:
+def _parse_file_table(rows: List[Tuple[Any, ...]]) -> HiveFileTable:
     metadata = parse_describe_formatted(rows)
     columns = metadata.columns
     details = metadata.details
@@ -214,7 +214,9 @@ def _schema_fields_by_name(
     return by_name
 
 
-def _sampled_column_names(hive_schema: pa.Schema, file_schema: pa.Schema):
+def _sampled_column_names(
+    hive_schema: pa.Schema, file_schema: pa.Schema
+) -> Dict[str, str]:
     by_name = _schema_fields_by_name(file_schema, "file schema", normalize=str.lower)
     return {
         field.name: by_name[field.name.lower()].name
@@ -224,7 +226,9 @@ def _sampled_column_names(hive_schema: pa.Schema, file_schema: pa.Schema):
     }
 
 
-def _read_schema(hive_schema: pa.Schema, file_schema: pa.Schema):
+def _read_schema(
+    hive_schema: pa.Schema, file_schema: pa.Schema
+) -> Tuple[pa.Schema, Dict[str, str]]:
     sampled_names = _sampled_column_names(hive_schema, file_schema)
     fields = []
     renames = {}
@@ -450,7 +454,7 @@ class _HiveParquetScanner(ParquetScanner):
         )
 
 
-def _orc_type_for_comparison(dtype):
+def _orc_type_for_comparison(dtype: pa.DataType) -> pa.DataType:
     """Ignore only Arrow's ns/us representation of the same ORC TIMESTAMP."""
     if pa.types.is_timestamp(dtype) and dtype.unit == "ns":
         return pa.timestamp("us", tz=dtype.tz)
@@ -471,7 +475,9 @@ def _orc_type_for_comparison(dtype):
     return dtype
 
 
-def _orc_uses_positions(hive_schema, file_schema, force, tolerate):
+def _orc_uses_positions(
+    hive_schema: pa.Schema, file_schema: pa.Schema, force: bool, tolerate: bool
+) -> bool:
     if force:
         return True
     legacy = bool(file_schema.names) and all(
@@ -499,8 +505,13 @@ def _orc_uses_positions(hive_schema, file_schema, force, tolerate):
 
 
 def _orc_column_indices(
-    hive_schema, file_schema, force, tolerate, case_sensitive, required_fields=None
-):
+    hive_schema: pa.Schema,
+    file_schema: pa.Schema,
+    force: bool,
+    tolerate: bool,
+    case_sensitive: bool,
+    required_fields: Optional[Set[str]] = None,
+) -> List[int]:
     if _orc_uses_positions(hive_schema, file_schema, force, tolerate):
         indices = [i if i < len(file_schema) else -1 for i in range(len(hive_schema))]
     else:
@@ -536,7 +547,9 @@ def _orc_column_indices(
     return indices
 
 
-def _infer_orc_read_schema(table, sample, filesystem):
+def _infer_orc_read_schema(
+    table: HiveFileTable, sample: FileManifest, filesystem
+) -> Tuple[pa.Schema, Dict[str, str]]:
     """Normalize each sampled file before native schema unification."""
     sampled_names = {field.name: field.name for field in table.schema}
     if not len(sample):
@@ -576,11 +589,11 @@ class _HiveOrcFileReader(OrcFileReader):
     def __init__(
         self,
         *,
-        hive_schema,
-        sampled_names,
-        force_positional_evolution,
-        tolerate_missing_schema,
-        schema_evolution_case_sensitive,
+        hive_schema: pa.Schema,
+        sampled_names: Dict[str, str],
+        force_positional_evolution: bool,
+        tolerate_missing_schema: bool,
+        schema_evolution_case_sensitive: bool,
         **options,
     ):
         super().__init__(**options)
