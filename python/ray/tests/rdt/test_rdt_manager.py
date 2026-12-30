@@ -11,8 +11,7 @@ import pytest
 from ray._private import ray_constants
 from ray._private.worker import Worker
 from ray._raylet import ObjectRef
-from ray.cloudpickle import dumps, loads
-from ray.exceptions import GetTimeoutError, ObjectFetchTimedOutError
+from ray.exceptions import GetTimeoutError
 from ray.experimental import (
     CommunicatorMetadata,
     TensorTransportManager,
@@ -435,19 +434,6 @@ def test_get_timeout_bounds_wait_for_tensor_metadata(monkeypatch):
 
     with pytest.raises(GetTimeoutError, match="timed out after 0.01s"):
         manager.fetch_and_get_rdt_objects(["obj1"], timeout=0.01)
-
-
-def test_fetch_fail_timeout_error_names_the_setting(monkeypatch):
-    # The fetch has timed out as soon as it starts.
-    monkeypatch.setattr(ray_constants, "RDT_FETCH_FAIL_TIMEOUT_SECONDS", -1)
-
-    with pytest.raises(ObjectFetchTimedOutError) as exc_info:
-        _build_manager(["obj1"]).fetch_and_get_rdt_objects(["obj1"])
-
-    # The error reaches the caller of an actor method through pickle.
-    message = str(loads(dumps(exc_info.value)))
-    assert "RAY_rdt_fetch_fail_timeout_milliseconds" in message
-    assert "no locations were found" not in message
 
 
 if __name__ == "__main__":

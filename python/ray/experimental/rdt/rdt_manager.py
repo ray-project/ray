@@ -334,7 +334,7 @@ class RDTManager:
                 if not_done[0].hex() not in ref_info_map:
                     # The associated transfer was already aborted.
                     not_done.pop(0)
-                elif ref_info_map[not_done[0].hex()].timeout < time.monotonic():
+                elif ref_info_map[not_done[0].hex()].timeout < time.time():
                     self._abort_transport(
                         not_done[0],
                         ref_info_map,
@@ -614,12 +614,14 @@ class RDTManager:
             tensor_transport_meta = rdt_meta.tensor_transport_meta
             if tensor_transport_meta is None:
                 # We can't fetch the object until we know the creator has actually created the object.
+                timeout = ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS
                 tensor_transport_meta = self.wait_for_tensor_transport_metadata(
                     obj_id, deadline - time.monotonic()
                 )
                 if tensor_transport_meta is None:
                     raise TimeoutError(
-                        f"Timed out waiting for object {obj_id} to be created while trying to get the object."
+                        f"Timed out after {timeout}s waiting for object {obj_id} to be created while trying to get the object. "
+                        "You can increase the timeout by setting RAY_rdt_fetch_fail_timeout_milliseconds."
                     )
 
             target_buffers = None
@@ -845,7 +847,7 @@ class RDTManager:
                 communicator_meta=communicator_meta,
                 backend=rdt_meta.tensor_transport_backend,
                 obj_id=obj_id,
-                timeout=time.monotonic() + ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS,
+                timeout=time.time() + ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS,
             )
         )
         self.start_monitor_thread_if_needed()
@@ -942,43 +944,53 @@ class RDTManager:
                 except TimeoutError:
                     pass
 
+        # For remaining objects, trigger fetches.
         fetch_requests: Dict[str, "FetchRequest"] = {}
-        try:
-            # For remaining objects, trigger fetches.
-            for object_id in object_ids:
-                if object_id in result:
-                    continue
-                assert self.is_managed_object(
-                    object_id
-                ), f"No metadata found for {object_id}"
+        for object_id in object_ids:
+            if object_id in result:
+                continue
+            assert self.is_managed_object(
+                object_id
+            ), f"No metadata found for {object_id}"
 
+            try:
                 fetch_requests[object_id] = self._trigger_fetch(
                     object_id, use_object_store, deadline
                 )
+            except TimeoutError:
+                if user_timeout_is_smaller:
+                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                raise
 
-            # Wait for all in-flight fetches to complete.
-            while fetch_requests:
-                object_id, fetch_request = fetch_requests.popitem()
-                remaining = deadline - time.monotonic()
-                if remaining < 0:
-                    raise TimeoutError
+        # Wait for all in-flight fetches to complete.
+        while fetch_requests:
+            object_id, fetch_request = fetch_requests.popitem()
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                if user_timeout_is_smaller:
+                    # User passed a timeout to ray.get that expired.
+                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                else:
+                    # Object fetch timeout expired. Throw an error in case we
+                    # hung.
+                    raise ObjectFetchTimedOutError(
+                        object_ref_hex=object_id,
+                        owner_address="",
+                        call_site="",
+                    )
+            try:
                 result[object_id] = self._wait_fetch(
                     object_id, fetch_request, timeout=remaining
                 )
-        except TimeoutError:
-            if user_timeout_is_smaller:
-                # User passed a timeout to ray.get that expired.
-                raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
-            # Object fetch timeout expired. Throw an error in case we hung.
-            # Positional arguments, so that the error can be unpickled.
-            raise ObjectFetchTimedOutError(
-                object_id,
-                "",
-                "",
-                f"the RDT transfer did not finish within {rdt_timeout}s. You can "
-                "increase the timeout by setting "
-                "RAY_rdt_fetch_fail_timeout_milliseconds.",
-            )
+            except (TimeoutError, GetTimeoutError):
+                if user_timeout_is_smaller:
+                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                else:
+                    raise ObjectFetchTimedOutError(
+                        object_ref_hex=object_id,
+                        owner_address="",
+                        call_site="",
+                    )
         return result
 
     def queue_or_free_object_primary_copy(self, object_id: str):
