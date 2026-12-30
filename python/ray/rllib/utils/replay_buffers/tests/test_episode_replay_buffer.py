@@ -86,6 +86,27 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             == {"3", "4", "5", "6", "7", "8", "9", "G"}
         )
 
+    def test_sample_with_extra_model_outputs(self):
+        """Tests that extra model outputs come from the sampled timestep."""
+        buffer = EpisodeReplayBuffer(capacity=100)
+        buffer.add(
+            SingleAgentEpisode(
+                observations=list(range(11)),
+                actions=list(range(10)),
+                rewards=[1.0] * 10,
+                extra_model_outputs={"action_logp": [-0.1 * t for t in range(10)]},
+                len_lookback_buffer=0,
+            )
+        )
+        sample = buffer.sample(
+            num_items=100,
+            n_step=1,
+            sample_episodes=True,
+            include_extra_model_outputs=True,
+        )
+        for eps in sample:
+            check(eps.get_extra_model_outputs("action_logp", 0), -0.1 * eps.t_started)
+
     def test_episode_replay_buffer_sample_logic(self):
         """Tests whether batches are correctly formed when sampling from the buffer."""
         buffer = EpisodeReplayBuffer(capacity=10000)
