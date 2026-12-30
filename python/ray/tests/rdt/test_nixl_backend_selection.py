@@ -107,7 +107,7 @@ def test_actor_is_asked_for_nixl_until_it_has_it(monkeypatch):
         return SimpleNamespace(_actor_id=actor_id, __ray_call__=ray_call), ask
 
     transport = NixlTensorTransport()
-    actor1, ask1 = make_actor("actor1", False, True)
+    actor1, ask1 = make_actor("actor1", False, True, True, True)
     actor2, ask2 = make_actor("actor2", True)
 
     # "No" is asked again, since NIXL can become available. "Yes" is remembered.
