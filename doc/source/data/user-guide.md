@@ -27,6 +27,7 @@ working-with-text
 working-with-tensors
 working-with-pytorch
 working-with-llms
+working-with-robot-data
 how-to-avoid-ooms
 monitoring-your-workload
 execution-configurations
