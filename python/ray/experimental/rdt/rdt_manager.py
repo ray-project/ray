@@ -565,6 +565,7 @@ class RDTManager:
         Returns:
             A FetchRequest. Wait on the FetchRequest to get the tensors.
         """
+        from ray.exceptions import ObjectFetchTimedOutError
         from ray.experimental.rdt.rdt_store import (
             __ray_fetch_rdt_object__,
         )
@@ -616,9 +617,12 @@ class RDTManager:
                     obj_id, timeout
                 )
                 if tensor_transport_meta is None:
-                    raise TimeoutError(
-                        f"Timed out after {timeout}s waiting for object {obj_id} to be created while trying to get the object. "
-                        "You can increase the timeout by setting RAY_rdt_fetch_fail_timeout_milliseconds."
+                    raise ObjectFetchTimedOutError(
+                        object_ref_hex=obj_id,
+                        owner_address="",
+                        call_site="",
+                        reason=f"it was not created within {timeout}s. You can increase "
+                        "the timeout by setting RAY_rdt_fetch_fail_timeout_milliseconds.",
                     )
 
             target_buffers = None
@@ -949,6 +953,10 @@ class RDTManager:
 
             fetch_requests[object_id] = self._trigger_fetch(object_id, use_object_store)
 
+        timeout_reason = (
+            f"the transfer did not finish within {rdt_timeout}s. You can increase "
+            "the timeout by setting RAY_rdt_fetch_fail_timeout_milliseconds."
+        )
         # Wait for all in-flight fetches to complete.
         while fetch_requests:
             object_id, fetch_request = fetch_requests.popitem()
@@ -964,6 +972,7 @@ class RDTManager:
                         object_ref_hex=object_id,
                         owner_address="",
                         call_site="",
+                        reason=timeout_reason,
                     )
             try:
                 result[object_id] = self._wait_fetch(
@@ -977,6 +986,7 @@ class RDTManager:
                         object_ref_hex=object_id,
                         owner_address="",
                         call_site="",
+                        reason=timeout_reason,
                     )
         return result
 
