@@ -3,6 +3,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import pyarrow.fs
+
 import ray
 from ray._common.pydantic_compat import BaseModel
 from ray._private.ray_constants import env_float
@@ -516,10 +518,16 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
     def _write_state_to_storage(self):
         """Write the checkpoint manager state to storage."""
         checkpoint_manager_snapshot = self._save_state()
-        with self._storage_context.storage_filesystem.open_output_stream(
-            self._storage_context.checkpoint_manager_snapshot_path
-        ) as f:
+        fs = self._storage_context.storage_filesystem
+        snapshot_path = self._storage_context.checkpoint_manager_snapshot_path
+        # Object stores replace a file in one step. A local or mounted filesystem
+        # truncates it first, so write a new file and rename it over the old one.
+        is_local = isinstance(fs, pyarrow.fs.LocalFileSystem)
+        write_path = f"{snapshot_path}.tmp" if is_local else snapshot_path
+        with fs.open_output_stream(write_path) as f:
             f.write(checkpoint_manager_snapshot.encode("utf-8"))
+        if is_local:
+            fs.move(write_path, snapshot_path)
 
     def _assert_checkpoints_exist(self):
         """Validate the checkpoint manager state.
