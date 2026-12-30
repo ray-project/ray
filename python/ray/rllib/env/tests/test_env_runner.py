@@ -558,6 +558,21 @@ class TestEnvRunnerSampling:
         with pytest.raises(AssertionError):
             env_runner.sample(num_episodes=-1, random_actions=True)
 
+    def test_env_runners_start_from_different_states(self, ray_init):
+        """Tests that no two envs of a seeded config play the same episode."""
+        config = (
+            PPOConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_envs_per_env_runner=4)
+            .debugging(seed=42)
+        )
+        start_states = set()
+        for worker_index in range(1, 5):
+            env_runner = SingleAgentEnvRunner(config=config, worker_index=worker_index)
+            episodes = env_runner.sample(num_timesteps=4, random_actions=True)
+            start_states |= {tuple(eps.get_observations(0)) for eps in episodes}
+        assert len(start_states) == 16
+
 
 class TestEnvRunnerEpisodeContinuation:
     """Tests for episode continuation across sample() calls."""
