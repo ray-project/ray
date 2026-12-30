@@ -6,6 +6,7 @@ import shutil
 import time
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Optional, Union
 from unittest.mock import MagicMock
 
@@ -469,22 +470,41 @@ def test_include_row_hash_existing_column(
     ), "Generated hashes must overwrite the original column values"
 
 
+@pytest.mark.parametrize(
+    ("datasource_v2", "expected_names"),
+    [
+        pytest.param(False, ["row_hash", "val"], id="v1"),
+        pytest.param(True, ["val", "row_hash"], id="v2"),
+    ],
+    indirect=["datasource_v2"],
+)
 def test_include_row_hash_existing_column_with_projection(
-    ray_start_regular_shared, tmp_path, target_max_block_size_infinite_or_default
+    ray_start_regular_shared,
+    tmp_path,
+    target_max_block_size_infinite_or_default,
+    datasource_v2,
+    expected_names,
 ):
     """Column projection + pre-existing row_hash column should work."""
     path = os.path.join(tmp_path, "test.parquet")
-    table = pa.Table.from_pydict({"val": [1, 2], "row_hash": [10, 20]})
+    table = pa.Table.from_pydict({"row_hash": [10, 20], "val": [1, 2]})
     pq.write_table(table, path)
 
-    ds = ray.data.read_parquet(path, include_row_hash=True).select_columns(
-        ["val", "row_hash"]
-    )
-    schema_names = ds.schema().names
-    assert "val" in schema_names
-    assert "row_hash" in schema_names
-    rows = ds.take_all()
-    assert all(row["row_hash"] not in (10, 20) for row in rows)
+    ds = ray.data.read_parquet(path, include_row_hash=True)
+    assert ds.schema().names == expected_names
+    batch = ds.take_batch(batch_format="pyarrow")
+    assert batch.column_names == ds.schema().names
+    assert batch.schema.field("row_hash").type == pa.uint64()
+    assert batch.num_rows == 2
+    assert all(value not in (10, 20) for value in batch["row_hash"].to_pylist())
+    for columns in (["val", "row_hash"], ["row_hash"]):
+        projected = ds.select_columns(columns)
+        assert projected.schema().names == columns
+        assert (
+            projected.take_batch(batch_format="pyarrow")
+            .select(columns)
+            .equals(batch.select(columns))
+        )
 
 
 @pytest.mark.parametrize(
@@ -2678,6 +2698,40 @@ def test_read_parquet_with_filter_selectivity(
 
     # Verify schema has expected columns and types
     assert ds.schema().base_schema == table.schema
+
+
+@pytest.mark.parametrize("case", ["decimal_ge_int", "float32_is_in"])
+def test_read_parquet_filter_literal_of_another_type(
+    ray_start_regular_shared, tmp_path, case
+):
+    """A pushed filter keeps the rows Ray's own filter keeps.
+
+    PyArrow can't bind an int to a decimal column. For ``is_in([0.1])`` on a
+    float32 column, its statistics check skips the row group whose minimum
+    is 0.1.
+    """
+    from ray.data.expressions import col
+
+    predicate = {
+        "decimal_ge_int": col("price") >= 1,
+        "float32_is_in": col("f32").is_in([0.1]),
+    }[case]
+    table = pa.table(
+        {
+            "price": pa.array(
+                [Decimal("0.50"), Decimal("1.00"), Decimal("100.00")],
+                pa.decimal128(10, 2),
+            ),
+            "f32": pa.array([0.1, 0.2, 0.3], pa.float32()),
+        }
+    )
+    pq.write_table(table, os.path.join(tmp_path, "test.parquet"))
+    ds = ray.data.read_parquet(tmp_path).filter(expr=predicate)
+
+    expected = BlockAccessor.for_block(table).filter(predicate).to_pandas()
+    assert len(expected) > 0
+    assert rows_same(ds.to_pandas(), expected)
+    assert ds.count() == len(expected)
 
 
 @pytest.mark.parametrize("batch_size", [None, 100, 200, 10_000])

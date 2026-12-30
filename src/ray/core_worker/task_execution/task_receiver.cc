@@ -58,6 +58,14 @@ void TaskReceiver::HandleTaskExecutionResult(
     return_id_proto->set_object_id(object_id.Binary());
     return_id_proto->set_is_plasma_object(is_plasma_object);
   }
+  if (result.streaming_generator_completion_error != nullptr) {
+    // Reported out of band so the generator's return object keeps its None completion
+    // value. Whether to act on it is decided by TaskManager::CompletePendingTask, which
+    // ignores it unless the task already has a successful execution, i.e. for a replay.
+    SerializeReturnObject(task_spec.ReturnId(0),
+                          result.streaming_generator_completion_error,
+                          reply->mutable_streaming_generator_completion_error());
+  }
 
   bool objects_valid = result.return_objects.size() == task_spec.NumReturns();
   size_t empty_object_idx = 0;
@@ -257,6 +265,7 @@ void TaskReceiver::ExecuteTask(TaskToExecute &task) {
                               &result.return_objects,
                               &result.dynamic_return_objects,
                               &result.streaming_generator_returns,
+                              &result.streaming_generator_completion_error,
                               task.reply()->mutable_borrowed_refs(),
                               &result.is_retryable_error,
                               &result.actor_repr_name,
@@ -320,6 +329,26 @@ void TaskReceiver::SetupActor(bool is_asyncio,
   is_asyncio_ = is_asyncio;
   fiber_max_concurrency_ = fiber_max_concurrency;
   allow_out_of_order_execution_ = allow_out_of_order_execution;
+}
+
+void TaskReceiver::RunOnActorExecutor(const std::string &concurrency_group,
+                                      std::function<void()> fn) {
+  if (stopping_) {
+    return;
+  }
+  if (is_asyncio_) {
+    fiber_state_manager_
+        ->GetExecutor(concurrency_group, FunctionDescriptorBuilder::Empty())
+        ->EnqueueFiber(std::move(fn));
+    return;
+  }
+  std::shared_ptr<BoundedExecutor> pool =
+      pool_manager_->GetExecutor(concurrency_group, FunctionDescriptorBuilder::Empty());
+  if (pool == nullptr) {
+    fn();
+  } else {
+    pool->Post(std::move(fn));
+  }
 }
 
 void TaskReceiver::Stop() {

@@ -1,4 +1,4 @@
-load("@py_deps_py310//:requirements.bzl", ci_require = "requirement")
+load("@py_deps_py311//:requirements.bzl", ci_require = "requirement")
 load("@rules_python//python:defs.bzl", "py_binary")
 
 # Consumed by //ci/pipeline:test_doc_api_rules_sync, which reads the doc_api

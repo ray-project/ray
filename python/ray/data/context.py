@@ -465,7 +465,7 @@ DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER = 2
 DEFAULT_S3_TRY_CREATE_DIR = False
 
 DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
-    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
+    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", 300
 )
 
 
@@ -559,6 +559,13 @@ DEFAULT_ENABLE_DYNAMIC_OUTPUT_QUEUE_SIZE_BACKPRESSURE: bool = env_bool(
 # counting only the tasks Ray Data itself submitted.
 DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING: bool = env_bool(
     "RAY_DATA_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING", True
+)
+
+# Reconstruct a task that runs out of memory at most this many times in a row, so
+# that a task that always runs out of memory can't loop forever. 0 turns this off.
+# Applies only to the actor-only backend.
+DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES: int = env_integer(
+    "RAY_DATA_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES", 2
 )
 
 
@@ -814,6 +821,10 @@ class DataContext:
         target_min_block_size: Ray Data avoids creating blocks smaller than this
             size in bytes on read. This takes precedence over
             ``read_op_min_num_blocks``.
+        unknown_file_size_estimate_bytes: Estimated decoded bytes per file when
+            a V2 round-robin reader has no size estimate. Set a positive number
+            of bytes to override the datasource default. ``None`` uses that default
+            (64 MiB unless the datasource specifies its own).
         streaming_read_buffer_size: Buffer size when doing streaming reads from local or
             remote storage.
         enable_pandas_block: Whether pandas block format is enabled.
@@ -837,8 +848,10 @@ class DataContext:
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
-            ``ray.data.read_text()``, ``ray.data.read_json()`` and
-            ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
+            ``ray.data.read_text()``, ``ray.data.read_json()``,
+            ``ray.data.read_audio()``, ``ray.data.read_webdataset()``,
+            ``ray.data.read_delta()`` and ``ray.data.read_iceberg()`` route through
+            the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
         small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
@@ -997,12 +1010,11 @@ class DataContext:
             execution starts.
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
-        wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds. When unset
-            (<= 0) and the actor-only backend is enabled, the wait budget is
-            derived from the number of actors being waited on (see
-            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
-            operator) and the wait also aborts early when actor startup stalls.
+        wait_for_min_actors_s: How long to wait for an actor pool's minimum
+            actors to start before raising a timeout, in seconds. Default is
+            300. Set to 0 or less to never time out. Under the actor-only
+            backend, the wait starts when the operator gets its first input,
+            and a warning is logged every minute while it lasts.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently
@@ -1145,6 +1157,11 @@ class DataContext:
             tasks Ray Core runs to reconstruct lost objects toward an operator's
             reported resource usage. When disabled, those tasks occupy resources
             that backpressure doesn't know about.
+        lineage_reconstruction_max_consecutive_oom_retries: How many times in a
+            row Ray Data reconstructs a task that runs out of memory before the
+            task fails. Any other outcome of the task resets the count. Set to 0
+            to fail the task the first time. Applies only to the actor-only
+            backend with Ray Data lineage reconstruction. Default is 2.
         enforce_schemas: Whether to enforce schema consistency across dataset operations.
         pandas_block_ignore_metadata: Whether to ignore pandas metadata when converting
             between Arrow and pandas formats for better type inference.
@@ -1327,12 +1344,6 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
-    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
-    # reader lands. Deleted when V2 becomes the default for Delta.
-    _use_delta_datasource_v2: bool = False
-    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
-    # Iceberg DSv2 [15/15], which makes V2 the default.
-    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1419,6 +1430,9 @@ class DataContext:
     enable_lineage_reconstruction_resource_accounting: bool = (
         DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING
     )
+    lineage_reconstruction_max_consecutive_oom_retries: int = (
+        DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES
+    )
 
     enforce_schemas: bool = DEFAULT_ENFORCE_SCHEMAS
 
@@ -1458,6 +1472,7 @@ class DataContext:
     object_store_memory_pressure_fraction: Optional[
         float
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
+    unknown_file_size_estimate_bytes: Optional[float] = None
 
     def __post_init__(self):
         if self.io_retry_max_attempts < 1:

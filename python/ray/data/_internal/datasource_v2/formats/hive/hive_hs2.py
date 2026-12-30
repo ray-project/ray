@@ -2,7 +2,7 @@
 
 import re
 from contextlib import suppress
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
@@ -65,8 +65,8 @@ def _metadata_pattern(identifier: str) -> str:
     return identifier.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
 
 
-def infer_table_schema(spec: HiveReadSpec) -> pa.Schema:
-    """Use the HS2 metadata operation; never execute a data query."""
+def infer_table_metadata(spec: HiveReadSpec) -> Tuple[pa.Schema, FrozenSet[str]]:
+    """Get the Arrow schema and native STRING columns from HS2 metadata."""
     table_identifier = spec.table_identifier
     if table_identifier is None:
         raise ValueError("table schema inference requires a table read")
@@ -130,7 +130,11 @@ def infer_table_schema(spec: HiveReadSpec) -> pa.Schema:
     names = [name for name, _ in columns]
     if len({name.casefold() for name in names}) != len(names):
         raise ValueError("HiveServer2 table has duplicate column names")
-    return pa.schema([(name, _arrow_type(type_name)) for name, type_name in columns])
+    schema = pa.schema([(name, _arrow_type(type_name)) for name, type_name in columns])
+    string_columns = frozenset(
+        name for name, type_name in columns if type_name.strip().casefold() == "string"
+    )
+    return schema, string_columns
 
 
 def _statement(spec: HiveReadSpec) -> str:
@@ -146,7 +150,7 @@ def _statement(spec: HiveReadSpec) -> str:
     return statement
 
 
-def _result_arrow_type(column) -> pa.DataType:
+def _result_arrow_type(column: Tuple[Any, ...]) -> pa.DataType:
     """Map Impyla's result metadata to the supported Arrow scalar type."""
     try:
         type_name = column[1]
@@ -164,7 +168,9 @@ def _result_arrow_type(column) -> pa.DataType:
 
 
 def _check_result_schema(
-    description, schema: pa.Schema, table_name: Optional[str] = None
+    description: Optional[Sequence[Tuple[Any, ...]]],
+    schema: pa.Schema,
+    table_name: Optional[str] = None,
 ) -> None:
     if description is None:
         raise ValueError("HiveServer2 statement did not return a result set")
@@ -189,7 +195,7 @@ def _check_result_schema(
         raise ValueError("HiveServer2 result types do not match the read schema")
 
 
-def _to_arrow(rows, schema: pa.Schema) -> pa.Table:
+def _to_arrow(rows: List[Tuple[Any, ...]], schema: pa.Schema) -> pa.Table:
     try:
         arrays = [
             pa.array([row[index] for row in rows], type=field.type)

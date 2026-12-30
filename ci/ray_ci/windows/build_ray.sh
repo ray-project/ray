@@ -14,6 +14,16 @@ cd /c/rayci
   # Set a shorter output_base to avoid long file paths that Windows can't handle.
   echo "startup --output_base=c:/bzl";
   echo "build --remote_cache=${BUILDKITE_BAZEL_CACHE_URL}";
+  # The remote cache is a plain S3 bucket, where an index entry can outlive
+  # the files it points to. Download each cached output when its action is
+  # looked up, so that a missing file is a cache miss and the action runs
+  # locally, instead of failing the build later with "lost inputs".
+  # TODO: remove this, to go back to downloading only the outputs a build
+  # needs, once a postmerge Windows build has run with it and refilled the
+  # cache, or once the cache is served by something that expires index
+  # entries and files together (see the note on
+  # --experimental_remote_cache_eviction_retries in .bazelrc).
+  echo "build --remote_download_outputs=all";
 } >> ~/.bazelrc
 
 if [[ "${BUILDKITE_CACHE_READONLY:-}" == "true" ]]; then

@@ -6,6 +6,7 @@ import time
 import typing
 from typing import Dict, List, Optional, Tuple
 
+import ray
 from ray.data._internal.actor_autoscaler import (
     create_actor_autoscaler,
 )
@@ -18,7 +19,10 @@ from ray.data._internal.execution.backpressure_policy import (
     BackpressurePolicy,
     get_backpressure_policies,
 )
-from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.block_ref_counter import (
+    BlockRefCounter,
+    NoOpBlockRefCounter,
+)
 from ray.data._internal.execution.bundle_queue import ExactMultipleSize
 from ray.data._internal.execution.dataset_state import DatasetState
 from ray.data._internal.execution.execution_callback import ExecutionCallback
@@ -290,7 +294,12 @@ class StreamingExecutor(Executor, threading.Thread):
         # Live object-store accounting. Only the actor-only backend feeds it, so
         # it stays None (and every ResourceBank method is unreachable) otherwise.
         self._resource_bank: Optional[ResourceBankBase] = (
-            ResourceBank() if self._actor_only_backend else None
+            ResourceBank(
+                data_context=data_context,
+                has_external_consumer=self._has_external_consumer,
+            )
+            if self._actor_only_backend
+            else None
         )
 
         self._dataset_id = dataset_id
@@ -410,7 +419,9 @@ class StreamingExecutor(Executor, threading.Thread):
             self._lineage_tracker = LineageTracker()
             if self._external_consumer_tasks is not None:
                 _mark_external_consumer_producer(dag)
-        self._block_ref_counter = BlockRefCounter()
+        self._block_ref_counter = (
+            NoOpBlockRefCounter() if self._actor_only_backend else BlockRefCounter()
+        )
         self._topology = build_streaming_topology(
             dag,
             self._options,
@@ -565,6 +576,11 @@ class StreamingExecutor(Executor, threading.Thread):
             # Stop the metadata fetcher (after the loop thread that feeds it has
             # been joined). No-op for the inline fetcher.
             self._metadata_fetcher.stop()
+
+            if not ray.is_initialized():
+                self._shutdown_without_ray(force, exception)
+                return
+
             self._update_stats_metrics(
                 state=DatasetState.FINISHED.name
                 if exception is None
@@ -596,7 +612,17 @@ class StreamingExecutor(Executor, threading.Thread):
             )
             logger.info(desc)
 
+            from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduce_operator import (  # noqa: E501
+                DiskHashShuffleReduceOp,
+            )
+
             timer = Timer()
+
+            # Capture disk shuffle task completion refs before any
+            # operator releases its active tasks during shutdown.
+            for op in self._topology.keys():
+                if isinstance(op, DiskHashShuffleReduceOp):
+                    op.capture_shutdown_completion_refs()
 
             for op in self._topology.keys():
                 op.shutdown(timer, force=force)
@@ -632,6 +658,32 @@ class StreamingExecutor(Executor, threading.Thread):
             self._data_context.set_dataset_logger_id(
                 unregister_dataset_logger(self._dataset_id)
             )
+
+    def _shutdown_without_ray(
+        self, force: bool, exception: Optional[Exception] = None
+    ) -> None:
+        """Release driver-local state only, for a shutdown that runs after
+        ``ray.shutdown()``.
+
+        The rest of ``shutdown`` talks to the cluster (stats actor, autoscaling
+        coordinator, task cancellation, actor kills). With Ray down, calls like
+        ``ray.wait`` and ``ray.kill`` would auto-start a new cluster, which hangs
+        when this runs from a finalizer at interpreter exit. The tasks and actors
+        of this execution already went away with the driver's connection.
+        """
+        logger.debug(
+            f"Ray is shut down; skipping cluster cleanup for dataset "
+            f"{self._dataset_id}."
+        )
+        self._progress_manager.close_with_finishing_description(
+            f"{WARN_PREFIX} Dataset {self._dataset_id} execution stopped by "
+            "ray.shutdown()",
+            False,
+        )
+        self._clear_topology_queues_post_shutdown(force, exception)
+        self._data_context.set_dataset_logger_id(
+            unregister_dataset_logger(self._dataset_id)
+        )
 
     def _clear_topology_queues_post_shutdown(
         self, force: bool, exception: Optional[Exception] = None
@@ -1104,9 +1156,7 @@ class StreamingExecutor(Executor, threading.Thread):
             self._metrics_last_updated = now
 
 
-def get_streaming_executor_cls(
-    data_context: Optional[DataContext] = None,
-) -> type:
+def get_streaming_executor_cls(data_context: DataContext) -> type:
     """Return the ``StreamingExecutor`` class to instantiate.
 
     Under the actor-only backend this returns the
