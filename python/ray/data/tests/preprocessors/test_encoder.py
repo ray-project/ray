@@ -411,6 +411,30 @@ def test_ordinal_encoder_list_fallback_to_pandas():
 # =============================================================================
 
 
+@pytest.mark.parametrize(
+    "encoder_cls, expected",
+    [
+        pytest.param(OrdinalEncoder, [1, None, 0, 1], id="ordinal"),
+        pytest.param(OneHotEncoder, [[0, 1], [0, 0], [1, 0], [0, 1]], id="one_hot"),
+    ],
+)
+def test_dictionary_encoded_categories(encoder_cls, expected):
+    encoder = encoder_cls(["label"])
+    encoder.stats_ = _create_pandas_stats({"label": ["cat", "dog"]})
+
+    # The same category has different dictionary indices across chunks.
+    labels = pa.chunked_array(
+        [
+            pa.array(["dog", "bird"]).dictionary_encode(),
+            pa.array(["cat", "dog"]).dictionary_encode(),
+        ]
+    )
+
+    result = encoder.transform_batch(pa.table({"label": labels}))
+
+    assert result["label"].to_pylist() == expected
+
+
 def test_ordinal_encoder_encode_column_vectorized():
     """Test _encode_column_vectorized method directly."""
     encoder = OrdinalEncoder(["col"])

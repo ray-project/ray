@@ -69,6 +69,17 @@ def _get_unique_value_arrow_arrays(
     return keys_array, values_array
 
 
+def _index_in_categories(column: pa.ChunkedArray, keys: pa.Array) -> pa.ChunkedArray:
+    # index_in decodes dictionary inputs, so its value set must match the
+    # dictionary's value type, not the dictionary type itself.
+    value_type = column.type
+    if pa.types.is_dictionary(value_type):
+        value_type = value_type.value_type
+    if keys.type != value_type:
+        keys = pc.cast(keys, value_type)
+    return pc.index_in(column, keys)
+
+
 @PublicAPI(stability="alpha")
 @SerializablePreprocessor(version=1, identifier="io.ray.preprocessors.ordinal_encoder")
 class OrdinalEncoder(SerializablePreprocessorBase):
@@ -82,6 +93,8 @@ class OrdinalEncoder(SerializablePreprocessorBase):
 
     Columns must contain either hashable values or lists of hashable values. Also, you
     can't have both scalars and lists in the same column.
+    Arrow dictionary columns are encoded by category value, so dictionary
+    indices can differ across chunks.
 
     Examples:
         Use :class:`OrdinalEncoder` to encode categorical features as integers.
@@ -292,12 +305,7 @@ class OrdinalEncoder(SerializablePreprocessorBase):
         """
         keys_array, values_array = self._get_arrow_arrays(input_col)
 
-        if keys_array.type != column.type:
-            keys_array = pc.cast(keys_array, column.type)
-
-        # pc.index_in returns null for values not found in keys_array
-        # (including null input values and unseen categories)
-        indices = pc.index_in(column, keys_array)
+        indices = _index_in_categories(column, keys_array)
         # pc.take preserves nulls from indices, so null inputs -> null outputs
         return pc.take(values_array, indices)
 
@@ -361,6 +369,8 @@ class OneHotEncoder(SerializablePreprocessorBase):
     fitted dataset, it is encoded as all 0s.
 
     Columns must contain hashable objects or lists of hashable objects.
+    Arrow dictionary columns are encoded by category value, so dictionary
+    indices can differ across chunks.
 
     .. note::
         Lists are treated as categories. If you want to encode individual list
@@ -595,13 +605,7 @@ class OneHotEncoder(SerializablePreprocessorBase):
         keys_array, _ = self._get_arrow_arrays(input_col)
         num_categories = len(keys_array)
 
-        # Cast keys to match column type if needed
-        if keys_array.type != column.type:
-            keys_array = pc.cast(keys_array, column.type)
-
-        # Use pc.index_in to find position of each value in keys_array
-        # Returns null for null inputs and unseen categories (values not in keys_array)
-        indices = pc.index_in(column, keys_array)
+        indices = _index_in_categories(column, keys_array)
 
         # Fill nulls with -1 so they can be filtered out below (resulting in all-zeros)
         indices_filled = pc.fill_null(indices, -1)
