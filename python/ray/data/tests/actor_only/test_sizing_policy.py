@@ -21,6 +21,9 @@ from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     ScaleDownRequest,
 )
+from ray.data._internal.experimental.execution.operators.placement_constraints import (
+    PlacementConstraint,
+)
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     EdgeOBPShareBreakdown,
     OpShareBreakdown,
@@ -127,6 +130,9 @@ class _Op:
     @property
     def actor_pool(self):
         return self._pool
+
+    def placement_constraint(self):
+        return PlacementConstraint()
 
     def awaiting_first_input(self):
         return self.pending_first_input
