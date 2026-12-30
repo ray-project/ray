@@ -11,7 +11,6 @@ from typing import Dict, Optional, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Discrete, MultiDiscrete
 
 from ray._common.deprecation import deprecation_warning
@@ -26,6 +25,7 @@ from ray.rllib.models.torch.recurrent_net import RecurrentNetwork
 from ray.rllib.models.torch.torch_modelv2 import TorchModelV2
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.view_requirement import ViewRequirement
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space

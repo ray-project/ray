@@ -76,3 +76,22 @@ class BlockRefCounter:
         """Total bytes of live blocks attributed to producer_id."""
         with self._lock:
             return self._bytes_by_producer.get(producer_id, 0)
+
+
+class NoOpBlockRefCounter(BlockRefCounter):
+    """Registers no Ray Core callbacks and reports zero usage.
+
+    For the actor-only backend, where ``ResourceBank`` tracks object-store
+    usage and nothing reads this counter.
+    """
+
+    def __init__(self):
+        super().__init__(add_object_out_of_scope_callback=lambda ref, cb: False)
+
+    def on_block_produced(
+        self,
+        block_ref: "ray.ObjectRef",
+        size_bytes: int,
+        producer_id: str,
+    ) -> None:
+        pass

@@ -19,6 +19,7 @@ from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     FileDataSourceV2,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
+from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data.read_api import _read_datasource_v2
 
@@ -123,6 +124,24 @@ def test_file_source_defaults():
     assert source.source_paths == source.paths
 
 
+def test_file_source_full_schema_defaults_to_infer_schema(mocker):
+    source = _FileSource()
+    sample = FileManifest.construct_manifest(
+        paths=["example.parquet"], sizes=[1], chunk_metadatas=[None]
+    )
+    infer_schema = mocker.spy(source, "infer_schema")
+    result = source.infer_full_schema(sample, ray_remote_args={})
+
+    infer_schema.assert_called_once()
+    assert infer_schema.call_args.args[0] is sample
+    assert result is _SCHEMA
+    hook = mocker.patch.object(source, "infer_full_schema", return_value=_SCHEMA)
+    args = {"num_cpus": 0}
+    result = source.infer_full_schema_with_metadata(sample, ray_remote_args=args)
+    hook.assert_called_once_with(sample, ray_remote_args=args)
+    assert result.schema is _SCHEMA and result.num_rows is None
+
+
 def test_parquet_is_a_file_source():
     assert issubclass(ParquetDatasourceV2, FileDataSourceV2)
 
@@ -143,6 +162,16 @@ def test_read_forwards_file_source_members():
     list_files_op = ds._logical_plan.dag.input_dependencies[0]
     assert isinstance(list_files_op.filesystem, pafs.LocalFileSystem)
     assert isinstance(source.scanner.filesystem, pafs.LocalFileSystem)
+
+
+def test_read_captures_unknown_file_size_override(restore_data_context, mocker):
+    restore_data_context.unknown_file_size_estimate_bytes = 8 * 1024**2
+    source = _FileSource()
+    get_partitioner = mocker.spy(source, "get_file_partitioner")
+    _plan_read(source)
+
+    hints = get_partitioner.call_args.kwargs["hints"]
+    assert hints.unknown_file_size_estimate_bytes == 8 * 1024**2
 
 
 def test_read_rejects_direct_base_subclass():

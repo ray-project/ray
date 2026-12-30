@@ -1,3 +1,4 @@
+import pathlib
 import sys
 from typing import Any, Dict, List, Optional, Type
 
@@ -34,6 +35,7 @@ from ray.data._internal.util import (
     find_insertion_index,
     find_partition_index,
     get_max_task_capacity,
+    infer_compression,
     iterate_with_retry,
     merge_resources_to_ray_remote_args,
     rows_same,
@@ -811,14 +813,19 @@ def test_execution_options_label_selector_field():
     assert options.label_selector == {"subcluster": "train"}
 
 
-def test_filesystem_for_sized_opens_unwraps_only_s3():
+@pytest.mark.parametrize("subtree", [False, True])
+def test_filesystem_for_sized_opens_unwraps_only_s3(subtree):
     s3 = pa_fs.S3FileSystem(anonymous=True, region="us-east-1")
+    local = pa_fs.LocalFileSystem()
+    if subtree:
+        s3 = pa_fs.SubTreeFileSystem("bucket/table", s3)
+        local = pa_fs.SubTreeFileSystem("/tmp", local)
     assert (
         filesystem_for_sized_opens(RetryingPyFileSystem.wrap(s3, retryable_errors=[]))
         is s3
     )
-    local = RetryingPyFileSystem.wrap(pa_fs.LocalFileSystem(), retryable_errors=[])
-    assert filesystem_for_sized_opens(local) is local
+    wrapped_local = RetryingPyFileSystem.wrap(local, retryable_errors=[])
+    assert filesystem_for_sized_opens(wrapped_local) is wrapped_local
 
 
 def test_filesystem_for_sized_opens_without_s3_support(monkeypatch):
@@ -826,6 +833,23 @@ def test_filesystem_for_sized_opens_without_s3_support(monkeypatch):
     monkeypatch.delattr(pa_fs, "S3FileSystem")
     local = RetryingPyFileSystem.wrap(pa_fs.LocalFileSystem(), retryable_errors=[])
     assert filesystem_for_sized_opens(local) is local
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("a.csv", None),
+        ("a.csv.gz", "gzip"),
+        ("a.CSV.GZ", "gzip"),
+        ("a.csv.br", "brotli"),
+        ("a.csv.BR", "brotli"),
+        ("a.csv.zst", "zstd"),
+        ("a.csv.snappy", "snappy"),
+        (pathlib.Path("a.CSV.GZ"), "gzip"),
+    ],
+)
+def test_infer_compression(path, expected):
+    assert infer_compression(path) == expected
 
 
 if __name__ == "__main__":

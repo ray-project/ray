@@ -2,11 +2,11 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray
 from ray.rllib.algorithms.appo import APPOConfig, APPOTorchPolicy
 from ray.rllib.policy.policy_map import PolicyMap
+from ray.rllib.utils import tree
 from ray.rllib.utils.test_utils import check
 from ray.rllib.utils.tf_utils import get_tf_eager_cls_if_necessary
 

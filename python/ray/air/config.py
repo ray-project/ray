@@ -2,7 +2,7 @@ import logging
 import os
 import warnings
 from collections import Counter, defaultdict
-from dataclasses import _MISSING_TYPE, dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -83,7 +83,7 @@ def _repr_dataclass(
     for field in fields(obj):
         value = getattr(obj, field.name)
         default_value = default_values.get(field.name, field.default)
-        is_required = isinstance(field.default, _MISSING_TYPE)
+        is_required = field.default is MISSING
         if is_required or not equals(value, default_value):
             non_default_values[field.name] = value
 
@@ -426,6 +426,9 @@ class CheckpointConfig:
             there are already this many checkpoints, then an existing
             checkpoint will be deleted. If this is ``None`` then checkpoints
             will not be deleted. Must be >= 1.
+            The latest checkpoint is never deleted, because training resumes
+            from it after a failure, so up to ``num_to_keep + 1`` checkpoints
+            can be on disk.
         checkpoint_score_attribute: The attribute that will be used to
             score checkpoints to determine which checkpoints should be kept
             on disk when there are greater than ``num_to_keep`` checkpoints.

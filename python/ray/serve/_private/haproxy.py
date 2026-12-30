@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import string
 import time
 from abc import ABC, abstractmethod
@@ -17,6 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from zlib import crc32
 
 import ray
 from ray._common.network_utils import get_localhost_ip
@@ -33,6 +35,7 @@ from ray.serve._private.common import (
 )
 from ray.serve._private.constants import (
     DRAINING_MESSAGE,
+    HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT,
     HEALTHY_MESSAGE,
     NO_REPLICAS_MESSAGE,
     NO_ROUTES_MESSAGE,
@@ -44,6 +47,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S,
     RAY_SERVE_HAPROXY_CONFIG_FILE_LOC,
     RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH,
+    RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS,
     RAY_SERVE_HAPROXY_H2_BE_INITIAL_WINDOW_SIZE,
     RAY_SERVE_HAPROXY_H2_BE_MAX_CONCURRENT_STREAMS,
     RAY_SERVE_HAPROXY_H2_FE_INITIAL_WINDOW_SIZE,
@@ -57,8 +61,6 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE,
     RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE,
     RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S,
-    RAY_SERVE_HAPROXY_INGRESS_RETRIES,
-    RAY_SERVE_HAPROXY_INGRESS_RETRY_ON,
     RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S,
     RAY_SERVE_HAPROXY_LOG_TARGET,
     RAY_SERVE_HAPROXY_MAXCONN,
@@ -99,7 +101,10 @@ from ray.serve._private.haproxy_templates import (
     HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE,
     HAPROXY_HEALTHZ_RULES_TEMPLATE,
 )
-from ray.serve._private.logging_utils import get_component_logger_file_path
+from ray.serve._private.logging_utils import (
+    get_component_logger_absolute_file_path,
+    get_component_logger_file_path,
+)
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
 from ray.serve._private.proxy import (
     ProxyActorInterface,
@@ -115,6 +120,7 @@ from ray.serve.schema import (
     LoggingConfig,
     Target,
     TargetGroup,
+    TracingConfig,
 )
 from ray.util import metrics
 
@@ -191,6 +197,23 @@ def _routers_and_targets_by_backend(
     return routers, targets
 
 
+def _assign_ingress_router_server_ids(servers: "List[ServerConfig]") -> Dict[str, int]:
+    """Assign deterministic server IDs for HAProxy's native hash ring."""
+    # HAProxy 2.8 uses numeric server IDs, not replica names, for ring positions.
+    # Its built-in hash functions hash request keys, not server names.
+    ids = {}
+    used = set()
+    # HAProxy 2.8 scales server IDs by 4096 in its 32-bit ring hash.
+    max_id = (1 << 20) - 1
+    for server in sorted(servers, key=lambda s: s.name):
+        server_id = (crc32(server.name.encode()) & max_id) or 1
+        while server_id in used:
+            server_id = server_id % max_id + 1
+        used.add(server_id)
+        ids[server.name] = server_id
+    return ids
+
+
 def _format_routers_lua(routers: "Dict[str, List[ServerConfig]]") -> str:
     """Render {backend_name: [ServerConfig, ...]} as a Lua table literal."""
 
@@ -232,6 +255,14 @@ def _lua_str(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _router_application_session_path(backend: "BackendConfig") -> Optional[str]:
+    """Path on HAProxy's private listener that hashes a session to one of
+    ``backend``'s router replicas. None when it has no replica to hash to."""
+    if backend.is_router_application and backend.servers:
+        return f"/router-application/{backend.name}"
+    return None
+
+
 def _format_router_application_pools_lua(
     backends: "List[BackendConfig]",
     local_host: "Optional[str]" = None,
@@ -256,9 +287,17 @@ def _format_router_application_pools_lua(
 
         local_pool_lua = format_pool(colocated)
         remote_pool_lua = format_pool(remote)
+        session_path = _router_application_session_path(backend)
+        session_lua = f"s = {_lua_str(session_path)}, " if session_path else ""
+        timeout_lua = (
+            f"t = {float(backend.router_route_timeout_s)}, "
+            if backend.router_route_timeout_s is not None
+            else ""
+        )
         entries.append(
             f"    [{_lua_str(backend.name)}] = {{ app = {_lua_str(backend.app_name)}, "
             f"p = {_lua_str(backend.path_prefix or '/')}, "
+            f"{session_lua}{timeout_lua}"
             f"local_pool = {{ {local_pool_lua} }}, "
             f"remote_pool = {{ {remote_pool_lua} }} }}"
         )
@@ -293,17 +332,113 @@ def _format_router_target_apps_lua(backends: "List[BackendConfig]") -> str:
     return "{\n" + ",\n".join(entries) + "\n}"
 
 
+# The generated config reads no environment variables.
+_HAPROXY_ENV_ALLOWLIST = ("PATH", "LD_LIBRARY_PATH", "TZ")
+_OTHERS_CAN_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_ERROR_FILE_NAME = "500.http"
+_INGRESS_REQUEST_ROUTER_LUA_NAME = "ingress_request_router.lua"
+_ROUTER_APPLICATION_LUA_NAME = "router_application.lua"
+
+
 def _write_if_changed(path: str, content: str) -> bool:
     """Write content to path only if it differs from what's there."""
     try:
-        with open(path) as f:
+        with open(path, opener=_private_opener) as f:
             if f.read() == content:
                 return False
     except FileNotFoundError:
         pass
-    with open(path, "w") as f:
+    with open(path, "w", opener=_private_opener) as f:
         f.write(content)
     return True
+
+
+def _resolve_runtime_path(path: str) -> str:
+    """Resolve symlinks above the directory that holds `path`, once.
+
+    System symlinks such as /tmp on macOS are legitimate, but their owner can
+    repoint them, so every later use goes through the resolved path. The
+    directory itself is left as given: `ensure_private_dir` refuses a symlink.
+    """
+    runtime_dir, name = os.path.split(os.path.abspath(path))
+    parent, dir_name = os.path.split(runtime_dir)
+    return os.path.join(os.path.realpath(parent), dir_name, name)
+
+
+def _unsafe_runtime_path(path: str) -> PermissionError:
+    return PermissionError(
+        f"Refusing to use {path!r} for HAProxy runtime files: a user other "
+        "than the one running Ray can modify it, or it is not a regular "
+        "directory or file. If it is HAProxy's own runtime directory or a file "
+        "in it, stop Serve on this node and recreate that directory. If it is "
+        "a shared directory such as /tmp, don't remove it: correct its "
+        "permissions, or point the RAY_SERVE_HAPROXY_* paths at a location "
+        "only that user controls."
+    )
+
+
+def ensure_private_dir(path: str) -> None:
+    """Create `path` owner-only, and refuse it if another user could alter it.
+
+    HAProxy loads its config and Lua scripts from here, so anyone who can write
+    to the directory, or replace a directory above it, runs code as this user.
+    """
+    path = os.path.abspath(path)
+    euid = os.geteuid()
+
+    # Root downward, so each directory is created inside one already checked.
+    ancestors = [path]
+    while os.path.dirname(ancestors[-1]) != ancestors[-1]:
+        ancestors.append(os.path.dirname(ancestors[-1]))
+    for current in reversed(ancestors):
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            # Not makedirs: it applies `mode` only to the last directory.
+            try:
+                os.mkdir(current, 0o700)
+            except FileExistsError:
+                pass  # A manager starting concurrently created it.
+            st = os.lstat(current)
+        is_ancestor = current != path
+        # Above the runtime directory, root's directories and sticky ones such
+        # as /tmp are fine: other users can't replace our entry in them.
+        trusted = (
+            stat.S_ISDIR(st.st_mode)
+            and (st.st_uid == euid or (is_ancestor and st.st_uid == 0))
+            and (
+                not st.st_mode & _OTHERS_CAN_WRITE
+                or (is_ancestor and st.st_mode & stat.S_ISVTX)
+            )
+        )
+        if not trusted:
+            raise _unsafe_runtime_path(current)
+
+
+def ensure_private_file(path: str) -> None:
+    """Refuse an existing `path` unless it is a regular file only this user can
+    modify. A file left from before its directory was private keeps its owner
+    and mode."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or st.st_mode & _OTHERS_CAN_WRITE
+    ):
+        raise _unsafe_runtime_path(path)
+
+
+def _private_opener(path: str, flags: int) -> int:
+    """`open()` opener: never follow a symlink; new files are owner-only."""
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def _haproxy_env() -> Dict[str, str]:
+    """Environment for the HAProxy process, without the Serve actor's secrets."""
+    return {k: os.environ[k] for k in _HAPROXY_ENV_ALLOWLIST if k in os.environ}
 
 
 def _tail_file(path: str, n_bytes: int = 4096) -> str:
@@ -619,6 +754,14 @@ class BackendConfig:
     # When set, the application serves as an application level router.
     is_router_application: bool = False
 
+    # When set, only router applications route to this application, so it
+    # gets no public route.
+    is_router_application_target: bool = False
+
+    # How long to wait for a router application's decision. None uses
+    # RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+    router_route_timeout_s: Optional[float] = None
+
     # The app name for this backend.
     app_name: str = field(default_factory=str)
 
@@ -748,6 +891,8 @@ class HAProxyConfig:
     timeout_client_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S
     timeout_server_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S
     timeout_http_request_s: Optional[int] = None
+    # In ms. See RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS.
+    grpc_timeout_client_fin_ms: int = RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS
     hard_stop_after_s: Optional[int] = RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S
     # See RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S.
     close_spread_time_s: Optional[int] = RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S
@@ -819,10 +964,8 @@ class HAProxyConfig:
     retry_on: str = RAY_SERVE_HAPROXY_RETRY_ON
     retries: Optional[int] = RAY_SERVE_HAPROXY_RETRIES
 
-    # Per-ingress-router overrides; when None the ingress backend inherits the
-    # global policy above.
-    ingress_retry_on: Optional[str] = RAY_SERVE_HAPROXY_INGRESS_RETRY_ON
-    ingress_retries: Optional[int] = RAY_SERVE_HAPROXY_INGRESS_RETRIES
+    # Per-ingress-router override for the server timeout. The ingress backend
+    # inherits the global retry policy above.
     ingress_timeout_server_s: Optional[int] = RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S
 
     is_head: bool = False
@@ -844,6 +987,11 @@ class HAProxyConfig:
             return "*"
 
         return self.http_options.host
+
+    @property
+    def ingress_router_socket_path(self) -> str:
+        # Lua sends routing consultations here for HAProxy's native router selection.
+        return str(Path(self.socket_path).with_suffix(".ir"))
 
     @property
     def frontend_port(self) -> int:
@@ -893,7 +1041,9 @@ class HAProxyConfig:
             routes = {
                 be.path_prefix: be.app_name
                 for be in backends
-                if be.app_name and be.path_prefix
+                if be.app_name
+                and be.path_prefix
+                and not be.is_router_application_target
             }
             routes_json = json.dumps(routes, separators=(",", ":"), ensure_ascii=False)
 
@@ -987,29 +1137,49 @@ class HAProxyApi(ProxyApi):
         """Ensures all required directories exist, creates a unified 500 error file,
         and assigns its path to self.cfg.error_file_path. Called once during initialization.
         """
-        # Create a config file directory
+        self.config_file_path = _resolve_runtime_path(self.config_file_path)
         config_dir = os.path.dirname(self.config_file_path)
-        os.makedirs(config_dir, exist_ok=True)
 
-        # Create a socket directory
-        socket_dir = os.path.dirname(self.cfg.socket_path)
-        os.makedirs(socket_dir, exist_ok=True)
+        runtime_paths = ["socket_path"]
         if self.cfg.metrics_auth_required:
-            os.makedirs(os.path.dirname(self.cfg.exporter_socket_path), exist_ok=True)
+            runtime_paths.append("exporter_socket_path")
+        if self.cfg.metrics_enabled:
+            runtime_paths.append("metrics_socket_path")
+        # The server state file is only used when optimization is enabled
+        if self.cfg.enable_hap_optimization:
+            runtime_paths.append("server_state_file")
+
+        runtime_dirs = {config_dir}
+        for name in runtime_paths:
+            resolved = _resolve_runtime_path(getattr(self.cfg, name))
+            setattr(self.cfg, name, resolved)
+            runtime_dirs.add(os.path.dirname(resolved))
+        for runtime_dir in runtime_dirs:
+            ensure_private_dir(runtime_dir)
+
+        # Everything HAProxy loads, and every file this process writes in place.
+        runtime_files = [self.config_file_path, self.config_file_path + ".lock"]
+        runtime_files += [
+            os.path.join(config_dir, name)
+            for name in (
+                _ERROR_FILE_NAME,
+                _INGRESS_REQUEST_ROUTER_LUA_NAME,
+                _ROUTER_APPLICATION_LUA_NAME,
+            )
+        ]
+        if self.cfg.enable_hap_optimization:
+            runtime_files.append(self.cfg.server_state_file)
+        for runtime_file in runtime_files:
+            ensure_private_file(runtime_file)
 
         # Sweep std-stream logs left by a previous incarnation on this node.
         # No worker has spawned yet, so any match belongs to a dead actor.
         self._sweep_stale_logs()
 
-        # Create a server state directory only if optimization is enabled
-        if self.cfg.enable_hap_optimization:
-            server_state_dir = os.path.dirname(self.cfg.server_state_file)
-            os.makedirs(server_state_dir, exist_ok=True)
-
         # Create a single error file for both 502 and 504 errors
         # Both will be normalized to 500 Internal Server Error
-        error_file_path = os.path.join(config_dir, "500.http")
-        with open(error_file_path, "w") as ef:
+        error_file_path = os.path.join(config_dir, _ERROR_FILE_NAME)
+        with open(error_file_path, "w", opener=_private_opener) as ef:
             ef.write("HTTP/1.1 500 Internal Server Error\r\n")
             ef.write("Content-Type: text/plain\r\n")
             ef.write("Content-Length: 21\r\n")
@@ -1207,13 +1377,16 @@ class HAProxyApi(ProxyApi):
         base = f"{self.cfg.socket_path}.{self._log_id}.{self._spawn_seq}"
         stdout_path = f"{base}.stdout.log"
         stderr_path = f"{base}.stderr.log"
-        with open(stdout_path, "wb", buffering=0) as stdout_file, open(
-            stderr_path, "wb", buffering=0
+        with open(
+            stdout_path, "wb", buffering=0, opener=_private_opener
+        ) as stdout_file, open(
+            stderr_path, "wb", buffering=0, opener=_private_opener
         ) as stderr_file:
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=stdout_file,
                 stderr=stderr_file,
+                env=_haproxy_env(),
             )
         # stdout/stderr paths are stashed on the proc so they travel with it to
         # _retire_log_files; asyncio's Process does not declare them.
@@ -1241,7 +1414,7 @@ class HAProxyApi(ProxyApi):
     async def _save_server_state(self) -> None:
         """Save the server state to the file."""
         server_state = await self._send_socket_command("show servers state")
-        with open(self.cfg.server_state_file, "w") as f:
+        with open(self.cfg.server_state_file, "w", opener=_private_opener) as f:
             f.write(server_state)
 
     async def _graceful_reload(self) -> None:
@@ -1368,6 +1541,7 @@ class HAProxyApi(ProxyApi):
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
             ROUTERS=_format_routers_lua(routers),
+            ROUTER_SOCKET=_lua_str(self.cfg.ingress_router_socket_path),
             REPLICA_TARGETS=_format_replica_targets_lua(targets),
             METRICS_PRE_CALL_ROUTER=metrics_pre,
             METRICS_POST_CALL_ROUTER=metrics_post,
@@ -1375,7 +1549,8 @@ class HAProxyApi(ProxyApi):
         )
 
         lua_path = os.path.join(
-            os.path.dirname(self.config_file_path), "ingress_request_router.lua"
+            os.path.dirname(self.config_file_path),
+            _INGRESS_REQUEST_ROUTER_LUA_NAME,
         )
         if _write_if_changed(lua_path, content):
             logger.debug(f"Wrote Lua routing script to {lua_path}")
@@ -1399,11 +1574,12 @@ class HAProxyApi(ProxyApi):
             ORIGINAL_METHOD_HEADER=SERVE_ROUTER_APPLICATION_ORIGINAL_METHOD_HEADER,
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
+            ROUTER_SOCKET=_lua_str(self.cfg.ingress_router_socket_path),
             ROUTERS=routers_lua,
             APPS=_format_router_target_apps_lua(backends),
         )
         lua_path = os.path.join(
-            os.path.dirname(self.config_file_path), "router_application.lua"
+            os.path.dirname(self.config_file_path), _ROUTER_APPLICATION_LUA_NAME
         )
         if _write_if_changed(lua_path, content):
             logger.debug(f"Wrote router application Lua script to {lua_path}")
@@ -1442,9 +1618,23 @@ class HAProxyApi(ProxyApi):
                 http_backends
             )
             has_ingress_request_router = ingress_request_router_lua_path is not None
+            ingress_router_server_ids = {
+                backend.name: _assign_ingress_router_server_ids(
+                    backend.ingress_request_router_servers
+                )
+                for backend in http_backends
+                if backend.ingress_request_router_servers
+                and any(s.replica_id is not None for s in backend.servers)
+            }
             router_application_lua_path = self._write_router_application_lua(
                 http_backends
             )
+            # A router application hashes each session to one of its replicas.
+            router_application_server_ids = {
+                backend.name: _assign_ingress_router_server_ids(backend.servers)
+                for backend in http_backends
+                if _router_application_session_path(backend)
+            }
 
             # Enrich HTTP backends with precomputed health check configuration strings
             http_backends_with_health_config = [
@@ -1516,6 +1706,8 @@ class HAProxyApi(ProxyApi):
                     "grpc_healthz_rules": grpc_healthz_rules,
                     "route_info": health_route_info,
                     "has_ingress_request_router": has_ingress_request_router,
+                    "ingress_router_server_ids": ingress_router_server_ids,
+                    "ingress_router_weight": HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT,
                     "ingress_request_router_lua_path": ingress_request_router_lua_path,
                     "ingress_request_router_timeout_s": (
                         RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S
@@ -1536,6 +1728,7 @@ class HAProxyApi(ProxyApi):
                     "ingress_request_router_metrics_enabled": self.cfg.ingress_request_router_metrics_enabled,
                     "has_router_applications": router_application_lua_path is not None,
                     "router_application_lua_path": router_application_lua_path,
+                    "router_application_server_ids": router_application_server_ids,
                     "metrics_enabled": self.cfg.metrics_enabled,
                     "metrics_socket_path": self.cfg.metrics_socket_path,
                     "grpc_fallback_backend_with_health_config": grpc_fallback_backend_with_health_config,
@@ -1553,10 +1746,10 @@ class HAProxyApi(ProxyApi):
             import fcntl
 
             lock_file_path = self.config_file_path + ".lock"
-            with open(lock_file_path, "w") as lock_f:
+            with open(lock_file_path, "w", opener=_private_opener) as lock_f:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
                 try:
-                    with open(self.config_file_path, "w") as f:
+                    with open(self.config_file_path, "w", opener=_private_opener) as f:
                         f.write(config_content)
                 finally:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -1917,13 +2110,14 @@ class HAProxyManager(ProxyActorInterface):
         node_id: NodeId,
         node_ip_address: str,
         logging_config: LoggingConfig,
-        tracing_config=None,
+        tracing_config: TracingConfig,
         long_poll_client: Optional[LongPollClient] = None,
     ):  # noqa: F821
         super().__init__(
             node_id=node_id,
             node_ip_address=node_ip_address,
             logging_config=logging_config,
+            tracing_config=tracing_config,
             # HAProxyManager is not on the request path, so we can disable
             # the buffer to ensure logs are immediately flushed.
             log_buffer_size=1,
@@ -2012,7 +2206,13 @@ class HAProxyManager(ProxyActorInterface):
                 server_state_base=os.path.join(
                     RAY_SERVE_HAPROXY_SERVER_STATE_BASE, self._node_id
                 ),
-                server_state_file=_per_node(RAY_SERVE_HAPROXY_SERVER_STATE_FILE),
+                # HAProxy resolves a relative state file against the base.
+                server_state_file=_per_node(
+                    os.path.join(
+                        RAY_SERVE_HAPROXY_SERVER_STATE_BASE,
+                        RAY_SERVE_HAPROXY_SERVER_STATE_FILE,
+                    )
+                ),
                 metrics_socket_path=_per_node(RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH),
                 metrics_auth_required=metrics_auth_required,
                 exporter_socket_path=_per_node(RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH),
@@ -2282,14 +2482,7 @@ class HAProxyManager(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _generate_server_name(self, target: Target) -> str:
         # The server name is derived from the replica's actor name, with the
@@ -2347,6 +2540,8 @@ class HAProxyManager(ProxyActorInterface):
             fallback_server=fallback_server,
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
+            is_router_application_target=target_group.is_router_application_target,
+            router_route_timeout_s=target_group.router_route_timeout_s,
         )
 
     async def _reload_haproxy(self) -> None:

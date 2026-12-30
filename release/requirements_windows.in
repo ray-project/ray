@@ -1,5 +1,5 @@
 # Windows CI driver deps, pip-installed into the agent's Python 3.8 env.
-# Keep in sync with release/requirements_py310.in (minus the docs toolchain and twine).
+# Keep in sync with release/requirements_py311.in (minus the docs toolchain and twine).
 aioboto3
 anyscale >= 0.26.14
 azure-identity

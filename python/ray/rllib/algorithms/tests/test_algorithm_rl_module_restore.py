@@ -4,7 +4,6 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 import ray
 from ray.rllib.algorithms.ppo import PPOConfig
@@ -18,6 +17,7 @@ from ray.rllib.core.rl_module.multi_rl_module import (
 )
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.examples.envs.classes.multi_agent import MultiAgentCartPole
+from ray.rllib.utils import tree
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.test_utils import check
 

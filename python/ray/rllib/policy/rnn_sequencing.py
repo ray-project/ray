@@ -16,9 +16,9 @@ import logging
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack
 from ray.rllib.utils.debug import summarize
 from ray.rllib.utils.framework import try_import_tf, try_import_torch

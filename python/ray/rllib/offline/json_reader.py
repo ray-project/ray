@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Iterator, List, Optional, Union
 from urllib.parse import urlparse
 
 import numpy as np
-import tree  # pip install dm_tree
+
+from ray.rllib.utils import tree
 
 try:
     from smart_open import smart_open

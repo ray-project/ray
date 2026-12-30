@@ -7,6 +7,8 @@ srcs:
   - .bazelversion
   - .bazelrc
   - WORKSPACE
+  # WORKSPACE loads the Trivy pin from here.
+  - ci/ray_ci/automation/trivy/pin/
   - BUILD.bazel
   - bazel/
   - thirdparty/
@@ -20,7 +22,7 @@ srcs:
   - java/BUILD.bazel
   - java/dependencies.bzl
   - release/BUILD.bazel
-  - release/requirements_py310.txt
+  - release/requirements_py311.txt
   - ci/build/container_resource_utils.py
 build_args:
   - PYTHON_VERSION

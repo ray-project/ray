@@ -1,7 +1,10 @@
+from collections import namedtuple
+
 import pytest
 import torch
 
 import ray
+from ray.cluster_utils import Cluster
 from ray.train import RunConfig, ScalingConfig
 from ray.train.constants import TORCH_PROCESS_GROUP_SHUTDOWN_TIMEOUT_S
 from ray.train.examples.pytorch.torch_linear_example import (
@@ -13,13 +16,6 @@ from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
 from ray.train.v2.api.config import FailureConfig
 from ray.train.v2.api.exceptions import WorkerGroupError
 from ray.train.v2.torch.torchft_config import TorchftConfig
-
-
-@pytest.fixture(scope="module")
-def ray_start_4_cpus():
-    ray.init(num_cpus=4)
-    yield
-    ray.shutdown()
 
 
 @pytest.fixture(autouse=True)
@@ -232,6 +228,127 @@ def test_torchft_linear_replica_failure(
         assert result.error is None
     # Fewer train_fn calls indicate partial worker group restarts.
     assert ray.get(counter.get_count.remote()) == expected_train_fn_calls
+
+
+@pytest.fixture
+def zero_cpu_head_cluster():
+    """Yields a cluster whose head node has no CPUs and one 4-CPU worker node."""
+    cluster = Cluster(initialize_head=True, head_node_args={"num_cpus": 0})
+    cluster.add_node(num_cpus=4)
+    cluster.wait_for_nodes()
+    cluster.connect()
+    yield cluster
+    ray.shutdown()
+    cluster.shutdown()
+
+
+def test_torchft_lighthouse_on_zero_cpu_head_node(zero_cpu_head_cluster):
+    """Training starts when the controller runs on a node with no CPUs.
+
+    The Train controller runs on the driver's node and the Lighthouse actor is
+    pinned to the controller's node, so the Lighthouse must not reserve a CPU.
+    """
+    from ray.train.v2.examples.pytorch.torchft_linear_example import (
+        train_func as torchft_linear_train_func,
+    )
+
+    # The controller and Lighthouse run on the driver's node, which must be the
+    # zero-CPU head node for this test to cover the bug.
+    head_node_id = zero_cpu_head_cluster.head_node.node_id
+    assert ray.get_runtime_context().get_node_id() == head_node_id
+
+    trainer = TorchTrainer(
+        train_loop_per_worker=torchft_linear_train_func,
+        train_loop_config={"num_steps": 10},
+        scaling_config=ScalingConfig(num_workers=2),
+        torch_config=TorchftConfig(
+            backend="gloo", lighthouse_kwargs={"min_replicas": 2}
+        ),
+    )
+    assert trainer.fit().error is None
+
+
+def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
+    """prepare_data_loader must not silently drop a custom batch_sampler."""
+
+    def train_func(config):
+        dataset = torch.utils.data.TensorDataset(torch.arange(16.0))
+        batch_sampler = [list(range(i, i + 4)) for i in range(0, 16, 4)]
+        data_loader = torch.utils.data.DataLoader(dataset, batch_sampler=batch_sampler)
+
+        if config["add_dist_sampler"]:
+            ray.train.torch.prepare_data_loader(data_loader)
+        else:
+            data_loader = ray.train.torch.prepare_data_loader(
+                data_loader, add_dist_sampler=False
+            )
+            assert [len(batch[0]) for batch in data_loader] == [4, 4, 4, 4]
+
+    trainer = TorchTrainer(
+        train_func,
+        train_loop_config={"add_dist_sampler": False},
+        scaling_config=ScalingConfig(num_workers=2),
+    )
+    trainer.fit()
+
+    trainer = TorchTrainer(
+        train_func,
+        train_loop_config={"add_dist_sampler": True},
+        scaling_config=ScalingConfig(num_workers=2),
+    )
+    with pytest.raises(WorkerGroupError, match="custom `batch_sampler`"):
+        trainer.fit()
+
+
+def test_prepare_data_loader_keeps_namedtuple_batches(ray_start_4_cpus):
+    """prepare_data_loader must not turn namedtuple batches into plain tuples."""
+    Sample = namedtuple("Sample", ["x", "y"])
+
+    def train_func():
+        dataset = [Sample(torch.tensor([float(i)]), torch.tensor(i)) for i in range(8)]
+        data_loader = torch.utils.data.DataLoader(dataset, batch_size=2)
+        data_loader = ray.train.torch.prepare_data_loader(data_loader)
+        for batch in data_loader:
+            assert isinstance(batch, Sample)
+            assert batch.x.shape == (2, 1)
+            assert batch.y.shape == (2,)
+
+    trainer = TorchTrainer(train_func, scaling_config=ScalingConfig(num_workers=2))
+    trainer.fit()
+
+
+def test_move_to_device_keeps_packed_sequence_batch_sizes_on_cpu():
+    """A PackedSequence is a namedtuple, but its batch_sizes must stay on CPU."""
+    from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
+
+    from ray.train.torch.train_loop_utils import _WrappedDataLoader
+
+    packed = pack_padded_sequence(
+        torch.ones(2, 3, 1), torch.tensor([3, 2]), batch_first=True
+    )
+    loader = _WrappedDataLoader([], device=torch.device("cpu"), auto_transfer=False)
+    # The meta device stands in for an accelerator: anything that is not CPU.
+    loader.device = torch.device("meta")
+    moved, labels = loader._move_to_device((packed, torch.zeros(2)))
+    assert isinstance(moved, PackedSequence)
+    assert moved.data.device.type == "meta"
+    assert moved.batch_sizes.device.type == "cpu"
+    assert labels.device.type == "meta"
+
+
+def test_move_to_device_falls_back_to_tuple_for_custom_namedtuple_new():
+    """A namedtuple subclass whose __new__ takes other arguments becomes a tuple."""
+    from ray.train.torch.train_loop_utils import _WrappedDataLoader
+
+    class Pair(namedtuple("Pair", ["x", "y"])):
+        def __new__(cls, both):
+            return super().__new__(cls, both, both)
+
+    loader = _WrappedDataLoader([], device=torch.device("cpu"), auto_transfer=False)
+    loader.device = torch.device("meta")
+    moved = loader._move_to_device(Pair(torch.zeros(2)))
+    assert type(moved) is tuple
+    assert all(t.device.type == "meta" for t in moved)
 
 
 def test_is_backend_nccl():

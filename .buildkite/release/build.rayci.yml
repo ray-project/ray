@@ -5,11 +5,11 @@ steps:
     wanda: docker/base-extra-testdeps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       IMAGE_TYPE: "ray"
@@ -21,11 +21,11 @@ steps:
     wanda: docker/base-extra-testdeps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "12.3.2-cudnn9"
         - "13.0.0-cudnn"
@@ -90,11 +90,11 @@ steps:
       python:
         # This list should be kept in sync with the list of supported Python in
         # release test suite
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -116,11 +116,11 @@ steps:
       python:
         # This list should be kept in sync with the list of supported Python in
         # release test suite
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       GPU: "{{array.gpu}}"
@@ -148,11 +148,11 @@ steps:
       - ray-anyscale-cpu-build($)
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
 
   - label: ":crane: publish: ray-anyscale py{{array.python}} {{array.gpu}}"
     key: anyscalecudabuild
@@ -175,11 +175,11 @@ steps:
         - cu13.0.0-cudnn
         - cu13.3.1-cudnn
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
 
   - name: ray-llm-anyscale-cuda-build
     label: "wanda: ray-llm-anyscale py{{array.python}} {{array.gpu}}"

@@ -1,5 +1,6 @@
 """Hive metadata planning composed with native Parquet and ORC datasources."""
 
+import copy
 import logging
 import re
 from contextlib import suppress
@@ -25,7 +26,9 @@ from urllib.parse import urlsplit
 
 import pyarrow as pa
 import pyarrow.dataset as pds
+from typing_extensions import override
 
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.listing_utils import sample_files
 from ray.data._internal.datasource_v2.common.schema_inference import (
@@ -53,7 +56,6 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileInfo,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import iterate_with_retry
 from ray.data.context import DataContext
 
@@ -83,7 +85,9 @@ class HiveFileTable:
     schema_evolution_case_sensitive: bool = False
 
 
-def _read_hive_setting(cursor, option: str, default=None):
+def _read_hive_setting(
+    cursor, option: str, default: Optional[str] = None
+) -> Optional[str]:
     """Read one setting from the metadata cursor's actual HS2 session."""
     cursor.execute(f"SET {option}")
     rows = cursor.fetchall()
@@ -162,7 +166,7 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
             connection.close()
 
 
-def _parse_file_table(rows) -> HiveFileTable:
+def _parse_file_table(rows: List[Tuple[Any, ...]]) -> HiveFileTable:
     columns: List[pa.Field] = []
     details: Dict[str, str] = {}
     table_properties: Dict[str, str] = {}
@@ -314,7 +318,9 @@ def _schema_fields_by_name(
     return by_name
 
 
-def _sampled_column_names(hive_schema: pa.Schema, file_schema: pa.Schema):
+def _sampled_column_names(
+    hive_schema: pa.Schema, file_schema: pa.Schema
+) -> Dict[str, str]:
     by_name = _schema_fields_by_name(file_schema, "file schema", normalize=str.lower)
     return {
         field.name: by_name[field.name.lower()].name
@@ -324,7 +330,9 @@ def _sampled_column_names(hive_schema: pa.Schema, file_schema: pa.Schema):
     }
 
 
-def _read_schema(hive_schema: pa.Schema, file_schema: pa.Schema):
+def _read_schema(
+    hive_schema: pa.Schema, file_schema: pa.Schema
+) -> Tuple[pa.Schema, Dict[str, str]]:
     sampled_names = _sampled_column_names(hive_schema, file_schema)
     fields = []
     renames = {}
@@ -464,6 +472,7 @@ def _read_physical_schema_with_retry(
             lambda: [_read_physical_schema(path, file_format, filesystem)],
             f"read Hive {file_format} schema for {path}",
             match=retryable_errors,
+            max_attempts=DataContext.get_current().io_retry_max_attempts,
         )
     )
 
@@ -549,7 +558,7 @@ class _HiveParquetScanner(ParquetScanner):
         )
 
 
-def _orc_type_for_comparison(dtype):
+def _orc_type_for_comparison(dtype: pa.DataType) -> pa.DataType:
     """Ignore only Arrow's ns/us representation of the same ORC TIMESTAMP."""
     if pa.types.is_timestamp(dtype) and dtype.unit == "ns":
         return pa.timestamp("us", tz=dtype.tz)
@@ -570,7 +579,9 @@ def _orc_type_for_comparison(dtype):
     return dtype
 
 
-def _orc_uses_positions(hive_schema, file_schema, force, tolerate):
+def _orc_uses_positions(
+    hive_schema: pa.Schema, file_schema: pa.Schema, force: bool, tolerate: bool
+) -> bool:
     if force:
         return True
     legacy = bool(file_schema.names) and all(
@@ -598,8 +609,13 @@ def _orc_uses_positions(hive_schema, file_schema, force, tolerate):
 
 
 def _orc_column_indices(
-    hive_schema, file_schema, force, tolerate, case_sensitive, required_fields=None
-):
+    hive_schema: pa.Schema,
+    file_schema: pa.Schema,
+    force: bool,
+    tolerate: bool,
+    case_sensitive: bool,
+    required_fields: Optional[Set[str]] = None,
+) -> List[int]:
     if _orc_uses_positions(hive_schema, file_schema, force, tolerate):
         indices = [i if i < len(file_schema) else -1 for i in range(len(hive_schema))]
     else:
@@ -635,7 +651,9 @@ def _orc_column_indices(
     return indices
 
 
-def _infer_orc_read_schema(table, sample, filesystem):
+def _infer_orc_read_schema(
+    table: HiveFileTable, sample: FileManifest, filesystem
+) -> Tuple[pa.Schema, Dict[str, str]]:
     """Normalize each sampled file before native schema unification."""
     sampled_names = {field.name: field.name for field in table.schema}
     if not len(sample):
@@ -675,11 +693,11 @@ class _HiveOrcFileReader(OrcFileReader):
     def __init__(
         self,
         *,
-        hive_schema,
-        sampled_names,
-        force_positional_evolution,
-        tolerate_missing_schema,
-        schema_evolution_case_sensitive,
+        hive_schema: pa.Schema,
+        sampled_names: Dict[str, str],
+        force_positional_evolution: bool,
+        tolerate_missing_schema: bool,
+        schema_evolution_case_sensitive: bool,
         **options,
     ):
         super().__init__(**options)
@@ -723,14 +741,10 @@ class _HiveOrcFileReader(OrcFileReader):
         # The physical scan doesn't yet expose the Hive names used by predicates.
         kwargs.update(columns=projection, filter=None)
         scanner = fragment.scanner(schema=pa.schema(fields), **kwargs)
-        predicate = (
-            self._predicate.to_pyarrow() if self._predicate is not None else None
-        )
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
-            raise_on_pickle_object_columns(table)
-            if predicate is not None:
-                table = table.filter(predicate)
+            if self._predicate is not None:
+                table = ArrowBlockAccessor(table).filter(self._predicate)
             yield table
 
 
@@ -843,6 +857,13 @@ class _HiveFileIndexer(FileIndexer):
         self._paths = source.paths
         self._filesystem = source.filesystem
         self._retained = retained
+
+    @override
+    def with_read_schema(self, schema: pa.Schema) -> "_HiveFileIndexer":
+        """A copy whose wrapped indexer sizes files as cast to ``schema``."""
+        indexer = copy.copy(self)
+        indexer._indexer = self._indexer.with_read_schema(schema)
+        return indexer
 
     def list_files(self, paths, *, filesystem=None, **kwargs) -> Iterable[FileManifest]:
         if self._retained is not None:

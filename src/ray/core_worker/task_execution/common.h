@@ -115,6 +115,10 @@ struct TaskExecutionResult {
   // Map of metadata associated with streaming generator outputs.
   // The value is set to `true` if the object was written to plasma (not inlined).
   std::vector<std::pair<ObjectID, bool>> streaming_generator_returns;
+  // Serialized exception of a failed streaming generator attempt with
+  // attempt_number > 0; the owner acts on it only for a lineage replay. Null when
+  // not applicable.
+  std::shared_ptr<RayObject> streaming_generator_completion_error;
 };
 
 class ActorTaskExecutionArgWaiterInterface {
@@ -128,7 +132,14 @@ class ActorTaskExecutionArgWaiterInterface {
   /// THREAD-SAFE: may be called from any thread (typically the gRPC handler
   /// thread, so the IPC is not blocked behind in-progress work on the task
   /// execution service).
+  ///
+  /// \param args The task's by-reference args to fetch.
+  /// \param is_move Parallel to `args`: whether the task consumes the arg
+  /// (TaskArg.is_move).
+  /// \param task_attempt The task attempt the args belong to. `OnArgsReady` takes the
+  /// same value.
   virtual void BeginArgsFetch(const std::vector<rpc::ObjectReference> &args,
+                              const std::vector<bool> &is_move,
                               const TaskAttempt &task_attempt) = 0;
 
   /// Register the callback to invoke when the args for `task_attempt` are ready.
@@ -149,12 +160,14 @@ class ActorTaskExecutionArgWaiter : public ActorTaskExecutionArgWaiterInterface 
   // attempt_number) when the associated arguments are ready.
   using AsyncWaitForArgs =
       std::function<void(const std::vector<rpc::ObjectReference> &args,
+                         const std::vector<bool> &is_move,
                          const TaskID &task_id,
                          int32_t attempt_number)>;
 
   explicit ActorTaskExecutionArgWaiter(AsyncWaitForArgs async_wait_for_args);
 
   void BeginArgsFetch(const std::vector<rpc::ObjectReference> &args,
+                      const std::vector<bool> &is_move,
                       const TaskAttempt &task_attempt) override;
 
   void OnArgsReady(const TaskAttempt &task_attempt,

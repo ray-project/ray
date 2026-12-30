@@ -138,7 +138,8 @@ class ObjectManagerTest : public ::testing::Test {
   /// the matching delete notification is what leaves the mirror stale.
   void NotifyObjectAdded(const ObjectID &object_id,
                          int64_t data_size,
-                         int64_t metadata_size) {
+                         int64_t metadata_size,
+                         const WorkerID &producer_worker_id = WorkerID::Nil()) {
     ObjectInfo object_info;
     object_info.object_id = object_id;
     object_info.data_size = data_size;
@@ -147,10 +148,16 @@ class ObjectManagerTest : public ::testing::Test {
     object_info.owner_ip_address = "127.0.0.1";
     object_info.owner_port = 9999;
     object_info.owner_worker_id = WorkerID::FromRandom();
+    object_info.producer_worker_id = producer_worker_id;
     const size_t added_before = fake_object_directory_->added_objects.size();
     object_manager_->HandleObjectAdded(object_info);
     EXPECT_EQ(fake_object_directory_->added_objects.size(), added_before + 1);
     EXPECT_EQ(fake_object_directory_->added_objects.back(), object_id);
+  }
+
+  /// Delivers the store's "object deleted" notification.
+  void NotifyObjectDeleted(const ObjectID &object_id) {
+    object_manager_->HandleObjectDeleted(object_id);
   }
 
   /// Makes GetRpcClient() able to resolve `node_id` to a FakeObjectManagerClient.
@@ -165,6 +172,35 @@ class ObjectManagerTest : public ::testing::Test {
   /// Whether Push() took the queue-and-wait path for this object.
   bool HasQueuedPush(const ObjectID &object_id) const {
     return object_manager_->unfulfilled_push_requests_.contains(object_id);
+  }
+
+  /// Starts a pull of `object_id` from `remote_node_id` and reports the object's
+  /// location so that the pull becomes active and received chunks are accepted.
+  uint64_t StartActivePull(const ObjectID &object_id,
+                           const NodeID &remote_node_id,
+                           size_t object_size) {
+    RegisterRemoteNode(remote_node_id);
+    fake_object_directory_->on_subscribe = [remote_node_id, object_size](
+                                               const UniqueID &,
+                                               const ObjectID &id,
+                                               const rpc::Address &,
+                                               const OnLocationsFound &callback) {
+      callback(id, {remote_node_id}, "", NodeID::Nil(), false, object_size);
+    };
+    rpc::ObjectReference ref;
+    ref.set_object_id(object_id.Binary());
+    const uint64_t request_id =
+        object_manager_->Pull({ref}, BundlePriority::WAIT_REQUEST, {"", false});
+    EXPECT_TRUE(object_manager_->pull_manager_->IsObjectActive(object_id));
+    return request_id;
+  }
+
+  bool ReceiveChunk(const NodeID &remote_node_id,
+                    const ObjectID &object_id,
+                    const rpc::Address &owner_address,
+                    const std::string &data) {
+    return object_manager_->ReceiveObjectChunk(
+        remote_node_id, object_id, owner_address, data.size(), 0, 0, data);
   }
 
   rpc::FakeObjectManagerClient *GetRemoteClient(const NodeID &node_id) {
@@ -284,6 +320,152 @@ TEST_F(StaleMirrorPushTest, DropsPushWhenObjectIsDeleted) {
 
   EXPECT_EQ(GetRemoteClient(remote_node_id_), nullptr);
   EXPECT_FALSE(HasQueuedPush(object_id_));
+}
+
+/// A move record lives as long as some pull needs the object: cancelling one of
+/// two pulls keeps it, cancelling the last one drops it.
+TEST_F(ObjectManagerTest, MovePullRecordFollowsTheLastPull) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  const WorkerID worker_id = WorkerID::FromRandom();
+  rpc::ObjectReference ref;
+  ref.set_object_id(object_id.Binary());
+  const uint64_t first =
+      object_manager_->Pull({ref}, BundlePriority::WAIT_REQUEST, {"", false});
+  const uint64_t second =
+      object_manager_->Pull({ref}, BundlePriority::GET_REQUEST, {"", false});
+
+  EXPECT_FALSE(object_manager_->IsMovePull(object_id));
+  EXPECT_FALSE(object_manager_->GetMovePullRequester(object_id).has_value());
+  object_manager_->MarkMovePull(object_id, worker_id);
+  object_manager_->MarkMovePull(object_id, worker_id);
+  EXPECT_TRUE(object_manager_->IsMovePull(object_id));
+  EXPECT_EQ(object_manager_->GetMovePullRequester(object_id), worker_id);
+
+  object_manager_->CancelPull(first);
+  EXPECT_TRUE(object_manager_->IsMovePull(object_id));
+  object_manager_->CancelPull(second);
+  EXPECT_FALSE(object_manager_->IsMovePull(object_id));
+}
+
+/// A record that no pull needs goes with its requesting worker; a record that a
+/// pull needs outlives the worker and goes with the pull.
+TEST_F(ObjectManagerTest, MovePullRecordFollowsItsRequesterWithoutAPull) {
+  const ObjectID unpulled = ObjectID::FromRandom();
+  const ObjectID pulled = ObjectID::FromRandom();
+  const ObjectID other_workers = ObjectID::FromRandom();
+  const WorkerID worker = WorkerID::FromRandom();
+  const WorkerID other_worker = WorkerID::FromRandom();
+  rpc::ObjectReference ref;
+  ref.set_object_id(pulled.Binary());
+  const uint64_t request_id =
+      object_manager_->Pull({ref}, BundlePriority::WAIT_REQUEST, {"", false});
+  object_manager_->MarkMovePull(unpulled, worker);
+  object_manager_->MarkMovePull(pulled, worker);
+  object_manager_->MarkMovePull(other_workers, other_worker);
+
+  object_manager_->EraseMovePullsRequestedBy(worker);
+  EXPECT_FALSE(object_manager_->IsMovePull(unpulled));
+  EXPECT_TRUE(object_manager_->IsMovePull(pulled));
+  EXPECT_EQ(object_manager_->GetMovePullRequester(other_workers), other_worker);
+
+  object_manager_->CancelPull(request_id);
+  EXPECT_FALSE(object_manager_->IsMovePull(pulled));
+}
+
+/// The sealing chunk of a received move keeps the create reference; it is
+/// released on the main service, behind the store's notification for the seal.
+TEST_F(ObjectManagerTest, ReceivedMoveIsReleasedOnTheMainService) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  const NodeID remote_node_id = NodeID::FromRandom();
+  const std::string data(100, 'x');
+  StartActivePull(object_id, remote_node_id, data.size());
+  object_manager_->MarkMovePull(object_id, WorkerID::FromRandom());
+  rpc::Address owner_address;
+
+  ASSERT_TRUE(ReceiveChunk(remote_node_id, object_id, owner_address, data));
+  EXPECT_EQ(fake_plasma_client_->sealed_objects, std::vector<ObjectID>{object_id});
+  EXPECT_TRUE(fake_plasma_client_->released_objects.empty());
+
+  io_context_.poll();
+  EXPECT_EQ(fake_plasma_client_->released_objects, std::vector<ObjectID>{object_id});
+}
+
+/// The store's notification for the sealed object reaches the main service before
+/// the release does, and cancels the pull. The cancel must not abort the sealed
+/// object.
+TEST_F(ObjectManagerTest, ReceivedMoveSurvivesPullCancelBeforeRelease) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  const NodeID remote_node_id = NodeID::FromRandom();
+  const std::string data(100, 'x');
+  const uint64_t request_id = StartActivePull(object_id, remote_node_id, data.size());
+  object_manager_->MarkMovePull(object_id, WorkerID::FromRandom());
+  rpc::Address owner_address;
+
+  ASSERT_TRUE(ReceiveChunk(remote_node_id, object_id, owner_address, data));
+  object_manager_->CancelPull(request_id);
+  EXPECT_TRUE(fake_plasma_client_->aborted_objects.empty());
+  EXPECT_TRUE(fake_plasma_client_->released_objects.empty());
+
+  io_context_.poll();
+  EXPECT_EQ(fake_plasma_client_->released_objects, std::vector<ObjectID>{object_id});
+  EXPECT_TRUE(fake_plasma_client_->aborted_objects.empty());
+}
+
+/// Without a move record the sealing chunk releases the create reference at
+/// once and nothing is posted to the main service.
+TEST_F(ObjectManagerTest, ReceivedCopyIsReleasedOnSeal) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  const NodeID remote_node_id = NodeID::FromRandom();
+  const std::string data(100, 'x');
+  StartActivePull(object_id, remote_node_id, data.size());
+  rpc::Address owner_address;
+
+  ASSERT_TRUE(ReceiveChunk(remote_node_id, object_id, owner_address, data));
+  EXPECT_EQ(fake_plasma_client_->sealed_objects, std::vector<ObjectID>{object_id});
+  EXPECT_EQ(fake_plasma_client_->released_objects, std::vector<ObjectID>{object_id});
+
+  io_context_.poll();
+  EXPECT_EQ(fake_plasma_client_->released_objects.size(), 1u);
+}
+
+TEST_F(ObjectManagerTest, ReceivedCopyRecordsNoProducer) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  const NodeID remote_node_id = NodeID::FromRandom();
+  const std::string data(100, 'x');
+  StartActivePull(object_id, remote_node_id, data.size());
+
+  ASSERT_TRUE(ReceiveChunk(remote_node_id, object_id, rpc::Address(), data));
+  EXPECT_TRUE(fake_plasma_client_->producer_worker_ids.at(object_id).IsNil());
+}
+
+TEST_F(ObjectManagerTest, LocalObjectProducerWorkerIdFollowsTheLocalCopy) {
+  const WorkerID producer_worker_id = WorkerID::FromRandom();
+  const ObjectID with_producer = ObjectID::FromRandom();
+  const ObjectID without_producer = ObjectID::FromRandom();
+  EXPECT_TRUE(object_manager_->GetLocalObjectProducerWorkerId(with_producer).IsNil());
+
+  NotifyObjectAdded(with_producer, 10, 1, producer_worker_id);
+  NotifyObjectAdded(without_producer, 10, 1);
+  EXPECT_EQ(object_manager_->GetLocalObjectProducerWorkerId(with_producer),
+            producer_worker_id);
+  EXPECT_TRUE(object_manager_->GetLocalObjectProducerWorkerId(without_producer).IsNil());
+
+  NotifyObjectDeleted(with_producer);
+  EXPECT_TRUE(object_manager_->GetLocalObjectProducerWorkerId(with_producer).IsNil());
+}
+
+TEST_F(ObjectManagerTest, SetLocalObjectProducerWorkerIdNeedsALocalCopy) {
+  const WorkerID producer_worker_id = WorkerID::FromRandom();
+  const ObjectID object_id = ObjectID::FromRandom();
+  EXPECT_FALSE(
+      object_manager_->SetLocalObjectProducerWorkerId(object_id, producer_worker_id));
+  EXPECT_TRUE(object_manager_->GetLocalObjectProducerWorkerId(object_id).IsNil());
+
+  NotifyObjectAdded(object_id, 10, 1);
+  EXPECT_TRUE(
+      object_manager_->SetLocalObjectProducerWorkerId(object_id, producer_worker_id));
+  EXPECT_EQ(object_manager_->GetLocalObjectProducerWorkerId(object_id),
+            producer_worker_id);
 }
 
 }  // namespace ray

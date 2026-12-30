@@ -57,6 +57,7 @@ from ray.serve._private.common import (
     ReplicaState,
     RequestRoutingInfo,
     RunningReplicaInfo,
+    gang_id_from_pg_name,
 )
 from ray.serve._private.config import (
     DeploymentConfig,
@@ -112,10 +113,10 @@ from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     JavaActorHandleProxy,
     check_obj_ref_ready_nowait,
-    get_active_placement_group_ids,
     get_capacity_adjusted_num_replicas,
     get_deployment_actor_name,
     get_random_string,
+    get_serve_actor_placement_groups,
     msgpack_deserialize,
     msgpack_serialize,
     override_runtime_envs_except_env_vars,
@@ -1542,6 +1543,23 @@ class ActorReplicaWrapper:
         self._rank = rank
         return updating
 
+    def check_reconfigure_done(self) -> Tuple[bool, Optional[str]]:
+        """Non-blocking check of the `reconfigure` call started by `reconfigure()`.
+
+        Returns:
+            done: whether the call finished.
+            error_msg: the error if the call raised, else None.
+        """
+        if not check_obj_ref_ready_nowait(self._ready_obj_ref):  # type: ignore[arg-type]
+            return False, None
+        try:
+            ray.get(self._ready_obj_ref)  # type: ignore[arg-type]
+        except RayTaskError as e:
+            return True, str(e.as_instanceof_cause())
+        except Exception as e:
+            return True, repr(e)
+        return True, None
+
     def recover(self, ingress: bool = False, scheduling_constraints: str = "") -> bool:
         """Recover replica version from a live replica actor.
 
@@ -2409,6 +2427,10 @@ class DeploymentReplica:
         updating = self._actor.reconfigure(version, rank=rank)
         self.update_actor_details(version=version.version_id)
         return updating
+
+    def check_reconfigure_done(self) -> Tuple[bool, Optional[str]]:
+        """Non-blocking check of the `reconfigure` call started by `reconfigure()`."""
+        return self._actor.check_reconfigure_done()
 
     def recover(self, deployment_info: DeploymentInfo) -> bool:
         """Recover states in DeploymentReplica instance by fetching running actor
@@ -3323,6 +3345,10 @@ class GangReservation:
 
     Keyed on expected membership, not registered membership: a recovering member
     cannot name its own gang yet, but it is still holding the PG.
+
+    A reservation restored at controller recovery lists the recovering members
+    found in the PG then, not necessarily the whole gang; _register_gang_replica
+    widens it to the full membership when a member recovers.
     """
 
     pg_name: str
@@ -3392,6 +3418,9 @@ class DeploymentState:
             fail_on_rank_error=RAY_SERVE_FAIL_ON_RANK_ERROR
         )
         self._last_rank_membership_ids: Optional[Set[str]] = None
+        # Replicas with a rank-change reconfigure in flight, mapped to whether the
+        # slow-reconfigure warning was logged. See _check_pending_rank_reconfigures.
+        self._pending_rank_reconfigures: Dict[ReplicaID, bool] = {}
 
         self.replica_average_ongoing_requests: Dict[str, float] = {}
 
@@ -4502,6 +4531,9 @@ class DeploymentState:
                     rank=current_rank,
                 )
                 if actor_updating:
+                    # This reconfigure replaces the in-flight one, and the
+                    # UPDATING check observes it.
+                    self._pending_rank_reconfigures.pop(replica.replica_id, None)
                     self._replicas.add(ReplicaState.UPDATING, replica)
                 else:
                     self._replicas.add(ReplicaState.RUNNING, replica)
@@ -5238,14 +5270,7 @@ class DeploymentState:
                             initialization_latency_ms
                         )
                 elif original_state == ReplicaState.UPDATING:
-                    # Record replica reconfigure latency.
-                    if replica.reconfigure_start_time is not None:
-                        reconfigure_latency_ms = (
-                            time.time() - replica.reconfigure_start_time
-                        ) * 1000
-                        self.replica_reconfigure_latency_histogram.observe(
-                            reconfigure_latency_ms
-                        )
+                    self._record_reconfigure_latency(replica)
 
             elif start_status == ReplicaStartupStatus.FAILED:
                 # Replica reconfigure (deploy / upgrade) failed.
@@ -5313,6 +5338,60 @@ class DeploymentState:
                         self._replicas.add(state, replica)
 
         return slow_replicas
+
+    def _record_reconfigure_latency(self, replica: DeploymentReplica) -> None:
+        if replica.reconfigure_start_time is not None:
+            self.replica_reconfigure_latency_histogram.observe(
+                (time.time() - replica.reconfigure_start_time) * 1000
+            )
+
+    def _check_pending_rank_reconfigures(self) -> None:
+        """Observe the rank-change reconfigures started by
+        `_reconfigure_replicas_with_new_ranks`.
+
+        Those replicas stay RUNNING, so `_check_startup_replicas` never sees the
+        result. Record the reconfigure latency on success, and log failures and
+        slow reconfigures. A failed replica is not replaced: a replacement can
+        start while the failed one still holds its rank, get renumbered in turn
+        and fail again, churning replicas forever.
+        """
+        if not self._pending_rank_reconfigures:
+            return
+
+        for replica_id, warned_slow in list(self._pending_rank_reconfigures.items()):
+            replica = self._replicas.get_by_id(replica_id)
+            if (
+                replica is None
+                or replica.actor_details.state not in self._BROADCAST_STATES
+            ):
+                # Stopped, or moved to UPDATING whose own check now observes the
+                # in-flight reconfigure.
+                del self._pending_rank_reconfigures[replica_id]
+                continue
+
+            done, error_msg = replica.check_reconfigure_done()
+            if done:
+                del self._pending_rank_reconfigures[replica_id]
+                if error_msg is not None:
+                    logger.error(
+                        f"{replica_id} failed to reconfigure with its new rank "
+                        f"{replica.rank}. Until it restarts, the replica's context "
+                        f"may report its previous rank. Error:\n{error_msg}"
+                    )
+                else:
+                    self._record_reconfigure_latency(replica)
+            elif (
+                not warned_slow
+                and replica.reconfigure_start_time is not None
+                and time.time() - replica.reconfigure_start_time
+                > SLOW_STARTUP_WARNING_S
+            ):
+                self._pending_rank_reconfigures[replica_id] = True
+                logger.warning(
+                    f"{replica_id} has not finished reconfiguring with its new "
+                    f"rank after {SLOW_STARTUP_WARNING_S}s. The replica's "
+                    "`reconfigure` method may be hanging."
+                )
 
     def _mark_rolling_update_failed_if_needed(self) -> None:
         """Mark threshold-reaching rolling updates for checkpointing."""
@@ -5422,6 +5501,49 @@ class DeploymentState:
         self.health_check_gauge.set(value, tags={"replica": replica_unique_id})
         self._health_gauge_cache[replica_unique_id] = (value, now)
 
+    def restore_gang_reservations(
+        self, gang_pg_name_by_actor_name: Dict[str, str]
+    ) -> None:
+        """Reserve the gang PGs that recovering replicas' actors run in.
+
+        A recovering member names its gang only once it recovers. Restoring the
+        reservation up front lets _reclaim_empty_gang_placement_groups free the PG
+        even when every member fails recovery.
+
+        Restores nothing unless every recovering replica of a gang deployment was
+        found in a gang PG. A partial actor listing (an actor not yet ALIVE, or a
+        truncated result) could otherwise reserve a gang for only some of the
+        members still in its PG, and freeing it once those stop would kill the
+        rest. Without the reservation the PG may leak, as before, but no member
+        is killed.
+        """
+        if not self._is_gang_deployment:
+            return
+        members_by_pg_name: Dict[str, Set[ReplicaID]] = defaultdict(set)
+        for replica in self._replicas.get(states=[ReplicaState.RECOVERING]):
+            pg_name = gang_pg_name_by_actor_name.get(
+                replica.replica_id.to_full_id_str()
+            )
+            if pg_name is None:
+                logger.warning(
+                    f"Couldn't find the gang placement group of recovering "
+                    f"{replica.replica_id}; not restoring gang reservations for "
+                    f"{self._id}."
+                )
+                return
+            members_by_pg_name[pg_name].add(replica.replica_id)
+
+        for pg_name, member_ids in members_by_pg_name.items():
+            # The same key _register_gang_replica uses once a member recovers.
+            gang_id = gang_id_from_pg_name(pg_name)
+            if gang_id in self._gang_reservations:
+                continue
+            self._gang_reservations[gang_id] = GangReservation(
+                pg_name=pg_name, member_ids=member_ids
+            )
+            for member_id in member_ids:
+                self._gang_id_by_member_id[member_id] = gang_id
+
     def _register_gang_replica(
         self, replica_id: ReplicaID, gang_context: GangContext
     ) -> None:
@@ -5430,15 +5552,25 @@ class DeploymentState:
         self._gang_id_by_replica[replica_id] = gang_id
         self._replicas_by_gang_id[gang_id].add(replica_id)
 
-        if not gang_context.pg_name or gang_id in self._gang_reservations:
+        if not gang_context.pg_name:
             return
         member_ids = {
             ReplicaID(unique_id, deployment_id=self._id)
             for unique_id in gang_context.member_replica_ids
         }
-        self._gang_reservations[gang_id] = GangReservation(
-            pg_name=gang_context.pg_name, member_ids=member_ids
-        )
+        reservation = self._gang_reservations.get(gang_id)
+        if reservation is None:
+            self._gang_reservations[gang_id] = GangReservation(
+                pg_name=gang_context.pg_name, member_ids=member_ids
+            )
+        elif reservation.pg_name == gang_context.pg_name:
+            # A reservation restored at controller recovery lists only the members
+            # found in the PG then; widen it to the gang's full membership so the
+            # PG isn't freed while a member missed then is still running.
+            reservation.member_ids |= member_ids
+        else:
+            # Another gang with a colliding ID holds this key; keep it as is.
+            return
         for member_id in member_ids:
             self._gang_id_by_member_id[member_id] = gang_id
 
@@ -5901,6 +6033,7 @@ class DeploymentState:
         # if we delay the rank reassignment, the rank system will be in an invalid state
         # for a longer period of time. Abrar made this decision because he is not confident
         # about how rollouts work in the deployment state machine.
+        self._check_pending_rank_reconfigures()
         self._maybe_check_rank_consistency()
 
     def _maybe_check_rank_consistency(self) -> None:
@@ -6169,12 +6302,19 @@ class DeploymentState:
 
             # Use reconfigure() to update rank
             # World size is calculated automatically from deployment config
-            _ = replica.reconfigure(
+            updating = replica.reconfigure(
                 # The target version is set for deployed target states.
                 # pyrefly: ignore[bad-argument-type]
                 self._target_state.version,  # type: ignore[arg-type]
                 rank=new_rank,
             )
+            # Unlike a config update, the replica stays RUNNING: rank changes are
+            # not throttled, so moving replicas to UPDATING could pull every
+            # replica out of routing at once. _check_pending_rank_reconfigures
+            # observes the result instead. An UPDATING replica's result is
+            # already observed by _check_startup_replicas.
+            if updating and replica.actor_details.state in self._BROADCAST_STATES:
+                self._pending_rank_reconfigures[replica.replica_id] = False
             updated_count += 1
 
         logger.debug(
@@ -6781,7 +6921,7 @@ class DeploymentStateManager:
         kv_store: KVStoreBase,
         long_poll_host: LongPollHost,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
         cluster_node_info_cache: ClusterNodeInfoCache,
         autoscaling_state_manager: AutoscalingStateManager,
         head_node_id_override: Optional[str] = None,
@@ -6824,9 +6964,7 @@ class DeploymentStateManager:
             tag_keys=("deployment", "application"),
         )
 
-        self._recover_from_checkpoint(
-            all_current_actor_names, all_current_placement_group_names
-        )
+        self._recover_from_checkpoint(all_current_actor_names, live_pg_names_by_id)
 
     def _evict_stale_long_poll_keys(self, deployment_id: DeploymentID) -> None:
         """Drop long-poll snapshots describing a previous incarnation of this id.
@@ -6927,7 +7065,9 @@ class DeploymentStateManager:
     def _detect_and_remove_leaked_placement_groups(
         self,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
+        gang_pg_names_by_id: Dict[str, str],
+        occupied_pg_ids: Optional[Set[str]],
     ):
         """Detect and remove any placement groups not associated with a replica.
 
@@ -6943,43 +7083,27 @@ class DeploymentStateManager:
 
         For gang PGs, a PG is leaked only if no alive actor references its placement
         group ID. Gang PGs that still have live actors are preserved to avoid releasing
-        their resource reservations.
+        their resource reservations. If the actor lookup failed, keep all gang PGs.
         """
         leaked_pg_names = []
-        for pg_name in all_current_placement_group_names:
+        for pg_name in live_pg_names_by_id.values():
             if (
                 ReplicaID.is_full_id_str(pg_name)
                 and pg_name not in all_current_actor_names
             ):
                 leaked_pg_names.append(pg_name)
 
-        gang_pg_names_in_cluster = [
-            name
-            for name in all_current_placement_group_names
-            if name.startswith(GANG_PG_NAME_PREFIX)
-        ]
-        if gang_pg_names_in_cluster:
-            pg_table = ray.util.placement_group_table()
-            gang_pg_name_to_id: Dict[str, str] = {}
-            for pg_id_hex, entry in pg_table.items():
-                name = entry.get("name", "")
-                if name.startswith(GANG_PG_NAME_PREFIX):
-                    gang_pg_name_to_id[name] = pg_id_hex
-
-            try:
-                occupied_pg_ids = get_active_placement_group_ids()
-            except Exception:
-                # The state API is optional infrastructure the controller otherwise
-                # does not need, so keep every gang PG rather than die on recovery.
-                logger.exception(
-                    "Failed to list active actors; skipping gang placement group "
-                    "leak detection for this recovery."
-                )
-                occupied_pg_ids = set(gang_pg_name_to_id.values())
-            for gang_pg_name in gang_pg_names_in_cluster:
-                pg_id = gang_pg_name_to_id.get(gang_pg_name)
-                if pg_id is not None and pg_id not in occupied_pg_ids:
-                    leaked_pg_names.append(gang_pg_name)
+        if occupied_pg_ids is not None:
+            occupied_pg_names = {
+                pg_name
+                for pg_id, pg_name in gang_pg_names_by_id.items()
+                if pg_id in occupied_pg_ids
+            }
+            leaked_pg_names.extend(
+                pg_name
+                for pg_name in dict.fromkeys(gang_pg_names_by_id.values())
+                if pg_name not in occupied_pg_names
+            )
 
         if len(leaked_pg_names) > 0:
             logger.warning(
@@ -7001,7 +7125,7 @@ class DeploymentStateManager:
     def _recover_from_checkpoint(
         self,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
     ):
         """Recover from checkpoint upon controller failure with all actor names
         found in current cluster.
@@ -7011,10 +7135,36 @@ class DeploymentStateManager:
         For current state it will prioritize reconstructing from current
         actor names found that matches deployment tag if applicable.
         """
+        gang_pg_names_by_id = {
+            pg_id: name
+            for pg_id, name in live_pg_names_by_id.items()
+            if name.startswith(GANG_PG_NAME_PREFIX)
+        }
+        occupied_pg_ids: Optional[Set[str]] = None
+        pg_ids_by_actor_name: Dict[str, str] = {}
+        if gang_pg_names_by_id:
+            try:
+                (
+                    occupied_pg_ids,
+                    pg_ids_by_actor_name,
+                ) = get_serve_actor_placement_groups()
+            except Exception:
+                logger.exception(
+                    "Failed to list active actors; skipping gang placement group "
+                    "leak detection and reservation restoration for this recovery."
+                )
+
         self._detect_and_remove_leaked_placement_groups(
             all_current_actor_names,
-            all_current_placement_group_names,
+            live_pg_names_by_id,
+            gang_pg_names_by_id,
+            occupied_pg_ids,
         )
+        gang_pg_names_by_actor_name = {
+            actor_name: gang_pg_names_by_id[pg_id]
+            for actor_name, pg_id in pg_ids_by_actor_name.items()
+            if pg_id in gang_pg_names_by_id
+        }
 
         deployment_to_current_replicas = self._map_actor_names_to_deployment(
             all_current_actor_names
@@ -7030,6 +7180,10 @@ class DeploymentStateManager:
                     deployment_state.recover_current_state_from_replica_actor_names(  # noqa: E501
                         deployment_to_current_replicas[deployment_id]
                     )
+                    if occupied_pg_ids is not None:
+                        deployment_state.restore_gang_reservations(
+                            gang_pg_names_by_actor_name
+                        )
                 self._deployment_states[deployment_id] = deployment_state
                 self._app_deployment_mapping[deployment_id.app_name].add(
                     deployment_id.name
@@ -7249,7 +7403,12 @@ class DeploymentStateManager:
                     id.name,
                     self.get_deployment(id),  # type: ignore[arg-type]
                 ),
-                target_num_replicas=deployment_state._target_state.target_num_replicas,
+                target_num_replicas=deployment_state.target_num_replicas,
+                num_running_replicas_at_target_version=(
+                    deployment_state.get_num_running_replicas(
+                        deployment_state.target_version
+                    )
+                ),
                 required_resources=deployment_state.target_info.replica_config.resource_dict,
                 target_version=deployment_state.target_version.version_id,
                 replicas=deployment_state.list_replica_details(),

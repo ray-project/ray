@@ -17,7 +17,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box
 from packaging import version
 
@@ -33,6 +32,7 @@ from ray.rllib.models.catalog import ModelCatalog
 from ray.rllib.models.modelv2 import ModelV2
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.view_requirement import ViewRequirement
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic,

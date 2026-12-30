@@ -134,6 +134,7 @@ Java_io_ray_runtime_RayNativeRuntime_nativeInitialize(JNIEnv *env,
          std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *returns,
          std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_returns,
          std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+         std::shared_ptr<RayObject> *streaming_generator_completion_error,
          std::shared_ptr<LocalMemoryBuffer> &creation_task_exception_pb,
          bool *is_retryable_error,
          std::string *actor_repr_name,
@@ -146,8 +147,9 @@ Java_io_ray_runtime_RayNativeRuntime_nativeInitialize(JNIEnv *env,
          int64_t generator_backpressure_num_objects,
          int64_t num_objects_per_yield,
          const std::optional<std::string> &tensor_transport) {
-        // These 3 parameters are used for Python only, and Java worker
+        // These parameters are used for Python only, and Java worker
         // will not use them.
+        RAY_UNUSED(streaming_generator_completion_error);
         RAY_UNUSED(defined_concurrency_groups);
         RAY_UNUSED(name_of_concurrency_group_to_execute);
         RAY_UNUSED(tensor_transport);

@@ -20,9 +20,10 @@ below. The label-driven scripts are described in
 
 Two of the three don't run through Bazel in CI even though they have
 `py_binary` targets. `lint.sh` invokes them with the docbuild image's
-interpreter because the Bazel targets resolve `@py_deps_py310` wheels, which
-can't import under the py3.11 docbuild image. `cmd_build` is the exception: it
-does run as `bazel run`.
+interpreter. That dates from when the Bazel targets resolved cp310 wheels, which
+can't import under the py3.11 docbuild image; the hermetic deps are now
+`@py_deps_py311`, so the two can move back to `bazel run`. `cmd_build` is the
+exception: it does run as `bazel run`.
 
 The `doc: check API annotations` step is a different check that lives outside
 this package, in `ci/lint/check_api_annotations.py`.

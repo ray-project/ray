@@ -2,7 +2,7 @@ import csv
 import os
 import random
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Union
+from typing import Any, Callable, Dict, List, Literal, Union
 
 import numpy as np
 import pandas as pd
@@ -382,30 +382,41 @@ def _physical_op_names(physical_plan) -> List[str]:
     return names
 
 
-@pytest.mark.parametrize("set_config_after_read", [False, True])
+@pytest.fixture(
+    params=[pytest.param(False, id="before"), pytest.param(True, id="after")]
+)
+def read_with_path_checkpoint(
+    request, restore_data_context, generate_sample_data_parquet, tmp_path
+):
+    f_dir = generate_sample_data_parquet()
+
+    def read(id_name):
+        config = CheckpointConfig(
+            checkpoint_path=str(tmp_path / "ckpt"), generated_id_column=id_name
+        )
+        if not request.param:
+            restore_data_context.checkpoint_config = config
+        with pytest.warns(DeprecationWarning, match="`columns=` on `read_parquet`"):
+            ds = ray.data.read_parquet(
+                f_dir, columns=["id"], include_paths="source_file", merge_schema=True
+            )
+        if request.param:
+            assert "generated_id" not in ds.schema(fetch_if_missing=False).names
+            ds.context.checkpoint_config = config
+        return f_dir, ds
+
+    return read
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_parquet_adds_generated_id_column(
-    ray_start_10_cpus_shared,
-    generate_sample_data_parquet,
-    tmp_path,
-    set_config_after_read,
+    ray_start_10_cpus_shared, datasource_v2, read_with_path_checkpoint
 ):
     """A generated-ID config makes Parquet reads stamp every row with an ID,
     also when it's set on the dataset after ``read_parquet()``, as Ray Train
     does. A dataset without the config, like Ray Data's own checkpoint reads,
     gets no column."""
-    config = CheckpointConfig(
-        checkpoint_path=str(tmp_path / "ckpt"), generated_id_column="generated_id"
-    )
-    f_dir = generate_sample_data_parquet()
-    if set_config_after_read:
-        ds = ray.data.read_parquet(f_dir)
-        # Populate the schema cache before the config exists: the column
-        # must still show up in the schema afterwards.
-        assert "generated_id" not in ds.schema(fetch_if_missing=False).names
-        ds.context.checkpoint_config = config
-    else:
-        ray.data.DataContext.get_current().checkpoint_config = config
-        ds = ray.data.read_parquet(f_dir)
+    f_dir, ds = read_with_path_checkpoint("generated_id")
 
     # The public schema matches the rows execution produces, without
     # executing anything.
@@ -413,12 +424,28 @@ def test_read_parquet_adds_generated_id_column(
 
     rows = ds.take_all()
     assert len(rows) == SAMPLE_DATA_NUM_ROWS
+    assert ds.schema().names == ["id", "source_file", "generated_id"]
+    assert all(
+        r["source_file"] == os.path.join(f_dir, "sample_data.parquet") for r in rows
+    )
     assert len({tuple(sorted(r["generated_id"].items())) for r in rows}) == len(rows)
 
     opted_out = ray.data.read_parquet(f_dir)
     opted_out.context.checkpoint_config = None
     assert "generated_id" not in opted_out.schema(fetch_if_missing=False).names
     assert "generated_id" not in opted_out.take_all()[0]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_parquet_path_conflicts_with_generated_id(
+    ray_start_10_cpus_shared, datasource_v2, read_with_path_checkpoint
+):
+    _, ds = read_with_path_checkpoint("source_file")
+    with pytest.raises(
+        InvalidCheckpointingConfig,
+        match="conflicts with an existing synthesized column",
+    ):
+        ds.take_all()
 
 
 @pytest.mark.parametrize(
@@ -626,6 +653,25 @@ def _write_two_row_group_files(data_dir, num_files=3):
     return paths
 
 
+def _write_generated_id_input(
+    data_dir: str, data_format: str
+) -> Callable[[], ray.data.Dataset]:
+    """Write ``_write_two_row_group_files`` data as Parquet files or as three
+    Delta commits, and return a function that reads it."""
+    if data_format == "parquet":
+        _write_two_row_group_files(data_dir)
+        return lambda: ray.data.read_parquet(data_dir)
+    deltalake = pytest.importorskip("deltalake")
+    for file_index in range(3):
+        deltalake.write_deltalake(
+            data_dir,
+            pa.table({"x": [file_index * 100 + i for i in range(6)]}),
+            mode="append",
+            writer_properties=deltalake.WriterProperties(max_row_group_size=3),
+        )
+    return lambda: ray.data.read_delta(data_dir, version=2)
+
+
 def _expected_output_row(
     path: str, file_index: int, row_group: int, row_id: int
 ) -> Dict[str, Any]:
@@ -695,7 +741,10 @@ def test_generated_id_resume_skips_committed_work(ray_start_10_cpus_shared, tmp_
     assert written.equals(pa.Table.from_pylist(expected_rows, schema=written.schema))
 
 
-def test_generated_id_recovery_no_missing_rows(ray_start_10_cpus_shared, tmp_path):
+@pytest.mark.parametrize("data_format", ["parquet", "delta"])
+def test_generated_id_recovery_no_missing_rows(
+    ray_start_10_cpus_shared, restore_data_context, tmp_path, data_format
+):
     """Fail a job partway, rerun it: every row is written (at least once) and
     the checkpoint is deleted after the successful rerun."""
     ctx = ray.data.DataContext.get_current()
@@ -705,8 +754,7 @@ def test_generated_id_recovery_no_missing_rows(ray_start_10_cpus_shared, tmp_pat
     ctx.checkpoint_config = CheckpointConfig(
         checkpoint_path=ckpt_path, generated_id_column="generated_id"
     )
-    data_dir = str(tmp_path / "in")
-    _write_two_row_group_files(data_dir)
+    read = _write_generated_id_input(str(tmp_path / "in"), data_format)
     out = str(tmp_path / "out")
 
     @ray.remote(num_cpus=0)
@@ -735,7 +783,7 @@ def test_generated_id_recovery_no_missing_rows(ray_start_10_cpus_shared, tmp_pat
             return batch
 
     def run():
-        ray.data.read_parquet(data_dir).map_batches(
+        read().map_batches(
             FailOnce,
             fn_constructor_args=[switch],
             concurrency=1,
@@ -754,14 +802,14 @@ def test_generated_id_recovery_no_missing_rows(ray_start_10_cpus_shared, tmp_pat
     assert written == {f * 100 + i for f in range(3) for i in range(6)}
 
 
+@pytest.mark.parametrize("data_format", ["parquet", "delta"])
 def test_generated_id_rerun_after_success_writes_nothing(
-    ray_start_10_cpus_shared, tmp_path
+    ray_start_10_cpus_shared, restore_data_context, tmp_path, data_format
 ):
     """With the checkpoint kept, a rerun after a full success lists no files
     and writes no rows."""
     ctx = ray.data.DataContext.get_current()
-    data_dir = str(tmp_path / "in")
-    _write_two_row_group_files(data_dir)
+    read = _write_generated_id_input(str(tmp_path / "in"), data_format)
     ctx.checkpoint_config = CheckpointConfig(
         checkpoint_path=str(tmp_path / "ckpt"),
         generated_id_column="generated_id",
@@ -769,8 +817,8 @@ def test_generated_id_rerun_after_success_writes_nothing(
     )
     out = str(tmp_path / "out")
 
-    ray.data.read_parquet(data_dir).write_parquet(out)
-    ray.data.read_parquet(data_dir).write_parquet(out)
+    read().write_parquet(out)
+    read().write_parquet(out)
 
     ctx.checkpoint_config = None
     assert pq.read_table(out).num_rows == 18
@@ -858,12 +906,16 @@ class _BlockCountingDatasink(Datasink):
         ray.get(self._counter.add.remote(len(list(blocks))))
 
 
-def test_generated_id_read_keeps_block_size(ray_start_10_cpus_shared, tmp_path):
+def test_generated_id_read_keeps_block_size(
+    ray_start_10_cpus_shared, tmp_path, monkeypatch
+):
     """``DropCommittedRows`` runs last in the fused read task, so it must keep
     the read's block sizing instead of merging every block into one."""
+    # Keep the file in one read task; a 2 MiB bin would hold one row group.
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", str(1 << 30))
     data_dir = tmp_path / "in"
     data_dir.mkdir()
-    # ~16 MB in 8 row groups; with a 2 MB target the read makes 8 blocks.
+    # ~16 MB in 8 row groups; with a 2 MiB target the read makes several blocks.
     pq.write_table(
         pa.table({"s": ["x" * 1000] * 16000}),
         data_dir / "f.parquet",
@@ -888,8 +940,10 @@ def test_generated_id_read_keeps_block_size(ray_start_10_cpus_shared, tmp_path):
         )
     )
 
-    assert plain == [8]
-    assert with_generated_ids == plain
+    assert len(plain) == 1 and plain[0] > 1, plain
+    # The generated-ID column adds bytes, so the read makes at least as many blocks.
+    assert len(with_generated_ids) == 1, with_generated_ids
+    assert with_generated_ids[0] >= plain[0], (with_generated_ids, plain)
 
 
 def test_generated_id_without_restore_reads_every_row(

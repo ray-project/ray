@@ -97,6 +97,8 @@ To create a custom aggregation, implement the {class}`~ray.data.aggregate.Aggreg
 
 You can also override `finalize`, which transforms the final accumulated result into the desired output format. By default, `finalize` returns the accumulator unchanged, which suits aggregations such as sum, count, min, and max.
 
+Optionally, implement `raw_to_partial`, which turns each row of a block into its own accumulator. With the default `SHUFFLE_V2` shuffle strategy, map tasks run `aggregate_block` on every group before shuffling. When most group keys are unique, that work shrinks nothing, so if every aggregation in the query implements `raw_to_partial`, map tasks can skip it and ship rows as they are. The reducer then converts them with `raw_to_partial` and merges them with `combine`.
+
 Ray Data runs an aggregation in the following steps:
 
 1. **Initialization**: Ray Data creates an initial accumulator with `zero_factory` for each group, or for the entire dataset when you don't group.
@@ -160,8 +162,19 @@ class Mean(AggregateFnV2):
             return np.nan
 
         return accumulator[0] / accumulator[1]
+
+    def raw_to_partial(self, block: Block) -> List[Optional[List]]:
+        # What `aggregate_block` returns for a block holding only that row.
+        values = BlockAccessor.for_block(block).to_arrow()[self._target_col_name]
+        return [None if v is None else [v, 1] for v in values.to_pylist()]
 ```
 
-:::{note}
-Hash-based shuffling can improve aggregation performance in some cases. For more information, see this [comparison of hash-based and range-based shuffling](https://www.anyscale.com/blog/ray-data-joins-hash-shuffle#performance-benchmarks).
+(aggregation-shuffle)=
+
+## How aggregations shuffle
+
+Group-bys and aggregations run on {ref}`shuffle v2 <shuffle-v2>`, which partitions rows by the group keys through {ref}`disk-based shuffle <disk-based-shuffle>`. Map tasks pre-aggregate rows that share a key, and skip that step when most keys are distinct. See {ref}`Adaptive partial aggregation <adaptive-partial-aggregation>` for the details and settings.
+
+:::{warning}
+`ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64.
 :::

@@ -53,6 +53,7 @@ from ray.data._internal.datasource.mongo_datasink import MongoDatasink
 from ray.data._internal.datasource.numpy_datasink import NumpyDatasink
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
+from ray.data._internal.datasource.snowflake_datasink import SnowflakeDatasink
 from ray.data._internal.datasource.sql_datasink import SQLDatasink
 from ray.data._internal.datasource.tfrecords_datasink import TFRecordDatasink
 from ray.data._internal.datasource.turbopuffer_datasink import TurbopufferDatasink
@@ -115,6 +116,7 @@ from ray.data._internal.util import (
     get_compute_strategy,
     merge_resources_to_ray_remote_args,
 )
+from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.aggregate import (
     AggregateFn,
     AggregateFnV2,
@@ -594,6 +596,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -1000,6 +1003,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         if num_cpus is not None:
@@ -2104,6 +2108,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -2449,6 +2454,7 @@ class Dataset:
                 fn=None,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
         else:
             warnings.warn(
@@ -2471,6 +2477,7 @@ class Dataset:
                 fn_constructor_args=fn_constructor_args,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
 
         # Create Filter operator with explicitly typed arguments
@@ -2528,11 +2535,13 @@ class Dataset:
         .. tip::
 
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
-            Under ``ShuffleStrategy.SHUFFLE_V2``, if the dataset is much larger than
-            the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by
-            setting ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -2596,10 +2605,6 @@ class Dataset:
             if sort is not False:
                 warnings.warn(
                     "`sort` is ignored when `target_num_rows_per_block` is set."
-                )
-            if shuffle:
-                warnings.warn(
-                    "`shuffle` is ignored when `target_num_rows_per_block` is set."
                 )
         else:
             if strict:
@@ -3900,13 +3905,26 @@ class Dataset:
 
         Joins require the ``polars`` package.
 
+        Before joining, Ray Data fills missing non-key columns in each shuffle
+        partition with nulls of their declared types. This applies to inputs with
+        a known Arrow schema, and to pandas inputs whose join keys have a known
+        scalar type. For pandas inputs, Ray Data doesn't fill columns with the
+        ``object`` dtype, or with a nested, extension, or unknown type. If a join
+        key has one of these types, it doesn't fill any column of that input.
+        Ray Data also casts join keys that are entirely null in a partition to their
+        declared type. For inputs with a known Arrow schema, it does the same for
+        non-key columns.
+
         .. tip::
 
-            Joins hash-shuffle both input datasets by key. If the inputs are
-            much larger than the cluster's aggregate object-store memory,
-            enable :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Joins hash-shuffle both input datasets by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3925,10 +3943,11 @@ class Dataset:
                 used as keys for the join operation. When none, `on` will
                 be assumed to be a list of columns to be used for the right dataset
                 as well.
-            left_suffix: (Optional) Suffix to be appended for columns of the left
-                operand.
-            right_suffix: (Optional) Suffix to be appended for columns of the right
-                operand.
+            left_suffix: Suffix for left non-key columns with overlapping names,
+                including list and struct columns. Semi and anti joins keep the
+                original names of the retained side.
+            right_suffix: Suffix for right output columns with overlapping names,
+                including list and struct columns.
             condition: (Optional) Additional join condition, as an expression over
                 the *input* column names of both operands (before any suffix is
                 applied). Every conjunct of the form ``col("a") == col("b")``
@@ -4090,11 +4109,14 @@ class Dataset:
 
         .. tip::
 
-            Grouping hash-shuffles the dataset by key. If the dataset is much
-            larger than the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Grouping hash-shuffles the dataset by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 
@@ -4937,6 +4959,8 @@ class Dataset:
         For Datasets which only read Parquet files (created with
         :meth:`~ray.data.read_parquet`), this method reads the file metadata to
         efficiently count the number of rows without reading in the entire data.
+        A plain read with ``merge_schema=True`` may use row counts recorded
+        during planning; files changed or removed afterwards may not be reflected.
 
         Examples:
             >>> import ray
@@ -4955,6 +4979,31 @@ class Dataset:
         meta_count = self._meta_count()
         if meta_count is not None:
             return meta_count
+
+        from ray.data._internal.logical.operators.read_operator import (
+            ListFiles,
+            ReadFiles,
+        )
+
+        read = self._logical_plan.dag
+        if (
+            isinstance(read, ReadFiles)
+            and read.planned_num_rows is not None
+            and read.block_udf is None
+            and self.context.checkpoint_config is None
+            and read.scanner.metadata_row_count_is_exact()
+            and read.get_projection_map() is None
+            and isinstance(read.input_dependencies[0], ListFiles)
+        ):
+            listing = read.input_dependencies[0]
+            if (
+                listing.partition_filter is None
+                and listing.predicate is None
+                and listing.limit is None
+                and listing.partition_pruner is None
+                and listing.projected_columns is None
+            ):
+                return read.planned_num_rows
 
         # NOTE: Project the dataset to avoid the need to carry actual
         #       data when we're only interested in the total count
@@ -5160,9 +5209,11 @@ class Dataset:
 
         Examples:
             >>> import ray
-            >>> ds = ray.data.read_csv("s3://anonymous@ray-example-data/iris.csv")
+            >>> ds = ray.data.read_binary_files(
+            ...     "s3://anonymous@ray-example-data/pdf-sample_0.pdf"
+            ... )
             >>> ds.input_files()
-            ['ray-example-data/iris.csv']
+            ['ray-example-data/pdf-sample_0.pdf']
 
         Returns:
             The list of input files used to create the dataset, or an empty
@@ -6471,8 +6522,12 @@ class Dataset:
             >>> db_dir.cleanup()
 
         Arguments:
-            sql: An ``INSERT INTO`` statement that specifies the table to write to. The
-                number of parameters must match the number of columns in the table.
+            sql: An ``INSERT INTO`` statement with one parameter per column, in the
+                dataset's known column order. Ray binds each block by column name
+                in that order. If the column order is unknown before execution,
+                all nonempty blocks must have the same column order. Use
+                :meth:`Dataset.select_columns` to set it explicitly. A mismatch
+                across write tasks is reported after those tasks may have committed.
             connection_factory: A function that takes no arguments and returns a
                 Python DB API2
                 `Connection object <https://peps.python.org/pep-0249/#connection-objects>`_.
@@ -6483,7 +6538,12 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        datasink = SQLDatasink(sql=sql, connection_factory=connection_factory)
+        datasink = SQLDatasink(
+            sql=sql,
+            connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
+            column_names=self.columns(fetch_if_missing=False),
+        )
         self.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args,
@@ -6501,6 +6561,11 @@ class Dataset:
     ) -> None:
         """Write this ``Dataset`` to a Snowflake table.
 
+        Each write task loads its rows with ``write_pandas``, which stages them as
+        Parquet files and runs ``COPY INTO``. If the table doesn't exist, Snowflake
+        creates it with column types inferred from the data. Otherwise, the rows are
+        appended to it.
+
         Examples:
 
             >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -6515,7 +6580,10 @@ class Dataset:
             >>> ds.write_snowflake("MY_DATABASE.MY_SCHEMA.IRIS", connection_parameters)
 
         Args:
-            table: The name of the table to write to.
+            table: The name of the table to write to, optionally qualified as
+                ``schema.table`` or ``database.schema.table``. Unquoted names aren't
+                case-sensitive, and double-quoted names are, as in Snowflake SQL.
+                Column names are case-sensitive.
             connection_parameters: Keyword arguments to pass to
                 ``snowflake.connector.connect``. To view supported parameters, read
                 https://docs.snowflake.com/developer-guide/python-connector/python-connector-api#functions.
@@ -6526,21 +6594,8 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        import snowflake.connector
-
-        def snowflake_connection_factory():
-            return snowflake.connector.connect(**connection_parameters)
-
-        # Get column names from the dataset schema
-        column_names = self.schema().names
-
-        # Generate the SQL insert statement
-        columns_str = ", ".join(f'"{col}"' for col in column_names)
-        placeholders = ", ".join(["%s"] * len(column_names))
-        sql = f"INSERT INTO {table} ({columns_str}) VALUES ({placeholders})"
-        self.write_sql(
-            sql,
-            connection_factory=snowflake_connection_factory,
+        self.write_datasink(
+            SnowflakeDatasink(table=table, connection_parameters=connection_parameters),
             ray_remote_args=ray_remote_args,
             concurrency=concurrency,
         )
@@ -7618,7 +7673,13 @@ class Dataset:
             >>> import ray
             >>> ds = ray.data.read_csv("s3://anonymous@air-example-data/iris.csv")
             >>> ds
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
             If your model accepts a single tensor as input, specify a single feature column.
 
@@ -7640,7 +7701,8 @@ class Dataset:
             >>> ds = preprocessor.transform(ds)
             >>> ds
             Concatenator
-            +- Dataset(num_rows=?, schema=...)
+            +- ReadFilesCsvV2
+               +- Dataset(num_rows=?, schema=...)
             >>> ds.to_tf("features", "target")
             <_OptionsDataset element_spec=(TensorSpec(shape=(None, 4), dtype=tf.float64, name='features'), TensorSpec(shape=(None,), dtype=tf.int64, name='target'))>
 
@@ -7860,7 +7922,7 @@ class Dataset:
                         }
                     )
                 else:
-                    meta = schema.empty_table().to_pandas()
+                    meta = _create_empty_table(schema).to_pandas()
 
         dfs = []
         for ref_bundle in self.iter_internal_ref_bundles():
@@ -7900,7 +7962,7 @@ class Dataset:
         if isinstance(schema, PandasBlockSchema):
             dtypes = pd.Series(schema.types, index=schema.names)
         elif isinstance(schema, pa.Schema):
-            dtypes = schema.empty_table().to_pandas().dtypes
+            dtypes = _create_empty_table(schema).to_pandas().dtypes
         else:
             raise NotImplementedError(f"Unsupported format of schema {schema}")
         index_value = parse_index(pd.RangeIndex(-1))
@@ -8029,7 +8091,9 @@ class Dataset:
                     # `BlockAccessor.to_pandas()` path used for non-empty blocks
                     # so the two agree on column types (types_mapper, tensor
                     # casting, etc.).
-                    df = BlockAccessor.for_block(base_schema.empty_table()).to_pandas()
+                    df = BlockAccessor.for_block(
+                        _create_empty_table(base_schema)
+                    ).to_pandas()
                 else:
                     import pandas
 
@@ -8449,7 +8513,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
 
         Returns:
@@ -8512,7 +8582,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
         Args:
             serialized_ds: The serialized Dataset that we wish to deserialize.
@@ -8758,20 +8834,35 @@ class Dataset:
             self._current_executor.shutdown(force=True)
             self._current_executor = None
 
-    def _create_executor(self) -> "StreamingExecutor":
+    def _create_executor(self, has_external_consumer: bool) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
 
         Increments _run_index and tags the executor with get_dataset_id().
+
+        Args:
+            has_external_consumer: Whether an external consumer (an iterator or
+                ``streaming_split``) pulls the output, rather than this dataset's
+                caller collecting every output bundle itself. No default: each
+                caller states which kind of execution it starts.
+
+        Returns:
+            The ``StreamingExecutor`` for this dataset.
 
         NOTE: Executor will be shutdown upon either of the 2 following conditions:
 
             - Iterator is fully exhausted (ie until StopIteration is raised)
             - Executor instances is garbage-collected
         """
-        from ray.data._internal.execution.streaming_executor import StreamingExecutor
+        from ray.data._internal.execution.streaming_executor import (
+            get_streaming_executor_cls,
+        )
 
         self._run_index += 1
-        return StreamingExecutor(self._context, self.get_dataset_id())
+        return get_streaming_executor_cls(self._context)(
+            self._context,
+            self.get_dataset_id(),
+            has_external_consumer=has_external_consumer,
+        )
 
     def _initial_stats(self) -> DatasetStats:
         """The initial stats to seed a fresh executor for this dataset.
@@ -8806,13 +8897,14 @@ class Dataset:
 
         record_operators_usage(self._logical_plan.dag)
 
+        # Enforce ordering for plans that require it (Zip, Sort). Do this before
+        # planning: planners read it, e.g. ListFiles sorts nested listings.
+        if preserve_order or self._logical_plan.require_preserve_order():
+            executor._options.preserve_order = True
+
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
         stats = self._initial_stats()
-
-        # Enforce ordering for plans that require it (Zip, Sort).
-        if preserve_order or self._logical_plan.require_preserve_order():
-            executor._options.preserve_order = True
 
         return executor.execute(dag, initial_stats=stats, callbacks=callbacks)
 
@@ -8868,7 +8960,9 @@ class Dataset:
                     schema=schema,
                 )
             else:
-                with self._create_executor() as executor:
+                # Every output bundle is collected below, not pulled by a
+                # consumer outside the executor.
+                with self._create_executor(has_external_consumer=False) as executor:
                     bundles = self._execute_dag(executor, preserve_order=preserve_order)
                     bundle = RefBundle.merge_ref_bundles(list(bundles))
                     executor.get_stats().set_uuid_recursive(self._uuid)
@@ -8939,7 +9033,7 @@ class Dataset:
                 self._current_executor = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
+        executor = self._create_executor(has_external_consumer=True)
         bundle_iter = self._build_bundle_iterator(executor)
 
         # Force execution of the first bundle so executor.get_stats() is populated

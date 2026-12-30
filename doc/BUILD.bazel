@@ -412,6 +412,9 @@ py_test_run_all_subdirectory(
     exclude = [
         "source/train/doc_code/hvd_trainer.py",  # CI do not have Horovod
         "source/train/doc_code/asynchronous_validation.py",  # pseudocode snippets, not runnable
+        # torchft is only installed in the torchft CI image, not the doctest image.
+        # The equivalent script is tested by test_torch_trainer.py in that image.
+        "source/train/doc_code/torchft_fault_tolerance.py",
     ],
     extra_srcs = [],
     tags = [
@@ -538,6 +541,7 @@ doctest_each(
     files = [
         "source/data/aggregating-data.md",
         "source/data/execution-configurations.md",
+        "source/data/fault-tolerance.md",
         "source/data/index.md",
         "source/data/inspecting-data.md",
         "source/data/internals.md",
@@ -599,9 +603,8 @@ doctest_each(
 )
 
 doctest_each(
-    # TODO: [V2] Migrate
     env = {
-        "RAY_TRAIN_V2_ENABLED": "0",
+        "RAY_TRAIN_V2_ENABLED": "1",
         "TF_USE_LEGACY_KERAS": "1",
     },
     # Not listed: the GPU pages in doctest[train-gpu] below.
@@ -619,7 +622,7 @@ doctest_each(
 
 doctest(
     name = "doctest[train-gpu]",
-    env = {"RAY_TRAIN_V2_ENABLED": "0"},
+    env = {"RAY_TRAIN_V2_ENABLED": "1"},
     files = [
         "source/train/user-guides/data-loading-preprocessing.md",
         "source/train/user-guides/using-accelerators.md",
