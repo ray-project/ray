@@ -109,9 +109,7 @@ class CNPerfPlugin(RuntimeEnvPlugin):
         if not all(
             isinstance(k, str) and isinstance(v, str) for k, v in cnperf_config.items()
         ):
-            raise RuntimeEnvSetupError(
-                "CNPerf option keys and values must be strings."
-            )
+            raise RuntimeEnvSetupError("CNPerf option keys and values must be strings.")
         return copy.deepcopy(cnperf_config)
 
     async def _check_cnperf_script(
