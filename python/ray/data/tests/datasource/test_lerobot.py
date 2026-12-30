@@ -610,10 +610,11 @@ def test_read_lerobot_missing_dataset(ray_start_regular_shared):
 def test_read_lerobot_multi_root_mismatch_raises(
     ray_start_regular_shared, tmp_path, kind, match
 ):
-    """Combining roots with incompatible schemas must fail fast in __init__ with
-    a clear error naming the mismatched dimension. The dimensions are checked in
-    order -- video_keys, image_keys, fps, then non-camera features -- so each
-    case below matches the earlier dimensions and differs only in its own.
+    """Combining roots with incompatible schemas must fail with a clear error
+    naming the mismatched dimension and root: in __init__, or in the read task for
+    "dataset" granularity. The dimensions are checked in order -- video_keys,
+    image_keys, fps, then non-camera features -- so each case below matches the
+    earlier dimensions and differs only in its own.
     """
     from ray.data.datasource import LeRobotDatasource
 
@@ -647,8 +648,27 @@ def test_read_lerobot_multi_root_mismatch_raises(
         with open(info_path, "w") as f:
             json.dump(info, f)
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=f"{match}.*ds_b"):
         LeRobotDatasource([root_a, root_b])
+
+    ds = ray.data.read_lerobot([root_a, root_b], read_granularity="dataset")
+    with pytest.raises(ValueError, match=f"{match}.*ds_b"):
+        ds.materialize()
+
+
+@pytest.mark.parametrize("scheme", ["", "file://"], ids=["local", "uri"])
+def test_read_lerobot_without_episodes_raises(
+    ray_start_regular_shared, tmp_path, scheme
+):
+    """A recording stopped before its first episode only has info.json."""
+    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+
+    root = tmp_path / "ds"
+    LeRobotDatasetMetadata.create(
+        repo_id="test/empty", fps=10, features={}, root=root, use_videos=False
+    )
+    with pytest.raises(ValueError, match=f"{root}' has no episodes"):
+        ray.data.read_lerobot(f"{scheme}{root}")
 
 
 def test_read_lerobot_missing_dependency(ray_start_regular_shared, lerobot_dataset):

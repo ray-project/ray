@@ -356,6 +356,32 @@ def _non_camera_features(features: dict) -> Dict[str, tuple]:
     }
 
 
+def _shared_layout(meta: "LeRobotDatasetMetadata") -> Dict[str, Any]:
+    """What roots read together must agree on to produce the same rows."""
+    return {
+        "video_keys": sorted(meta.video_keys),
+        "image_keys": sorted(meta.image_keys),
+        "fps": meta.fps,
+        "Feature": _non_camera_features(meta.features),
+    }
+
+
+def _check_same_layout(
+    first_root: Union[str, Path],
+    first_layout: Dict[str, Any],
+    root: Union[str, Path],
+    meta: "LeRobotDatasetMetadata",
+) -> None:
+    """Raise if ``root`` can't be read together with the first root."""
+    layout = _shared_layout(meta)
+    for name, expected in first_layout.items():
+        if layout[name] != expected:
+            raise ValueError(
+                f"{name} mismatch: {str(first_root)!r} has {expected} but "
+                f"{str(root)!r} has {layout[name]}"
+            )
+
+
 def _delta_targets(
     global_index, episode_from, episode_to, steps
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -539,6 +565,12 @@ def _load_lerobot_metadata(
             f"No LeRobot dataset found at {root_uri!r}: meta/info.json is missing. "
             "Make sure the path points to the dataset root."
         )
+    # A recording stopped before its first episode has no other metadata files.
+    # lerobot would look for them on the Hugging Face Hub.
+    with fs.open(f"{fs_root}/meta/info.json", "rb") as f:
+        total_episodes = json.load(f).get("total_episodes")
+    if total_episodes == 0:
+        raise ValueError(f"The LeRobot dataset at {root_uri!r} has no episodes.")
 
     # repo_id is decorative for read-only use (error messages / HF Hub fallback
     # target); we pass the root itself so any fallback fails clearly.
@@ -1638,34 +1670,10 @@ class LeRobotDatasource(Datasource):
         if any(m.image_keys for m in self.original_metas):
             _check_import(self, module="PIL", package="pillow")
 
-        if len(self.original_metas) > 1:
-            ref = self.original_metas[0]
-            ref_feats = _non_camera_features(ref.features)
-            for m in self.original_metas[1:]:
-                if sorted(m.video_keys) != sorted(ref.video_keys):
-                    raise ValueError(
-                        f"video_keys mismatch: {ref.root!r} has "
-                        f"{ref.video_keys} but {m.root!r} has {m.video_keys}"
-                    )
-                if sorted(getattr(m, "image_keys", []) or []) != sorted(
-                    getattr(ref, "image_keys", []) or []
-                ):
-                    raise ValueError(
-                        f"image_keys mismatch: {ref.root!r} has "
-                        f"{ref.image_keys} but {m.root!r} has {m.image_keys}"
-                    )
-                if m.fps != ref.fps:
-                    raise ValueError(
-                        f"fps mismatch: {ref.root!r} has {ref.fps} "
-                        f"but {m.root!r} has {m.fps}"
-                    )
-                m_feats = _non_camera_features(m.features)
-                if m_feats != ref_feats:
-                    raise ValueError(
-                        f"Feature mismatch: {ref.root!r} has "
-                        f"{sorted(ref_feats.items())} but {m.root!r} has "
-                        f"{sorted(m_feats.items())}"
-                    )
+        for r, meta in zip(roots[1:], self.original_metas[1:]):
+            _check_same_layout(
+                roots[0], _shared_layout(self.original_metas[0]), r, meta
+            )
 
         if episodes is not None:
             self._apply_episodes_filter(episodes)
@@ -1962,6 +1970,8 @@ class LeRobotDatasource(Datasource):
 
 def _read_lerobot_datasets(
     chunk: List[Tuple[int, str]],
+    first_root: str,
+    first_layout: Dict[str, Any],
     episodes: Optional[List[int]],
     filesystem: Optional["pyarrow.fs.FileSystem | fsspec.AbstractFileSystem"],
     storage_options: Dict[str, Any],
@@ -1978,12 +1988,13 @@ def _read_lerobot_datasets(
     attributed to their source dataset.
 
     For each root this resolves the metadata on the worker
-    (:func:`_resolve_root`), coalesces episodes into file-group row ranges (the
-    same base partitioning the ``"file"`` granularity uses within a dataset),
-    and streams decoded Arrow batches by reusing :func:`_read_lerobot_segment`.
+    (:func:`_resolve_root`), checks it against the first root's, coalesces
+    episodes into file-group row ranges (the same base partitioning the
+    ``"file"`` granularity uses within a dataset), and streams decoded Arrow
+    batches by reusing :func:`_read_lerobot_segment`.
     """
     for dataset_index, root in chunk:
-        built_root, built_episodes, _meta = _resolve_root(
+        built_root, built_episodes, meta = _resolve_root(
             root,
             filesystem,
             storage_options,
@@ -1991,6 +2002,7 @@ def _read_lerobot_datasets(
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
         )
+        _check_same_layout(first_root, first_layout, root, meta)
 
         # ``episodes`` is a per-root read-time pushdown. Unlike the "file" and
         # "episode" granularities we can't raise on an episode absent from
@@ -2038,7 +2050,8 @@ class LeRobotPerDatasetDatasource(Datasource):
     root must be homogeneous with the first (same ``video_keys`` /
     ``image_keys`` / ``fps`` / non-camera features); unlike the ``"file"`` and
     ``"episode"`` granularities this is *not* pre-checked on the driver -- a
-    divergent dataset surfaces as a schema-inconsistent block at read time.
+    divergent dataset fails the read task that reads it, with a ``ValueError``
+    naming the dataset.
 
     Args:
         root: Path or URI to the dataset root (local, ``gs://``, ``s3://``), or a
@@ -2114,7 +2127,7 @@ class LeRobotPerDatasetDatasource(Datasource):
         # Resolve ONLY the first root, purely for a representative output schema
         # (all roots are contractually homogeneous). No per-root bundles, no
         # O(N) homogeneity check, no ray.put fan-out -- that is the whole point.
-        first_root, _first_episodes, _meta = _resolve_root(
+        first_root, _first_episodes, meta = _resolve_root(
             self._roots[0],
             filesystem,
             self._storage_options,
@@ -2123,6 +2136,7 @@ class LeRobotPerDatasetDatasource(Datasource):
             delta_tolerance_s=self._delta_tolerance_s,
         )
         self._schema: pa.Schema = first_root.schema
+        self._first_layout = _shared_layout(meta)
 
         # Import checks driven by the first root's camera kinds. All roots are
         # assumed to have the same requirements.
@@ -2178,6 +2192,8 @@ class LeRobotPerDatasetDatasource(Datasource):
             read_fn = functools.partial(
                 _read_lerobot_datasets,
                 chunk,
+                self._roots[0],
+                self._first_layout,
                 self._episodes,
                 self._filesystem,
                 self._storage_options,

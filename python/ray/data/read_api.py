@@ -4178,7 +4178,8 @@ def read_lerobot(
             exceed the number of datasets. All roots must be homogeneous with
             the first (same ``video_keys`` / ``image_keys`` / ``fps`` /
             non-camera features); unlike the other granularities this is not
-            pre-checked on the driver.
+            pre-checked on the driver. A root that isn't fails the read task that
+            reads it, with an error naming the root.
         filesystem: Filesystem for reading metadata and parquet. A pyarrow
             ``FileSystem`` (wrapped internally with ``ArrowFSWrapper``) or an
             fsspec ``AbstractFileSystem``. By default it is selected from the URI
