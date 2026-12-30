@@ -47,6 +47,7 @@ class _PipelineCheckingTransport(TensorTransportManager):
 
     call_log: List = []
     fail_on_wait: set = set()
+    wait_error: type = RuntimeError
     wait_delay: float = 0
     deleted_requests: set = set()
     cleanup_should_fail = False
@@ -90,7 +91,7 @@ class _PipelineCheckingTransport(TensorTransportManager):
             time.sleep(self.__class__.wait_delay)
         self.__class__.call_log.append(("wait", fetch_request.obj_id))
         if fetch_request.obj_id in self.__class__.fail_on_wait:
-            raise RuntimeError(f"wait failed for {fetch_request.obj_id}")
+            raise self.__class__.wait_error(f"wait failed for {fetch_request.obj_id}")
         return fetch_request.tensors
 
     def recv_multiple_tensors(self, obj_id, meta, comm_meta, target_buffers=None):
@@ -173,6 +174,7 @@ def clear_call_log():
     """Reset the pipeline transport's call log and error config before each test."""
     _PipelineCheckingTransport.call_log.clear()
     _PipelineCheckingTransport.fail_on_wait.clear()
+    _PipelineCheckingTransport.wait_error = RuntimeError
     _PipelineCheckingTransport.wait_delay = 0
     _PipelineCheckingTransport.deleted_requests.clear()
     _PipelineCheckingTransport.cleanup_should_fail = False
@@ -340,6 +342,30 @@ def test_fetch_requests_deleted_on_exception():
         f"All FetchRequests must be GCed even if one fails; "
         f"deleted={_PipelineCheckingTransport.deleted_requests}"
     )
+
+
+@pytest.mark.parametrize(
+    "wait_error, raised, released",
+    [
+        # The transport releases a request that fails, so only its siblings are left.
+        (RuntimeError, RuntimeError, {"obj1", "obj2"}),
+        (TimeoutError, GetTimeoutError, {"obj1", "obj2", "obj3"}),
+    ],
+)
+def test_fetch_requests_deleted_while_handling_the_error(wait_error, raised, released):
+    """A retry in an ``except`` block doesn't compete with the failed requests."""
+    object_ids = ["obj1", "obj2", "obj3"]
+    manager = _build_manager(object_ids)
+    # Requests are waited on from last to first.
+    _PipelineCheckingTransport.fail_on_wait.add("obj3")
+    _PipelineCheckingTransport.wait_error = wait_error
+
+    # exc_info holds the traceback, as an ``except`` block does.
+    with pytest.raises(raised) as exc_info:
+        manager.fetch_and_get_rdt_objects(object_ids, timeout=10)
+
+    assert _PipelineCheckingTransport.deleted_requests == released
+    del exc_info
 
 
 def test_object_fetch_timed_out_error():
