@@ -34,7 +34,16 @@ reader has to keep it.
 
 - **Pruning is conservative.** A file, row group, or stripe is skipped only
   when its metadata *proves* no row can match. Missing, partial, or unusable
-  statistics mean the piece is read, never skipped.
+  statistics mean the piece is read, never skipped. The same goes for
+  answering `count()`, `min()` or `max()` from metadata: read the piece unless
+  the metadata proves the answer.
+- **A pushed filter keeps exactly the rows Ray's own filter keeps.** PyArrow and
+  other libraries can treat nulls, NaN, columns missing from a file, and
+  literals cast to the column's type differently. Leave the part of the filter
+  that could differ to Ray.
+- **Pruning works on Arrow arrays, not Python objects.** One call can cover a
+  million files or a filter with thousands of `is_in` values, and Python's
+  `date` and `datetime` can't hold every value a file can.
 - **A new pushdown never disables or weakens an existing one.** Adding
   `SupportsLimitPushdown` to a scanner that already prunes columns must not
   drop the column pruning, and `push_*` methods return a scanner that still
@@ -58,12 +67,15 @@ reader has to keep it.
   row count and is a behavior change, not a cleanup.
 - An indexer that reads per-file metadata yields manifest rows as it goes
   rather than collecting them all, and stops once a pushed limit is
-  satisfied.
+  satisfied. Anything it holds across files has a fixed cap, because `ListFiles`
+  doesn't request memory for it.
 - Listing propagates file sizes and metadata downstream so readers and
   scanners don't re-stat files — no per-file HEAD request on open.
 - Read tasks are sized by **peak decoded memory**, not bytes on disk. A size
   that can't be known is `None`, not `0`; `0` reads as "free" to the
-  partitioner and packs unbounded work into one task.
+  partitioner and packs unbounded work into one task. A size estimated from
+  sampled files is a rate applied to each file's own row count, with fixed
+  per-file costs kept out of the rate.
 - `FilePartitioner` (how manifest rows are regrouped into read tasks) and
   partition *columns* (hive-style directory partitioning) are separate
   concerns — don't conflate them in one change. Hive-style and unpartitioned

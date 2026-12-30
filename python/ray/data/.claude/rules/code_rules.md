@@ -7,7 +7,8 @@ paths:
 ## Design
 - **Fix a bug in the shared code every caller uses,** not only in the caller
   that showed it, and look for other paths that do the same thing.
-- **The design is modular and extensible and doesn't repeat logic.**
+- **The design is modular and extensible and doesn't repeat logic.** Look for
+  an existing helper, constant or type before writing one.
 - **Prefer overriding a method in the subclass to special-casing the subclass
   in shared code.**
 - **Clearly justify every new function or class.**
@@ -31,10 +32,12 @@ paths:
 - **Pass arguments by name; new parameters go last.**
 
 ## Names and types
-- **One concept, one name.**
+- **One concept, one name, one meaning.** The name says in plain words what it
+  holds, with the unit (`file_size_bytes`, not `size`).
 - **Every magic number is a named constant** with a comment saying why that
   value.
 - **No `Any` when the real type is importable.**
+- **A fixed set of states is an `Enum`,** not strings or `None`.
 - **Return a dataclass or `NamedTuple`, not a bare tuple,** from public or
   widely used functions.
 
@@ -43,10 +46,13 @@ paths:
   how it's built and which design choices it makes: enough to build something
   similar without reading the code. Where data flows through it, add an ASCII
   diagram.
-- **Comment only non-trivial code,** saying why in one sentence.
-- **Comments and docstrings stay true,** including ones outside the diff that
-  describe the old behavior.
-- **New classes and non-obvious methods get a docstring.**
+- **Comment only non-trivial code,** saying why in one plain sentence. Code that
+  rewrites or derives a value also gets a short example (`x + 1 == 2` becomes
+  `x == 1`).
+- **Comments, docstrings and the PR description stay true,** including comments
+  outside the diff that describe the old behavior and a description written
+  before the design changed.
+- **Every new class and function gets a docstring,** at least one line.
 - **A workaround gets a TODO naming the version that removes it.**
 
 ## Performance and memory
