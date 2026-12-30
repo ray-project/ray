@@ -943,7 +943,14 @@ def test_streaming_train_test_split_hash(ray_start_regular_shared_2_cpus):
         (pa.array(range(10)), [2, 4, 6]),
         (pa.array(np.arange(10) / 10, type=pa.float32()), [2, 5]),
         (pa.array([f"ep{i}" for i in range(10)]), [0, 4, 5, 6, 8, 9]),
-        (pa.array([{"rec": "a", "ep": i} for i in range(10)]), [0, 3, 4, 5, 7, 8]),
+        (
+            # Older Arrow versions infer another field order, which changes the hash.
+            pa.array(
+                [{"rec": "a", "ep": i} for i in range(10)],
+                type=pa.struct([("rec", pa.string()), ("ep", pa.int64())]),
+            ),
+            [0, 3, 4, 5, 7, 8],
+        ),
     ],
     ids=["int", "float32", "string", "struct"],
 )
