@@ -89,6 +89,9 @@ from ray.data._internal.experimental.execution.sizer.op_status import (
     Held,
     OpStatusMachine,
 )
+from ray.data._internal.experimental.execution.sizer.operator_ordering import (
+    scarcity_tier,
+)
 from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
     upscale_ceiling,
 )
@@ -134,8 +137,7 @@ _WASTED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
 _CONSUMER_STARVED_MAX = 0.05
 
 # The order the ledger places each rule's request in (lower first).
-# Bottlenecks are further ordered by severity, and every rank by the tick's op
-# order.
+# ``priority`` in ``SizingPolicy.decide`` orders the ops within a rank.
 _RULE_RANK = {
     # Upscales first, so every upscale's shortfall is known before any
     # downscale.
@@ -206,7 +208,8 @@ class SizingPolicy:
            (``ConstraintAwareCapacityLedger.make_room``). Its actors have
            queued work, so removing them when no op needs the room only
            costs drains, and they are needed again once the consumer speeds
-           up. Every upscale's ``unmet`` part is known by then. Blocked ops share the room still needed, so two of
+           up. The least scarce op goes first.
+           Every upscale's ``unmet`` part is known by then. Blocked ops share the room still needed, so two of
            them do not both make the same room. Its request names the nodes
            to remove actors from, where the room helps. It waits until the allocation
            has not changed for ``SIZER_ALLOCATION_SETTLE_S``: while the cluster
@@ -235,18 +238,42 @@ class SizingPolicy:
             else {}
         )
 
-        def priority(op: "ExperimentalActorPoolMapOperator") -> Tuple[int, float, int]:
-            """During each tick, an operator has to compete with other operators
-            for resources. This function returns the priority rank for which operator
-            gets higher scheduling priority. A lower value is a higher priority.
-            The rank tuple is defined as:
-
-                1. Type of action (See `_RULE_RANK`)
-                2. How severe of a bottleneck it is
-                3. Index in topological order.
-
-            """
-            return (_RULE_RANK[wanted[op].rule], -severity.get(op, 0.0), order[op])
+        def priority(op: "ExperimentalActorPoolMapOperator") -> Tuple[float, ...]:
+            """Return the order in which ops get their requests placed (lower
+            first). Ops compete for the same room, so the order decides who gets
+            it, or who gives it up."""
+            rule = wanted[op].rule
+            if rule is OpRule.DOWNSCALE_BLOCKED:
+                assert ctx.bottleneck_snapshot is not None, f"{op.name}: no snapshot"
+                blocked = blocked_by_full_consumer_share(
+                    op=op,
+                    snapshot=ctx.bottleneck_snapshot,
+                    next_ops=self._profiles.next_ops,
+                )
+                # Case 1: a blocked op gives up room. It is never a named
+                # bottleneck, so it has no severity.
+                return (
+                    # 1. The type of action.
+                    _RULE_RANK[rule],
+                    # 2. The least scarce tier: a CPU actor is easier to place
+                    #    again than a GPU actor. This goes before the blocked
+                    #    share, which is noisy.
+                    -scarcity_tier(op),
+                    # 3. The op blocked the most.
+                    -blocked,
+                    # 4. The last op in the tick's op order: the furthest
+                    #    upstream, if the ops can run on as many nodes.
+                    -order[op],
+                )
+            # Case 2: any other rule.
+            return (
+                # 1. The type of action.
+                _RULE_RANK[rule],
+                # 2. The most severe bottleneck. 0 if the op isn't one.
+                -severity.get(op, 0.0),
+                # 3. The first op in the tick's op order: the scarcest.
+                order[op],
+            )
 
         decisions: OpDecisions = {
             op: self._fit_to_ledger(op=op, decision=wanted[op], ctx=ctx)
