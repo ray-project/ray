@@ -482,7 +482,7 @@ def _validate_bundles(bundles: List[Dict[str, float]]):
             "Got empty list instead."
         )
 
-    for bundle in bundles:
+    for index, bundle in enumerate(bundles):
         if (
             not isinstance(bundle, dict)
             or not all(isinstance(k, str) for k in bundle.keys())
@@ -493,6 +493,14 @@ def _validate_bundles(bundles: List[Dict[str, float]]):
                 "resource dictionaries. For example: "
                 '`[{"CPU": 1.0}, {"GPU": 1.0}]`.'
             )
+
+        for resource, quantity in bundle.items():
+            # NaN fails this comparison too.
+            if not 0 <= quantity < float("inf"):
+                raise ValueError(
+                    f"Bundle {index} asks for {quantity} of resource {resource!r}. "
+                    "Resource quantities must be finite and may not be negative."
+                )
 
         if len(bundle) == 0 or all(
             resource_value == 0 for resource_value in bundle.values()
