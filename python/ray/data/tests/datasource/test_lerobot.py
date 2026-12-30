@@ -1581,7 +1581,7 @@ def test_read_lerobot_decodes_image_windows_per_batch(
 ):
     """A windowed image camera is decoded batch by batch, so a read that stops
     early leaves the rest of the data file encoded. Windows still reach the rows
-    of neighboring batches."""
+    of neighboring batches, without decoding an image twice."""
     from PIL import Image
 
     from ray.data.datasource import LeRobotDatasource
@@ -1605,7 +1605,9 @@ def test_read_lerobot_decodes_image_windows_per_batch(
     assert sum(block.num_rows for block in task()) == 2
     assert len(opened) <= 5
 
+    opened.clear()
     rows = _run_read_tasks(source, 1).to_pylist()
+    assert len(opened) == 15
     # Fixture: every pixel of frame i is i, and episodes are 5 frames long.
     windows = [np.unique(row["observation.image"][k]) for row in rows for k in (0, 1)]
     expected = [j for i in range(15) for j in (max(i - 1, i // 5 * 5), i)]

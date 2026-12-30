@@ -888,6 +888,10 @@ class _DeltaSegment(NamedTuple):
     ``index`` column. Whole-segment (not per-batch) because a window near a batch
     edge reaches adjacent rows; each batch decodes only the rows it reaches."""
 
+    decoded_images: Dict[str, Dict[int, np.ndarray]]
+    """Per camera in ``images``, the decoded rows that the last batch's windows
+    reached, by position. The next batch's first windows reach some of them too."""
+
 
 def _read_lerobot_segment(
     root: _LeRobotRoot,
@@ -1076,6 +1080,7 @@ def _prepare_delta_segment(
         pad_order=pad_order,
         tabular_base=tabular_base,
         images=full.select(["index", *delta_image_keys]),
+        decoded_images={image_key: {} for image_key in delta_image_keys},
     )
 
 
@@ -1163,16 +1168,21 @@ def _build_delta_batch(
         if name in image_set:
             if name in delta_steps:
                 positions, pad = _targets_for(tuple(delta_steps[name]))
-                # Windows overlap: decode each row they reach once.
+                # Windows overlap: decode each row they reach once, and not again
+                # if the last batch did.
                 rows, slots = np.unique(positions, return_inverse=True)
-                frames = _decode_image_frames(
-                    root, delta_segment.images.take(rows), keys=[name]
-                )[name]
+                decoded = delta_segment.decoded_images[name]
+                new_rows = rows[~np.isin(rows, list(decoded))]
+                encoded = delta_segment.images.select(["index", name]).take(new_rows)
+                new_frames = _decode_image_frames(root, encoded, keys=[name])[name]
+                decoded = {**decoded, **dict(zip(new_rows.tolist(), new_frames))}
+                decoded = {row: decoded[row] for row in rows.tolist()}
+                delta_segment.decoded_images[name] = decoded
+                # Gathered from one array, the windows are contiguous in memory,
+                # so from_numpy doesn't copy them.
+                frames = np.stack(list(decoded.values()))
                 columns[name] = ArrowVariableShapedTensorArray.from_numpy(
-                    [
-                        np.stack([frames[slot] for slot in window])
-                        for window in slots.reshape(positions.shape)
-                    ]
+                    list(frames[slots.reshape(positions.shape)])
                 )
                 pad_buffers[name] = list(pad)
             else:
