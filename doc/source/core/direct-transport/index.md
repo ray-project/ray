@@ -281,6 +281,7 @@ The CUDA IPC transport has the following requirements:
 
 * Ray must assign the same GPU on the same node to both actors, and `CUDA_VISIBLE_DEVICES` must keep the value that Ray sets. Otherwise, the receiving task raises a `ValueError`.
 * All tensors in one object must be on the same GPU.
+* The receiver waits only for work on the CUDA stream that's current when the sender's method returns. If you write the tensor on another stream, call `torch.cuda.current_stream().wait_stream(<stream>)` before you return it. Otherwise, the receiver can read the tensor before it's written.
 * You can't receive into existing tensors with `ray.experimental.set_target_for_ref`.
 
 To read the tensor from a process that Ray assigned a different GPU or no GPU, such as the driver, set `_use_object_store` in {func}`ray.get <ray.get>`:
