@@ -5,6 +5,7 @@ from collections import defaultdict
 from typing import Collection, DefaultDict, List, Optional, Union
 
 import gymnasium as gym
+from gymnasium.vector import AutoresetMode
 from gymnasium.wrappers.vector import DictInfoToList
 
 import ray
@@ -740,6 +741,16 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                 **env_config,
             )
         )
+
+        # `_sample()` expects the reset observation of a done sub-env from the next
+        # `step()`. With any other mode, it would mix up consecutive episodes.
+        autoreset_mode = self.env.metadata.get("autoreset_mode")
+        if autoreset_mode in (AutoresetMode.SAME_STEP, AutoresetMode.DISABLED):
+            raise ValueError(
+                f"RLlib doesn't support vector envs with `{autoreset_mode}`, but "
+                f"{self.env.unwrapped} uses it! Create the env with "
+                "`AutoresetMode.NEXT_STEP` instead."
+            )
 
         self.num_envs: int = self.env.num_envs
         assert self.num_envs == self.config.num_envs_per_env_runner
