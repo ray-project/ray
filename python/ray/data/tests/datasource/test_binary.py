@@ -7,6 +7,7 @@ import snappy
 
 import ray
 from ray.data._internal.logical.operators import ReadFiles
+from ray.data._internal.util import MiB
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
@@ -158,10 +159,16 @@ def test_read_binary_files_input_files(
     [(data_file, data), (no_ranges_file, no_ranges_data)],
     ids=["no-size", "no-ranges"],
 )
-def test_read_binary_files_http(ray_start_regular_shared, http_server, url, expected):
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_binary_files_http(
+    ray_start_regular_shared, http_server, restore_data_context, url, expected
+):
     """``no-size``: the server sends no ``Content-Length``, so the file can't
-    be opened for random access. ``no-ranges``: the server sends the size but
-    ignores range requests."""
+    be opened for random access and is read as a stream. ``no-ranges``: the
+    server sends the size but ignores range requests, and the file is larger
+    than the stream buffer, so only a random-access read gets it."""
+    restore_data_context.streaming_read_buffer_size = 1 * MiB
+
     ds = ray.data.read_binary_files(url)
 
     assert extract_values("bytes", ds.take_all()) == [expected]
