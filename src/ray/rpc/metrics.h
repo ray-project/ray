@@ -77,9 +77,10 @@ inline ray::stats::Count GetGrpcClientReqFailedCounterMetric() {
       /*tag_keys=*/{"Method"});
 }
 
-/// Keep the name in sync with NODE_LEVEL_AGGREGATED_METRICS in
-/// python/ray/_private/telemetry/metric_cardinality.py, which aggregates it across all
-/// processes on a node.
+/// Keep the name and the DestinationNodeIp tag in sync with
+/// NODE_LEVEL_AGGREGATED_METRICS and DESTINATION_NODE_IP_TAG_KEY in
+/// python/ray/_private/telemetry/metric_cardinality.py, which by default aggregates the
+/// metric across all processes on a node and across destination nodes.
 inline ray::stats::BucketHistogramMetric GetGrpcClientNetworkLatencyMsHistogramMetric() {
   return ray::stats::BucketHistogramMetric(
       /*name=*/"grpc_client_network_latency_ms",

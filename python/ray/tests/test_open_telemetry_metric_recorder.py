@@ -23,7 +23,10 @@ from prometheus_client import generate_latest
 from prometheus_client.core import REGISTRY
 
 from ray._private.metrics_agent import Counter, Gauge, Record
-from ray._private.telemetry import open_telemetry_metric_recorder
+from ray._private.telemetry import (
+    metric_cardinality,
+    open_telemetry_metric_recorder,
+)
 from ray._private.telemetry.aggregated_histogram import _PrometheusMetricReader
 from ray._private.telemetry.metric_types import MetricType
 from ray._private.telemetry.open_telemetry_metric_recorder import (
@@ -450,37 +453,86 @@ def test_record_histogram_aggregated_batch(
     mock_logger_warning.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "cardinality_level, expected_series",
+    [
+        # Neither the process nor the destination node adds series.
+        ("recommended", {(): (3, 7.5)}),
+        ("low", {(): (3, 7.5)}),
+        # Every label is kept: one series per process and destination node.
+        (
+            "legacy",
+            {
+                ("raylet", "", "10.0.0.2"): (1, 0.5),
+                ("core_worker", "abc", "10.0.0.2"): (1, 5.0),
+                ("core_worker", "abc", "10.0.0.3"): (1, 2.0),
+            },
+        ),
+    ],
+)
 @patch("opentelemetry.metrics.set_meter_provider")
 @patch("opentelemetry.metrics.get_meter")
 def test_record_histogram_aggregated_batch_node_level_aggregation(
-    mock_get_meter, mock_set_meter_provider
+    mock_get_meter,
+    mock_set_meter_provider,
+    cardinality_level,
+    expected_series,
+    monkeypatch,
 ):
-    """Node level aggregated metrics drop the per-process labels, so data points from
-    different processes on the node are added to the same series."""
-    node_tags = {"NodeAddress": "10.0.0.1", "DestinationNodeIp": "10.0.0.2"}
+    """Node level aggregated metrics drop the per-process labels and the destination
+    node unless the cardinality level is legacy. Data points that differ only in dropped
+    labels are added to the same series."""
+    monkeypatch.setattr(
+        metric_cardinality, "RAY_METRIC_CARDINALITY_LEVEL", cardinality_level
+    )
+    # Both are caches, computed for the level the process started with.
+    monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", None)
+    monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
+
+    source_tags = {"NodeAddress": "10.0.0.1"}
+    raylet_tags = {**source_tags, "Component": "raylet", "WorkerId": ""}
+    worker_tags = {**source_tags, "Component": "core_worker", "WorkerId": "abc"}
     with _served_recorder() as recorder:
         recorder.record_histogram_aggregated_batch(
             "grpc_client_network_latency_ms",
             "Test Histogram",
             [
                 _histogram_dp(
-                    {**node_tags, "Component": "raylet", "WorkerId": ""},
+                    {**raylet_tags, "DestinationNodeIp": "10.0.0.2"},
                     [1, 0, 0],
                     0.5,
                     bounds=(1.0, 10.0),
                 ),
                 _histogram_dp(
-                    {**node_tags, "Component": "core_worker", "WorkerId": "abc"},
+                    {**worker_tags, "DestinationNodeIp": "10.0.0.2"},
                     [0, 1, 0],
                     5.0,
+                    bounds=(1.0, 10.0),
+                ),
+                _histogram_dp(
+                    {**worker_tags, "DestinationNodeIp": "10.0.0.3"},
+                    [0, 1, 0],
+                    2.0,
                     bounds=(1.0, 10.0),
                 ),
             ],
         )
 
         name = "ray_grpc_client_network_latency_ms"
-        assert _sample_value_without_otel_scope_labels(f"{name}_count", node_tags) == 2
-        assert _sample_value_without_otel_scope_labels(f"{name}_sum", node_tags) == 5.5
+        (family,) = _families(name)
+        count_samples = [s for s in family.samples if s.name == f"{name}_count"]
+        assert len(count_samples) == len(expected_series)
+        for label_values, (count, total) in expected_series.items():
+            tags = {
+                **source_tags,
+                **dict(
+                    zip(("Component", "WorkerId", "DestinationNodeIp"), label_values)
+                ),
+            }
+            assert (
+                _sample_value_without_otel_scope_labels(f"{name}_count", tags) == count
+            )
+            assert _sample_value_without_otel_scope_labels(f"{name}_sum", tags) == total
 
 
 @patch("opentelemetry.metrics.set_meter_provider")

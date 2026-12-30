@@ -10,8 +10,11 @@ WORKER_ID_TAG_KEY = "WorkerId"
 TASK_OR_ACTOR_NAME_TAG_KEY = "Name"
 # Keep in sync with the ComponentKey in src/ray/stats/tag_defs.cc
 COMPONENT_TAG_KEY = "Component"
-# Metrics aggregated across all processes on a node. Their per-process labels are
-# always dropped, regardless of the cardinality level.
+# Keep in sync with GetGrpcClientNetworkLatencyMsHistogramMetric in
+# src/ray/rpc/metrics.h
+DESTINATION_NODE_IP_TAG_KEY = "DestinationNodeIp"
+# High-cardinality metrics aggregated across all processes on a node. Unless the
+# cardinality level is legacy, their cardinality labels are dropped.
 NODE_LEVEL_AGGREGATED_METRICS: List[str] = [
     # Keep in sync with GetGrpcClientNetworkLatencyMsHistogramMetric in
     # src/ray/rpc/metrics.h.
@@ -42,7 +45,8 @@ class MetricCardinality(str, Enum):
     - LEGACY: Keep all labels. This was the default behavior before `recommended`.
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
-    behavior. Currently, this includes the following labels: WorkerId
+    behavior. Currently, this includes the following labels: WorkerId,
+    and Component and DestinationNodeIp for NODE_LEVEL_AGGREGATED_METRICS
     - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors and
     task retries.
     """
@@ -92,19 +96,13 @@ class MetricCardinality(str, Enum):
         return (
             list(HIGH_CARDINALITY_GAUGE_AGGREGATION.keys())
             + HIGH_CARDINALITY_COUNTER_METRICS
+            + NODE_LEVEL_AGGREGATED_METRICS
         )
 
     @staticmethod
     def get_high_cardinality_labels_to_drop(metric_name: str) -> List[str]:
         """Get the high cardinality labels of the metric."""
         if metric_name in _HIGH_CARDINALITY_LABELS:
-            return _HIGH_CARDINALITY_LABELS[metric_name]
-
-        if metric_name in NODE_LEVEL_AGGREGATED_METRICS:
-            _HIGH_CARDINALITY_LABELS[metric_name] = [
-                WORKER_ID_TAG_KEY,
-                COMPONENT_TAG_KEY,
-            ]
             return _HIGH_CARDINALITY_LABELS[metric_name]
 
         cardinality_level = MetricCardinality.get_cardinality_level()
@@ -122,4 +120,11 @@ class MetricCardinality(str, Enum):
             "task_retry_submissions",
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
+
+        if metric_name in NODE_LEVEL_AGGREGATED_METRICS:
+            _HIGH_CARDINALITY_LABELS[metric_name] += [
+                COMPONENT_TAG_KEY,
+                DESTINATION_NODE_IP_TAG_KEY,
+            ]
+
         return _HIGH_CARDINALITY_LABELS[metric_name]
