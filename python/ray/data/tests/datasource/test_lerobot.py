@@ -1045,6 +1045,18 @@ def test_read_lerobot_per_task_row_limit_bounds_decode(
     assert decoded[0] <= 4, f"decoded {decoded[0]} rows; the read did not stop early"
 
 
+@pytest.mark.parametrize("delta_timestamps", [None, {"action": [0.0, 1 / FPS]}])
+def test_read_lerobot_without_target_max_block_size(
+    ray_start_regular_shared, lerobot_dataset, restore_data_context, delta_timestamps
+):
+    """``target_max_block_size=None`` turns off block splitting."""
+    ray.data.DataContext.get_current().target_max_block_size = None
+    ds = ray.data.read_lerobot(
+        lerobot_dataset, override_num_blocks=1, delta_timestamps=delta_timestamps
+    )
+    assert [len(batch["index"]) for batch in ds.iter_batches(batch_size=None)] == [15]
+
+
 def test_read_lerobot_inconsistent_task_index_raises(
     ray_start_regular_shared, lerobot_dataset
 ):
