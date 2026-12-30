@@ -360,12 +360,12 @@ def test_fetch_requests_deleted_while_handling_the_error(wait_error, raised, rel
     _PipelineCheckingTransport.fail_on_wait.add("obj3")
     _PipelineCheckingTransport.wait_error = wait_error
 
-    # exc_info holds the traceback, as an ``except`` block does.
-    with pytest.raises(raised) as exc_info:
+    try:
         manager.fetch_and_get_rdt_objects(object_ids, timeout=10)
-
-    assert _PipelineCheckingTransport.deleted_requests == released
-    del exc_info
+    except raised:
+        assert _PipelineCheckingTransport.deleted_requests == released
+    else:
+        pytest.fail("the get did not fail")
 
 
 def test_object_fetch_timed_out_error():
