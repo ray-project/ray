@@ -1,4 +1,5 @@
 import logging
+import os
 import uuid
 from typing import Optional
 from unittest.mock import create_autospec
@@ -441,6 +442,35 @@ async def test_pending_checkpoint_management_finalized_checkpoint(tmp_path):
         training_reports[0].checkpoint,
         training_reports[1].checkpoint,
     ]
+
+
+@pytest.mark.asyncio
+async def test_reused_checkpoint_dir_name(tmp_path):
+    """Dropping an old checkpoint keeps its directory while a newer one uses it."""
+    storage_context = StorageContext(
+        storage_path=tmp_path, experiment_dir_name="reused_checkpoint_dir_name"
+    )
+    checkpoint_config = CheckpointConfig(num_to_keep=1)
+    checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    )
+    (old_report,) = create_dummy_training_reports(1, storage_context)
+    same_dir_report, other_dir_report = create_dummy_training_reports(
+        2, storage_context
+    )
+    assert old_report.checkpoint.path == same_dir_report.checkpoint.path
+
+    checkpoint_manager.register_checkpoint(old_report)
+    checkpoint_manager.register_checkpoint(same_dir_report)
+    assert os.path.exists(same_dir_report.checkpoint.path)
+    loaded_checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    )
+    assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
+
+    # The directory is deleted once no kept checkpoint uses it.
+    checkpoint_manager.register_checkpoint(other_dir_report)
+    assert not os.path.exists(same_dir_report.checkpoint.path)
 
 
 def test_update_checkpoints_with_metrics_not_in_checkpoint_results(tmp_path):
