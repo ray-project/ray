@@ -952,7 +952,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         NOTE: ``OUT_OF_MEMORY`` is not included because Ray Core retries those
         tasks on the task backend.
         """
-        return frozenset({TaskFailure.LOST_OBJECT})
+        return frozenset({TaskFailure.LOST})
 
     def _submit_metadata_task(
         self, result_ref: ObjectRef, task_done_callback: Callable[[], None]

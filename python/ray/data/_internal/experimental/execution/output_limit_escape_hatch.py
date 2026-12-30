@@ -54,10 +54,8 @@ def relieve_output_deadlock(
     """Break one deadlock that waiting can't resolve by raising an operator's
     output limit. Returns the relieved operator, or ``None``.
 
-    Withheld-output deadlocks are checked first (``relieve_withheld_deadlock``),
-    then actors whose moved inputs and prebuffered outputs fill their budget
-    (``relieve_undrainable_budget_deadlock``), per actor. Otherwise this looks
-    for a backpressure deadlock: an output-backpressured
+    Withheld-output deadlocks are checked first (``relieve_withheld_deadlock``).
+    Otherwise this looks for a backpressure deadlock: an output-backpressured
     producer that cannot be relieved by waiting (``relieve_backpressure_deadlock``).
     Each operator records its own grant metric, by deadlock kind.
 
@@ -88,10 +86,7 @@ def relieve_output_deadlock(
         if (
             isinstance(op, ExperimentalActorPoolMapOperator)
             and not op.has_completed()
-            and (
-                op.relieve_withheld_deadlock()
-                or op.relieve_undrainable_budget_deadlock()
-            )
+            and op.relieve_withheld_deadlock()
         ):
             return op
 

@@ -195,11 +195,6 @@ class HeadroomReason(str, Enum):
     # (``relieve_withheld_deadlock``). Given back once the actor holds no
     # withheld outputs.
     WITHHELD_DEADLOCK = "withheld_deadlock"
-    # Undrainable-budget deadlock: an actor's moved inputs and prebuffered
-    # outputs fill its budget, which consuming its outputs can't free
-    # (``relieve_undrainable_budget_deadlock``). Given back once the actor has
-    # no tasks in flight, which releases those inputs.
-    UNDRAINABLE_BUDGET = "undrainable_budget"
 
 
 class HeadroomFunding(str, Enum):
@@ -218,7 +213,7 @@ class HeadroomFunding(str, Enum):
 
 @dataclass
 class _HeadroomGrant:
-    """Extra object store budget an escape hatch gave one actor.
+    """Extra output budget an escape hatch gave one actor.
 
     The bytes come from free object store on the actor's node, reserved in
     the ResourceBank so no other grant counts it again, then from unused budget
@@ -271,13 +266,12 @@ class _ExperimentalActorState:
     # Node id of each ready actor
     actor_location: NodeIdStr
 
-    # Per-actor limits on the blocks the actor holds. ``object_store_budget``
-    # is the live cap on the bytes it holds in the object store (its outputs,
-    # plus its tasks' inputs when they are moved): it starts at ``default_object_store_budget`` (below), goes up
+    # Per-actor output backpressure limits. ``max_num_output_bytes`` is the
+    # live cap: it starts at ``default_max_num_output_bytes`` (below), goes up
     # by each escape-hatch grant in ``grants`` and down by what the actor lends
-    # (``lent_bytes``). ``max_num_outputs`` caps the number of outputs.
+    # (``lent_bytes``).
     max_num_outputs: float
-    object_store_budget: float
+    max_num_output_bytes: float
 
     # Per-actor input admission (see
     # ``_ExperimentalActorPool._is_available_for_scheduling``): the actor
@@ -288,15 +282,15 @@ class _ExperimentalActorState:
 
     status: ActorStatus
 
-    # Baseline object store budget derived when the actor became ready: the
+    # Baseline output-bytes cap derived when the actor became ready: the
     # configured ``max_num_output_bytes_per_actor``, else the actor's share of
     # its node's object store. ``release_backpressure_deadlock_headroom`` restores
-    # ``object_store_budget`` to this once a raised cap is no longer needed.
-    default_object_store_budget: float = float("inf")
+    # ``max_num_output_bytes`` to this once a raised cap is no longer needed.
+    default_max_num_output_bytes: float = float("inf")
 
     # Escape-hatch grants this actor holds (see ``_HeadroomGrant``).
     grants: List[_HeadroomGrant] = field(default_factory=list)
-    # Object store budget this actor has lent to other actors on its node.
+    # Output budget this actor has lent to other actors on its node.
     lent_bytes: int = 0
 
 
