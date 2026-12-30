@@ -16,7 +16,7 @@
   clamped into
   [``PER_ACTOR_OBJECT_STORE_MIN_BYTES``, ``PER_ACTOR_OBJECT_STORE_MAX_BYTES``],
   and can be raised at runtime by ``grant_backpressure_deadlock_headroom`` -- the deadlock
-  hatch when every task is blocked on object store budget.
+  hatch when every task is blocked on output budget.
 
   the resource bank is in charge of tracking per-actor object store budgets, but
   the actor pool is in charge of enforcing limits on those budgets + adding additional budgets
@@ -64,10 +64,10 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
     AutoscalingActorConfig,
 )
 from ray.data._internal.execution.execution_flags import (
-    ACTOR_OBJECT_STORE_FRACTION,
-    BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO,
+    BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
     BUDGET_BASED_BLOCK_SIZING,
     DRAIN_STALL_WARN_S,
+    OBJECT_STORE_OUTPUT_FRACTION,
     PENDING_ACTOR_EXPIRY_S,
     PER_ACTOR_OBJECT_STORE_MAX_BYTES,
     PER_ACTOR_OBJECT_STORE_MIN_BYTES,
@@ -239,7 +239,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # map once it has no running actors.
         self._status_counts_by_node: Dict[NodeIdStr, Counter[ActorStatus]] = {}
         self._total_num_tasks_in_flight: int = 0
-        # Running actors (any status) whose object store budget is used up. Kept in
+        # Running actors (any status) whose output budget is used up. Kept in
         # step with each actor's heap entry (``_sync_actor_to_heaps``), so
         # counting them never scans budgets. It's cached here because we check
         # this pretty frequently.
@@ -283,7 +283,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._resource_bank = resource_bank
         # Consuming an actor's output frees its budget, which can make it
         # schedulable again.
-        resource_bank.add_object_consumed_listener(self.on_object_store_usage_changed)
+        resource_bank.add_output_consumed_listener(self.on_output_budget_changed)
 
     def set_inputs_moved(self, inputs_moved: bool) -> None:
         """Set whether this pool's inputs are moved by Ray Core (produced with
@@ -400,7 +400,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         status changes, when its outputs are pulled or consumed, and when an
         escape-hatch grant or loan moves its output limit; each of those
         re-syncs the actor (``on_task_submitted``, ``on_task_completed``,
-        ``on_object_store_usage_changed``, ``_resync_actor``). The prebuffered
+        ``on_output_budget_changed``, ``_resync_actor``). The prebuffered
         estimate also drifts as the op's output statistics change, but only for
         an actor with tasks in flight, so ``refresh_actor_state`` re-syncs
         those every step.
@@ -439,7 +439,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             pulled_blocks = max(0, pulled_blocks - counts.withheld_blocks)
         max_bytes_to_read = max(
             0.0,
-            self.object_store_budget(actor_id=actor_id)
+            self.output_bytes_limit(actor_id=actor_id)
             - pulled_bytes
             - counts.prebuffered_bytes,
         )
@@ -489,9 +489,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ).all_fields_gt(zero)
         return counted, left_out
 
-    def on_object_store_usage_changed(self, actor_id: ActorId) -> None:
+    def on_output_budget_changed(self, actor_id: ActorId) -> None:
         """Re-sync ``actor_id``'s place in the scheduling heaps after its
-        object store budget changed: an output was pulled (budget down), consumed
+        output budget changed: an output was pulled (budget down), consumed
         (budget up), or withheld or released by lineage reconstruction. Ignores
         actors this pool does not run."""
         actor = self._id_to_actor.get(actor_id)
@@ -613,7 +613,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     @override
     def num_output_backpressured_actors(self) -> int:
-        """Serving (IDLE / ACTIVE) actors whose object store budget is used up: the
+        """Serving (IDLE / ACTIVE) actors whose output budget is used up: the
         part of the serving pool that cannot take or finish work until its
         outputs are consumed."""
         return sum(
@@ -625,7 +625,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def num_output_backpressured_active_actors(self) -> int:
         """Actors with tasks in flight, DRAINING ones included (the population
-        of ``num_active_actors``), whose object store budget is used up. Their tasks
+        of ``num_active_actors``), whose output budget is used up. Their tasks
         cannot hand off outputs until those are consumed."""
         return sum(
             1
@@ -763,7 +763,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             assert actor_location is not None
             actor_id = self.get_actor_logical_id(actor)
             # Building the state also derives the actor's per-actor
-            # object store budget from its landing node's capacity. Done inside
+            # output-bytes budget from its landing node's capacity. Done inside
             # this try so a failure there (e.g. the actor landed off-target on
             # a node the bank cannot resolve) is cleaned up exactly like an
             # init failure, rather than leaking pending/committed usage.
@@ -772,7 +772,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._rollback_failed_pending(actor, pending_target_node)
             raise
         self._register_running_actor(actor, state, pending_target_node)
-        # The new actor brings its own object store budget, which replaces the hatch's.
+        # The new actor brings its own output budget, which replaces the hatch's.
         self.release_backpressure_deadlock_headroom()
         self._adopt_orphaned_loans(state)
         # Adopting loans lowers its output limit after the first sync.
@@ -1002,16 +1002,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self, actor_id: ActorId, actor_location: NodeIdStr
     ) -> _ExperimentalActorState:
         """Build the initial state for an actor that just became ready."""
-        default_object_store_budget = self._derive_default_object_store_budget(
+        default_max_num_output_bytes = self._derive_default_max_num_output_bytes(
             actor_location
         )
         # From here on the per-actor caps are concrete: the bytes budget was
         # configured or derived from the node's object store, and the block cap
         # is configured (unbounded only when the pool is built without one).
         assert (
-            math.isfinite(default_object_store_budget)
-            and default_object_store_budget > 0
-        ), f"invalid per-actor object store budget {default_object_store_budget}"
+            math.isfinite(default_max_num_output_bytes)
+            and default_max_num_output_bytes > 0
+        ), f"invalid per-actor output-bytes budget {default_max_num_output_bytes}"
         max_num_outputs = safe_or(self._config.max_num_outputs_per_actor, float("inf"))
         assert max_num_outputs > 0, f"invalid per-actor output cap {max_num_outputs}"
         return _ExperimentalActorState(
@@ -1020,8 +1020,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             num_input_bytes_in_flight=0,
             actor_location=actor_location,
             max_num_outputs=max_num_outputs,
-            object_store_budget=default_object_store_budget,
-            default_object_store_budget=default_object_store_budget,
+            max_num_output_bytes=default_max_num_output_bytes,
+            default_max_num_output_bytes=default_max_num_output_bytes,
             max_tasks_in_flight=self.max_tasks_in_flight_per_actor(),
             # NOTE: We assume any actor that goes from pending to running is IDLE
             status=ActorStatus.IDLE,
@@ -1033,7 +1033,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     ) -> None:
         """Undo a failed pending actor's bookkeeping.
 
-        Actor init failed, or its per-actor object store budget couldn't be derived.
+        Actor init failed, or its per-actor output budget couldn't be derived.
         Clean up the actor from ``_actor_to_id`` (for all exceptions,
         not just RayError) to prevent memory leaks where dead actor handles
         remain, and roll back its pending/committed usage.
@@ -1762,8 +1762,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         return None
 
-    def _derive_default_object_store_budget(self, actor_location: NodeIdStr) -> int:
-        """Derive the per-actor object store budget for an actor on
+    def _derive_default_max_num_output_bytes(self, actor_location: NodeIdStr) -> int:
+        """Derive the per-actor output-bytes budget for an actor on
         ``actor_location``.
 
         Uses an explicit ``max_num_output_bytes_per_actor`` if configured;
@@ -1775,8 +1775,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         res = self.resource_bank.node_capacity(node_id=actor_location)
         per_actor_usage = self._config.per_actor_resource_usage
-        usable_object_store_for_actors = (
-            res.object_store_memory * ACTOR_OBJECT_STORE_FRACTION
+        usable_object_store_for_outputs_only = (
+            res.object_store_memory * OBJECT_STORE_OUTPUT_FRACTION
         )
         # NOTE: Normalize the object-store budget on CPU alone. We deliberately
         # do NOT also normalize on memory/GPU since normalizing across multiple
@@ -1787,7 +1787,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         actor_cpu = per_actor_usage.cpu
         if node_cpu > 0 and actor_cpu > 0:
             obj_store_per_actor = (
-                int(usable_object_store_for_actors * (actor_cpu / node_cpu) / MiB) * MiB
+                int(usable_object_store_for_outputs_only * (actor_cpu / node_cpu) / MiB)
+                * MiB
             )
         else:
             # Default to 0 when node_cpu == 0. This can happen with
@@ -1797,20 +1798,20 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Clamp into the system [MIN, MAX] so high-cpu / low-cpu actors don't
         # get unbounded or tiny budgets. Clamping up to MIN can cause spilling
         # if the node's object store cannot hold the floor.
-        default_object_store_budget = min(
+        default_max_num_output_bytes = min(
             PER_ACTOR_OBJECT_STORE_MAX_BYTES,
             max(PER_ACTOR_OBJECT_STORE_MIN_BYTES, obj_store_per_actor),
         )
-        if default_object_store_budget != obj_store_per_actor and log_once(
-            f"actor_only_object_store_budget_clamped_{id(self)}"
+        if default_max_num_output_bytes != obj_store_per_actor and log_once(
+            f"actor_only_output_bytes_budget_clamped_{id(self)}"
         ):
             logger.warning(
                 f"{self._map_worker_cls_name}: derived per-actor "
-                f"object store budget {memory_string(obj_store_per_actor)} "
+                f"output-bytes budget {memory_string(obj_store_per_actor)} "
                 f"is outside the system range "
                 f"[{memory_string(PER_ACTOR_OBJECT_STORE_MIN_BYTES)}, "
                 f"{memory_string(PER_ACTOR_OBJECT_STORE_MAX_BYTES)}]; "
-                f"clamping to {memory_string(default_object_store_budget)}. "
+                f"clamping to {memory_string(default_max_num_output_bytes)}. "
                 "Clamping up may cause spilling if the node's object store "
                 "cannot hold the floor. Override with "
                 "RAY_DATA_PER_ACTOR_OBJECT_STORE_MIN_BYTES / "
@@ -1818,7 +1819,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 "max_num_output_bytes_per_actor explicitly. Logged once "
                 "per actor pool."
             )
-        return default_object_store_budget
+        return default_max_num_output_bytes
 
     def release_backpressure_deadlock_headroom(self):
         """Give back every grant the output-limit hatch made. Withheld-output
@@ -1835,7 +1836,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Raise output bp caps on the most-constrained actor on ``node_id``.
 
         Picks the actor on the given node with the lowest current
-        ``(object_store_budget, max_num_outputs)`` tuple and grants it
+        ``(max_num_output_bytes, max_num_outputs)`` tuple and grants it
         ``delta_bytes`` / ``delta_outputs`` (see ``grant_output_headroom``).
         The caller has already chosen ``node_id`` based on cluster-wide
         signals; we only need to fan that decision out to a specific actor.
@@ -1857,7 +1858,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         )
         best_state = min(
             candidate_states,
-            key=lambda s: (s.object_store_budget, s.max_num_outputs),
+            key=lambda s: (s.max_num_output_bytes, s.max_num_outputs),
         )
         return (
             self.grant_output_headroom(
@@ -1920,7 +1921,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         lenders = [
             lender
             for lender in self._node_to_actor_states.get(node_id, {}).values()
-            if lender.actor_id != actor_id and math.isfinite(lender.object_store_budget)
+            if lender.actor_id != actor_id
+            and math.isfinite(lender.max_num_output_bytes)
         ]
         unused_by_lender: Dict[ActorId, int] = {}
         for lender in lenders:
@@ -1928,7 +1930,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 actor_id=lender.actor_id
             )
             unused_by_lender[lender.actor_id] = int(
-                lender.object_store_budget
+                lender.max_num_output_bytes
                 - lender_counts.pulled_bytes
                 - lender_counts.prebuffered_bytes
             )
@@ -1955,7 +1957,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             if lender.actor_id not in stuck_peer_ids:
                 lendable_bytes_after_drain += max(
                     0,
-                    int(lender.object_store_budget)
+                    int(lender.max_num_output_bytes)
                     - pinned_bytes_by_peer.get(lender.actor_id, 0)
                     - loan,
                 )
@@ -1990,11 +1992,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             )
         for lender in lenders:
             loan = granted_bytes_by_lender.get(lender.actor_id, 0)
-            lender.object_store_budget -= loan
+            lender.max_num_output_bytes -= loan
             lender.lent_bytes += loan
             if loan:
                 self._resync_actor(lender)
-        state.object_store_budget += grant.num_bytes
+        state.max_num_output_bytes += grant.num_bytes
         state.max_num_outputs += num_outputs
         state.grants.append(grant)
         self._grant_holder_ids.add(state.actor_id)
@@ -2018,7 +2020,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             memory_string(granted_bytes_unbacked),
             actor_id,
             node_id,
-            memory_string(state.object_store_budget),
+            memory_string(state.max_num_output_bytes),
             state.max_num_outputs,
         )
         return grant.num_bytes
@@ -2038,7 +2040,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             if reason_filter is not None and grant.reason is not reason_filter:
                 grants_to_keep.append(grant)
                 continue
-            state.object_store_budget -= grant.num_bytes
+            state.max_num_output_bytes -= grant.num_bytes
             state.max_num_outputs -= grant.num_outputs
             self._return_grant(state.actor_location, grant)
         if len(grants_to_keep) == len(state.grants):
@@ -2085,11 +2087,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         usual."""
         floor = int(
             min(
-                state.default_object_store_budget,
-                self.block_bytes(state.default_object_store_budget),
+                state.default_max_num_output_bytes,
+                self.block_bytes(state.default_max_num_output_bytes),
             )
         )
-        available = int(state.object_store_budget) - floor
+        available = int(state.max_num_output_bytes) - floor
         adopted = 0
         for borrower_id, borrower in sorted(
             self._node_to_actor_states.get(state.actor_location, {}).items()
@@ -2106,7 +2108,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 grant.bytes_by_lender[state.actor_id] = (
                     grant.bytes_by_lender.get(state.actor_id, 0) + take
                 )
-                state.object_store_budget -= take
+                state.max_num_output_bytes -= take
                 state.lent_bytes += take
                 available -= take
                 adopted += take
@@ -2124,18 +2126,18 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 # Unreachable: a leaving lender's loans are orphaned
                 # (``_orphan_loans``). Defensive only.
                 continue
-            lender.object_store_budget += loan
+            lender.max_num_output_bytes += loan
             lender.lent_bytes -= loan
             self._resync_actor(lender)
 
-    def object_store_budget(self, actor_id: ActorId) -> float:
+    def output_bytes_limit(self, actor_id: ActorId) -> float:
         state = self._running_state_by_id.get(actor_id)
         if state is None:
             # The actor was released (killed / died) while one of its data
             # tasks lingers; callers like the output-backpressure path may still
             # ask for its limit -- impose no constraint rather than KeyError.
             return float("inf")
-        return state.object_store_budget
+        return state.max_num_output_bytes
 
     def running_actor_ids(self) -> List[ActorId]:
         """Ray actor ids of running actors, draining ones included."""
@@ -2146,11 +2148,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         budget is ``output_limit``.
 
         Blocks are cut at the operator's target block size, or at
-        ``output_limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO`` if that is smaller
+        ``output_limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO`` if that is smaller
         and ``BUDGET_BASED_BLOCK_SIZING`` is on. With no known target, the
         budget-derived size is the best guess.
         """
-        budget_based = output_limit * BLOCK_SIZE_TO_OBJECT_STORE_BUDGET_RATIO
+        budget_based = output_limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO
         target = self._target_block_size_fn()
         if target is None:
             return budget_based
@@ -2160,7 +2162,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def estimate_bytes_per_output(self, node_id: NodeIdStr) -> float | None:
         """Estimated bytes per output block for the actors on ``node_id``, or
-        None if none of them has a finite object store budget.
+        None if none of them has a finite output-bytes budget.
 
         This is a prediction, not a measurement: the mean ``block_bytes`` over
         the node's actors. Budgets are derived per node (a CPU share of that
@@ -2169,7 +2171,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         total: float = 0.0
         count: int = 0
         for state in self._node_to_actor_states.get(node_id, {}).values():
-            limit = state.object_store_budget
+            limit = state.max_num_output_bytes
             if not math.isfinite(limit):
                 # Unbounded budget (explicit override, or a raised cap):
                 # carries no block-size information, so skip it rather than
