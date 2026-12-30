@@ -20,6 +20,7 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 action=int(t),
                 reward=0.1 * (t + 1),
                 infos={},
+                extra_model_outputs={"action_logp": -0.1 * t},
             )
         eps.is_terminated = np.random.random() > 0.5
         eps.is_truncated = False if eps.is_terminated else np.random.random() > 0.8
@@ -86,27 +87,6 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             == {"3", "4", "5", "6", "7", "8", "9", "G"}
         )
 
-    def test_sample_with_extra_model_outputs(self):
-        """Tests that extra model outputs come from the sampled timestep."""
-        buffer = EpisodeReplayBuffer(capacity=100)
-        buffer.add(
-            SingleAgentEpisode(
-                observations=list(range(11)),
-                actions=list(range(10)),
-                rewards=[1.0] * 10,
-                extra_model_outputs={"action_logp": [-0.1 * t for t in range(10)]},
-                len_lookback_buffer=0,
-            )
-        )
-        sample = buffer.sample(
-            num_items=100,
-            n_step=1,
-            sample_episodes=True,
-            include_extra_model_outputs=True,
-        )
-        for eps in sample:
-            check(eps.get_extra_model_outputs("action_logp", 0), -0.1 * eps.t_started)
-
     def test_episode_replay_buffer_sample_logic(self):
         """Tests whether batches are correctly formed when sampling from the buffer."""
         buffer = EpisodeReplayBuffer(capacity=10000)
@@ -171,7 +151,12 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             buffer.add(episode)
 
         for i in range(1000):
-            sample = buffer.sample(batch_size_B=16, n_step=1, sample_episodes=True)
+            sample = buffer.sample(
+                batch_size_B=16,
+                n_step=1,
+                sample_episodes=True,
+                include_extra_model_outputs=True,
+            )
             check(buffer.get_sampled_timesteps(), 16 * (i + 1))
             for eps in sample:
 
@@ -200,6 +185,9 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 tolerance = 1e-8
                 # Assert that actions correspond to the observations.
                 check(obs, action, atol=tolerance)
+                # Assert that extra model outputs come from the sampled timestep.
+                action_logp = eps.get_extra_model_outputs("action_logp", 0)
+                check(action_logp, -0.1 * action, atol=tolerance)
                 # Assert that next observations are correctly one step after
                 # observations.
                 check(next_obs, obs + 1, atol=tolerance)
