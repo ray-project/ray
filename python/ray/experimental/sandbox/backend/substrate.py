@@ -595,35 +595,6 @@ def _is_aborted(err: BaseException) -> bool:
     return _code_name(err) == "ABORTED"
 
 
-# Errors where ate-env-api rejects ForkEnvironment upfront before creating any
-# copies (so polling DeleteEnvironment on copy_ids would only spin on missing IDs).
-_FORK_REFUSED_CODES = frozenset(
-    {
-        "INVALID_ARGUMENT",
-        "FAILED_PRECONDITION",
-        "PERMISSION_DENIED",
-        "UNAUTHENTICATED",
-        "NOT_FOUND",
-        "UNIMPLEMENTED",
-    }
-)
-_FORK_REFUSED_TYPES = frozenset(
-    {
-        "InvalidArgumentError",
-        "FailedPreconditionError",
-        "PermissionDeniedError",
-        "NotFoundError",
-    }
-)
-
-
-def _is_fork_refused(err: BaseException) -> bool:
-    return (
-        _code_name(err) in _FORK_REFUSED_CODES
-        or type(err).__name__ in _FORK_REFUSED_TYPES
-    )
-
-
 def _validate_worker_selector(selector: Dict[str, str]) -> Dict[str, str]:
     """Validate and shallow-copy a ``worker_selector`` mapping."""
     if not isinstance(selector, dict):
@@ -1760,8 +1731,10 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         ``timeout`` or ``deadline`` (``time.monotonic()``). ``source``, if
         given, returns the ``(env_id, atespace)`` to fork before each attempt.
         """
-        if not isinstance(count, int) or isinstance(count, bool) or not (
-            1 <= count <= _MAX_FORK_COUNT
+        if (
+            not isinstance(count, int)
+            or isinstance(count, bool)
+            or not (1 <= count <= _MAX_FORK_COUNT)
         ):
             raise ValueError(
                 f"count must be an integer between 1 and {_MAX_FORK_COUNT}, got {count!r}"
@@ -1781,6 +1754,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             kwargs: Dict[str, Any] = {"atespace": atespace, "ids": copy_ids}
             if worker_selector is not None:
                 kwargs["worker_selector"] = worker_selector
+            if time.monotonic() >= deadline:
+                raise SandboxTimeoutError(
+                    f"Substrate fork of {env_id} timed out after {budget:.0f}s "
+                    "before issuing ForkEnvironment"
+                )
             try:
                 envs = self._run(
                     self.client.fork(env_id, count, **kwargs),
@@ -1807,11 +1785,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     # Replaced meanwhile: copy the new one, while time is left.
                     if source()[0] != env_id and time.monotonic() < deadline:
                         continue
-                if not (aborted or _is_fork_refused(err)):
-                    # A timeout, lost answer, or ambiguous server error: the
-                    # server may still make the copies (or leave a copy if its
-                    # own rollback delete fails). Client-refused errors fail
-                    # before any copies are created, so skip polling deletes.
+                if not (aborted or _is_not_found(err)):
+                    # A timeout or a lost answer: the server may still make
+                    # the copies. An error answer too: the server undoes a
+                    # failed fork, but a delete that fails there leaves copies.
+                    # So delete them once they exist.
                     self._delete_eventually(copy_ids, atespace)
                 if aborted:
                     raise SandboxError(
@@ -1822,6 +1800,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 raise _map_error(
                     err, SandboxError, f"Substrate fork of {env_id}"
                 ) from err
+            except BaseException:
+                self._delete_eventually(copy_ids, atespace)
+                raise
             ids = [e.id for e in envs]
             if len(ids) != count:
                 to_delete = list(dict.fromkeys([*ids, *copy_ids]))
@@ -2106,8 +2087,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         cpu: Optional[float],
         memory: Optional[Union[str, int, float]],
         workdir: Optional[str],
-        worker_selector: Optional[Dict[str, str]],
-        resume_in_place: bool,
         kwargs: Dict[str, Any],
     ) -> None:
         """Assemble and store independent metadata entries for restored sandboxes."""
@@ -2122,16 +2101,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             base_config["cpu"] = cpu
         if memory is not None:
             base_config["memory"] = memory
-        if not resume_in_place:
-            src_selector = base_config.get("worker_selector")
-            if worker_selector:
-                base_config["worker_selector"] = dict(worker_selector)
-            elif worker_selector is None and self.settings.worker_selector:
-                base_config["worker_selector"] = dict(self.settings.worker_selector)
-            elif src_selector is not None:
-                base_config["worker_selector"] = dict(src_selector)
-            else:
-                base_config["worker_selector"] = None
         # The checkpoint's atespace, where a copy is made too.
         base_config["atespace"] = record.get("atespace") or self.settings.atespace
         for new_id in instance_ids:
@@ -2241,6 +2210,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     f"Substrate checkpoint {checkpoint!r} was used up while it was "
                     f"being copied; deleted the {noun}: {err}"
                 ) from err
+            except BaseException:
+                self._delete_eventually(copies, first_atespace)
+                raise
             if (after["env_id"], after.get("generation")) == (
                 first_record["env_id"],
                 first_record.get("generation"),
@@ -2291,16 +2263,19 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         Returns:
             The restored sandbox's id.
         """
-        checkpoint, timeout, workdir, validated_selector = (
-            self._validate_restore_options(
-                checkpoint_path,
-                cpu=cpu,
-                memory=memory,
-                timeout_seconds=timeout_seconds,
-                worker_selector=worker_selector,
-                resume_in_place=resume_in_place,
-                kwargs=kwargs,
-            )
+        (
+            checkpoint,
+            timeout,
+            workdir,
+            validated_selector,
+        ) = self._validate_restore_options(
+            checkpoint_path,
+            cpu=cpu,
+            memory=memory,
+            timeout_seconds=timeout_seconds,
+            worker_selector=worker_selector,
+            resume_in_place=resume_in_place,
+            kwargs=kwargs,
         )
         if resume_in_place:
             record = self._use_up(checkpoint, _RESUMED)
@@ -2320,8 +2295,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             cpu=cpu,
             memory=memory,
             workdir=workdir,
-            worker_selector=validated_selector,
-            resume_in_place=resume_in_place,
             kwargs=kwargs,
         )
         return new_id
@@ -2359,6 +2332,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 cannot unpin a pinned source).
             **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
                 options ``create`` validates.
+
+        Returns:
+            List of the restored sandboxes' ids.
         """
         del remote
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
@@ -2367,16 +2343,19 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             raise SandboxError(
                 "restore_many_sandboxes does not support resume_in_place=True"
             )
-        checkpoint, timeout, workdir, validated_selector = (
-            self._validate_restore_options(
-                checkpoint_path,
-                cpu=cpu,
-                memory=memory,
-                timeout_seconds=timeout_seconds,
-                worker_selector=worker_selector,
-                resume_in_place=False,
-                kwargs=kwargs,
-            )
+        (
+            checkpoint,
+            timeout,
+            workdir,
+            validated_selector,
+        ) = self._validate_restore_options(
+            checkpoint_path,
+            cpu=cpu,
+            memory=memory,
+            timeout_seconds=timeout_seconds,
+            worker_selector=worker_selector,
+            resume_in_place=False,
+            kwargs=kwargs,
         )
         copies, record = self._copy(
             checkpoint,
@@ -2390,8 +2369,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             cpu=cpu,
             memory=memory,
             workdir=workdir,
-            worker_selector=validated_selector,
-            resume_in_place=False,
             kwargs=kwargs,
         )
         return copies
