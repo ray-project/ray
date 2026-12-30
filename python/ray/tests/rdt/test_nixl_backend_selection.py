@@ -7,6 +7,7 @@ EFA layouts and non-EFA RDMA) and the libfabric version warning.
 """
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -95,6 +96,28 @@ def test_nixl_transport_available_in_process_returns_false_on_init_failure(
 
     monkeypatch.setattr(NixlTensorTransport, "get_nixl_agent", fail_init)
     assert _nixl_transport_available_in_process() is False
+
+
+def test_actor_is_asked_for_nixl_until_it_has_it(monkeypatch):
+    monkeypatch.setattr(ntt.ray, "get", lambda ref: ref)
+
+    def make_actor(actor_id, *answers):
+        ask = MagicMock(side_effect=answers)
+        ray_call = SimpleNamespace(options=lambda **_: SimpleNamespace(remote=ask))
+        return SimpleNamespace(_actor_id=actor_id, __ray_call__=ray_call), ask
+
+    transport = NixlTensorTransport()
+    actor1, ask1 = make_actor("actor1", False, True)
+    actor2, ask2 = make_actor("actor2", True)
+
+    # "No" is asked again, since NIXL can become available. "Yes" is remembered.
+    answers = [transport.actor_has_tensor_transport(actor1) for _ in range(4)]
+    assert answers == [False, True, True, True]
+    assert ask1.call_count == 2
+
+    # The answer is per actor.
+    assert transport.actor_has_tensor_transport(actor2)
+    assert ask2.call_count == 1
 
 
 @pytest.mark.parametrize(

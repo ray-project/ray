@@ -11,7 +11,7 @@ import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 import ray
 from ray._private.ray_constants import (
@@ -290,6 +290,8 @@ class NixlTensorTransport(TensorTransportManager):
         # extract_tensor_transport_metadata. When None, all streams on each
         # device are synchronized instead.
         self._cuda_stream: Optional["torch.cuda.Stream"] = None
+        # IDs of the actors that answered that they have NIXL.
+        self._actor_ids_with_nixl: Set["ray.ActorID"] = set()
 
     def tensor_transport_backend(self) -> str:
         return "NIXL"
@@ -380,17 +382,24 @@ class NixlTensorTransport(TensorTransportManager):
         return agent
 
     def actor_has_tensor_transport(self, actor: "ray.actor.ActorHandle") -> bool:
-        # TODO(dayshah): This is called on a .remote RDT call, so it's quite expensive.
+        # This runs on every .remote() call that uses NIXL, so ask the actor only
+        # until it says yes.
+        if actor._actor_id in self._actor_ids_with_nixl:
+            return True
+
         def __ray_actor_has_tensor_transport__(
             self: "ray.actor.ActorHandle",
         ) -> bool:
             return _nixl_transport_available_in_process()
 
-        return ray.get(
+        available = ray.get(
             actor.__ray_call__.options(concurrency_group="_ray_system").remote(
                 __ray_actor_has_tensor_transport__
             )
         )
+        if available:
+            self._actor_ids_with_nixl.add(actor._actor_id)
+        return available
 
     def extract_tensor_transport_metadata(
         self,
