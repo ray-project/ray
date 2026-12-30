@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Set, Tuple, Union
 
 import ray
+from ray._common.network_utils import build_address
 from ray._private.grpc_utils import init_grpc_channel
 from ray.actor import ActorHandle
 from ray.serve._private.common import (
@@ -293,11 +294,16 @@ class RunningReplica:
     def stub(self):
         """gRPC stub for sending requests to the replica, created on first access."""
         if self._stub is None:
+            # node_ip is None for Java replicas. They get a stub here too
+            # (see _get_replica_wrapper) but never send requests over it.
+            target = build_address(
+                self._replica_info.node_ip or "", self._replica_info.port
+            )
             # Created via the shared helper so that Ray's authentication client
             # interceptors and TLS credentials are applied; a raw insecure
             # channel would be rejected by the replica's authenticated server.
             self._channel = init_grpc_channel(
-                f"{self._replica_info.node_ip}:{self._replica_info.port}",
+                target,
                 options=[
                     (
                         "grpc.max_receive_message_length",
@@ -487,9 +493,12 @@ class ReplicaSelection:
 
     @property
     def address(self) -> str:
-        """Returns the replica address in host:port format."""
+        """Returns the replica address in host:port format.
+
+        An IPv6 host is enclosed in brackets, for example ``[::1]:8000``.
+        """
         if self.port:
-            return f"{self.node_ip}:{self.port}"
+            return build_address(self.node_ip, self.port)
         return self.node_ip
 
     def to_dict(self) -> Dict[str, Any]:
