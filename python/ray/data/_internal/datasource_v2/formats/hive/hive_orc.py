@@ -8,24 +8,23 @@ from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
     read_hive_setting,
 )
 
-ORC_FORMAT = (
+FORMAT = (
     "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
     "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
 )
 _FORCE_POSITIONAL_EVOLUTION = "orc.force.positional.evolution"
 
 
-def has_unsupported_orc_mapping(
+def has_unsupported_mapping(
     properties: Mapping[str, str], file_format: Optional[str]
 ) -> bool:
     """Only ORC tables use the session setting instead of the stored property."""
-    return (
-        file_format != "orc"
-        and properties.get(_FORCE_POSITIONAL_EVOLUTION, "false").lower() != "false"
-    )
+    if file_format == "orc":
+        return False
+    return properties.get(_FORCE_POSITIONAL_EVOLUTION, "false").lower() != "false"
 
 
-def apply_orc_settings(cursor: Any, table: HiveFileTable) -> HiveFileTable:
+def apply_settings(cursor: Any, table: HiveFileTable) -> HiveFileTable:
     """Resolve ORC schema evolution in the session that described the table."""
     value = read_hive_setting(cursor, _FORCE_POSITIONAL_EVOLUTION)
     if value not in ("true", "false"):

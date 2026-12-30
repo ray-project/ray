@@ -34,22 +34,13 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
     _FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT,
     infer_schema_from_files,
 )
+from ray.data._internal.datasource_v2.formats.hive import hive_orc, hive_parquet
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import _connect
 from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
     HiveFileTable,
     normalized_properties,
     parse_describe_formatted,
-)
-from ray.data._internal.datasource_v2.formats.hive.hive_orc import (
-    ORC_FORMAT,
-    apply_orc_settings,
-    has_unsupported_orc_mapping,
-)
-from ray.data._internal.datasource_v2.formats.hive.hive_parquet import (
-    PARQUET_FORMAT,
-    has_unsupported_parquet_mapping,
-    validate_parquet_settings,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
@@ -74,7 +65,7 @@ from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
-_FORMATS = {PARQUET_FORMAT: "parquet", ORC_FORMAT: "orc"}
+_FORMATS = {hive_parquet.FORMAT: "parquet", hive_orc.FORMAT: "orc"}
 
 
 def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
@@ -92,9 +83,9 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         # Each Impyla cursor opens a separate session. Keep the factory's
         # overrides by reading settings on the DESCRIBE cursor.
         if metadata.file_format == "parquet":
-            validate_parquet_settings(cursor)
+            hive_parquet.validate_settings(cursor)
         elif metadata.file_format == "orc":
-            return apply_orc_settings(cursor, metadata)
+            return hive_orc.apply_settings(cursor, metadata)
         return metadata
     finally:
         # A close failure must not mask the metadata lookup's original error.
@@ -119,8 +110,8 @@ def _resolve_file_format(
     )
     # Both namespaces can contain mapping options from a different format.
     if any(
-        has_unsupported_parquet_mapping(properties)
-        or has_unsupported_orc_mapping(properties, file_format)
+        hive_parquet.has_unsupported_mapping(properties)
+        or hive_orc.has_unsupported_mapping(properties, file_format)
         for properties in (table_properties, serde_properties)
     ):
         raise ValueError("Hive direct-read does not support positional column access")

@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyarrow import orc
 
-from ray.data._internal.datasource_v2.formats.hive import hive_direct
+from ray.data._internal.datasource_v2.formats.hive import hive_direct, hive_metadata
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     HiveDirectDatasource,
@@ -16,9 +16,6 @@ from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     _parse_file_table,
     _read_schema,
     read_file_table_metadata,
-)
-from ray.data._internal.datasource_v2.formats.hive.hive_metadata import (
-    parse_describe_formatted,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_to_arrow
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -106,15 +103,12 @@ def test_metadata_preserves_column_name_whitespace(file_format):
 
 
 def test_describe_preserves_property_order_and_literal_values():
-    rows = _metadata(properties={"Field.Delim": "\t "})
-    rows.extend(
-        [
-            ("Storage Desc Params:", None, None),
-            ("field.delim", ",", None),
-            ("", "field.delim", "\t"),
-        ]
-    )
-    metadata = parse_describe_formatted(rows)
+    rows = _metadata(properties={"Field.Delim": "\t "}) + [
+        ("Storage Desc Params:", None, None),
+        ("field.delim", ",", None),
+        ("", "field.delim", "\t"),
+    ]
+    metadata = hive_metadata.parse_describe_formatted(rows)
     assert metadata.table_properties == [("Field.Delim", "\t ")]
     assert metadata.serde_properties == [("field.delim", ","), ("field.delim", "\t")]
 
@@ -126,7 +120,7 @@ def test_serde_transactional_key_is_not_a_table_transaction_flag():
 
 
 @pytest.mark.parametrize(
-    "file_format,option,section",
+    "fmt,option,section",
     [
         pytest.param("parquet", "parquet.column.index.access", "table", id="table"),
         pytest.param("parquet", "parquet.column.index.access", "serde", id="serde"),
@@ -138,10 +132,8 @@ def test_serde_transactional_key_is_not_a_table_transaction_flag():
         ),
     ],
 )
-def test_positional_options_are_checked_in_both_namespaces(
-    file_format, option, section
-):
-    rows = _metadata(file_format, properties={option: str(section == "table")})
+def test_positional_options_are_checked_in_both_namespaces(fmt, option, section):
+    rows = _metadata(fmt, properties={option: str(section == "table")})
     rows.extend(
         [
             ("Storage Desc Params:", None, None),
@@ -153,14 +145,11 @@ def test_positional_options_are_checked_in_both_namespaces(
 
 
 def test_parquet_provider_does_not_override_orc_format_or_mapping():
-    rows = _metadata(
-        "orc",
-        properties={
-            "spark.sql.sources.provider": "parquet",
-            "orc.force.positional.evolution": "true",
-        },
-    )
-    table = _parse_file_table(rows)
+    properties = {
+        "spark.sql.sources.provider": "parquet",
+        "orc.force.positional.evolution": "true",
+    }
+    table = _parse_file_table(_metadata("orc", properties=properties))
     assert table.file_format == "orc"
     assert not table.force_positional_evolution
 
