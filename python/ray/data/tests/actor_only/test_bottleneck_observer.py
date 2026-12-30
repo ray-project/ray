@@ -229,6 +229,13 @@ class _Op:
         # Set by ``_observer``: the op's queue, which says whether a bundle
         # is ready to dispatch.
         self.op_state: Optional[_OpState] = None
+        # Read by ``BottleneckObserver.tick``.
+        self.actor_pool = SimpleNamespace(
+            slots_per_actor=lambda: conc, num_serving_actors=lambda: serving
+        )
+        self.metrics = SimpleNamespace(
+            block_generation_time=0, num_task_outputs_generated=0
+        )
 
     def has_completed(self):
         return self.completed
@@ -322,6 +329,20 @@ def test_observer_counts_idle_as_starved_only_without_a_ready_bundle(
     step(5)
 
     assert _shares_of(observer)[consumer] == _shares(0.5, 0.0, expected_starved)
+
+
+def test_observer_measures_the_time_an_op_has_no_input_ready():
+    op = _Op("op", serving=1, busy_slots=1.0)
+    observer, topology, step = _observer(op, queued=(3,), window_s=1.0)
+    step()
+    observer.tick()
+
+    # Of the 8 seconds after the first tick, the last 2 find an empty queue.
+    step(6)
+    topology[op].queued = 0
+    step(2)
+
+    assert observer.tick().no_input_ready_shares == {op: pytest.approx(2 / 8)}
 
 
 def test_consumer_without_actors_but_with_queued_input_is_named():
