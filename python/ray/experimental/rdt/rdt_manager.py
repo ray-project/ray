@@ -957,7 +957,7 @@ class RDTManager:
                 fetch_requests[object_id] = self._trigger_fetch(
                     object_id, use_object_store, deadline
                 )
-            except TimeoutError:
+            except (TimeoutError, ObjectFetchTimedOutError):
                 if user_timeout_is_smaller:
                     raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
                 raise
