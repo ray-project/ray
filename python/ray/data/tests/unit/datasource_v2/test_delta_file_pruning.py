@@ -17,15 +17,22 @@ from ray.data.expressions import Expr, col, lit
 
 
 def _actions(**stats) -> pa.Table:
-    """Add actions for three files, with the given ``min.``/``max.`` columns."""
-    columns = {"path": ["f0", "f1", "f2"]}
+    """Add actions for files of 10 rows, with the given ``min.``, ``max.`` and
+    ``null_count.`` columns."""
+    num_files = len(next(iter(stats.values())))
+    columns = {
+        "path": [f"f{i}" for i in range(num_files)],
+        "num_records": [10] * num_files,
+    }
     for name, values in stats.items():
         columns[name.replace("__", ".")] = values
     return pa.table(columns)
 
 
-# Three files holding x in [0, 9], [10, 19] and [20, 29].
-_INT_ACTIONS = _actions(min__x=[0, 10, 20], max__x=[9, 19, 29])
+# x is in [0, 9] in f0, [10, 19] or null in f1, [20, 29] in f2 and all null in f3.
+_INT_ACTIONS = _actions(
+    min__x=[0, 10, 20, None], max__x=[9, 19, 29, None], null_count__x=[0, 2, 0, 10]
+)
 
 
 def _kept(actions: pa.Table, predicate: Expr) -> List[str]:
@@ -49,20 +56,26 @@ def _kept(actions: pa.Table, predicate: Expr) -> List[str]:
         (col("x").is_in([5, 25]), ["f0", "f2"]),
         ((col("x") > 5) & (col("x") < 12), ["f0", "f1"]),
         ((col("x") < 5) | (col("x") > 25), ["f0", "f2"]),
-        # Nothing a range can rule out.
+        # A null fails both ``x > 19`` and its negation.
+        (~(col("x") > 19), ["f0", "f1"]),
+        # The null count rules out f3, or the files without a null.
+        (col("x") > 5, ["f0", "f1", "f2"]),
         (col("x") != 15, ["f0", "f1", "f2"]),
-        (~(col("x") > 19), ["f0", "f1", "f2"]),
-        (col("x").is_null(), ["f0", "f1", "f2"]),
-        (col("x").not_in([15]), ["f0", "f1", "f2"]),
-        (col("x") > col("y"), ["f0", "f1", "f2"]),
-        # An OR side that rules nothing out could match anywhere.
+        (col("x").is_not_null(), ["f0", "f1", "f2"]),
+        (col("x").is_null(), ["f1", "f3"]),
+        (col("x").is_in([5, None]), ["f0", "f1", "f3"]),
+        (col("x").is_null() | (col("x") > 25), ["f1", "f2", "f3"]),
         ((col("x") > 25) | (col("x") != 3), ["f0", "f1", "f2"]),
-        # An AND side that rules nothing out leaves the other side's answer.
-        ((col("x") > 25) & (col("x") != 3), ["f2"]),
-        # No statistics for the column.
-        (col("missing") > 5, ["f0", "f1", "f2"]),
         (col("x") == lit(None), ["f0", "f1", "f2"]),
-        (col("x").is_in([5, None]), ["f0", "f1", "f2"]),
+        # An AND side that rules nothing out leaves the other side's answer.
+        ((col("x") > 25) & (col("y") > 3), ["f2"]),
+        # Nothing the statistics can rule out.
+        (col("x") > col("y"), ["f0", "f1", "f2", "f3"]),
+        (col("missing") > 5, ["f0", "f1", "f2", "f3"]),
+        # ``not_in`` is true for a null.
+        (col("x").not_in([15]), ["f0", "f1", "f2", "f3"]),
+        # An OR side that rules nothing out could match anywhere.
+        ((col("x") > 25) | (col("y") > 3), ["f0", "f1", "f2", "f3"]),
     ],
     ids=str,
 )
@@ -71,7 +84,7 @@ def test_int_statistics(predicate, expected):
 
 
 def test_null_statistics_keep_the_file():
-    """A file without statistics, or with an all-null column, keeps."""
+    """A file without bounds is kept when nothing says the column is all null."""
     actions = _actions(min__x=[0, None, 20], max__x=[9, None, None])
 
     assert _kept(actions, col("x") > 25) == ["f1", "f2"]
@@ -87,7 +100,7 @@ def test_empty_add_actions():
 
 
 def test_incomparable_literal_keeps_every_file():
-    assert _kept(_INT_ACTIONS, col("x") > "abc") == ["f0", "f1", "f2"]
+    assert _kept(_INT_ACTIONS, col("x") > "abc") == ["f0", "f1", "f2", "f3"]
 
 
 def test_string_statistics_use_only_the_minimum():
@@ -118,6 +131,23 @@ def test_timestamp_statistics_get_a_millisecond_margin(tz):
     assert _kept(actions, col("ts") > at(12, 100)) == ["f0", "f1", "f2"]
     assert _kept(actions, col("ts") > at(12, 2000)) == ["f1", "f2"]
     assert _kept(actions, col("ts") < at(12, 500)) == ["f0"]
+
+
+def test_a_timestamp_past_what_python_holds():
+    """Tables mark a row as current with a year-9999 timestamp. The margin moves
+    it to year 10000, which ``datetime`` can't hold."""
+    logged = pa.array(
+        [
+            datetime.datetime(2024, 1, 1),
+            datetime.datetime(2024, 6, 1),
+            datetime.datetime(9999, 12, 31, 23, 59, 59, 999000),
+        ],
+        pa.timestamp("us"),
+    )
+    actions = _actions(min__valid_to=logged, max__valid_to=logged)
+
+    predicate = col("valid_to") >= datetime.datetime(2024, 3, 1)
+    assert _kept(actions, predicate) == ["f1", "f2"]
 
 
 def _date(day: int) -> datetime.date:
@@ -170,8 +200,10 @@ def test_nan_bounds_keep_the_file():
 
 def _matches(value: Optional[int], op: str, literal: int) -> bool:
     if value is None:
-        return False
+        return op == "is null"
     return {
+        "is null": False,
+        "is not null": True,
         ">": value > literal,
         ">=": value >= literal,
         "<": value < literal,
@@ -183,6 +215,8 @@ def _matches(value: Optional[int], op: str, literal: int) -> bool:
 
 def _predicate(op: str, literal: int) -> Expr:
     return {
+        "is null": col("x").is_null(),
+        "is not null": col("x").is_not_null(),
         ">": col("x") > literal,
         ">=": col("x") >= literal,
         "<": col("x") < literal,
@@ -197,24 +231,35 @@ def test_never_drops_a_file_with_a_matching_row(seed):
     """Random files and predicates: every file holding a matching row is kept."""
     rng = random.Random(seed)
     files = [
-        [rng.choice([None, *range(-20, 20)]) for _ in range(rng.randint(1, 6))]
-        for _ in range(12)
+        [
+            None if rng.random() < 0.2 else rng.randint(-20, 19)
+            for _ in range(rng.randint(1, 6))
+        ]
+        for _ in range(11)
     ]
+    files.append([None] * 3)
 
-    def stat(values, fn):
-        present = [v for v in values if v is not None]
+    def logged(value: Optional[int]) -> Optional[int]:
         # Drop some statistics, as files written without them have none.
-        return fn(present) if present and rng.random() > 0.2 else None
+        return value if rng.random() > 0.2 else None
+
+    def bound(values, fn) -> Optional[int]:
+        return logged(fn((v for v in values if v is not None), default=None))
 
     actions = pa.table(
         {
             "path": [f"f{i}" for i in range(len(files))],
-            "min.x": pa.array([stat(f, min) for f in files], pa.int64()),
-            "max.x": pa.array([stat(f, max) for f in files], pa.int64()),
+            "num_records": pa.array([logged(len(f)) for f in files], pa.int64()),
+            "min.x": pa.array([bound(f, min) for f in files], pa.int64()),
+            "max.x": pa.array([bound(f, max) for f in files], pa.int64()),
+            "null_count.x": pa.array(
+                [logged(f.count(None)) for f in files], pa.int64()
+            ),
         }
     )
     for _ in range(30):
-        op_a, op_b = rng.choice(">,>=,<,<=,==,!=".split(",")), rng.choice("><")
+        op_a = rng.choice([">", ">=", "<", "<=", "==", "!=", "is null", "is not null"])
+        op_b = rng.choice("><")
         a, b = rng.randint(-25, 25), rng.randint(-25, 25)
         combine = rng.choice(["and", "or", "single"])
         predicate = _predicate(op_a, a)
