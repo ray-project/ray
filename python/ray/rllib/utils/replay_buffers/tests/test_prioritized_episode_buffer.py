@@ -227,6 +227,7 @@ class TestPrioritizedEpisodeReplayBuffer(unittest.TestCase):
             episode = self._get_episode()
             buffer.add(episode)
 
+        all_n_steps = set()
         for i in range(1000):
             sample = buffer.sample(batch_size_B=16, n_step=(1, 5))
             check(buffer.get_sampled_timesteps(), 16 * (i + 1))
@@ -243,6 +244,9 @@ class TestPrioritizedEpisodeReplayBuffer(unittest.TestCase):
                 n_steps.append(n_step)
             # Ensure that there is variation in the n-steps.
             self.assertTrue(np.var(n_steps) > 0.0)
+            all_n_steps.update(n_steps)
+        # Ensure that both ends of the range get sampled.
+        self.assertEqual(all_n_steps, {1, 2, 3, 4, 5})
 
     def test_buffer_sample_logic_with_infos_and_extra_model_output(self):
         buffer = PrioritizedEpisodeReplayBuffer(capacity=10000)
