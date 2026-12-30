@@ -2172,6 +2172,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
+        if config.worker_selector is not None:
+            raise ValueError(
+                "worker_selector is not supported by GVisorSandboxBackend."
+            )
 
         is_remote = (
             remote if remote is not None else bool(manifest.get("remote", False))

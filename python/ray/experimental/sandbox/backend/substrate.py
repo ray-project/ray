@@ -348,7 +348,7 @@ def _init_process_state(
     global _lock, _loop, _loop_thread, _clients, _client_locks, _warned
     global _meta, _retired, _used_handles, _handle_locks, _path_locks
     global _server_features, _forked_with_clients, _background, _drain_events
-    global _epoch, _map_cap_locked
+    global _epoch, _map_caps
     if map_cap is not None:
         meta_cap = map_cap
         handles_cap = map_cap if used_handles_cap is None else used_handles_cap
@@ -357,13 +357,17 @@ def _init_process_state(
             if retired_cap is None
             else max(_RETIRED_CAP, retired_cap)
         )
-        _map_cap_locked = True if lock_map_cap is None else lock_map_cap
+        locked = True if lock_map_cap is None else lock_map_cap
     else:
         env_cap, from_env = _configured_map_cap()
         meta_cap = env_cap
         handles_cap = env_cap
         ret_cap = max(_RETIRED_CAP, env_cap)
-        _map_cap_locked = from_env if lock_map_cap is None else lock_map_cap
+        locked = from_env if lock_map_cap is None else lock_map_cap
+    # Atomic snapshot of (meta_cap, used_handles_cap, retired_cap) when locked,
+    # or None when unlocked. Read lock-free in _after_fork_in_child() so a
+    # concurrent os.fork() during expand_cap() cannot observe torn caps.
+    _map_caps = (meta_cap, handles_cap, ret_cap) if locked else None
     _lock = threading.Lock()
     _loop = None
     _loop_thread = None
@@ -416,16 +420,15 @@ def _after_fork_in_child() -> None:
     # refuses to make calls (see _shared_client); a child of a process that
     # had no client yet starts over with its own.
     had_clients = bool(_clients)
-    # Read _cap directly without acquiring _BoundedDict._lock: another thread
-    # may have held that lock across os.fork(), which would deadlock the child.
-    prev_meta_cap = _meta._cap
-    prev_handles_cap = _used_handles._cap
-    prev_retired_cap = _retired._cap
-    prev_locked = _map_cap_locked
+    # Read the single atomic _map_caps tuple without acquiring any lock:
+    # another thread may hold _lock or _BoundedDict._lock across os.fork(),
+    # which would deadlock the child or expose torn intermediate caps.
+    prev_caps = _map_caps
     _abandoned_after_fork.append(
         (_clients, _loop, _loop_thread, _server_features, _background, _drain_events)
     )
-    if prev_locked:
+    if prev_caps is not None:
+        prev_meta_cap, prev_handles_cap, prev_retired_cap = prev_caps
         _init_process_state(
             map_cap=prev_meta_cap,
             used_handles_cap=prev_handles_cap,
@@ -1079,9 +1082,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)
-        global _map_cap_locked
+        global _map_caps
         with _lock:
-            can_shrink = not _map_cap_locked
+            can_shrink = _map_caps is None
             if self.settings._explicit_map_cap:
                 if can_shrink:
                     _meta.set_cap(self.settings.map_cap)
@@ -1091,7 +1094,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     _meta.expand_cap(self.settings.map_cap)
                     _used_handles.expand_cap(self.settings.map_cap)
                     _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
-            _map_cap_locked = True
+            _map_caps = (_meta._cap, _used_handles._cap, _retired._cap)
 
     # --- plumbing ---
 

@@ -1705,14 +1705,17 @@ def test_settings_validation():
     for bad in (True, False, 1.9, "10", 0, -5):
         with pytest.raises(ValueError, match="RAY_SUBSTRATE_MAP_CAP"):
             sb.SubstrateSettings(map_cap=bad)
-    assert sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": " 128\n"}).map_cap == 128
+    assert (
+        sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": " 128\n"}).map_cap
+        == 128
+    )
 
 
 def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
     orig_meta_cap = sb._meta.cap
     orig_handles_cap = sb._used_handles.cap
     orig_retired_cap = sb._retired.cap
-    orig_locked = sb._map_cap_locked
+    orig_caps = sb._map_caps
     cf = sb.SubstrateSettings.from_env().client_factory
     try:
         # Expanding cap via RAY_SUBSTRATE_MAP_CAP.
@@ -1772,9 +1775,7 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         )
         rt_a = SandboxRuntime(backend=be_a)
         created = [
-            rt_a.create(
-                image=IMAGE, env={"OWNER": f"a{i}"}, workdir=f"/tmp/w_a{i}"
-            )
+            rt_a.create(image=IMAGE, env={"OWNER": f"a{i}"}, workdir=f"/tmp/w_a{i}")
             for i in range(4)
         ]
         sb.SubstrateSandboxBackend(settings=small_settings)
@@ -1877,12 +1878,30 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         assert sb._meta.cap == 4
         assert sb._used_handles.cap == 2
         assert sb._retired.cap == sb._RETIRED_CAP
+
+        # _after_fork_in_child reads the atomic _map_caps snapshot rather than
+        # individual _BoundedDict._cap fields, so a fork mid-expand_cap()
+        # never observes torn intermediate caps.
+        monkeypatch.delenv("RAY_SUBSTRATE_MAP_CAP", raising=False)
+        sb._init_process_state()
+        sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=10, client_factory=cf)
+        )
+        assert sb._map_caps == (10, 10, sb._RETIRED_CAP)
+        # Simulate another thread having expanded _meta._cap but not yet
+        # _used_handles._cap or _map_caps when os.fork() occurs.
+        sb._meta.expand_cap(100)
+        sb._after_fork_in_child()
+        assert sb._meta.cap == 10
+        assert sb._used_handles.cap == 10
+        assert sb._retired.cap == sb._RETIRED_CAP
+        assert sb._map_caps == (10, 10, sb._RETIRED_CAP)
     finally:
         sb._meta.clear()
         sb._meta.set_cap(orig_meta_cap)
         sb._used_handles.set_cap(orig_handles_cap)
         sb._retired.set_cap(orig_retired_cap)
-        sb._map_cap_locked = orig_locked
+        sb._map_caps = orig_caps
 
 
 def test_per_sandbox_worker_selector_overrides_backend_default(fake, tmp_path):

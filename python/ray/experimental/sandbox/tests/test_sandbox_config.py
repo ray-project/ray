@@ -311,7 +311,10 @@ def test_worker_selector_validation():
     src["domain"] = "mutated"
     assert cfg.worker_selector == {"domain": "dom-001", "pool": "c3"}
     assert SandboxConfig(image="python:3.10-slim").worker_selector is None
-    assert SandboxConfig(image="python:3.10-slim", worker_selector={}).worker_selector == {}
+    assert (
+        SandboxConfig(image="python:3.10-slim", worker_selector={}).worker_selector
+        == {}
+    )
 
     for bad_type in ("domain=dom-001", ["a"], {"k": 123}, {1: "v"}):
         with pytest.raises(TypeError, match="worker_selector"):
