@@ -46,6 +46,7 @@ SCHEMA = {
     # TODO (simon): Add remove as soon as we are new stack only.
     "agent_index": "agent_index",
     "dones": "dones",
+    "done": "done",
     "unroll_id": "unroll_id",
 }
 
@@ -99,6 +100,14 @@ def _validate_deprecated_map_args(
         input_compress_columns = config.input_compress_columns or []
 
     return is_multi_agent, schema, input_compress_columns
+
+
+def _get_terminated_column(batch: Dict[str, Any], schema: Dict) -> Optional[str]:
+    """Returns the column with the `terminated` flags (or old `gym` done flags)."""
+    for key in (Columns.TERMINATEDS, "dones", "done"):
+        if schema.get(key) in batch:
+            return schema[key]
+    return None
 
 
 @PublicAPI(stability="alpha")
@@ -339,6 +348,15 @@ class OfflinePreLearner:
             kwargs, self.config
         )
 
+        terminated_column = _get_terminated_column(batch, schema)
+        if terminated_column is None:
+            raise ValueError(
+                "The offline data has no column that tells whether an episode "
+                f"terminated. Name it `{schema[Columns.TERMINATEDS]}` or map it with "
+                "`config.offline_data(input_read_schema={Columns.TERMINATEDS: ..})`. "
+                f"The data has the columns {list(batch)}."
+            )
+
         episodes = []
         for i, obs in enumerate(batch[schema[Columns.OBS]]):
             if is_multi_agent:
@@ -389,11 +407,7 @@ class OfflinePreLearner:
                         else batch[schema[Columns.ACTIONS]][i]
                     ],
                     rewards=[batch[schema[Columns.REWARDS]][i]],
-                    terminated=batch[
-                        schema[Columns.TERMINATEDS]
-                        if schema[Columns.TERMINATEDS] in batch
-                        else "dones"
-                    ][i],
+                    terminated=batch[terminated_column][i],
                     truncated=batch[schema[Columns.TRUNCATEDS]][i]
                     if schema[Columns.TRUNCATEDS] in batch
                     else False,
@@ -442,6 +456,7 @@ class OfflinePreLearner:
 
         # Set `input_compress_columns` to an empty `list` if `None`.
         input_compress_columns = input_compress_columns or []
+        terminated_column = _get_terminated_column(batch, schema)
 
         # TODO (simon): Check, if needed. It could possibly happen that a batch contains
         #   data from different episodes. Merging and resplitting the batch would then
@@ -517,9 +532,10 @@ class OfflinePreLearner:
                 ):
                     terminated = batch[schema[Columns.TERMINATEDS]][i][-1]
                     truncated = False
-                elif "done" in batch:
-                    terminated = batch["done"][i][-1]
-                    truncated = False
+                elif terminated_column is not None:
+                    terminated = batch[terminated_column][i][-1]
+                    # The batch ends before the episode does.
+                    truncated = not terminated
                 # Otherwise, if no `terminated`, nor `truncated` nor `done`
                 # is given, we consider the episode as terminated.
                 else:
