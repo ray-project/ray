@@ -115,9 +115,21 @@ def test_applies_each_keys_last_change(iceberg_table, one_block_per_change, tmp_
 
 
 def test_applies_a_feed_of_only_deletes(iceberg_table):
+    # A delete's other columns are null, so ``name`` has Arrow's null type.
     table, catalog_kwargs = iceberg_table
     _apply(catalog_kwargs, [_change(1, "DELETE", 1), _change(9, "DELETE", 1)])
     assert _rows(table) == [(2, "b", "eu"), (3, "c", "us")]
+
+
+def test_applies_rows_with_a_column_that_is_null_in_every_row(iceberg_table):
+    table, catalog_kwargs = iceberg_table
+    _apply(catalog_kwargs, [_change(1, "UPDATE_AFTER", 1), _change(6, "INSERT", 1)])
+    assert _rows(table) == [
+        (1, None, "us"),
+        (2, "b", "eu"),
+        (3, "c", "us"),
+        (6, None, "us"),
+    ]
 
 
 def test_rejects_a_tie_for_a_keys_last_change(iceberg_table):

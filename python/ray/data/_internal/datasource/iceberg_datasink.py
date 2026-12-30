@@ -1181,7 +1181,8 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             schema: The dataset's schema.
 
         Returns:
-            ``schema`` without the change-type column.
+            ``schema`` without the change-type column or columns of Arrow's null
+            type.
 
         Raises:
             ValueError: If the change-type or sequence column is missing or has an
@@ -1208,8 +1209,16 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                     f"The {name!r} column must be {kind}, not "
                     f"{schema.field(name).type}."
                 )
-        # The change type isn't data, so the table doesn't get the column.
-        return schema.remove(schema.get_field_index(self._change_type_col))
+        # The change type isn't data, so the table doesn't get the column. Nor does
+        # a column with Arrow's null type, which is null in every row, as a delete's
+        # other columns often are: it can't define a column, and Iceberg format
+        # version 2 can't store the type.
+        return pa.schema(
+            column
+            for column in schema
+            if column.name != self._change_type_col
+            and not pa.types.is_null(column.type)
+        )
 
     def on_write_start(self, schema: Optional["pa.Schema"] = None) -> None:
         """Initialize table for writing and create a shared write UUID.
@@ -1368,6 +1377,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         """
         import pyarrow as pa
         import pyarrow.compute as pc
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
 
         for name in key_cols + [self._sequence_col, self._change_type_col]:
             if block[name].null_count:
@@ -1392,6 +1402,15 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             _IS_DELETE, is_delete
         )
         rows = block.filter(pc.invert(is_delete)).drop_columns([self._change_type_col])
+        # A column that's null in every row has Arrow's null type, which Iceberg
+        # format version 2 can't store, so give it the table's type.
+        table_schema = schema_to_pyarrow(
+            self._table_metadata.schema(), include_field_ids=False
+        )
+        for i, column in enumerate(rows.schema):
+            if pa.types.is_null(column.type) and column.name in table_schema.names:
+                target = table_schema.field(column.name).type
+                rows = rows.set_column(i, column.name, rows[column.name].cast(target))
         return rows, changes
 
     def _write_changes_file(self, changes: "pa.Table") -> str:
