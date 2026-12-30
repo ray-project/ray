@@ -517,17 +517,27 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
 
     def _write_state_to_storage(self):
         """Write the checkpoint manager state to storage."""
-        checkpoint_manager_snapshot = self._save_state()
-        fs = self._storage_context.storage_filesystem
+        snapshot = self._save_state().encode("utf-8")
         snapshot_path = self._storage_context.checkpoint_manager_snapshot_path
-        # Object stores replace a file in one step. A local or mounted filesystem
-        # truncates it first, so write a new file and rename it over the old one.
-        is_local = isinstance(fs, pyarrow.fs.LocalFileSystem)
-        write_path = f"{snapshot_path}.tmp" if is_local else snapshot_path
-        with fs.open_output_stream(write_path) as f:
-            f.write(checkpoint_manager_snapshot.encode("utf-8"))
-        if is_local:
-            fs.move(write_path, snapshot_path)
+        fs = self._storage_context.storage_filesystem
+
+        def write(path: str):
+            with fs.open_output_stream(path) as f:
+                f.write(snapshot)
+
+        # Object stores replace a file in one step, but a local or mounted filesystem
+        # truncates it first. Rename a new file over it instead, so that an interrupted
+        # write leaves the previous snapshot intact.
+        if isinstance(fs, pyarrow.fs.LocalFileSystem):
+            write(f"{snapshot_path}.tmp")
+            try:
+                fs.move(f"{snapshot_path}.tmp", snapshot_path)
+                return
+            except OSError:
+                # Some mounted object stores, such as Mountpoint for Amazon S3, don't
+                # support renaming.
+                pass
+        write(snapshot_path)
 
     def _assert_checkpoints_exist(self):
         """Validate the checkpoint manager state.

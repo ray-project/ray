@@ -166,15 +166,14 @@ def test_load_state_error(tmp_path, json_state, match):
         checkpoint_manager._load_state(json_state)
 
 
-class _FullDiskFileSystem(pyarrow.fs.LocalFileSystem):
-    def open_output_stream(self, path, *args, **kwargs):
-        with super().open_output_stream(path, *args, **kwargs) as f:
-            f.write(b'{"ray_version"')
-        raise OSError("No space left on device")
-
-
 @pytest.mark.asyncio
 async def test_failed_state_write_keeps_previous_state(tmp_path):
+    class FullDiskFileSystem(pyarrow.fs.LocalFileSystem):
+        def open_output_stream(self, path):
+            with super().open_output_stream(path) as f:
+                f.write(b'{"ray_version"')
+            raise OSError("No space left on device")
+
     storage_context = StorageContext(
         storage_path=tmp_path, experiment_dir_name="failed_state_write_experiment"
     )
@@ -184,7 +183,7 @@ async def test_failed_state_write_keeps_previous_state(tmp_path):
     first_report, second_report = create_dummy_training_reports(2, storage_context)
     checkpoint_manager.register_checkpoint(first_report)
 
-    storage_context.storage_filesystem = _FullDiskFileSystem()
+    storage_context.storage_filesystem = FullDiskFileSystem()
     with pytest.raises(OSError, match="No space left on device"):
         checkpoint_manager.register_checkpoint(second_report)
 
@@ -195,6 +194,28 @@ async def test_failed_state_write_keeps_previous_state(tmp_path):
         loaded_checkpoint_manager.latest_checkpoint_result.checkpoint.path
         == first_report.checkpoint.path
     )
+
+
+@pytest.mark.asyncio
+async def test_save_state_on_filesystem_without_rename(tmp_path):
+    class NoRenameFileSystem(pyarrow.fs.LocalFileSystem):
+        def move(self, src, dest):
+            raise OSError("Operation not supported")
+
+    storage_context = StorageContext(
+        storage_path=str(tmp_path),
+        experiment_dir_name="no_rename_experiment",
+        storage_filesystem=NoRenameFileSystem(),
+    )
+    checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=CheckpointConfig()
+    )
+    for report in create_dummy_training_reports(2, storage_context):
+        checkpoint_manager.register_checkpoint(report)
+        loaded_checkpoint_manager = CheckpointManager(
+            storage_context=storage_context, checkpoint_config=CheckpointConfig()
+        )
+        assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
 
 
 @pytest.mark.asyncio
