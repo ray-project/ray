@@ -87,8 +87,8 @@ from ray.data.read_api import (  # noqa: F401
     read_videos,
     read_webdataset,
     read_zarr,
-    sql,
 )
+from ray.data._internal.sql import sql
 from ray.data.catalog import (
     CatalogAccessMode,
     Catalog,
