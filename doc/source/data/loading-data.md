@@ -404,7 +404,7 @@ ds.take(1)
 
 Ray Data doesn't have an HDF5 reader. To load HDF5 files, create a dataset of file paths, and open each file with [h5py](https://docs.h5py.org/) in {meth}`~ray.data.Dataset.flat_map`. Workers then read the files in parallel. Every node needs access to the paths.
 
-In the following example, each file holds one robot episode, and each step of an episode becomes a row:
+In the following example, each file holds one episode, and each step of an episode becomes a row:
 
 ```{testcode}
 import os
