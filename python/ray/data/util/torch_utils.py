@@ -1,6 +1,6 @@
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pyarrow
@@ -359,6 +359,14 @@ def arrow_batch_to_tensors(
             )
 
 
+def _rebuild_sequence(batch: Sequence, items: Iterable) -> Sequence:
+    """Put ``items`` in a sequence of the same type as ``batch``.
+
+    A NamedTuple's constructor takes one argument per field, not an iterable.
+    """
+    return getattr(batch, "_make", type(batch))(items)
+
+
 @torch.no_grad()
 def pin_tensors_to_memory(batch: TensorBatchType) -> TensorBatchType:
     """Recursively pin CPU tensors in a TensorBatchType. Preserves structure.
@@ -379,7 +387,7 @@ def pin_tensors_to_memory(batch: TensorBatchType) -> TensorBatchType:
     elif isinstance(batch, Mapping):
         return {k: pin_tensors_to_memory(v) for k, v in batch.items()}
     elif isinstance(batch, (list, tuple)):
-        return type(batch)(pin_tensors_to_memory(v) for v in batch)
+        return _rebuild_sequence(batch, (pin_tensors_to_memory(v) for v in batch))
     return batch
 
 
@@ -512,17 +520,20 @@ def move_tensors_to_device(
     if _is_tensor(batch):
         return batch.to(device, non_blocking=non_blocking)
     elif _is_tensor_sequence(batch):
-        return type(batch)([t.to(device, non_blocking=non_blocking) for t in batch])
+        return _rebuild_sequence(
+            batch, [t.to(device, non_blocking=non_blocking) for t in batch]
+        )
     elif _is_nested_tensor_sequence(batch):
         if not concat:
-            return type(batch)(
+            return _rebuild_sequence(
+                batch,
                 [
                     move_tensors_to_device(t, device, non_blocking, concat=False)
                     for t in batch
-                ]
+                ],
             )
-        return type(batch)(
-            [concat_tensors_to_device(t, device, non_blocking) for t in batch]
+        return _rebuild_sequence(
+            batch, [concat_tensors_to_device(t, device, non_blocking) for t in batch]
         )
     elif _is_tensor_mapping(batch):
         return {k: t.to(device, non_blocking=non_blocking) for k, t in batch.items()}
@@ -559,7 +570,7 @@ def convert_tensors_to_numpy(batch: TensorBatchType) -> Any:
     elif isinstance(batch, Mapping):
         return {k: convert_tensors_to_numpy(v) for k, v in batch.items()}
     elif isinstance(batch, (list, tuple)):
-        return type(batch)(convert_tensors_to_numpy(v) for v in batch)
+        return _rebuild_sequence(batch, (convert_tensors_to_numpy(v) for v in batch))
     raise TypeError(
         "The default `finalize` only supports Torch tensors nested in "
         f"dicts/sequences; got {_get_type_str(batch)}. Override `finalize` "
