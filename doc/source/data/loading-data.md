@@ -444,7 +444,13 @@ print(ds.schema())
 ```
 
 ```{testoutput}
-TBD
+8
+Column  Type
+------  ----
+path    string
+step    int64
+action  ArrowTensorTypeV2(shape=(7,), dtype=float)
+qpos    ArrowTensorTypeV2(shape=(14,), dtype=float)
 ```
 
 To read from cloud storage, open the path with `fsspec.open(path, "rb")` and pass the file object to `h5py.File`.
