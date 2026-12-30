@@ -324,9 +324,9 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
             checkpoint = checkpoint_result.checkpoint
             if checkpoint.path in kept_paths:
                 logger.warning(
-                    f"Not deleting the old checkpoint {checkpoint}, because a newer "
-                    "report used the same directory. Pass a unique "
-                    "`checkpoint_dir_name` to each `ray.train.report` call."
+                    f"Not deleting old checkpoint {checkpoint}, because another report "
+                    "used the same directory. Pass a unique `checkpoint_dir_name` to "
+                    "each `ray.train.report` call."
                 )
                 continue
             logger.debug("Deleting checkpoint: %s", checkpoint)
