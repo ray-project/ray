@@ -463,6 +463,47 @@ async def test_tasks_routed_fifo(pow_2_router):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pow_2_router", [{"use_replica_queue_len_cache": True}], indirect=True
+)
+async def test_fifo_handoff_allows_sender_to_update_queue_len(
+    pow_2_router, monkeypatch
+):
+    """Queued FIFO requests can observe the preceding sender's cache update."""
+    router = pow_2_router
+    first = FakeRunningReplica("first", max_ongoing_requests=1)
+    second = FakeRunningReplica("second", max_ongoing_requests=1)
+    for replica in (first, second):
+        replica.set_queue_len_response(0)
+    router.update_replicas([first, second])
+    await async_wait_for_condition(
+        lambda: all(
+            router.replica_queue_len_cache.get(replica.replica_id) == 0
+            for replica in (first, second)
+        )
+    )
+
+    async def choose_replicas(*, candidate_replicas, pending_request):
+        # Resolve equal queue lengths in a fixed order.
+        return [[first, second]]
+
+    monkeypatch.setattr(router, "choose_replicas", choose_replicas)
+
+    async def route_and_send():
+        replica = await router._choose_replica_for_request(fake_pending_request())
+        # The sending coroutine accounts for the dispatch before awaiting feedback.
+        router.on_send_request(replica.replica_id)
+        replica.set_queue_len_response(1)
+        return replica
+
+    assigned = await asyncio.gather(route_and_send(), route_and_send())
+    assert [replica.replica_id for replica in assigned] == [
+        first.replica_id,
+        second.replica_id,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_retried_tasks_routed_fifo(pow_2_router):
     """
     Verify that pending requests whose routing is retried are still routed in fifo
