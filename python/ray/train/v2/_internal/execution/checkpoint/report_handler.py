@@ -1,3 +1,4 @@
+import logging
 from collections import deque
 from typing import Collection, Deque, List, Optional, Set
 
@@ -12,6 +13,8 @@ from ray.train.v2._internal.execution.worker_group import (
     WorkerGroupPollStatus,
 )
 from ray.train.v2._internal.execution.worker_group.execution_group import ReplicaGroup
+
+logger = logging.getLogger(__name__)
 
 
 class ReportCallbackHandler(ReplicaGroupCallback, WorkerGroupCallback):
@@ -107,6 +110,15 @@ class ReportCallbackHandler(ReplicaGroupCallback, WorkerGroupCallback):
         checkpoint_results = [
             tr for tr in training_reports if tr.checkpoint is not None
         ]
+        failed_ranks = [
+            rank for rank, tr in zip(required_ranks, training_reports) if tr.failed
+        ]
+        if checkpoint_results and failed_ranks:
+            logger.warning(
+                f"Skipping checkpoint {checkpoint_results[0].checkpoint}. It's "
+                f"incomplete because `ray.train.report` failed on ranks {failed_ranks}."
+            )
+            checkpoint_results = []
 
         consolidated_checkpoint = None
         validation = False

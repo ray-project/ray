@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -449,6 +450,25 @@ class TrainContext:
             self.current_report_index += 1
             self.report_order_condition.notify_all()
 
+    @contextmanager
+    def _take_turn_on_failure(self, metrics: Dict[str, Any], report_call_index: int):
+        """Report without a checkpoint if saving the checkpoint fails, then re-raise.
+
+        The training function may catch the error and report again. Without this
+        report, that next one would wait forever for its turn, and the controller
+        would pair it with the other workers' reports from this round.
+        """
+        try:
+            yield
+        except Exception:
+            self._wait_then_report(
+                _TrainingReport(
+                    checkpoint=None, metrics=metrics, validation=False, failed=True
+                ),
+                report_call_index,
+            )
+            raise
+
     def report(
         self,
         metrics: Dict[str, Any],
@@ -551,51 +571,53 @@ class TrainContext:
 
             # Upload checkpoint, wait for turn, and report.
             if checkpoint_upload_mode == CheckpointUploadMode.SYNC:
-                training_report = self._upload_checkpoint(
-                    checkpoint_dir_name,
-                    metrics,
-                    checkpoint,
-                    delete_local_checkpoint_after_upload,
-                    checkpoint_upload_fn,
-                    validation,
-                )
+                with self._take_turn_on_failure(metrics, report_call_index):
+                    training_report = self._upload_checkpoint(
+                        checkpoint_dir_name,
+                        metrics,
+                        checkpoint,
+                        delete_local_checkpoint_after_upload,
+                        checkpoint_upload_fn,
+                        validation,
+                    )
 
-                if (
-                    training_report.checkpoint is not None
-                    and not is_managed_checkpoint(
-                        self.storage_context, training_report.checkpoint
-                    )
-                ):
-                    raise ValueError(
-                        "Your `checkpoint_upload_fn` returned a checkpoint outside the experiment "
-                        "directory. Update it to write to a path under the configured storage path, "
-                        "or use `ray.train.get_context().get_storage().experiment_fs_path` to "
-                        "construct the destination.\n"
-                        f" - storage filesystem:    {self.storage_context.storage_filesystem}\n"
-                        f" - checkpoint filesystem: {training_report.checkpoint.filesystem}\n"
-                        f" - storage path:          {self.storage_context.experiment_fs_path}\n"
-                        f" - checkpoint path:       {training_report.checkpoint.path}\n"
-                    )
+                    if (
+                        training_report.checkpoint is not None
+                        and not is_managed_checkpoint(
+                            self.storage_context, training_report.checkpoint
+                        )
+                    ):
+                        raise ValueError(
+                            "Your `checkpoint_upload_fn` returned a checkpoint outside the experiment "
+                            "directory. Update it to write to a path under the configured storage path, "
+                            "or use `ray.train.get_context().get_storage().experiment_fs_path` to "
+                            "construct the destination.\n"
+                            f" - storage filesystem:    {self.storage_context.storage_filesystem}\n"
+                            f" - checkpoint filesystem: {training_report.checkpoint.filesystem}\n"
+                            f" - storage path:          {self.storage_context.experiment_fs_path}\n"
+                            f" - checkpoint path:       {training_report.checkpoint.path}\n"
+                        )
                 self._wait_then_report(training_report, report_call_index)
 
             elif checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
-                if checkpoint is not None and not is_managed_checkpoint(
-                    self.storage_context, checkpoint
-                ):
-                    raise ValueError(
-                        "Your `ray.train.report(checkpoint)` is outside the experiment "
-                        "directory. Either upload to the Ray Train run directory, or report a "
-                        "pointer checkpoint that points to the URI of your actual checkpoint, like: \n"
-                        ">>> checkpoint_uri = custom_checkpoint_upload_logic(...)\n"
-                        ">>> with tempfile.TemporaryDirectory() as tempdir:\n"
-                        '>>>    with open(os.path.join(tempdir, "pointer_ckpt.json"), "w") as f:\n'
-                        '>>>        json.dump({"uri": checkpoint_uri}, f)\n'
-                        ">>>    ray.train.report({}, checkpoint=Checkpoint.from_directory(tempdir))\n"
-                        f" - storage filesystem:    {self.storage_context.storage_filesystem}\n"
-                        f" - checkpoint filesystem: {checkpoint.filesystem}\n"
-                        f" - storage path:          {self.storage_context.experiment_fs_path}\n"
-                        f" - checkpoint path:       {checkpoint.path}\n"
-                    )
+                with self._take_turn_on_failure(metrics, report_call_index):
+                    if checkpoint is not None and not is_managed_checkpoint(
+                        self.storage_context, checkpoint
+                    ):
+                        raise ValueError(
+                            "Your `ray.train.report(checkpoint)` is outside the experiment "
+                            "directory. Either upload to the Ray Train run directory, or report a "
+                            "pointer checkpoint that points to the URI of your actual checkpoint, like: \n"
+                            ">>> checkpoint_uri = custom_checkpoint_upload_logic(...)\n"
+                            ">>> with tempfile.TemporaryDirectory() as tempdir:\n"
+                            '>>>    with open(os.path.join(tempdir, "pointer_ckpt.json"), "w") as f:\n'
+                            '>>>        json.dump({"uri": checkpoint_uri}, f)\n'
+                            ">>>    ray.train.report({}, checkpoint=Checkpoint.from_directory(tempdir))\n"
+                            f" - storage filesystem:    {self.storage_context.storage_filesystem}\n"
+                            f" - checkpoint filesystem: {checkpoint.filesystem}\n"
+                            f" - storage path:          {self.storage_context.experiment_fs_path}\n"
+                            f" - checkpoint path:       {checkpoint.path}\n"
+                        )
 
                 training_report = _TrainingReport(
                     checkpoint=checkpoint,

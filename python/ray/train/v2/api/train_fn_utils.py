@@ -67,6 +67,9 @@ def report(
     - A checkpoint will be registered as long as one or more workers reports
       checkpoint that is not None.
       See the :ref:`checkpointing guide <train-dl-saving-checkpoints>`.
+    - If this raises because a worker couldn't save its checkpoint, no checkpoint
+      will be registered for this call. That worker can catch the error, keep
+      training, and report again.
     - Checkpoints from multiple workers will be merged into one directory
       in persistent storage.
       See :ref:`the distributed checkpointing guide <train-distributed-checkpointing>`.
