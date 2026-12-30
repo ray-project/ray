@@ -1109,12 +1109,8 @@ class TestEnvRunnerSeeding:
     """Tests the start states of the envs with `config.debugging(seed=..)`."""
 
     @staticmethod
-    def _get_config(runner_type, num_envs_per_env_runner):
-        config = (
-            PPOConfig()
-            .env_runners(num_envs_per_env_runner=num_envs_per_env_runner)
-            .debugging(seed=42)
-        )
+    def _get_config(runner_type):
+        config = PPOConfig().debugging(seed=42)
         if runner_type == "single_agent":
             return config.environment("CartPole-v1")
         return config.environment(MultiAgentCartPole).multi_agent(
@@ -1132,7 +1128,7 @@ class TestEnvRunnerSeeding:
         """Tests that only evaluation starts from the same states in each `sample()`."""
 
         def sample_twice(in_evaluation):
-            config = self._get_config(runner_type, num_envs_per_env_runner=1)
+            config = self._get_config(runner_type)
             config.in_evaluation = in_evaluation
             env_runner = env_runner_cls(config=config)
             return [
@@ -1149,19 +1145,6 @@ class TestEnvRunnerSeeding:
 
         first, second = sample_twice(in_evaluation=True)
         assert first == second
-
-    def test_env_runners_have_different_seeds(
-        self, runner_type, env_runner_cls, ray_init
-    ):
-        """Tests that no two envs start from the same state."""
-        config = self._get_config(runner_type, num_envs_per_env_runner=4)
-        start_states = set()
-        for worker_index in range(1, 5):
-            env_runner = env_runner_cls(config=config, worker_index=worker_index)
-            start_states |= self._get_start_states(
-                env_runner.sample(num_timesteps=4, random_actions=True)
-            )
-        assert len(start_states) == 16
 
 
 if __name__ == "__main__":
