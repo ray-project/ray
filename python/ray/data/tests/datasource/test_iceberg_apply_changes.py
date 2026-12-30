@@ -81,9 +81,11 @@ def test_applies_each_keys_last_change(iceberg_table, one_block_per_change, tmp_
     table, catalog_kwargs = iceberg_table
     snapshots = len(table.metadata.snapshots)
     changes = [
-        # Updated twice, out of order, and moved to another region.
+        # Updated three times, out of order, and moved to another region. An
+        # update's before-image shares its sequence value and is ignored.
         _change(1, "UPDATE_BEFORE", 1, "a"),
         _change(1, "UPDATE_AFTER", 1, "a1"),
+        _change(1, "UPDATE_BEFORE", 3, "a2"),
         _change(1, "UPDATE_AFTER", 3, "a3", region="eu"),
         _change(1, "UPDATE_AFTER", 2, "a2"),
         # Updated, then deleted.
