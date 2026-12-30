@@ -3,6 +3,8 @@ from unittest import mock
 import pyarrow
 import pyarrow.fs
 import pytest
+from fsspec.implementations.cached import WholeFileCacheFileSystem
+from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.implementations.http import HTTPFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
 from pyarrow.fs import FSSpecHandler, PyFileSystem
@@ -101,6 +103,13 @@ def test_resolve_local_path_when_http_filesystem_unimportable(
     resolved_paths, filesystem = _resolve_paths_and_filesystem(path)
     assert resolved_paths == [path]
     assert isinstance(filesystem, pyarrow.fs.LocalFileSystem)
+
+
+def test_resolve_http_url_through_fsspec_cache_keeps_scheme():
+    url = "https://example.com/data.parquet"
+    cache = WholeFileCacheFileSystem(fs=HTTPFileSystem())
+    resolved_paths, _ = _resolve_paths_and_filesystem(url, cache)
+    assert resolved_paths == [url]
 
 
 @pytest.mark.parametrize(
@@ -324,6 +333,17 @@ class TestIsFilesystemCompatibleWithScheme:
         retrying_fs = RetryingPyFileSystem.wrap(s3_fs, retryable_errors=["AWS Error"])
         assert _is_filesystem_compatible_with_scheme(retrying_fs, "s3") is True
         assert _is_filesystem_compatible_with_scheme(retrying_fs, "gs") is False
+
+    @pytest.mark.parametrize("wrapper", [WholeFileCacheFileSystem, DirFileSystem])
+    def test_fsspec_wrapper_around_s3(self, wrapper):
+        """A fsspec cache or directory wrapper is compatible with its target's schemes."""
+
+        class S3LikeFileSystem(MemoryFileSystem):
+            protocol = ("s3", "s3a")
+
+        fs = PyFileSystem(FSSpecHandler(wrapper(fs=S3LikeFileSystem())))
+        assert _is_filesystem_compatible_with_scheme(fs, "s3") is True
+        assert _is_filesystem_compatible_with_scheme(fs, "gs") is False
 
     def test_unknown_scheme_trusts_filesystem(self):
         """Unknown schemes should always return True (trust user's filesystem)."""

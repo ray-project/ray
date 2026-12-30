@@ -220,7 +220,7 @@ def _is_filesystem_compatible_with_scheme(
             return actual_fs.type_name in expected_types
 
         if isinstance(actual_fs.handler, FSSpecHandler):
-            inner_fs = actual_fs.handler.fs
+            inner_fs = _unwrap_fsspec_filesystem(actual_fs.handler.fs)
             protocol = getattr(inner_fs, "protocol", None)
             if protocol is not None:
                 if isinstance(protocol, str):
@@ -510,6 +510,22 @@ def _split_uri(uri: str):
     return store_url, path
 
 
+def _unwrap_fsspec_filesystem(
+    fs: "fsspec.spec.AbstractFileSystem",
+) -> "fsspec.spec.AbstractFileSystem":
+    """Return the filesystem that fsspec's caching and directory wrappers read from.
+
+    The wrappers report their own protocol, such as "filecache", and not the one
+    their target handles.
+    """
+    from fsspec.implementations.cached import CachingFileSystem
+    from fsspec.implementations.dirfs import DirFileSystem
+
+    while isinstance(fs, (CachingFileSystem, DirFileSystem)):
+        fs = fs.fs
+    return fs
+
+
 def _is_http_filesystem(fs: "pyarrow.fs.FileSystem") -> bool:
     """Return whether ``fs`` is a PyFileSystem handled by a fsspec HTTPFileSystem."""
     from pyarrow.fs import FSSpecHandler, PyFileSystem
@@ -529,7 +545,7 @@ def _is_http_filesystem(fs: "pyarrow.fs.FileSystem") -> bool:
     except ImportError:
         return False
 
-    return isinstance(fs.handler.fs, HTTPFileSystem)
+    return isinstance(_unwrap_fsspec_filesystem(fs.handler.fs), HTTPFileSystem)
 
 
 def _unwrap_protocol(path: str) -> str:
