@@ -262,20 +262,28 @@ def aggregate_timeseries(
         return time_weighted_average(
             timeseries, window_start=window_start, last_window_s=last_window_s
         )
-    elif aggregation_function == AggregationFunction.MAX:
-        values = (
+    elif aggregation_function in (AggregationFunction.MAX, AggregationFunction.MIN):
+        # MAX/MIN over the step function on [window_start, ...]: like MEAN,
+        # count the value already in effect when the window opens (the last
+        # merged event at or before window_start), not just events inside it.
+        # Dropping it under-reports MAX when the total only falls inside the
+        # window, and over-reports MIN when it only rises. Mirrors
+        # `aggregate_arrays` in autoscaling_metrics_merge.
+        values = [
             ts.value
             for ts in timeseries
             if window_start is None or ts.timestamp >= window_start
-        )
-        return max(values, default=None)
-    elif aggregation_function == AggregationFunction.MIN:
-        values = (
-            ts.value
-            for ts in timeseries
-            if window_start is None or ts.timestamp >= window_start
-        )
-        return min(values, default=None)
+        ]
+        if window_start is not None:
+            for ts in reversed(timeseries):
+                if ts.timestamp <= window_start:
+                    values.append(ts.value)
+                    break
+        if not values:
+            return None
+        if aggregation_function == AggregationFunction.MAX:
+            return max(values)
+        return min(values)
     else:
         raise ValueError(f"Invalid aggregation function: {aggregation_function}")
 

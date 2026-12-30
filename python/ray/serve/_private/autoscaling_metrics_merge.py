@@ -114,14 +114,29 @@ def aggregate_arrays(
         return 0.0
     if agg_function == "mean":
         return time_weighted_average_arrays(mts, mtot, window_start, last_window_s)
-    # max/min over event values, filtered by window_start (matches aggregate_timeseries)
+    # MAX/MIN over the step function on [window_start, ...]: like MEAN, this
+    # counts the value already in effect when the window opens (the last
+    # merged event at or before window_start), not just events inside it.
+    # Dropping the carried value under-reports MAX when the total only falls
+    # inside the window, and over-reports MIN when it only rises.
     vals = mtot if window_start is None else mtot[mts >= window_start]
-    if vals.size == 0:
+    carried = None
+    if window_start is not None:
+        idx = int(np.searchsorted(mts, window_start, side="right") - 1)
+        if idx >= 0:
+            carried = float(mtot[idx])
+    if vals.size == 0 and carried is None:
         return 0.0
     if agg_function == "max":
-        return float(vals.max())
+        result = float(vals.max()) if vals.size else None
+        if carried is not None:
+            result = carried if result is None else max(result, carried)
+        return result
     if agg_function == "min":
-        return float(vals.min())
+        result = float(vals.min()) if vals.size else None
+        if carried is not None:
+            result = carried if result is None else min(result, carried)
+        return result
     # Fail as loudly as the object kernel rather than silently reducing with min.
     raise ValueError(f"Invalid aggregation function: {agg_function}")
 
@@ -144,10 +159,17 @@ def merge_and_aggregate_arrays(
     starts = offsets[:-1]
     nonempty = offsets[1:] > starts
     if int(nonempty.sum()) > 1:
-        # Unrounded, matching the object path: the bound is compared against merged
-        # timestamps that ARE rounded, and rounding it too can shift which points fall
-        # inside the window.
+        # Unrounded for MEAN, matching the object path: the bound is compared
+        # against merged timestamps that ARE rounded, and rounding it too can
+        # shift which points fall inside the window.
         aligned = float(ts[starts[nonempty]].max())
         if aligned <= mts[-1]:
+            if agg_function in ("max", "min"):
+                # MAX/MIN count the value in effect at the window open, so
+                # the open must be read on the same 10ms basis as the merged
+                # events. On the raw basis the carried value can be a partial
+                # total from before a late series' first (rounded-forward)
+                # event.
+                aligned = float(_round_10ms(np.array([aligned]))[0])
             window_start = max(aligned, mts[0])
     return aggregate_arrays(mts, mtot, agg_function, window_start, last_window_s)
