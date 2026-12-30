@@ -3343,8 +3343,9 @@ def test_infeasible_shape_caching():
         assert len(reply.capped_resource_requests) == 999
 
         # Only the first copy takes the full placement path. The next capacity
-        # check fails and the remaining copies stay in the pending run.
-        assert mock_try_schedule.call_count == 1
+        # check fails and the remaining copies stay in the pending run. The check
+        # for max_workers then tries one copy for all 999.
+        assert mock_try_schedule.call_count == 2
 
 
 def test_infeasible_shape_caching_with_label_mutation():
