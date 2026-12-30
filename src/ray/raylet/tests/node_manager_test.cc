@@ -486,6 +486,7 @@ class NodeManagerTest : public ::testing::Test {
         boost::asio::basic_socket_acceptor<local_stream_protocol>(io_service_),
         boost::asio::basic_stream_socket<local_stream_protocol>(io_service_),
         fake_memory_manager_worker_eviction_total_count_,
+        fake_actor_memory_at_oom_kill_bytes_histogram_,
         fake_node_manager_unexpected_worker_failure_total_count_,
         fake_clock_);
 
@@ -577,6 +578,7 @@ class NodeManagerTest : public ::testing::Test {
   ray::observability::FakeGauge fake_internal_num_spilled_tasks_gauge_;
   ray::observability::FakeGauge fake_internal_num_infeasible_scheduling_classes_gauge_;
   ray::observability::FakeCounter fake_memory_manager_worker_eviction_total_count_;
+  ray::observability::FakeCounter fake_actor_memory_at_oom_kill_bytes_histogram_;
   ray::observability::FakeCounter
       fake_node_manager_unexpected_worker_failure_total_count_;
 };

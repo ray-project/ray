@@ -263,5 +263,20 @@ inline ray::stats::Histogram GetActorMemoryPeakBytesHistogramMetric() {
   };
 }
 
+/// Recorded by the raylet, because a worker that's killed can't. A metric of its own, not
+/// part of actor_memory_peak_bytes, because the raylet reads the process's private pages
+/// rather than its resident pages that aren't shared.
+inline ray::stats::Histogram GetActorMemoryAtOomKillBytesHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"actor_memory_at_oom_kill_bytes",
+      /*description=*/
+      "Memory of an actor, excluding the object store, when Ray killed it because its "
+      "node ran low on memory.",
+      /*unit=*/"bytes",
+      /*boundaries=*/GetTaskMemoryBytesBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
 }  // namespace core
 }  // namespace ray

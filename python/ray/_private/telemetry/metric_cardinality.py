@@ -34,9 +34,13 @@ ACTOR_RESOURCE_USAGE_METRICS: List[str] = [
     "actor_cpu_cores_peak",
     "actor_memory_peak_bytes",
 ]
-RESOURCE_USAGE_METRICS: List[str] = (
-    TASK_RESOURCE_USAGE_METRICS + ACTOR_RESOURCE_USAGE_METRICS
-)
+# The raylet records this one, when it kills an actor because the node is low on memory.
+ACTOR_MEMORY_AT_OOM_KILL_METRIC = "actor_memory_at_oom_kill_bytes"
+RESOURCE_USAGE_METRICS: List[str] = [
+    *TASK_RESOURCE_USAGE_METRICS,
+    *ACTOR_RESOURCE_USAGE_METRICS,
+    ACTOR_MEMORY_AT_OOM_KILL_METRIC,
+]
 # How many label sets the metrics agent keeps for each of these metrics, at every
 # level, including the one for overflow. Every process that submits tasks can report
 # names of its own, so a node could collect any number. Tasks and actors share the

@@ -100,8 +100,11 @@ For an actor whose calls overlap or that runs a background thread, use the usage
 | `ray_actor_cpu_cores_avg` | The average number of cores the actor used, including child processes. |
 | `ray_actor_cpu_cores_peak` | The average number of cores over the busiest second. |
 | `ray_actor_memory_peak_bytes` | The highest memory of the actor's process, excluding the object store. |
+| `ray_actor_memory_at_oom_kill_bytes` | The memory of an actor when Ray killed it because its node ran low on memory. |
 
-Ray records these about once a minute while an actor runs, and once more when it exits. Each value covers only the time since the last one, so an actor that runs for an hour counts about 60 times, and a mean is over the minutes that actors ran, not over actors. If the process dies without warning, such as in a crash or when Linux kills it, Ray loses only the values since the last minute.
+Ray records the first three about once a minute while an actor runs, and once more when it exits. Each value covers only the time since the last one, so an actor that runs for an hour counts about 60 times, and a mean is over the minutes that actors ran, not over actors. If the process dies without warning, such as in a crash or when Linux kills it, Ray loses only the values since the last minute.
+
+The last metric covers actors that Ray itself kills, which can't report their last minute. Compare it with the actor's `memory` request. An actor can also be killed because of what else runs on its node, so a value doesn't always mean that the actor used too much.
 
 A minute that starts or ends while the actor has a child process running has no values, and one in which a child process ran has only the average cores.
 
