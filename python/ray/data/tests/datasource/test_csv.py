@@ -91,16 +91,36 @@ def test_csv_read(
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-@pytest.mark.parametrize("target, expected_tasks", [(None, 1), (2, 2)])
+@pytest.mark.parametrize(
+    "roots, target, expected_tasks",
+    [
+        pytest.param(["."], None, 1, id="default"),
+        pytest.param(["."], 3, 3, id="single-listing"),
+        pytest.param(["a", "b"], 3, 2, id="parallel-listing"),
+    ],
+)
 def test_csv_small_file_read_tasks(
-    ray_start_regular_shared, tmp_path, datasource_v2, target, expected_tasks
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    monkeypatch,
+    roots,
+    target,
+    expected_tasks,
 ):
-    for i in range(4):
-        (tmp_path / f"f{i}.csv").write_text(f"id\n{i}\n")
-    ds = ray.data.read_csv(str(tmp_path), override_num_blocks=target).materialize()
+    # The task backend lists each root separately. Each shard should keep
+    # its tiny files together rather than request the full target again.
+    monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
+    for i, path in enumerate([tmp_path / "a", tmp_path / "b"]):
+        path.mkdir()
+        for j in range(3):
+            pcsv.write_csv(pa.table({"id": [3 * i + j]}), str(path / f"{j}.csv"))
+
+    paths = [str(tmp_path / root) for root in roots]
+    ds = ray.data.read_csv(paths, override_num_blocks=target).materialize()
     (read_op,) = ds.get_stats_summary().operators_stats
     assert read_op.task_rows is not None and read_op.task_rows.count == expected_tasks
-    assert sorted(row["id"] for row in ds.take_all()) == list(range(4))
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(6))
 
 
 def test_csv_write(

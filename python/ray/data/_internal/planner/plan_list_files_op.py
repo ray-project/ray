@@ -165,6 +165,8 @@ def plan_list_files_op(
     ]
 
     if partitioner is not None:
+        if num_listing_blocks > 1:
+            partitioner = partitioner.for_listing_shard()
         transform_fns.append(
             BlockMapTransformFn(
                 partition_files_per_task(partitioner),

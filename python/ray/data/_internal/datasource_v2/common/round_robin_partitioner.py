@@ -1,5 +1,6 @@
 import functools
 import logging
+from dataclasses import replace
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
@@ -45,6 +46,15 @@ class RoundRobinPartitioner(FilePartitioner):
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
         self._hints = hints
+
+    def for_listing_shard(self) -> "RoundRobinPartitioner":
+        minimum = self._hints.min_bucket_size_for_shards
+        if minimum is None or minimum == self._hints.min_bucket_size:
+            return self
+        return RoundRobinPartitioner(
+            self._in_memory_size_estimator,
+            hints=replace(self._hints, min_bucket_size=minimum),
+        )
 
     @functools.cached_property
     def _partitioner(self) -> WeightedRoundRobinPartitioner:

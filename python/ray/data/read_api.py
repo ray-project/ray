@@ -723,11 +723,11 @@ def _read_datasource_v2(
         partitioning=resolved_partitioning,
     )
 
-    # As in V1, an explicit task count takes precedence over the minimum
-    # block size. The maximum block size still applies.
+    # Only a partitioner that sees the full listing can apply the caller's
+    # target without multiplying it across independent listing tasks.
     import sys
 
-    min_bucket_size = 0 if parallelism != -1 else (ctx.target_min_block_size or 0)
+    min_bucket_size = ctx.target_min_block_size or 0
     max_bucket_size = (
         ctx.target_max_block_size
         if ctx.target_max_block_size is not None
@@ -741,7 +741,8 @@ def _read_datasource_v2(
     # which size estimator, if any, its partitioner uses.
     partitioner = datasource.get_file_partitioner(
         hints=PartitionHints(
-            min_bucket_size=min_bucket_size,
+            min_bucket_size=0 if parallelism != -1 else min_bucket_size,
+            min_bucket_size_for_shards=min_bucket_size,
             max_bucket_size=max_bucket_size,
             num_buckets=num_buckets,
         )

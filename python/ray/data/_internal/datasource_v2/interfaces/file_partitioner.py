@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Optional
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
@@ -19,11 +20,14 @@ class PartitionHints:
             ``DataContext.target_max_block_size`` (``sys.maxsize`` when unset).
         num_buckets: Target read-unit count: ``override_num_blocks`` when the
             user set it, else ``DataContext.read_op_min_num_blocks``.
+        min_bucket_size_for_shards: Configured minimum to retain when listing
+            tasks partition their inputs independently.
     """
 
     min_bucket_size: int
     max_bucket_size: int
     num_buckets: int
+    min_bucket_size_for_shards: Optional[int] = None
 
 
 class FilePartitioner(ABC):
@@ -62,6 +66,10 @@ class FilePartitioner(ABC):
         ``True``, and ``plan_list_files_op`` then runs listing as a single task.
         """
         return False
+
+    def for_listing_shard(self) -> "FilePartitioner":
+        """Return the partitioner to use when a task sees only part of the listing."""
+        return self
 
     @abstractmethod
     def add_input(self, input_manifest: FileManifest):
