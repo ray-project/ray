@@ -451,14 +451,18 @@ def test_decode_image_frames_rejects_disallowed_image_format(tmp_path):
     )
     table = pa.table(
         {
+            "index": [7],
             "observation.image": pa.array(
                 [{"bytes": eps_bytes, "path": None}],
                 type=pa.struct([("bytes", pa.binary()), ("path", pa.string())]),
-            )
+            ),
         }
     )
-    with pytest.raises(UnidentifiedImageError):
+    with pytest.raises(UnidentifiedImageError) as exc_info:
         _decode_image_frames(root, table)
+    # The error says which of a dataset's many images is the bad one.
+    [note] = exc_info.value.__notes__
+    assert "'observation.image' of the frame with index 7" in note
 
 
 def test_read_lerobot_video_pixel_values(ray_start_regular_shared, lerobot_dataset):
@@ -1043,6 +1047,82 @@ def test_read_lerobot_per_task_row_limit_bounds_decode(
     assert rows == 2  # output capped at the limit
     # Early stop: only ~one batch decoded, not all 15 frames.
     assert decoded[0] <= 4, f"decoded {decoded[0]} rows; the read did not stop early"
+
+
+def test_read_lerobot_decodes_image_windows_per_batch(
+    ray_start_regular_shared, lerobot_dataset_image, monkeypatch
+):
+    """A windowed image camera is decoded batch by batch, so a read that stops
+    early leaves the rest of the data file encoded. Windows still reach the rows
+    of neighboring batches."""
+    from PIL import Image
+
+    from ray.data.datasource import LeRobotDatasource
+
+    opened = []
+    real_open = Image.open
+
+    def recording_open(*args, **kwargs):
+        opened.append(args)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", recording_open)
+    source = LeRobotDatasource(
+        lerobot_dataset_image, delta_timestamps={"observation.image": [-0.1, 0.0]}
+    )
+    # A few of the 15 rows per batch.
+    budget = source.distilled_metas[0].row_size_bytes * 4
+    monkeypatch.setattr(source, "_max_block_bytes", lambda data_context=None: budget)
+
+    [task] = source.get_read_tasks(1, per_task_row_limit=2)
+    assert sum(block.num_rows for block in task()) == 2
+    assert len(opened) <= 5
+
+    rows = _run_read_tasks(source, 1).to_pylist()
+    # Fixture: every pixel of frame i is i, and episodes are 5 frames long.
+    windows = [np.unique(row["observation.image"][k]) for row in rows for k in (0, 1)]
+    expected = [j for i in range(15) for j in (max(i - 1, i // 5 * 5), i)]
+    np.testing.assert_array_equal(np.concatenate(windows), expected)
+
+
+def test_read_lerobot_reads_one_data_file_at_a_time(
+    ray_start_regular_shared, lerobot_dataset_no_video, monkeypatch
+):
+    """A task that covers several data files doesn't hold them all in memory."""
+    from ray.data.datasource import LeRobotDatasource
+
+    # Move the last episode to a second data file.
+    data = os.path.join(lerobot_dataset_no_video, "data", "chunk-000")
+    table = pq.read_table(f"{data}/file-000.parquet")
+    pq.write_table(table.slice(0, 10), f"{data}/file-000.parquet")
+    pq.write_table(table.slice(10), f"{data}/file-001.parquet")
+    episodes_path = os.path.join(
+        lerobot_dataset_no_video, "meta/episodes/chunk-000/episodes-000.parquet"
+    )
+    episodes = pq.read_table(episodes_path)
+    column = episodes.schema.get_field_index("data/file_index")
+    pq.write_table(
+        episodes.set_column(column, "data/file_index", pa.array([0, 0, 1])),
+        episodes_path,
+    )
+    [task] = LeRobotDatasource(lerobot_dataset_no_video).get_read_tasks(1)
+
+    reads = []
+    real_read_table = pq.read_table
+
+    def recording_read_table(*args, **kwargs):
+        reads.append(args)
+        return real_read_table(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", recording_read_table)
+    reads_before_block = []
+    indices = []
+    for block in task():
+        reads_before_block.append(len(reads))
+        indices += block["index"].to_pylist()
+
+    assert reads_before_block == [1, 2]
+    assert indices == list(range(15))
 
 
 def test_read_lerobot_inconsistent_task_index_raises(
