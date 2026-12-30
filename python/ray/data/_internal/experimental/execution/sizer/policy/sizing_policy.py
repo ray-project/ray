@@ -17,7 +17,7 @@ rule (``OpRule``):
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
     Active      feeds a named bottleneck that waits for
-                input and has room in its queue, with no
+                input and often has none ready, with no
                 bottleneck upstream                       UPSCALE_SUPPLIER
     Active      blocked by a full consumer some of the time,
                 the allocation has settled, and a short
@@ -439,14 +439,18 @@ class SizingPolicy:
         )
         is_blocked_by_full_consumer = blocked >= _WASTED_SHARE_MIN
         # A bottleneck waiting for its input looks busy, since its slots hold
-        # tasks, so no edge points at this op. More actors here keep more input
-        # ready, unless the bottleneck's queue is already full or another
-        # bottleneck upstream limits this op's own input. Then keep the size.
+        # tasks, so no edge points at this op. More actors here help only if the
+        # bottleneck often has no input ready. If it has input ready, it waits
+        # to fetch that input, and more of it doesn't help. Keep the size if the
+        # bottleneck's queue is full, or if another bottleneck upstream limits
+        # this op's own input.
         bottleneck_waits_for_input_share = max(
             (
                 bottleneck_snapshot.waiting_for_input_shares.get(consumer, 0.0)
                 for consumer in next_ops[op]
                 if consumer in named
+                and bottleneck_snapshot.no_input_ready_shares.get(consumer, 0.0)
+                >= _WASTED_SHARE_MIN
             ),
             default=0.0,
         )

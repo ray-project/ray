@@ -118,6 +118,11 @@ Each value is the share of slot time spent holding a task without computing:
 longer window than the shares above, because compute time is only known once a
 block is done.
 
+`Snapshot.no_input_ready_shares` says which kind of wait that is. Each value is
+the share of time the op had no bundle ready to dispatch, over the same window.
+If an op waits for input while bundles are ready, fetching them is slow, and more
+actors on the op that feeds it don't help. `UPSCALE_SUPPLIER` needs both shares.
+
 ## Edges: `_EdgeSample` and `EdgeShareBreakdown`
 
 For each edge `producer -> consumer` between actor-pool ops (the consumer not

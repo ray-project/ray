@@ -166,6 +166,10 @@ class Snapshot(Generic[K]):
     # to the slot, but the actor sat idle, mostly while the task's input was
     # fetched. An op is missing until it can be measured.
     waiting_for_input_shares: Dict[K, float] = field(default_factory=dict)
+    # Share of time each op had no input ready to dispatch, over the same window
+    # as ``waiting_for_input_shares``. An op that waits for input while more is
+    # ready is held back by fetching it, not by the op that feeds it.
+    no_input_ready_shares: Dict[K, float] = field(default_factory=dict)
 
 
 # --- pure analysis ---------------------------------------------------------
@@ -508,7 +512,8 @@ def _path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]
 
 
 class _WorkTotals(NamedTuple):
-    """One op's running totals at time ``t``, for ``Snapshot.waiting_for_input_shares``."""
+    """One op's running totals at time ``t``, for ``Snapshot.waiting_for_input_shares``
+    and ``Snapshot.no_input_ready_shares``."""
 
     t: float
     # Slot-seconds of capacity.
@@ -519,6 +524,8 @@ class _WorkTotals(NamedTuple):
     compute_s: float
     # Output blocks tasks have finished.
     num_blocks_finished: int
+    # Seconds the op had no input ready to dispatch.
+    no_input_ready_s: float
 
 
 def waiting_for_input_share(
@@ -792,6 +799,8 @@ class BottleneckObserver:
         self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
         # Each op's cumulative ``_WorkTotals.occupied_slot_s``.
         self._occupied_slot_s: Dict["EAPMO", float] = {}
+        # Each op's cumulative ``_WorkTotals.no_input_ready_s``.
+        self._no_input_ready_s: Dict["EAPMO", float] = {}
         # Each op's totals at each tick, back to the newest one at least
         # ``_long_window_s`` old.
         self._work_totals: Dict["EAPMO", Deque[_WorkTotals]] = {}
@@ -826,6 +835,7 @@ class BottleneckObserver:
                     self._last_integrals,
                     self._unstarved_actors,
                     self._occupied_slot_s,
+                    self._no_input_ready_s,
                     self._work_totals,
                 ):
                     per_op.pop(op, None)
@@ -920,10 +930,14 @@ class BottleneckObserver:
             unstaffed=usage.serving_actors == 0 and queued > 0,
         )
         self._occupied_slot_s[op] = self._occupied_slot_s.get(op, 0.0) + non_obp_busy_s
+        self._no_input_ready_s[op] = self._no_input_ready_s.get(op, 0.0) + (
+            0.0 if dispatchable else dt
+        )
         return slot_s
 
     def _record_work_totals(self) -> None:
-        """Record each op's running totals, for ``_waiting_for_input_shares``."""
+        """Record each op's running totals, for ``_waiting_for_input_shares`` and
+        ``_no_input_ready_shares``."""
         now = self._clock()
         for op, (_, slot_s) in self._last_integrals.items():
             history = self._work_totals.setdefault(op, deque())
@@ -934,6 +948,7 @@ class BottleneckObserver:
                     occupied_slot_s=self._occupied_slot_s[op],
                     compute_s=op.metrics.block_generation_time,
                     num_blocks_finished=op.metrics.num_task_outputs_generated,
+                    no_input_ready_s=self._no_input_ready_s[op],
                 )
             )
             while len(history) > 1 and history[1].t <= now - self._long_window_s:
@@ -980,6 +995,7 @@ class BottleneckObserver:
                 for op, history in self._unstarved_actors.items()
             },
             waiting_for_input_shares=self._waiting_for_input_shares(),
+            no_input_ready_shares=self._no_input_ready_shares(),
         )
 
     def _waiting_for_input_shares(self) -> Dict["EAPMO", float]:
@@ -994,6 +1010,19 @@ class BottleneckObserver:
             if wait is not None:
                 waits[op] = wait
         return waits
+
+    def _no_input_ready_shares(self) -> Dict["EAPMO", float]:
+        """Return the share of the last window each op had no input ready to
+        dispatch. An op without a full window is missing."""
+        shares: Dict["EAPMO", float] = {}
+        for op, history in self._work_totals.items():
+            start, end = history[0], history[-1]
+            if end.t - start.t < self._long_window_s:
+                continue
+            share = (end.no_input_ready_s - start.no_input_ready_s) / (end.t - start.t)
+            # The two durations come from separate clock reads.
+            shares[op] = min(1.0, share)
+        return shares
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
@@ -1071,6 +1100,11 @@ def format_snapshot(
         + (
             f" waiting_for_input={snapshot.waiting_for_input_shares[op]:.2f}"
             if op in snapshot.waiting_for_input_shares
+            else ""
+        )
+        + (
+            f" no_input_ready={snapshot.no_input_ready_shares[op]:.2f}"
+            if op in snapshot.no_input_ready_shares
             else ""
         )
         for op, s in snapshot.shares.items()
