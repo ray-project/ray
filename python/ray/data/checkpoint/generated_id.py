@@ -301,32 +301,44 @@ def _partial_mask_lookup(partial_masks: pa.Table) -> Dict[str, np.ndarray]:
     }
 
 
-def _row_group_indices(ids: pa.StructArray) -> Iterator[Union[slice, np.ndarray]]:
-    """Yield positions for each row group in one non-empty generated-ID chunk."""
-    # Dictionary indices are local to a chunk. The reader builds one-entry
-    # dictionaries, so normally there are no per-row keys to compare.
+def _row_group_indices(*fields: pa.Array) -> Iterator[Union[slice, np.ndarray]]:
+    """Yield positions with the same file and row group within one chunk."""
+    size = len(fields[0])
     keys = []
-    for name in (PATH_PREFIX_FIELD, FILE_NAME_FIELD, FRAGMENT_FIELD):
-        field = pc.dictionary_encode(ids.field(name))
-        if len(field.dictionary) > 1:
-            keys.append(field.indices.to_numpy())
+    for column in fields:
+        # Dictionary codes are local to the chunk. The reader normally
+        # produces one-entry dictionaries, so no row comparisons are needed.
+        if not pa.types.is_dictionary(column.type):
+            column = pc.dictionary_encode(column)
+        if column.dictionary.null_count:
+            raise ValueError("Generated ID dictionary contains null values")
+        if len(column.dictionary) > 1:
+            keys.append(column.indices.to_numpy())
 
     if not keys:
-        yield slice(0, len(ids))
+        yield slice(0, size)
         return
 
-    # A combined chunk can mix files and interleaved row groups. Group by
-    # integer codes, sorting only positions and leaving the payload in place.
-    order = None
-    if any(np.any(key[1:] < key[:-1]) for key in keys):
-        order = np.lexsort(keys)
-        keys = [key[order] for key in keys]
+    def boundaries(codes):
+        changed = np.zeros(size - 1, dtype=bool)
+        for key in codes:
+            changed |= key[1:] != key[:-1]
+        return changed
 
-    changed = np.zeros(len(ids) - 1, dtype=bool)
-    for key in keys:
-        changed |= key[1:] != key[:-1]
+    # A file change can reset the row group number. Process contiguous
+    # runs as slices even when their codes go backwards. Only regroup many
+    # short runs, where a Python mask lookup per run can dominate the sort.
+    # Allow at least 64 boundaries, then one per 1024 rows on larger chunks.
+    changed = boundaries(keys)
+    order = None
+    if np.count_nonzero(changed) > max(64, size // 1024) and any(
+        np.any(key[1:] < key[:-1]) for key in keys
+    ):
+        order = np.lexsort(keys)
+        changed = boundaries(key[order] for key in keys)
+
     start = 0
-    for end in np.append(np.flatnonzero(changed) + 1, len(ids)):
+    for end in np.append(np.flatnonzero(changed) + 1, size):
         yield slice(start, end) if order is None else order[start:end]
         start = end
 
@@ -338,8 +350,9 @@ def _drop_committed_rows(
 
     Each row's generated ID names its file, row group and ``row_id``, so the
     row group's mask (from :func:`_partial_mask_lookup`) says whether the row
-    is already committed. A table can hold rows of
-    several row groups. Rows past the end of a mask are kept.
+    is already committed. A table can hold rows of several row groups.
+    Rows past the end of a mask are kept. Generated IDs and the fields used
+    for matching must be non-null.
 
     Args:
         table: Rows with a generated ID column.
@@ -351,25 +364,36 @@ def _drop_committed_rows(
     """
     if not partial_masks or table.num_rows == 0:
         return table
-    drop = np.zeros(table.num_rows, dtype=bool)
+    drop = None
     offset = 0
     for ids in table[id_column].iterchunks():
         if len(ids) == 0:
             continue
-        chunk_drop = drop[offset : offset + len(ids)]
+        start = offset
         offset += len(ids)
-        row_ids = ids.field(ROW_ID_FIELD).to_numpy()
-        for indices in _row_group_indices(ids):
-            first = indices.start if isinstance(indices, slice) else indices[0]
-            path = posixpath.join(
-                ids.field(PATH_PREFIX_FIELD)[first].as_py(),
-                ids.field(FILE_NAME_FIELD)[first].as_py(),
-            )
-            group = ids.field(FRAGMENT_FIELD)[first].as_py()
+        prefixes = ids.field(PATH_PREFIX_FIELD)
+        names = ids.field(FILE_NAME_FIELD)
+        groups = ids.field(FRAGMENT_FIELD)
+        rows = ids.field(ROW_ID_FIELD)
+        # StructArray.field() does not propagate the parent validity bitmap.
+        # Never use a null ID's backing values to discard an uncommitted row.
+        if ids.null_count or any(
+            field.null_count for field in (prefixes, names, groups, rows)
+        ):
+            raise ValueError("Generated ID or one of its required fields is null")
+
+        row_ids = rows.to_numpy()
+        for indices in _row_group_indices(prefixes, names, groups):
+            first = int(indices.start if isinstance(indices, slice) else indices[0])
+            path = posixpath.join(prefixes[first].as_py(), names[first].as_py())
+            group = groups[first].as_py()
             mask = partial_masks.get(_row_group_unit_id(path, group))
-            if mask is None:
+            if mask is None or len(mask) == 0:
                 continue
 
+            if drop is None:
+                drop = np.zeros(table.num_rows, dtype=bool)
+            chunk_drop = drop[start:offset]
             positions = row_ids[indices]
             covered = (positions >= 0) & (positions < len(mask))
             if covered.all():
@@ -378,6 +402,6 @@ def _drop_committed_rows(
                 selected = np.zeros(len(positions), dtype=bool)
                 selected[covered] = mask[positions[covered]]
                 chunk_drop[indices] = selected
-    if not drop.any():
+    if drop is None or not drop.any():
         return table
     return table.filter(pa.array(~drop))
