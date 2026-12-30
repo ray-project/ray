@@ -203,7 +203,7 @@ def test_explode_without_plan_time_schema(ray_start_regular_shared):
 
 def test_explode_non_list_raises_at_runtime(ray_start_regular_shared):
     ds = _opaque_list_dataset([1, 2])
-    with pytest.raises(Exception, match="list, large_list, or fixed_size_list"):
+    with pytest.raises(Exception, match="requires a list-typed column"):
         ds.explode("v").take_all()
 
 
@@ -213,13 +213,13 @@ def test_explode_non_list_raises_at_runtime(ray_start_regular_shared):
         pytest.param(
             lambda ds: ds.explode("id"),
             ValueError,
-            "list, large_list, or fixed_size_list",
+            "requires a list-typed column",
             id="non-list-column",
         ),
         pytest.param(
             lambda ds: ds.with_column("x", explode(col("id"))),
             ValueError,
-            "list, large_list, or fixed_size_list",
+            "requires a list-typed column",
             id="non-list-expression",
         ),
         pytest.param(

@@ -193,7 +193,7 @@ def testexplode_block(block, column, expected, expected_type):
         pytest.param(
             pa.table({"v": [1, 2]}),
             "v",
-            "list, large_list, or fixed_size_list",
+            "requires a list-typed column",
             id="non-list-column",
         ),
     ],

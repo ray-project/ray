@@ -2314,9 +2314,8 @@ class ExplodeExpr(Expr):
             return resolved_type
         if not _is_list_like(resolved_type):
             raise TypeError(
-                f"explode() requires a list, large_list, or fixed_size_list "
-                f"typed expression, but the wrapped expression resolves to "
-                f"{resolved_type}."
+                f"explode() requires a list-typed expression, but the wrapped "
+                f"expression resolves to {resolved_type}."
             )
         return resolved_type.value_type
 

@@ -2165,8 +2165,8 @@ class Dataset:
         same rule as DataFusion's ``unnest``). To get the cross product
         instead, chain separate :meth:`explode` calls.
 
-        Each column must be a PyArrow ``list``, ``large_list``, or
-        ``fixed_size_list`` type. To explode a derived expression instead of
+        Each column must be a PyArrow ``list``, ``large_list``,
+        ``fixed_size_list``, ``list_view``, or ``large_list_view`` type. To explode a derived expression instead of
         an existing column, use :func:`~ray.data.expressions.explode` with
         :meth:`with_column`. Unlike :meth:`flat_map`, this is a native
         columnar operation with no user-defined function.

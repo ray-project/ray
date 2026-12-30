@@ -41,6 +41,7 @@ from ray.data.expressions import (
 from ray.data.preprocessor import Preprocessor
 
 if TYPE_CHECKING:
+    import pyarrow as pa
 
     from ray.data.block import Schema
 
@@ -679,6 +680,33 @@ class Project(
         return pa.schema(fields)
 
 
+def validate_explode_column(schema: "pa.Schema", column: str) -> int:
+    """Return ``column``'s index in ``schema``, raising if it can't be exploded.
+
+    The one check behind both the plan-time validation in ``Explode`` and the
+    run-time validation in the block kernel, so the two raise the same errors.
+    """
+    import pyarrow as pa
+
+    from ray.data.namespace_expressions.list_namespace import _is_list_like
+
+    col_idx = schema.get_field_index(column)
+    if col_idx == -1:
+        raise ValueError(
+            f"explode() column {column!r} not found in input columns {schema.names}."
+        )
+    column_type = schema.field(col_idx).type
+    # A ``null``-typed column (every value null) is a column of null lists:
+    # each row explodes to one null row.
+    if not (_is_list_like(column_type) or pa.types.is_null(column_type)):
+        raise ValueError(
+            f"explode() requires a list-typed column (list, large_list, "
+            f"fixed_size_list, list_view, or large_list_view), but column "
+            f"{column!r} has type {column_type}."
+        )
+    return col_idx
+
+
 @dataclass(frozen=True, repr=False, eq=False)
 class Explode(AbstractMap):
     """Logical operator that expands each element of one or more list columns
@@ -709,8 +737,6 @@ class Explode(AbstractMap):
     def __post_init__(self):
         import pyarrow as pa
 
-        from ray.data.namespace_expressions.list_namespace import _is_list_like
-
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
         assert self.columns, "Explode requires at least one column"
         # Exploding a column twice would make the block kernel drop it from
@@ -732,20 +758,7 @@ class Explode(AbstractMap):
         input_schema = self.input_dependencies[0].infer_schema()
         if isinstance(input_schema, pa.Schema):
             for column in self.columns:
-                if column not in input_schema.names:
-                    raise ValueError(
-                        f"explode() column {column!r} not found in input "
-                        f"columns {input_schema.names}."
-                    )
-                column_type = input_schema.field(column).type
-                # A ``null``-typed column is a column of null lists: each row
-                # explodes to one null row.
-                if not (_is_list_like(column_type) or pa.types.is_null(column_type)):
-                    raise ValueError(
-                        f"explode() requires a list, large_list, or "
-                        f"fixed_size_list column, but column {column!r} has "
-                        f"type {column_type}."
-                    )
+                validate_explode_column(schema=input_schema, column=column)
 
     def infer_schema(self) -> Optional["Schema"]:
         import pyarrow as pa

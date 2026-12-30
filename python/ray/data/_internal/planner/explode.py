@@ -2,7 +2,9 @@
 
 Expands list columns into rows. ``plan_explode_op`` in ``plan_udf_map_op``
 wraps :func:`explode_block` in the physical operator; everything else here is
-pure PyArrow and has no dependency on the planner.
+pure PyArrow and has no dependency on the planner. Column validation is shared
+with the logical operator (``validate_explode_column``), so plan time and run
+time raise the same errors.
 """
 
 from typing import Sequence, Tuple
@@ -11,26 +13,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ray.data._internal.logical.operators.map_operator import validate_explode_column
 from ray.data.block import Block, BlockAccessor
-from ray.data.namespace_expressions.list_namespace import _is_list_like
-
-
-def _validate_explode_column(table: "pa.Table", column: str) -> int:
-    """Return ``column``'s index in ``table``, raising if it can't be exploded."""
-    col_idx = table.schema.get_field_index(column)
-    if col_idx == -1:
-        raise ValueError(
-            f"explode() column {column!r} not found in input columns "
-            f"{table.schema.names}."
-        )
-    column_type = table.schema.field(col_idx).type
-    # A ``null``-typed column (every value null) is a column of null lists.
-    if not (_is_list_like(column_type) or pa.types.is_null(column_type)):
-        raise ValueError(
-            f"explode() requires a list, large_list, or fixed_size_list "
-            f"column, but column {column!r} has type {column_type}."
-        )
-    return col_idx
 
 
 def _exclusive_starts(lengths: "pa.Array") -> Tuple["pa.Array", "pa.Array"]:
@@ -159,8 +143,8 @@ def explode_block(block: Block, columns: Sequence[str]) -> "pa.Table":
     replicating all other columns.
 
     Semantics: a null list produces one row with a null value; an empty list
-    produces no rows. Supports ``list``, ``large_list``, and
-    ``fixed_size_list`` columns; exploding a ``list<list<T>>`` removes exactly
+    produces no rows. Supports ``list``, ``large_list``, ``fixed_size_list``,
+    ``list_view``, and ``large_list_view`` columns; exploding a ``list<list<T>>`` removes exactly
     one level of nesting. Several columns explode in lockstep, with shorter
     lists padded with nulls (matching DataFusion's ``unnest``).
 
@@ -169,7 +153,10 @@ def explode_block(block: Block, columns: Sequence[str]) -> "pa.Table":
     block is always Arrow-backed.
     """
     table = BlockAccessor.for_block(block).to_arrow()
-    col_idxs = [_validate_explode_column(table, column) for column in columns]
+    col_idxs = [
+        validate_explode_column(schema=table.schema, column=column)
+        for column in columns
+    ]
     if len(col_idxs) == 1:
         return _explode_single(table, columns[0], col_idxs[0])
     return _explode_zipped(table, columns, col_idxs)
