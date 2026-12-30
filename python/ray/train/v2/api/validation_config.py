@@ -33,7 +33,8 @@ class ValidationTaskConfig:
         fn_kwargs: json-serializable keyword arguments to pass to the validation function.
             Note that we always pass `checkpoint` as the first argument to the
             validation function.
-        timeout_s: Timeout in seconds for this validation task.
+        timeout_s: Timeout in seconds for this validation task, including the time
+            it waits for resources and any retries.
             In ``ValidationConfig.task_config``, ``None`` means no timeout.
             In a ``ValidationTaskConfig`` passed to report(), ``None`` uses
             ``ValidationConfig.task_config.timeout_s``.
