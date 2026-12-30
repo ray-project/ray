@@ -13,6 +13,13 @@ from ray._private.resource_and_label_spec import ResourceAndLabelSpec
 from ray._private.test_utils import mock_accelerator_detection
 
 
+@pytest.fixture(autouse=True)
+def _clear_host_tpu_hardware_shape_cache():
+    tpu._get_host_tpu_hardware_shape.cache_clear()
+    yield
+    tpu._get_host_tpu_hardware_shape.cache_clear()
+
+
 @patch("glob.glob")
 def test_autodetect_num_tpus_accel(mock_glob):
     mock_glob.return_value = [
@@ -21,7 +28,6 @@ def test_autodetect_num_tpus_accel(mock_glob):
         "/dev/accel2",
         "/dev/accel3",
     ]
-    TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
     assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
 
 
@@ -39,7 +45,6 @@ def test_autodetect_num_tpus_accel_ignores_blackwell_directory(
     mock_glob.return_value = ["/dev/accel"]
     mock_isdir.side_effect = lambda p: p == "/dev/accel"
     mock_list.side_effect = FileNotFoundError
-    TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
     assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
@@ -65,7 +70,6 @@ def test_autodetect_num_tpus_vfio(mock_list, mock_glob):
         "builtins.open",
         mock.mock_open(read_data="0x1ae0\n"),
     ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
 
 
@@ -93,7 +97,6 @@ def test_autodetect_num_tpus_vfio_ignores_non_tpu_vendor(mock_list, mock_glob):
         "builtins.open",
         mock.mock_open(read_data="0x15b3\n"),
     ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
@@ -133,7 +136,6 @@ def test_autodetect_num_tpus_vfio_mixed_groups(mock_list, mock_glob):
 
     mock_list.side_effect = fake_listdir
     with patch("builtins.open", side_effect=fake_open):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 1
 
 
@@ -158,7 +160,6 @@ def test_autodetect_num_tpus_vfio_sysfs_error_fails_closed(mock_list, mock_glob,
         raise AssertionError(f"unexpected listdir: {path}")
 
     mock_list.side_effect = fake_listdir
-    TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
     assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
@@ -292,18 +293,25 @@ def test_get_current_process_tpu_vfio_devices(
 
 
 def test_autodetect_num_tpus_vfio_dual_function(vfio_sysfs, monkeypatch):
-    """VFIO detection groups dual-VF chips and scales by RAY_TPU_RESOURCE_PER_CHIP."""
-    with patch("glob.glob", return_value=[]):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+    """VFIO detection caches hardware shape and applies live RAY_TPU_RESOURCE_PER_CHIP."""
+    with (
+        patch("glob.glob", return_value=[]),
+        patch.object(
+            tpu,
+            "_discover_tpu_vfio_devices",
+            wraps=tpu._discover_tpu_vfio_devices,
+        ) as mock_discover,
+    ):
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+        assert mock_discover.call_count == 1
 
         monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+        assert mock_discover.call_count == 1
 
         monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 8
+        assert mock_discover.call_count == 1
 
 
 @pytest.mark.parametrize("env_val", ["", "invalid"])
@@ -316,25 +324,23 @@ def test_autodetect_num_tpus_no_devices_ignores_invalid_resource_per_chip(
         patch("glob.glob", return_value=[]),
         patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")),
     ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
 def test_set_tpu_visible_ids_whole_host_vfio_cleanup(vfio_sysfs, monkeypatch):
-    """A 4-TPU allocation in default whole-chip mode hits the full-host early return."""
+    """A full-host 4-TPU allocation clears visibility masks and preserves explicit bounds."""
     monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
     monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "0")
     monkeypatch.setenv(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR, "1,1,1")
     monkeypatch.setenv(tpu.TPU_HOST_BOUNDS_ENV_VAR, "1,1,1")
     with patch("glob.glob", return_value=[]):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
             ["0", "1", "2", "3"]
         )
     assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) is None
     assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) is None
-    assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
-    assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
+    assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) == "1,1,1"
+    assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) == "1,1,1"
 
 
 def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
@@ -343,11 +349,10 @@ def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
     with patch("glob.glob", return_value=[]):
         # Default whole-chip mode (RAY_TPU_RESOURCE_PER_CHIP unset -> scale=2).
         with patch.dict("os.environ", {}, clear=True):
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
             for chip_ids, expected_chips, expected_devices in [
                 (["0"], "0", "0"),
                 (["1"], "1", "2"),
-                (["1", "3"], "1,3", "2,6"),
+                (["2", "3"], "2,3", "4,6"),  # NUMA-1 contiguous pair on tpu7x
             ]:
                 TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
                     chip_ids
@@ -359,10 +364,59 @@ def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
         with patch.dict(
             "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
         ):
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
             TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["3"])
             assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == "1"
             assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == "3"
+
+
+def test_host_tpu_hardware_shape_cached_and_cache_clear(vfio_sysfs):
+    """Host TPU hardware detection is cached across sub-host visibility calls and
+    resets via _get_host_tpu_hardware_shape.cache_clear()."""
+    with (
+        patch("glob.glob", return_value=[]),
+        patch.object(
+            tpu,
+            "_discover_tpu_vfio_devices",
+            wraps=tpu._discover_tpu_vfio_devices,
+        ) as mock_discover,
+    ):
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+        assert mock_discover.call_count == 1
+
+        with patch.dict("os.environ", {}, clear=True):
+            for chip_ids, expected_devices in [
+                (["0"], "0"),
+                (["1"], "2"),
+                (["2", "3"], "4,6"),
+            ]:
+                TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
+                    chip_ids
+                )
+                assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == expected_devices
+        assert mock_discover.call_count == 1
+
+        # Clearing _get_host_tpu_hardware_shape resets both the accelerator count
+        # and devices_per_chip scaling, and /dev/accel* ignores
+        # RAY_TPU_RESOURCE_PER_CHIP when counting node accelerators.
+        with (
+            patch("glob.glob", return_value=[f"/dev/accel{i}" for i in range(4)]),
+            patch("os.path.isdir", return_value=False),
+        ):
+            tpu._get_host_tpu_hardware_shape.cache_clear()
+            for env_val in ("2", "invalid"):
+                with patch.dict(
+                    "os.environ",
+                    {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: env_val},
+                    clear=True,
+                ):
+                    assert (
+                        TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+                    )
+            with patch.dict("os.environ", {}, clear=True):
+                TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["1"])
+                assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == "1"
+                assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == "1"
+            assert mock_discover.call_count == 1
 
 
 def test_wait_for_tpu_vfio_ready_per_device_mode_ignores_busy_sibling(
@@ -483,7 +537,6 @@ def test_autodetect_num_tpus_without_devices(mock_list, mock_glob, error):
         raise AssertionError(f"unexpected listdir: {path}")
 
     mock_list.side_effect = fake_listdir
-    TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
     assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
@@ -651,7 +704,6 @@ def test_set_tpu_visible_ids_and_bounds(mock_glob, test_case):
     num_devices, tpu_chips = test_case
     mock_glob.return_value = ["/dev/accel" + str(x) for x in range(num_devices)]
     with patch.dict("os.environ", {}, clear=True):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         TPUAcceleratorManager.set_current_process_visible_accelerator_ids(tpu_chips)
         if len(tpu_chips) == 1:
             assert (
@@ -718,7 +770,6 @@ def test_set_tpu_visible_ids_and_bounds_dual_device(
     with patch.dict(
         "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
     ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         TPUAcceleratorManager.set_current_process_visible_accelerator_ids(device_ids)
         assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == expected_chips
         assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == expected_devices
@@ -735,7 +786,6 @@ def test_set_tpu_visible_ids_sub_chip_allocation(mock_glob):
         with patch.dict(
             "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
         ):
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
             TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
                 [device_id]
             )
@@ -842,6 +892,30 @@ def test_set_tpu_visible_ids_sub_chip_allocation(mock_glob):
             "1,1,1",
             "4,4,1",
         ),
+        # 4-chip allocation on an 8-chip host preserves explicit bounds.
+        (
+            8,
+            ["0", "1", "2", "3"],
+            {
+                tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR: "1,2,1",
+                tpu.TPU_HOST_BOUNDS_ENV_VAR: "2,2,1",
+            },
+            "0,1,2,3",
+            "1,2,1",
+            "2,2,1",
+        ),
+        # Empty allocation on a 4-chip host preserves explicit bounds.
+        (
+            4,
+            [],
+            {
+                tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR: "1,1,1",
+                tpu.TPU_HOST_BOUNDS_ENV_VAR: "1,1,1",
+            },
+            "",
+            "1,1,1",
+            "1,1,1",
+        ),
     ],
 )
 @patch("glob.glob")
@@ -857,7 +931,6 @@ def test_set_tpu_visible_ids_preserves_explicit_bounds(
     """Verify TPU bounds handling across full-node, sub-host, and NOSET=1 tasks."""
     mock_glob.return_value = ["/dev/accel" + str(x) for x in range(num_devices)]
     with patch.dict("os.environ", initial_env, clear=True):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         TPUAcceleratorManager.set_current_process_visible_accelerator_ids(tpu_chips)
         assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == expected_visible_chips
         assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == expected_visible_chips
@@ -866,62 +939,6 @@ def test_set_tpu_visible_ids_preserves_explicit_bounds(
             == expected_chip_bounds
         )
         assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) == expected_host_bounds
-
-
-@pytest.mark.parametrize(
-    "num_devices, expected_visible_chips",
-    [
-        (4, None),
-        (8, "0,1,2,3"),
-    ],
-)
-@patch("glob.glob")
-def test_set_tpu_visible_ids_reused_worker_bounds_cleanup(
-    mock_glob, num_devices, expected_visible_chips
-):
-    """Reusing a worker on a >2-chip node (1-chip -> 2-chip -> 4-chip) clears stale sub-host bounds."""
-    mock_glob.return_value = ["/dev/accel" + str(x) for x in range(num_devices)]
-    TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-    with patch.dict("os.environ", {}, clear=True):
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["0"])
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == "0"
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == "0"
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) == "1,1,1"
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) == "1,1,1"
-
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["0", "1"])
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == "0,1"
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == "0,1"
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) == "1,2,1"
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) == "1,1,1"
-
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
-            ["0", "1", "2", "3"]
-        )
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == expected_visible_chips
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == expected_visible_chips
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
-
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["0"])
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == "0"
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == "0"
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) == "1,1,1"
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) == "1,1,1"
-
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids([])
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == ""
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == ""
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
-
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
-            ["0", "1", "2", "3"]
-        )
-        assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) == expected_visible_chips
-        assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) == expected_visible_chips
-        assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
-        assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
 
 
 def test_tpu_worker_visible_devices_and_chips(shutdown_only):
@@ -1204,7 +1221,6 @@ def test_get_num_workers_in_current_tpu_pod_v7x_vfio(
                 monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
             else:
                 monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
             assert (
                 TPUAcceleratorManager.get_current_node_num_accelerators()
                 == expected_accels
@@ -1219,7 +1235,7 @@ def test_get_num_workers_in_current_tpu_pod_v7x_vfio(
     with patch("glob.glob", return_value=[f"/dev/accel{i}" for i in range(8)]):
         with patch("os.path.isdir", return_value=False):
             monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            tpu._get_host_tpu_hardware_shape.cache_clear()
             assert (
                 TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
                 == expected_workers
@@ -1268,7 +1284,6 @@ def test_get_num_workers_in_current_tpu_pod_subhost_vfio(
         patch("os.listdir", side_effect=lambda p: listdir_map[p]),
         patch("builtins.open", mock.mock_open(read_data="0x1ae0\n")),
     ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
         assert TPUAcceleratorManager.get_current_node_num_accelerators() == 1
         assert ray.util.tpu.get_num_tpu_chips_on_node() == 1
         assert (
