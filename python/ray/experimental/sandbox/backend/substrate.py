@@ -3,9 +3,10 @@
 ``SubstrateSandboxBackend`` runs ``SandboxRuntime`` sandboxes as Agent
 Substrate environments instead of gVisor sandboxes on the Ray node. Select it
 with ``RAY_SANDBOX_BACKEND=substrate`` or ``SandboxRuntime(backend="substrate")``.
-It needs the ``ate-env-rl`` Python package, which Ray does not install::
+It needs the ``ate-env-rl`` Python package, which Ray does not install. Install
+release 0.3.0 from its GitHub repository, pinned to the release commit::
 
-    pip install "git+https://github.com/gke-labs/env-rl.git@v0.3.0#subdirectory=clients/python"
+    pip install "ate-env-rl @ git+https://github.com/gke-labs/env-rl.git@0ca10a122384378b98688d997dc0fd623f7c1653#subdirectory=clients/python"
 
 The SDK is imported only when the backend first talks to ate-env-api, so
 importing ``ray.experimental.sandbox`` and the default gVisor backend never
@@ -79,9 +80,14 @@ DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_SHELL = "/bin/bash"
 DEFAULT_RPC_TIMEOUT_S = 300.0
+# Installs ate-env-rl 0.3.0 from the commit that its v0.3.0 tag names.
+SDK_INSTALL_COMMAND = (
+    'pip install "ate-env-rl @ git+https://github.com/gke-labs/env-rl.git'
+    '@0ca10a122384378b98688d997dc0fd623f7c1653#subdirectory=clients/python"'
+)
 # The first ate-env-rl that has Client.fork (ForkEnvironment); the check is on
 # hasattr(Client, "fork").
-FORK_SDK_REQUIREMENT = "ate-env-rl 0.3.0 or later"
+FORK_SDK_REQUIREMENT = f"ate-env-rl 0.3.0 or later with: {SDK_INSTALL_COMMAND}"
 SERVER_FORK_FEATURE = "fork_environment"
 # CreateEnvironment takes egress_policy.
 SERVER_EGRESS_FEATURE = "egress_policy"
@@ -95,8 +101,7 @@ _ID_PREFIX = "rsb"
 _CLIENT_FACTORY_ENV = "_RAY_SUBSTRATE_CLIENT_FACTORY"
 SDK_MISSING_MESSAGE = (
     "The Substrate sandbox backend needs the ate-env-rl package. Install it with: "
-    'pip install "git+https://github.com/gke-labs/env-rl.git@v0.3.0'
-    '#subdirectory=clients/python"'
+    f"{SDK_INSTALL_COMMAND}"
 )
 # ate-env-api SuspendMode values.
 _SUSPEND_DURABLE = 1
@@ -1032,7 +1037,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 "created without an egress policy its default one, and "
                 f"ate-env-rl {_sdk_version()} can't send the deny-all policy that "
                 'network="none" needs: install an ate-env-rl release with '
-                "EgressPolicy"
+                f"EgressPolicy, such as 0.3.0 with: {SDK_INSTALL_COMMAND}"
             )
         return {}
 

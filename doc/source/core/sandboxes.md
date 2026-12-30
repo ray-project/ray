@@ -933,10 +933,10 @@ The `substrate` backend runs each sandbox as an Agent Substrate environment thro
 
 #### Install and configure the Substrate backend
 
-The backend needs the `ate-env-rl` Python package, which Ray doesn't install. Install it from its GitHub release:
+The backend needs the `ate-env-rl` Python package, which Ray doesn't install. Install release 0.3.0 from its GitHub repository, pinned to the release commit:
 
 ```bash
-pip install "git+https://github.com/gke-labs/env-rl.git@v0.3.0#subdirectory=clients/python"
+pip install "ate-env-rl @ git+https://github.com/gke-labs/env-rl.git@0ca10a122384378b98688d997dc0fd623f7c1653#subdirectory=clients/python"
 ```
 
 The SDK requires `grpcio>=1.85.4` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires `ate-env-rl` 0.3.0 or later and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
