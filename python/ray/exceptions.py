@@ -804,17 +804,30 @@ class ObjectFetchTimedOutError(ObjectLostError):
 
     Args:
         object_ref_hex: Hex ID of the object.
+        owner_address: Address of the worker that owns the object, if known.
+        call_site: Stringified Python call site at which the ``ObjectRef`` was
+            originally created.
+        reason: Why the fetch timed out, as the end of a sentence.
     """
+
+    def __init__(
+        self,
+        object_ref_hex: str,
+        owner_address: Optional[bytes],
+        call_site: str,
+        reason: str = (
+            "no locations were found for the object. This may indicate a "
+            "system-level bug."
+        ),
+    ):
+        super().__init__(object_ref_hex, owner_address, call_site)
+        self.reason = reason
 
     def __str__(self):
         return (
             self._base_str()
             + "\n\n"
-            + (
-                f"Fetch for object {self.object_ref_hex} timed out because no "
-                "locations were found for the object. This may indicate a "
-                "system-level bug."
-            )
+            + f"Fetch for object {self.object_ref_hex} timed out because {self.reason}"
         )
 
 

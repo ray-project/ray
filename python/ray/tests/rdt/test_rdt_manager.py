@@ -3,11 +3,16 @@ import logging
 import re
 import sys
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, List
 
 import pytest
 
-from ray.exceptions import GetTimeoutError
+from ray._private import ray_constants
+from ray._private.worker import Worker
+from ray._raylet import ObjectRef
+from ray.cloudpickle import dumps, loads
+from ray.exceptions import GetTimeoutError, ObjectFetchTimedOutError
 from ray.experimental import (
     CommunicatorMetadata,
     TensorTransportManager,
@@ -48,6 +53,7 @@ class _PipelineCheckingTransport(TensorTransportManager):
     call_log: List = []
     fail_on_wait: set = set()
     wait_delay: float = 0
+    wait_timeouts: List[float] = []
     deleted_requests: set = set()
     cleanup_should_fail = False
 
@@ -89,6 +95,7 @@ class _PipelineCheckingTransport(TensorTransportManager):
 
             time.sleep(self.__class__.wait_delay)
         self.__class__.call_log.append(("wait", fetch_request.obj_id))
+        self.__class__.wait_timeouts.append(timeout)
         if fetch_request.obj_id in self.__class__.fail_on_wait:
             raise RuntimeError(f"wait failed for {fetch_request.obj_id}")
         return fetch_request.tensors
@@ -174,6 +181,7 @@ def clear_call_log():
     _PipelineCheckingTransport.call_log.clear()
     _PipelineCheckingTransport.fail_on_wait.clear()
     _PipelineCheckingTransport.wait_delay = 0
+    _PipelineCheckingTransport.wait_timeouts.clear()
     _PipelineCheckingTransport.deleted_requests.clear()
     _PipelineCheckingTransport.cleanup_should_fail = False
 
@@ -381,6 +389,65 @@ def test_get_timed_out_error():
             manager.fetch_and_get_rdt_objects(object_ids, timeout=0.1)
         finally:
             rc.RDT_FETCH_FAIL_TIMEOUT_SECONDS = original
+
+
+def test_get_shares_one_timeout_between_payload_and_tensors(monkeypatch):
+    """ray.get's timeout covers waiting for the payload and fetching the tensors."""
+    now = 100.0
+    clock = SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+    monkeypatch.setattr("ray._private.worker.time", clock)
+    monkeypatch.setattr("ray.experimental.rdt.rdt_manager.time", clock)
+
+    remote, local = ObjectRef.from_random(), ObjectRef.from_random()
+    worker = Worker()
+    worker._rdt_manager = _build_manager([remote.hex(), local.hex()])
+    worker._rdt_manager.rdt_store.add_object(local.hex(), ["local"], is_primary=True)
+    monkeypatch.setattr(worker, "deserialize_objects", lambda *_, rdt_objects: [])
+
+    payload_seconds = 8
+
+    def get_objects(refs, timeout_ms):
+        nonlocal now
+        now += payload_seconds
+        return [(None, b"PYTHON", _BACKEND_NAME) for _ in refs]
+
+    worker.core_worker = SimpleNamespace(get_objects=get_objects)
+
+    # The payload took 8s of the 10s, and a repeated ref is fetched only once.
+    worker.get_objects([remote, local, remote], timeout=10)
+    assert _PipelineCheckingTransport.wait_timeouts == [2]
+
+    # With nothing left, a local object is still returned but no fetch is waited for.
+    payload_seconds = 10.5
+    worker.get_objects([local], timeout=10)
+    with pytest.raises(GetTimeoutError, match="timed out after 10s"):
+        worker.get_objects([remote], timeout=10)
+    assert _PipelineCheckingTransport.wait_timeouts == [2]
+
+
+def test_get_timeout_bounds_wait_for_tensor_metadata(monkeypatch):
+    """The user's timeout applies while waiting for the object to be created."""
+    monkeypatch.setattr(ray_constants, "RDT_FETCH_FAIL_TIMEOUT_SECONDS", 1)
+    manager = _build_manager(["obj1"])
+    manager.set_rdt_metadata(
+        "obj1", manager.get_rdt_metadata("obj1")._replace(tensor_transport_meta=None)
+    )
+
+    with pytest.raises(GetTimeoutError, match="timed out after 0.01s"):
+        manager.fetch_and_get_rdt_objects(["obj1"], timeout=0.01)
+
+
+def test_fetch_fail_timeout_error_names_the_setting(monkeypatch):
+    # The fetch has timed out as soon as it starts.
+    monkeypatch.setattr(ray_constants, "RDT_FETCH_FAIL_TIMEOUT_SECONDS", -1)
+
+    with pytest.raises(ObjectFetchTimedOutError) as exc_info:
+        _build_manager(["obj1"]).fetch_and_get_rdt_objects(["obj1"])
+
+    # The error reaches the caller of an actor method through pickle.
+    message = str(loads(dumps(exc_info.value)))
+    assert "RAY_rdt_fetch_fail_timeout_milliseconds" in message
+    assert "no locations were found" not in message
 
 
 if __name__ == "__main__":
