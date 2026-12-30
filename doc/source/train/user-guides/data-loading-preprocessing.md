@@ -391,7 +391,7 @@ my_trainer.fit()
 
 ### Split by episode
 
-{meth}`Dataset.train_test_split <ray.data.Dataset.train_test_split>` splits by row. If your rows belong to groups, such as the frames of robot episodes or videos, a group can end up in both datasets, and validation then rewards a model for memorizing it. To keep each group whole, call {meth}`Dataset.streaming_train_test_split <ray.data.Dataset.streaming_train_test_split>` with `split_type="hash"` and the column that identifies the group.
+{meth}`Dataset.train_test_split <ray.data.Dataset.train_test_split>` splits by row. If your rows belong to groups, such as the frames of robot episodes or videos, a group can end up in both datasets. If you shuffle the rows first, most groups do, and validation then rewards a model for memorizing them. To keep each group whole, call {meth}`Dataset.streaming_train_test_split <ray.data.Dataset.streaming_train_test_split>` with `split_type="hash"` and the column that identifies the group.
 
 Episode numbers often restart in every recording, so the following example first builds a key from both:
 
@@ -427,7 +427,7 @@ Only the hash of the key decides where an episode goes, so it stays in the same 
 - Split before you decode video or build windows of frames. Each dataset runs every step before the split on all of the rows.
 - Compute normalization statistics on `train_ds` only. For example, fit a {ref}`preprocessor <preprocessor-ref>` on `train_ds`, and use it to transform both datasets.
 - To train on fewer episodes, use the same method and keep only one of the datasets. {meth}`Dataset.random_sample <ray.data.Dataset.random_sample>` picks single rows instead.
-- To split one of the datasets again by the same column, give `test_size` as a share of the original dataset. For example, `val_ds` holds 20% of the episodes, so `test_size=0.1` splits it into halves.
+- To split one of the datasets again by the same column, give `test_size` as a share of the original dataset. For example, `val_ds` holds 20% of the episodes, so `test_size=0.1` splits it roughly in half, and `test_size=0.5` leaves one side empty.
 
 (full-customization-advanced)=
 
