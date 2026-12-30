@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Optional
 from unittest.mock import patch
 
@@ -81,6 +82,61 @@ def test_deployment_info_serialization(
     serialized_info = info.to_proto()
     reconstructed_info = DeploymentInfo.from_proto(serialized_info)
     compare_deployment_info(reconstructed_info, info)
+
+
+PLACEMENT_GROUP = {
+    "placement_group_bundles": [{"CPU": 1}, {"CPU": 1}],
+    "placement_group_strategy": "PACK",
+    "placement_group_bundle_label_selector": [{"region": "a"}],
+    "placement_group_fallback_strategy": [{"bundles": [{"CPU": 1}]}],
+}
+
+
+@patch("ray.serve._private.deployment_info.ray.get_runtime_context")
+@pytest.mark.parametrize(
+    "options,change",
+    [
+        ({}, {"ray_actor_options": {"num_cpus": 0}}),
+        ({}, {"max_replicas_per_node": 1}),
+        ({"max_replicas_per_node": 1}, {"max_replicas_per_node": 2}),
+        ({"max_replicas_per_node": 1}, {"max_replicas_per_node": None}),
+        ({}, PLACEMENT_GROUP),
+        (PLACEMENT_GROUP, {"placement_group_bundles": [{"CPU": 1}, {"CPU": 2}]}),
+        (PLACEMENT_GROUP, {"placement_group_strategy": "SPREAD"}),
+        (PLACEMENT_GROUP, {"placement_group_strategy": None}),
+        (
+            PLACEMENT_GROUP,
+            {"placement_group_bundle_label_selector": [{"region": "b"}]},
+        ),
+        (PLACEMENT_GROUP, {"placement_group_fallback_strategy": None}),
+    ],
+)
+def test_config_changed_replica_config(mock_runtime_context, options, change):
+    """Changed replica options are detected; copies of the same options are not."""
+
+    def make_info(**replica_options):
+        return DeploymentInfo(
+            version="1",
+            deployment_config=DeploymentConfig(),
+            replica_config=ReplicaConfig.create("import.path", **replica_options),
+            start_time_ms=0,
+            deployer_job_id="",
+        )
+
+    info = make_info(**deepcopy(options))
+    reconstructed_info = DeploymentInfo.from_proto(info.to_proto())
+    for same_info in [
+        make_info(**deepcopy(options)),
+        deepcopy(info),
+        reconstructed_info,
+        DeploymentInfo.from_proto(reconstructed_info.to_proto()),
+    ]:
+        assert not info.config_changed(same_info)
+        assert not same_info.config_changed(info)
+
+    new_info = make_info(**deepcopy({**options, **change}))
+    assert info.config_changed(new_info)
+    assert new_info.config_changed(info)
 
 
 if __name__ == "__main__":

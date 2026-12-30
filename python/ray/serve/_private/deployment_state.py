@@ -4130,13 +4130,8 @@ class DeploymentState:
 
             deployment_settings_changed = (
                 self._target_state.deleting
-                or curr_deployment_info.deployment_config
-                != deployment_info.deployment_config
-                or curr_deployment_info.replica_config.ray_actor_options
-                != deployment_info.replica_config.ray_actor_options
+                or curr_deployment_info.config_changed(deployment_info)
                 or curr_deployment_info.route_prefix != deployment_info.route_prefix
-                or deployment_info.version is None
-                or curr_deployment_info.version != deployment_info.version
             )
             target_capacity_changed = (
                 curr_deployment_info.target_capacity != deployment_info.target_capacity

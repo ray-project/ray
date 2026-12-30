@@ -97,10 +97,24 @@ class DeploymentInfo:
         self.target_capacity_direction = new_target_capacity_direction
 
     def config_changed(self, other) -> bool:
+        """Whether applying `other` over this info needs a deployment update.
+
+        This runs in every control loop, so it must be False for equal options.
+        """
         return (
             self.deployment_config != other.deployment_config
-            or self.replica_config.ray_actor_options
-            != other.replica_config.ray_actor_options
+            or any(
+                getattr(self.replica_config, option)
+                != getattr(other.replica_config, option)
+                for option in [
+                    "ray_actor_options",
+                    "placement_group_bundles",
+                    "placement_group_strategy",
+                    "placement_group_bundle_label_selector",
+                    "placement_group_fallback_strategy",
+                    "max_replicas_per_node",
+                ]
+            )
             or other.version is None
             or self.version != other.version
         )
