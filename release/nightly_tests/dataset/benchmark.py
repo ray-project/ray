@@ -34,7 +34,7 @@ def benchmark_job_config() -> Optional[JobConfig]:
     OOM-killed worker), and without it the first such loss fails the dataset.
     Other backends get ``None`` and keep Ray Core lineage reconstruction.
     """
-    if not actor_only_backend_enabled():
+    if not actor_only_backend_enabled(DataContext.get_current()):
         return None
     return JobConfig(_disable_job_level_lineage_reconstruction=True)
 

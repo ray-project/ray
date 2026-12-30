@@ -880,9 +880,7 @@ cdef prepare_args_internal(
                 put_id = CObjectID.FromBinary(
                         (<CoreWorker>worker.core_worker).put_serialized_object_and_increment_local_ref(
                             serialized_arg, c_tensor_transport, pin_object=True,
-                            inline_small_object=False,
-                            _is_experimental_channel=False,
-                            intended_put=False))
+                            inline_small_object=False))
                 args_vector.push_back(unique_ptr[CTaskArg](
                     new CTaskArgByReference(
                             put_id,
@@ -3878,7 +3876,6 @@ cdef class CoreWorker:
             c_bool pin_object=True,
             c_bool inline_small_object=True,
             c_bool _is_experimental_channel=False,
-            c_bool intended_put=True,
         ):
         cdef:
             CObjectID c_object_id
@@ -3898,7 +3895,6 @@ cdef class CoreWorker:
                     contained_object_ids,
                     &c_object_id,
                     &data,
-                    intended_put,
                     inline_small_object,
                     c_tensor_transport))
 
@@ -3917,8 +3913,7 @@ cdef class CoreWorker:
             check_status(
                 CCoreWorkerProcess.GetCoreWorker().SealOwned(
                             c_object_id,
-                            pin_object,
-                            intended_put))
+                            pin_object))
 
         return c_object_id.Binary()
 
@@ -4942,8 +4937,8 @@ cdef class CoreWorker:
             return True
         else:
             with nogil:
-                # Pins the object, succeeds if the object exists in plasma and is
-                # sealed.
+                # Pins the object, succeeds only if the object exists in plasma
+                # and the raylet confirms the pin.
                 success = (
                     CCoreWorkerProcess.GetCoreWorker().PinExistingReturnObject(
                         return_id, return_ptr, generator_id, caller_address))
@@ -5072,6 +5067,8 @@ cdef class CoreWorker:
             #    another worker. We'll keep looping until it's sealed.
             # 2. it existed during the allocation attempt but was evicted before
             #    the pin attempt. We'll allocate and write the second time.
+            # 3. its copy is already being freed, so the raylet refuses the pin.
+            #    We'll allocate and write the second time, once the free is done.
             base_backoff_s = 1
             attempt = 1
             max_attempts = 6 # 6 attempts =~ 60 seconds of total backoff time

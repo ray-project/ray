@@ -15,7 +15,7 @@ Ray Data abstracts away more than infrastructure management. It also abstracts a
 :::
 
 :::{dropdown} Online inference solutions: BentoML and SageMaker Batch Transform
-Solutions such as [BentoML](https://www.bentoml.com/), [SageMaker Batch Transform](https://docs.aws.amazon.com/sagemaker/latest/dg/batch-transform.html), or {ref}`Ray Serve <rayserve>` provide APIs that simplify writing performant inference code, and they can abstract away infrastructure complexity. However, they target online inference rather than offline batch inference. Online and offline inference are two different problems with different requirements. These solutions add complexity, such as HTTP, and can't effectively handle large datasets. This limitation has led inference service providers such as [BentoML to integrate with Apache Spark](https://www.youtube.com/watch?v=HcT0lZ4U1EM) for offline inference.
+Solutions such as [BentoML](https://github.com/bentoml/BentoML), [SageMaker Batch Transform](https://docs.aws.amazon.com/sagemaker/latest/dg/batch-transform.html), or {ref}`Ray Serve <rayserve>` provide APIs that simplify writing performant inference code, and they can abstract away infrastructure complexity. However, they target online inference rather than offline batch inference. Online and offline inference are two different problems with different requirements. These solutions add complexity, such as HTTP, and can't effectively handle large datasets. This limitation has led inference service providers such as [BentoML to integrate with Apache Spark](https://www.youtube.com/watch?v=HcT0lZ4U1EM) for offline inference.
 
 Ray Data targets offline batch jobs and avoids the complexity of starting servers or sending HTTP requests.
 

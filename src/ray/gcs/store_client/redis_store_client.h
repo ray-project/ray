@@ -16,6 +16,8 @@
 
 #include <gtest/gtest_prod.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -198,6 +200,33 @@ class RedisStoreClient : public StoreClient {
   /// \param name This client's field in the watermark hash. Each client of a
   /// gcs_server needs its own.
   void EnableWriteWatermark(const std::string &name);
+
+  /// From now on, have Redis run a write of this client only if no other GCS
+  /// with the same or a higher leader epoch has written to this storage
+  /// namespace; see RedisAsyncContext::EnableFencing. The leader that last wrote
+  /// is recorded at the key "RAY<namespace>@GCS_LEADER_EPOCH", shared by every
+  /// client of the namespace. A rejected write is not retried and its callback
+  /// is not called. Thread-safe.
+  ///
+  /// \param epoch The leader epoch this GCS writes with.
+  /// \param owner Who holds that epoch: the same for every client of this GCS,
+  /// and for no other GCS.
+  /// \param on_fenced Called once, with the error, when Redis rejects a write.
+  /// It runs on this client's io_service and must not use the client. If null,
+  /// the process exits.
+  void EnableFencing(int64_t epoch,
+                     const std::string &owner,
+                     std::function<void(const std::string &)> on_fenced = nullptr);
+
+  /// Record the epoch and owner given to EnableFencing() in Redis, without
+  /// writing anything else. From the reply on, Redis rejects the writes of every
+  /// other GCS with the same or a lower epoch, so what this GCS reads afterwards
+  /// cannot change under it. If a higher epoch is recorded already, or the same
+  /// one for another owner, this GCS is the one fenced: `on_fenced` is called
+  /// and `on_claimed` is not.
+  ///
+  /// \param on_claimed Called once Redis has recorded the epoch.
+  void AsyncClaimFencingEpoch(Postable<void()> on_claimed);
 
  private:
   /// \class RedisScanner

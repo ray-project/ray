@@ -1339,7 +1339,6 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
     const std::vector<ObjectID> &contained_object_ids,
     ObjectID *object_id,
     std::shared_ptr<Buffer> *data,
-    bool intended_put,
     bool inline_small_object,
     const std::optional<std::string> &tensor_transport) {
   auto status = WaitForActorRegistered(contained_object_ids);
@@ -1365,15 +1364,14 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
                                                            free_actor_object_callback_);
   }
 
-  status = plasma_store_provider_->Create(
-      metadata,
-      data_size,
-      *object_id,
-      /*owner_address=*/rpc_address_,
-      intended_put ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
-      data,
-      /*created_by_worker=*/true,
-      is_experimental_mutable_object);
+  status = plasma_store_provider_->Create(metadata,
+                                          data_size,
+                                          *object_id,
+                                          /*owner_address=*/rpc_address_,
+                                          ProducerFreedCallbackWorkerId(),
+                                          data,
+                                          /*created_by_worker=*/true,
+                                          is_experimental_mutable_object);
   if (!status.ok()) {
     RemoveLocalReference(*object_id);
     return status;
@@ -1432,14 +1430,8 @@ Status CoreWorker::ExperimentalChannelSetError(const ObjectID &object_id) {
   return experimental_mutable_object_provider_->SetError(object_id);
 }
 
-Status CoreWorker::SealOwned(const ObjectID &object_id,
-                             bool pin_object,
-                             bool intended_put) {
-  auto status = SealExisting(object_id,
-                             pin_object,
-                             ObjectID::Nil(),
-                             /*owner_address=*/nullptr,
-                             /*record_producer=*/intended_put);
+Status CoreWorker::SealOwned(const ObjectID &object_id, bool pin_object) {
+  auto status = SealExisting(object_id, pin_object, ObjectID::Nil());
   if (status.ok()) {
     return status;
   }
@@ -1454,8 +1446,7 @@ Status CoreWorker::SealOwned(const ObjectID &object_id,
 Status CoreWorker::SealExisting(const ObjectID &object_id,
                                 bool pin_object,
                                 const ObjectID &generator_id,
-                                const std::unique_ptr<rpc::Address> &owner_address,
-                                bool record_producer) {
+                                const std::unique_ptr<rpc::Address> &owner_address) {
   RAY_RETURN_NOT_OK(plasma_store_provider_->Seal(object_id));
   if (pin_object) {
     // Tell the raylet to pin the object **after** it is created.
@@ -1464,7 +1455,7 @@ Status CoreWorker::SealExisting(const ObjectID &object_id,
         owner_address != nullptr ? *owner_address : rpc_address_,
         {object_id},
         generator_id,
-        record_producer ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
+        ProducerFreedCallbackWorkerId(),
         [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.
           if (!status.ok()) {
@@ -3574,11 +3565,11 @@ bool CoreWorker::PinExistingReturnObject(const ObjectID &return_id,
     RAY_LOG(DEBUG) << "Pinning existing return object " << return_id
                    << " owned by worker "
                    << WorkerID::FromBinary(owner_address.worker_id());
-    // Keep the object in scope until it's been pinned.
-    std::shared_ptr<RayObject> pinned_return_object = *return_object;
-    // Asynchronously ask the raylet to pin the object. Note that this can fail
-    // if the raylet fails. We expect the owner of the object to handle that
-    // case (e.g., by detecting the raylet failure and storing an error).
+    // The caller retries if the copy is already being freed, so only report success
+    // once the raylet confirms the pin. The RPC has no deadline, so this waits until
+    // the local raylet replies; if the raylet dies, the worker exits instead.
+    auto pin_success = std::make_shared<std::promise<bool>>();
+    auto pin_success_future = pin_success->get_future();
     // The existing copy was created by an earlier execution, so this worker isn't its
     // producer.
     local_raylet_rpc_client_->PinObjectIDs(
@@ -3586,22 +3577,30 @@ bool CoreWorker::PinExistingReturnObject(const ObjectID &return_id,
         {return_id},
         generator_id,
         /*producer_worker_id=*/WorkerID::Nil(),
-        [return_id, pinned_return_object](const Status &pin_object_status,
-                                          const rpc::PinObjectIDsReply &reply) {
-          // RPC to the local raylet should never fail.
+        [return_id, pin_success](const Status &pin_object_status,
+                                 const rpc::PinObjectIDsReply &reply) {
           if (!pin_object_status.ok()) {
             RAY_LOG(ERROR) << "Request to local raylet to pin object failed: "
                            << pin_object_status.ToString();
+            pin_success->set_value(false);
             return;
           }
-          if (!reply.successes(0)) {
+          const bool success = reply.successes_size() == 1 && reply.successes(0);
+          if (!success) {
             RAY_LOG(INFO).WithField(return_id)
                 << "Failed to pin existing copy of the task return object. "
-                   "This object may get evicted while there are still "
-                   "references to it.";
+                   "The caller should retry storing the return object.";
           }
+          pin_success->set_value(success);
         });
-    return true;
+    const bool success = pin_success_future.get();
+    if (!success) {
+      // The caller retries. Clear the fetched copy so the retry does not take it for a
+      // freshly allocated buffer and write into a sealed object, and so this client's
+      // reference to the copy is dropped for the pending free to delete it.
+      return_object->reset();
+    }
+    return success;
   }
 
   // Failed to get the existing copy of the return object. It must have been

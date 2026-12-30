@@ -96,7 +96,9 @@ ObjectManager::ObjectManager(
                            /*record_stats=*/true,
                            /*local_address=*/"always not local",
                            ClusterID::Nil(),
-                           config_.rpc_service_threads_number),
+                           config_.rpc_service_threads_number,
+                           /*call_timeout_ms=*/-1,
+                           /*record_network_latency=*/true),
       restore_spilled_object_(std::move(restore_spilled_object)),
       get_spilled_object_url_(std::move(get_spilled_object_url)),
       pull_retry_timer_(*main_service_,
@@ -801,6 +803,16 @@ WorkerID ObjectManager::GetLocalObjectProducerWorkerId(const ObjectID &object_id
   auto it = local_plasma_objects_.find(object_id);
   return it == local_plasma_objects_.end() ? WorkerID::Nil()
                                            : it->second.object_info.producer_worker_id;
+}
+
+bool ObjectManager::SetLocalObjectProducerWorkerId(const ObjectID &object_id,
+                                                   const WorkerID &producer_worker_id) {
+  auto it = local_plasma_objects_.find(object_id);
+  if (it == local_plasma_objects_.end()) {
+    return false;
+  }
+  it->second.object_info.producer_worker_id = producer_worker_id;
+  return true;
 }
 
 std::string ObjectManager::DebugString() const {

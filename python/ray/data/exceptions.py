@@ -44,11 +44,17 @@ class ExecutionTimeoutError(Exception):
 
 @DeveloperAPI
 class LineageReconstructionError(ObjectLostError):
-    """Represents an error that occurred during lineage reconstruction triggered
-    by an ``ObjectLostError`` (or the death of the actor producing the object).
-    Subclasses ``ObjectLostError`` so callers catching the original loss still
-    catch it. The message carries both the cause for the object loss and the cause
-    of the lineage reconstruction failure."""
+    """Raised when Ray Data lineage reconstruction can't recover a failed task.
+    Either reconstruction couldn't start, or, on the actor-only backend, the task ran
+    out of memory too many times in a row.
+
+    Args:
+        lost_error: The error of the failed task.
+        reason: Why reconstruction couldn't recover the task.
+
+    NOTE: This subclasses ``ObjectLostError`` so that callers catching a lost
+    object also catch this error.
+    """
 
     def __init__(self, lost_error: Exception, reason: str):
         super().__init__(
@@ -62,8 +68,8 @@ class LineageReconstructionError(ObjectLostError):
     def __str__(self):
         return (
             f"{self.lost_error}\n\n"
-            "Ray Data lineage reconstruction was triggered for this object but "
-            f"failed: {self.reason}"
+            "Ray Data lineage reconstruction couldn't recover from this error: "
+            f"{self.reason}"
         )
 
 

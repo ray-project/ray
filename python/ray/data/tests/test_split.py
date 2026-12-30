@@ -1223,7 +1223,7 @@ def test_concurrent_split_metadata_totals():
     dataset._cache.set_size_bytes.assert_called_once_with(dag, 30)
 
 
-def test_closed_split_output_progress_and_actor_metric_lock(monkeypatch):
+def test_closed_split_output_progress_without_inline_actor_refresh(monkeypatch):
     metrics = SimpleNamespace(
         num_external_outqueue_blocks=0, num_external_outqueue_bytes=0
     )
@@ -1255,7 +1255,7 @@ def test_closed_split_output_progress_and_actor_metric_lock(monkeypatch):
         RefBundle([active], schema=None, owns_blocks=True, output_split_idx=1)
     )
 
-    assert (state.num_completed_tasks, lock_states) == (2, [False])
+    assert (state.num_completed_tasks, lock_states) == (2, [])
     assert not state.output_queue.has_next(0)
     assert state.output_queue.has_next(1)
     assert metrics.num_external_outqueue_blocks == 1

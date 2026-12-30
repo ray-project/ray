@@ -234,8 +234,8 @@ def unplaceable_files() -> List[FileManifest]:
 def test_rows_it_cannot_place_in_time_go_to_the_packer_unchanged():
     """In a read that does not keep order, a file the cutter cannot place in
     time reaches the packer as listed, so it gets the tasks the packer alone
-    gives."""
-    files = unplaceable_files()
+    gives, even beside a light file the cutter packs."""
+    files = [listed_file("a", one_writer(1)), *unplaceable_files()]
     packer = OnlineBinPacker(BUDGET, requires_global_input=False)
     for manifest in files:
         packer.add_input(manifest)
@@ -248,6 +248,7 @@ def test_rows_it_cannot_place_in_time_go_to_the_packer_unchanged():
 
     assert tasks == as_tasks(alone)
     assert sorted(row for task in tasks for row in task) == [
+        ("a", [0]),
         ("bad", []),
         ("whole", None),
     ]

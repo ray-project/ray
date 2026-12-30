@@ -19,9 +19,10 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+from prometheus_client import generate_latest
 from prometheus_client.core import REGISTRY
 
-from ray._private.metrics_agent import Gauge, Record
+from ray._private.metrics_agent import Counter, Gauge, Record
 from ray._private.telemetry import open_telemetry_metric_recorder
 from ray._private.telemetry.aggregated_histogram import _PrometheusMetricReader
 from ray._private.telemetry.metric_types import MetricType
@@ -121,6 +122,38 @@ def test_gauge_refresh_extends_ttl(
     # At t=1015 (>10s after the first report, but <10s after the refresh): still live.
     mock_monotonic.return_value = 1015.0
     assert [o.value for o in callback(None)] == [7.0]
+
+
+@patch("opentelemetry.metrics.set_meter_provider")
+@patch("opentelemetry.metrics.get_meter")
+def test_record_and_export_counter_sums_deltas(mock_get_meter, mock_set_meter_provider):
+    """A `Counter` record exports as a Prometheus counter summing the deltas; a
+    `Gauge` keeps the last value."""
+    mock_get_meter.return_value = MagicMock()
+    recorder = OpenTelemetryMetricRecorder()
+    counter = Counter("test_events_total", "desc", "1", ["tag"])
+    gauge = Gauge("test_level", "desc", "1", ["tag"])
+
+    with _serving_reader() as (_, provider):
+        recorder.meter = provider.get_meter(__name__)
+        for value in (3, 4):
+            recorder.record_and_export(
+                [
+                    Record(gauge=counter, value=value, tags={"tag": "a"}),
+                    Record(gauge=gauge, value=value, tags={"tag": "a"}),
+                ],
+                global_tags={"Version": "x"},
+            )
+
+        labels = {"tag": "a", "Version": "x"}
+        [family] = _families("ray_test_events")
+        assert family.type == "counter"
+        assert (
+            _sample_value_without_otel_scope_labels("ray_test_events_total", labels)
+            == 7
+        )
+        assert "ray_test_events_total_total" not in generate_latest(REGISTRY).decode()
+        assert _sample_value_without_otel_scope_labels("ray_test_level", labels) == 4
 
 
 @patch("ray._private.telemetry.open_telemetry_metric_recorder.logger.warning")
@@ -415,6 +448,39 @@ def test_record_histogram_aggregated_batch(
         assert sample("count", "/api/v2") == 2
         assert sample("sum", "/api/v2") == 20.0
     mock_logger_warning.assert_not_called()
+
+
+@patch("opentelemetry.metrics.set_meter_provider")
+@patch("opentelemetry.metrics.get_meter")
+def test_record_histogram_aggregated_batch_node_level_aggregation(
+    mock_get_meter, mock_set_meter_provider
+):
+    """Node level aggregated metrics drop the per-process labels, so data points from
+    different processes on the node are added to the same series."""
+    node_tags = {"NodeAddress": "10.0.0.1", "DestinationNodeIp": "10.0.0.2"}
+    with _served_recorder() as recorder:
+        recorder.record_histogram_aggregated_batch(
+            "grpc_client_network_latency_ms",
+            "Test Histogram",
+            [
+                _histogram_dp(
+                    {**node_tags, "Component": "raylet", "WorkerId": ""},
+                    [1, 0, 0],
+                    0.5,
+                    bounds=(1.0, 10.0),
+                ),
+                _histogram_dp(
+                    {**node_tags, "Component": "core_worker", "WorkerId": "abc"},
+                    [0, 1, 0],
+                    5.0,
+                    bounds=(1.0, 10.0),
+                ),
+            ],
+        )
+
+        name = "ray_grpc_client_network_latency_ms"
+        assert _sample_value_without_otel_scope_labels(f"{name}_count", node_tags) == 2
+        assert _sample_value_without_otel_scope_labels(f"{name}_sum", node_tags) == 5.5
 
 
 @patch("opentelemetry.metrics.set_meter_provider")
