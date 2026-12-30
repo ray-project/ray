@@ -1379,9 +1379,9 @@ def test_demand_over_max_workers_is_not_infeasible(max_gpu_nodes, max_num_nodes)
         {"GPU": 2},
         {"TPU": 1},
     ]
-    assert [maps(gang.requests) for gang in reply.infeasible_gang_resource_requests] == [
-        [{"GPU": 2}]
-    ]
+    assert [
+        maps(gang.requests) for gang in reply.infeasible_gang_resource_requests
+    ] == [[{"GPU": 2}]]
     assert reply.infeasible_cluster_resource_constraints == []
     # One of the three GPU tasks fits on the new node.
     assert sorted(maps(reply.capped_resource_requests), key=str) == [
