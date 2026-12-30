@@ -1381,6 +1381,71 @@ def test_hanging_checkpoint_upload_fn(tmp_path):
     trainer.fit()
 
 
+def test_async_report_waits_for_previous_upload(tmp_path):
+    local_dir = tmp_path / "local_checkpoint"
+    local_dir.mkdir()
+
+    def train_fn():
+        uploaded = []
+
+        def checkpoint_upload_fn(checkpoint, checkpoint_dir_name):
+            # Give a `report` that doesn't wait the time to return.
+            time.sleep(1)
+            storage = ray.train.get_context().get_storage()
+            persisted_checkpoint = storage.persist_current_checkpoint(
+                checkpoint, checkpoint_dir_name
+            )
+            uploaded.append(checkpoint_dir_name)
+            return persisted_checkpoint
+
+        reported = []
+        for i in range(3):
+            ray.train.report(
+                metrics={},
+                checkpoint=Checkpoint(str(local_dir)),
+                checkpoint_dir_name=f"checkpoint_{i}",
+                checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
+                checkpoint_upload_fn=checkpoint_upload_fn,
+                delete_local_checkpoint_after_upload=False,
+            )
+            assert set(reported) <= set(uploaded)
+            reported.append(f"checkpoint_{i}")
+
+    trainer = DataParallelTrainer(
+        train_fn, run_config=RunConfig(storage_path=str(tmp_path))
+    )
+    result = trainer.fit()
+    assert len(result.best_checkpoints) == 3
+
+
+def test_async_report_after_failed_upload(tmp_path):
+    """A failed upload ends the run, even if the training function reports again."""
+
+    def train_fn():
+        def checkpoint_upload_fn(checkpoint, checkpoint_dir_name):
+            if checkpoint_dir_name == "checkpoint_0":
+                raise ValueError("upload failed")
+            return checkpoint
+
+        storage = ray.train.get_context().get_storage()
+        for i in range(3):
+            name = f"checkpoint_{i}"
+            ray.train.report(
+                metrics={},
+                checkpoint=Checkpoint(storage.build_checkpoint_path_from_name(name)),
+                checkpoint_dir_name=name,
+                checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
+                checkpoint_upload_fn=checkpoint_upload_fn,
+                delete_local_checkpoint_after_upload=False,
+            )
+
+    trainer = DataParallelTrainer(
+        train_fn, run_config=RunConfig(storage_path=str(tmp_path))
+    )
+    with pytest.raises(WorkerGroupError, match="upload failed"):
+        trainer.fit()
+
+
 def test_get_all_reported_checkpoints_empty_reports():
     def train_fn():
         ray.train.report(metrics={}, checkpoint=None)
