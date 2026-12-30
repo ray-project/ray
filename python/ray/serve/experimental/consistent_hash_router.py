@@ -289,17 +289,6 @@ class ConsistentHashRouter(RequestRouter):
                 backoff_index = 0
                 pending_request = self._get_next_pending_request_to_route()
                 if pending_request is None:
-                    # No work for this task; let it exit. Future calls to
-                    # _maybe_start_routing_tasks (on new requests or replica
-                    # updates) will spawn fresh tasks. Drain done entries
-                    # from the front of the fulfill deque first so that
-                    # ``num_pending_requests`` accurately reflects active
-                    # work for the next round of task accounting.
-                    while (
-                        len(self._pending_requests_to_fulfill) > 0
-                        and self._pending_requests_to_fulfill[0].future.done()
-                    ):
-                        self._pending_requests_to_fulfill.popleft()
                     return
                 request_metadata = pending_request.metadata
                 gen_choose_replicas_with_backoff = self._choose_replicas_with_backoff(
@@ -307,12 +296,6 @@ class ConsistentHashRouter(RequestRouter):
                 )
                 try:
                     async for candidates in gen_choose_replicas_with_backoff:
-                        while (
-                            len(self._pending_requests_to_fulfill) > 0
-                            and self._pending_requests_to_fulfill[0].future.done()
-                        ):
-                            self._pending_requests_to_fulfill.popleft()
-
                         # Note: unlike the base class, we deliberately do NOT
                         # break on `len(routing_tasks) > target` here when our
                         # popped pending_request hasn't been fulfilled yet, so

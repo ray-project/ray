@@ -5,12 +5,11 @@ import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict
 from typing import (
     AsyncGenerator,
     Callable,
     DefaultDict,
-    Deque,
     Dict,
     List,
     Optional,
@@ -48,6 +47,11 @@ from ray.util import metrics
 from ray.util.annotations import PublicAPI
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
+
+
+# Each routing attempt has its own future, even for requests sharing an
+# internal ID. Keep FIFO order but allow removal from the middle in O(1).
+_PendingQueue = OrderedDict[asyncio.Future, PendingRequest]
 
 
 class LocalityScope(str, enum.Enum):
@@ -216,7 +220,7 @@ class MultiplexMixin:
     """
 
     # Provided by the composed RequestRouter.
-    _pending_requests_by_model_id: DefaultDict[str, Deque[PendingRequest]]
+    _pending_requests_by_model_id: DefaultDict[str, _PendingQueue]
     _first_pending_request_for_model_id: Callable[[str], Optional[PendingRequest]]
 
     def __init__(self, *args, **kwargs):
@@ -240,7 +244,7 @@ class MultiplexMixin:
         """Matching pending request based on the request metadata.
 
         Uses dict index for O(1) lookup by multiplexed_model_id.
-        Also performs lazy cleanup of done futures to prevent memory leaks.
+        Also skips cancelled requests awaiting cleanup.
         """
         if request_metadata is None or not request_metadata.multiplexed_model_id:
             return None
@@ -419,7 +423,7 @@ class FIFOMixin:
     """
 
     # Provided by the composed RequestRouter.
-    _pending_requests_to_fulfill: Deque[PendingRequest]
+    _pending_requests_to_fulfill: _PendingQueue
     _record_queue_wait_time: Callable[[PendingRequest], None]
     _remove_pending_request_from_indices: Callable[[PendingRequest], None]
     _cancel_routing_task_for_pending_request: Callable[[PendingRequest], None]
@@ -454,7 +458,6 @@ class FIFOMixin:
         and not assigned.
         """
         # First try to match a pending request based on the request metadata.
-        # Uses O(1) dict lookup instead of O(n) deque scan.
         matched_pending_request = self._get_pending_request_matching_metadata(
             request_metadata
         )
@@ -462,14 +465,13 @@ class FIFOMixin:
             self._cancel_routing_task_for_pending_request(matched_pending_request)
             self._record_queue_wait_time(matched_pending_request)
             matched_pending_request.future.set_result(replica)
-            # O(1) removal from dict indices. Don't remove from deque - use lazy cleanup.
             self._remove_pending_request_from_indices(matched_pending_request)
             return
 
         # If no pending request matches the request metadata, fulfill the next in the
         # queue in FIFO order, passing over futures that have been cancelled.
         while len(self._pending_requests_to_fulfill) > 0:
-            pr = self._pending_requests_to_fulfill.popleft()
+            _, pr = self._pending_requests_to_fulfill.popitem(last=False)
             if not pr.future.done():
                 self._cancel_routing_task_for_pending_request(pr)
                 self._record_queue_wait_time(pr)
@@ -590,21 +592,19 @@ class RequestRouter(ABC):
         # We keep two separate queues of pending requests:
         # - self._pending_requests_to_fulfill is a queue that will be used to fulfill
         # requests (potentially out of order) by routing tasks once they've acquired a replica.
-        # - self.routing is a queue that is used for tasks to
+        # - self._pending_requests_to_route is used for tasks to
         # best-effort grab the metadata of requests waiting to be fulfilled. This is
         # currently used for routing tasks to know which multiplexed model IDs they
         # should be trying to get replicas for.
-        self._pending_requests_to_fulfill: Deque[PendingRequest] = deque()
-        self._pending_requests_to_route: Deque[PendingRequest] = deque()
+        self._pending_requests_to_fulfill: _PendingQueue = OrderedDict()
+        self._pending_requests_to_route: _PendingQueue = OrderedDict()
 
-        # Dict indices for O(1) lookups of pending requests.
+        # Indices for O(1) lookups of pending requests.
         # Maps internal_request_id -> PendingRequest for fast lookup by request ID.
         self._pending_requests_by_id: Dict[str, PendingRequest] = {}
-        # Maps multiplexed_model_id -> deque of PendingRequests for fast lookup by model.
-        # Using deque allows O(1) popleft for cleaning done entries at the front.
         self._pending_requests_by_model_id: DefaultDict[
-            str, Deque[PendingRequest]
-        ] = defaultdict(deque)
+            str, _PendingQueue
+        ] = defaultdict(OrderedDict)
 
         # Prepare request router metrics.
         self.num_routing_tasks_gauge = metrics.Gauge(
@@ -798,15 +798,8 @@ class RequestRouter(ABC):
 
     @property
     def num_pending_requests(self) -> int:
-        """Current number of requests pending assignment.
-
-        This uses the deque length rather than the dict length because the deque
-        uses lazy cleanup - fulfilled requests are only removed from the front
-        of the deque, not immediately when fulfilled. This intentionally keeps
-        the count higher, which keeps routing tasks alive longer to handle
-        incoming requests without the overhead of constantly stopping/restarting
-        tasks. Maybe it is possible to use the dict length instead, but it would
-        require rethinking the routing task termination logic.
+        """Number of requests awaiting assignment, including concurrent calls
+        with the same internal request ID.
         """
         return len(self._pending_requests_to_fulfill)
 
@@ -890,65 +883,61 @@ class RequestRouter(ABC):
         self._pending_requests_by_id[internal_id] = pending_request
         model_id = pending_request.metadata.multiplexed_model_id
         if model_id:
-            self._pending_requests_by_model_id[model_id].append(pending_request)
+            requests = self._pending_requests_by_model_id[model_id]
+            requests[pending_request.future] = pending_request
 
     def _remove_pending_request_from_indices(self, pending_request: PendingRequest):
-        """Remove a pending request from the dict indices."""
+        """Unlink a fulfilled or cancelled request even if earlier requests are blocked."""
+        future = pending_request.future
+        self._pending_requests_to_fulfill.pop(future, None)
+        self._pending_requests_to_route.pop(future, None)
         internal_id = pending_request.metadata.internal_request_id
         self._pending_requests_by_id.pop(internal_id, None)
 
         model_id = pending_request.metadata.multiplexed_model_id
-        if model_id:
-            # Every completed or cancelled request calls this method, so the key
-            # is dropped once its last request is done, even for routers without
-            # FIFOMixin, which never look up by model ID.
-            self._first_pending_request_for_model_id(model_id)
+        if model_id and model_id in self._pending_requests_by_model_id:
+            requests = self._pending_requests_by_model_id[model_id]
+            requests.pop(future, None)
+            if not requests:
+                del self._pending_requests_by_model_id[model_id]
 
     def _first_pending_request_for_model_id(
         self, model_id: str
     ) -> Optional[PendingRequest]:
-        """Pop done requests from the front of the model ID's deque.
-
-        Finding a request in the deque would be O(n), so done entries are popped
-        from the front instead. Entries done out of order are popped once the
-        ones ahead of them are done.
-
-        Args:
-            model_id: The multiplexed model ID to clean up.
-
-        Returns:
-            The first pending request, or None after dropping the key.
-        """
+        """Skip cancellations whose handlers have not yet resumed."""
         candidates = self._pending_requests_by_model_id.get(model_id)
         while candidates:
-            if not candidates[0].future.done():
-                return candidates[0]
-            candidates.popleft()
+            request = next(iter(candidates.values()))
+            if not request.future.done():
+                return request
+            candidates.popitem(last=False)
         self._pending_requests_by_model_id.pop(model_id, None)
         return None
 
     def _insert_pending_request_sorted(
-        self, queue: Deque[PendingRequest], pending_request: PendingRequest
+        self, queue: _PendingQueue, pending_request: PendingRequest
     ):
-        """Insert a pending request into the queue maintaining sorted order by created_at.
-
-        Optimized for the common case where retries have recent timestamps and belong
-        near the end of the queue. Uses O(1) append when possible, otherwise O(n) insert.
-        """
-        # Fast path: if queue is empty or request is newer than the last item, append.
-        # This is O(1) and handles the common case where retries are recent.
-        if len(queue) == 0 or pending_request.created_at >= queue[-1].created_at:
-            queue.append(pending_request)
+        """Reinsert a retry after requests with the same creation time."""
+        # Keep the fast append for recent retries. For older retries, preserve
+        # the original insertion point even if calls reached us out of order.
+        if (
+            not queue
+            or pending_request.created_at >= next(reversed(queue.values())).created_at
+        ):
+            queue[pending_request.future] = pending_request
             return
 
-        # Slow path: linear scan to find insertion point. This is O(n) but retries
-        # requiring mid-queue insertion are rare, so we keep the simple approach.
-        index = 0
-        for pr in queue:
-            if pending_request.created_at < pr.created_at:
+        # A rejected request may predate the entire backlog. Move only the
+        # entries before its insertion point, so a retry at the head is O(1).
+        prefix: List[asyncio.Future] = []
+        for future, request in queue.items():
+            if request.created_at > pending_request.created_at:
                 break
-            index += 1
-        queue.insert(index, pending_request)
+            prefix.append(future)
+        queue[pending_request.future] = pending_request
+        queue.move_to_end(pending_request.future, last=False)
+        for future in reversed(prefix):
+            queue.move_to_end(future, last=False)
 
     def on_new_queue_len_info(self, replica_id: ReplicaID, num_ongoing_requests: int):
         """Update queue length cache with new info received from replica.
@@ -1278,7 +1267,6 @@ class RequestRouter(ABC):
             self._cancel_routing_task_for_pending_request(matched_pending_request)
             self._record_queue_wait_time(matched_pending_request)
             matched_pending_request.future.set_result(replica)
-            # O(1) removal from dict indices. Don't remove from deque - use lazy cleanup.
             self._remove_pending_request_from_indices(matched_pending_request)
             return
 
@@ -1286,7 +1274,7 @@ class RequestRouter(ABC):
         self,
     ) -> Optional[PendingRequest]:
         while len(self._pending_requests_to_route) > 0:
-            pr = self._pending_requests_to_route.popleft()
+            _, pr = self._pending_requests_to_route.popitem(last=False)
             if not pr.future.done():
                 return pr
 
@@ -1383,27 +1371,20 @@ class RequestRouter(ABC):
                 request_metadata = pending_request.metadata
                 routing_task = asyncio.current_task(loop=self._event_loop)
                 assert routing_task is not None
+                # A retry can reset the request's future before this task exits.
+                routing_future = pending_request.future
                 self._routing_task_by_pending_request_future[
-                    pending_request.future
+                    routing_future
                 ] = routing_task
                 gen_choose_replicas_with_backoff = self._choose_replicas_with_backoff(
                     pending_request
                 )
                 try:
-                    while not pending_request.future.done():
+                    while not routing_future.done():
                         candidates = await gen_choose_replicas_with_backoff.__anext__()
-                        # Clear out pending requests at the front of the
-                        # queue that have been cancelled, then reevaluate
-                        # if we need to continue this routing task.
-                        while (
-                            len(self._pending_requests_to_fulfill) > 0
-                            and self._pending_requests_to_fulfill[0].future.done()
-                        ):
-                            self._pending_requests_to_fulfill.popleft()
-
                         # Stop selecting for completed or cancelled requests. The
                         # outer loop decides whether this task should retire.
-                        if pending_request.future.done():
+                        if routing_future.done():
                             break
 
                         replica = await self._select_from_candidate_replicas(
@@ -1415,7 +1396,7 @@ class RequestRouter(ABC):
                             )
                             # A routing policy may fulfill a different request.
                             # Keep routing until this task's request is done.
-                            if pending_request.future.done():
+                            if routing_future.done():
                                 break
                             # A successful assignment is progress even if FIFO
                             # matching fulfilled a different request. Start a
@@ -1447,25 +1428,15 @@ class RequestRouter(ABC):
                             logger.warning(warning_log)
                 finally:
                     if (
-                        self._routing_task_by_pending_request_future.get(
-                            pending_request.future
-                        )
+                        self._routing_task_by_pending_request_future.get(routing_future)
                         is routing_task
                     ):
-                        self._routing_task_by_pending_request_future.pop(
-                            pending_request.future
-                        )
+                        self._routing_task_by_pending_request_future.pop(routing_future)
                     await gen_choose_replicas_with_backoff.aclose()
 
         except Exception:
             logger.exception("Unexpected error in _fulfill_pending_requests.")
         finally:
-            # Remove completed or cancelled entries from the fulfillment queue.
-            while (
-                self._pending_requests_to_fulfill
-                and self._pending_requests_to_fulfill[0].future.done()
-            ):
-                self._pending_requests_to_fulfill.popleft()
             routing_task = asyncio.current_task(loop=self._event_loop)
             assert routing_task is not None
             self._routing_tasks.remove(routing_task)
@@ -1503,8 +1474,9 @@ class RequestRouter(ABC):
         """
         try:
             if not is_retry:
-                self._pending_requests_to_fulfill.append(pending_request)
-                self._pending_requests_to_route.append(pending_request)
+                future = pending_request.future
+                self._pending_requests_to_fulfill[future] = pending_request
+                self._pending_requests_to_route[future] = pending_request
             else:
                 # Retry path: insert at correct position to maintain sorted order by
                 # created_at. Uses optimized helper that is O(1) for common case (recent
