@@ -5,7 +5,9 @@ import sys
 from typing import Any, Dict, List, Tuple
 
 import pyarrow as pa
+import pyiceberg
 import pytest
+from packaging.version import Version
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.table import Table
@@ -216,7 +218,12 @@ def test_fails_when_another_write_commits_first(iceberg_table, monkeypatch):
     )
     # PyIceberg 0.11 rejects the commit; 0.12 retries it, and its check for files
     # added in the meantime fails it at the default serializable isolation.
-    with pytest.raises((CommitFailedException, ValidationException)):
+    expected: type[Exception] = (
+        ValidationException
+        if Version(pyiceberg.__version__) >= Version("0.12.0")
+        else CommitFailedException
+    )
+    with pytest.raises(expected):
         _apply(catalog_kwargs, [_change(1, "DELETE", 1)])
     # Only the other write committed.
     assert _rows(table) == [
