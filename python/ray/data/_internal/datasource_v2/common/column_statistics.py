@@ -61,6 +61,8 @@ class ColumnStatistics(NamedTuple):
     lows: pa.Array
     highs: pa.Array
     null_counts: pa.Array
+    # ``None`` if the format has no such count: any float unit may then hold a NaN.
+    nan_counts: Optional[pa.Array] = None
 
 
 # A flag per unit, or one that holds for all units.
@@ -168,6 +170,9 @@ def _find_listed(values: List[Any], lows: pa.Array, highs: pa.Array) -> _Possibl
     end = np.where(highs.is_null(), len(ordered), search(highs, side="right"))
     # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
     one_value = pc.equal(lows, highs).fill_null(False).to_numpy(zero_copy_only=False)
+    if pa.types.is_floating(lows.type):
+        # ``is_in`` tells -0.0 from 0.0, but min and max may not.
+        one_value = one_value & (lows.to_numpy(zero_copy_only=False) != 0)
     return _Possible(
         true=first < end, false=~(one_value & (first < end)), null=np.False_
     )
@@ -222,7 +227,7 @@ def _decide_comparison(
     expr: BinaryExpr, column: ColumnExpr, literal: LiteralExpr, stats: ColumnStatistics
 ) -> Optional[_Condition]:
     """Decide ``expr``, which compares ``column`` with ``literal`` in either order."""
-    lows, highs, _ = stats
+    lows, highs = stats.lows, stats.highs
     if pa.types.is_dictionary(lows.type):
         lows, highs = lows.dictionary_decode(), highs.dictionary_decode()
     floating = pa.types.is_floating(lows.type)
@@ -254,7 +259,9 @@ def _decide_comparison(
         return None
     if floating:
         # A NaN, which min and max skip, isn't above, below or equal to anything.
-        possible = possible._replace(false=np.True_)
+        nans = stats.nan_counts
+        any_nan = np.True_ if nans is None else nans.to_numpy(zero_copy_only=False) != 0
+        possible = possible._replace(false=possible.false | any_nan)
     if expr.op in (Operation.NE, Operation.NOT_IN):
         possible = _not(possible)
     return _Condition(column.name, possible, _only(evaluated.at_null))

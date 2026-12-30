@@ -47,9 +47,6 @@ from ray.data._internal.datasource_v2.common.column_statistics import MinMaxNull
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
 )
-from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (
-    RowMatchCheck,
-)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
@@ -135,19 +132,12 @@ class IcebergFileReader(Reader[FileManifest]):
         rows_yielded = 0
         if self._drop_all_columns:
             input_split, matched_rows = _without_fully_matched(input_split)
-            if self._after_read_filter is None:
-                input_split, live_rows = _without_counted_from_deletes(
-                    manifest=input_split,
-                    io=self._io,
-                    row_match=RowMatchCheck(
-                        schema=self._table_metadata.schema(),
-                        row_filter=self._row_filter,
-                        case_sensitive=self._case_sensitive,
-                        filters_after_read=False,
-                    ),
-                    limit=None if self._limit is None else self._limit - matched_rows,
-                )
-                matched_rows += live_rows
+            input_split, live_rows = _without_counted_from_deletes(
+                manifest=input_split,
+                io=self._io,
+                limit=None if self._limit is None else self._limit - matched_rows,
+            )
+            matched_rows += live_rows
             if self._limit is not None:
                 matched_rows = min(matched_rows, self._limit)
             if matched_rows:
@@ -235,7 +225,7 @@ def _null_rows(num_rows: int) -> pa.Table:
 
 
 def _without_counted_from_deletes(
-    manifest: FileManifest, io: "FileIO", row_match: RowMatchCheck, limit: Optional[int]
+    manifest: FileManifest, io: "FileIO", limit: Optional[int]
 ) -> Tuple[FileManifest, int]:
     """``manifest`` without the files counted from their deletes, and their rows.
 
@@ -249,9 +239,7 @@ def _without_counted_from_deletes(
     for task in tasks:
         rows = None
         if limit is None or live_rows < limit:
-            rows = _live_rows_from_deletes(
-                task=task, delete_files=delete_files, row_match=row_match
-            )
+            rows = _live_rows_from_deletes(task=task, delete_files=delete_files)
         delete_files.release(task)
         keep.append(rows is None)
         live_rows += rows or 0
@@ -261,20 +249,24 @@ def _without_counted_from_deletes(
 
 
 def _live_rows_from_deletes(
-    task: "FileScanTask", delete_files: "_DeleteFiles", row_match: RowMatchCheck
+    task: "FileScanTask", delete_files: "_DeleteFiles"
 ) -> Optional[int]:
     """The rows of ``task``'s file that its deletes leave, without opening it.
 
     ``None`` if the filter may drop a row of the file, or its deletes aren't
     Parquet position delete files or a single deletion vector.
     """
+    from pyiceberg.expressions import AlwaysTrue
     from pyiceberg.manifest import DataFileContent, FileFormat
 
     data_file = task.file
     deletes = task.delete_files
     if (
         not deletes
-        or not row_match.every_row_matches_before_deletes(task)
+        # Unknown, in old Avro imports.
+        or data_file.record_count < 0
+        # The listing leaves ``AlwaysTrue`` only where every row passes.
+        or not isinstance(task.residual, AlwaysTrue)
         or any(d.content != DataFileContent.POSITION_DELETES for d in deletes)
     ):
         return None
