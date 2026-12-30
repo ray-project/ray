@@ -1322,6 +1322,77 @@ def test_resource_constrains():
 
 
 @pytest.mark.parametrize(
+    "max_gpu_nodes, max_num_nodes", [(1, None), (10, 2)], ids=["type", "cluster"]
+)
+def test_demand_over_max_workers_is_not_infeasible(max_gpu_nodes, max_num_nodes):
+    """Demand that only max_workers holds back is capped, not infeasible."""
+    mock_logger = MockEventLogger(logger)
+    scheduler = ResourceDemandScheduler(AutoscalerEventLogger(mock_logger))
+    gpu = ResourceRequestUtil.make({"GPU": 1})
+    head = ResourceRequestUtil.make({"head": 1})
+    too_big = ResourceRequestUtil.make({"GPU": 2})
+    turned_off = ResourceRequestUtil.make({"TPU": 1})
+
+    reply = scheduler.schedule(
+        sched_request(
+            node_type_configs={
+                name: NodeTypeConfig(
+                    name=name,
+                    resources=resources,
+                    min_worker_nodes=0,
+                    max_worker_nodes=max_worker_nodes,
+                    is_head_node_type=name == "head",
+                )
+                for name, resources, max_worker_nodes in [
+                    ("head", {"head": 1}, 1),
+                    ("gpu", {"GPU": 1}, max_gpu_nodes),
+                    ("tpu", {"TPU": 1}, 0),
+                ]
+            },
+            max_num_nodes=max_num_nodes,
+            resource_requests=[gpu, gpu, gpu, head, too_big, turned_off],
+            gang_resource_requests=[[gpu, gpu], [too_big]],
+            cluster_resource_constraints=[gpu, gpu],
+            instances=[
+                make_autoscaler_instance(
+                    ray_node=NodeState(
+                        ray_node_type_name="head",
+                        available_resources={"head": 0},
+                        total_resources={"head": 1},
+                        node_id=b"r1",
+                    ),
+                    im_instance=Instance(
+                        instance_type="head",
+                        status=Instance.RAY_RUNNING,
+                        instance_id="1",
+                        node_id="r1",
+                        node_kind=NodeKind.HEAD,
+                    ),
+                )
+            ],
+        )
+    )
+
+    assert _launch_and_terminate(reply) == ({"gpu": 1}, [])
+    # One GPU task fits on the new node.
+    for requests, expected in [
+        (reply.infeasible_resource_requests, [too_big, turned_off]),
+        (reply.capped_resource_requests, [gpu, gpu, head]),
+    ]:
+        assert sorted(requests, key=str) == sorted(expected, key=str)
+    for gangs, expected in [
+        (reply.infeasible_gang_resource_requests, [too_big]),
+        (reply.capped_gang_resource_requests, [gpu, gpu]),
+    ]:
+        assert [list(gang.requests) for gang in gangs] == [expected]
+    assert len(reply.capped_cluster_resource_constraints) == 1
+    assert reply.infeasible_cluster_resource_constraints == []
+    # max_workers doesn't add head nodes, so the warning leaves the head type out.
+    warnings = "\n".join(mock_logger.get_logs("warning"))
+    assert "max_workers reached for node type(s) gpu, or for the" in warnings
+
+
+@pytest.mark.parametrize(
     "disable_launch_config_check", [True, False], ids=["disabled", "enabled"]
 )
 def test_outdated_nodes(disable_launch_config_check):
