@@ -1360,8 +1360,9 @@ def test_nixl_recv_memory_pool_failed_transfer(ray_start_regular):
     assert ray.get(dst_actor.pool_state.remote()) == (1024, False, meta_version)
 
 
+@pytest.mark.parametrize("sender_pool", [False, True])
 @pytest.mark.parametrize("ray_start_regular", [{"num_gpus": 2}], indirect=True)
-def test_nixl_recv_memory_pool_empty_tensor(ray_start_regular):
+def test_nixl_recv_memory_pool_empty_tensor(ray_start_regular, sender_pool):
     """An object with an empty tensor arrives the same with a receive pool.
 
     NIXL can't find a zero-length descriptor inside the pool's registration, so
@@ -1370,6 +1371,12 @@ def test_nixl_recv_memory_pool_empty_tensor(ray_start_regular):
 
     @ray.remote(num_gpus=1, num_cpus=0, enable_tensor_transport=True)
     class PutActor:
+        def __init__(self):
+            if sender_pool:
+                from ray.experimental import register_nixl_memory_pool
+
+                register_nixl_memory_pool(1024, torch.device("cuda"))
+
         def put(self, tensors):
             return [ray.put([t.to("cuda") for t in tensors], _tensor_transport="nixl")]
 
@@ -1394,6 +1401,7 @@ def test_nixl_recv_memory_pool_empty_tensor(ray_start_regular):
             [torch.tensor([1.0, 2.0]), torch.empty(0), torch.tensor([3.0])],
             [[1.0, 2.0], [], [3.0]],
         ),
+        ([torch.tensor([1.0, 2.0]), torch.empty(0)], [[1.0, 2.0], []]),
     ]:
         refs = ray.get(src_actor.put.remote(tensors))
         assert ray.get(dst_actor.consume.remote(refs)) == expected
