@@ -90,6 +90,19 @@ def test_csv_read(
     pd.testing.assert_frame_equal(df.astype(dsdf.dtypes.to_dict()), dsdf)
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("target, expected_tasks", [(None, 1), (2, 2)])
+def test_csv_small_file_read_tasks(
+    ray_start_regular_shared, tmp_path, datasource_v2, target, expected_tasks
+):
+    for i in range(4):
+        (tmp_path / f"f{i}.csv").write_text(f"id\n{i}\n")
+    ds = ray.data.read_csv(str(tmp_path), override_num_blocks=target).materialize()
+    (read_op,) = ds.get_stats_summary().operators_stats
+    assert read_op.task_rows is not None and read_op.task_rows.count == expected_tasks
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(4))
+
+
 def test_csv_write(
     ray_start_regular_shared, tmp_path, target_max_block_size_infinite_or_default
 ):

@@ -723,15 +723,11 @@ def _read_datasource_v2(
         partitioning=resolved_partitioning,
     )
 
-    # Sizing hints for the datasource's partitioner. ``num_buckets`` is a
-    # hint; ``RoundRobinPartitioner`` honors the ``[min, max]`` block-size
-    # limits first, so the actual bucket count scales with total data size.
-    # ``target_*_block_size`` can be ``None`` (block sizing disabled); fall
-    # back to sentinel bounds so the partitioner just rolls every file
-    # into a single bucket.
+    # As in V1, an explicit task count takes precedence over the minimum
+    # block size. The maximum block size still applies.
     import sys
 
-    min_bucket_size = ctx.target_min_block_size or 0
+    min_bucket_size = 0 if parallelism != -1 else (ctx.target_min_block_size or 0)
     max_bucket_size = (
         ctx.target_max_block_size
         if ctx.target_max_block_size is not None
@@ -1893,8 +1889,9 @@ def read_parquet(
             concurrency is dynamically decided based on the available resources.
         override_num_blocks: Target number of output blocks. For a small multi-file
             read that fits in one buffered bin, V2 uses this as a hint for splitting
-            files across tasks, subject to block size targets. It defaults to
-            ``DataContext.read_op_min_num_blocks``. Reads that preserve order or
+            files across tasks. Setting it explicitly disables the minimum block
+            size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
+            and respects the minimum block size. Reads that preserve order or
             shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -7089,8 +7086,9 @@ def read_delta(
             concurrency is dynamically decided based on the available resources.
         override_num_blocks: Target number of output blocks. For a small multi-file
             read that fits in one buffered bin, V2 uses this as a hint for splitting
-            files across tasks, subject to block size targets. It defaults to
-            ``DataContext.read_op_min_num_blocks``. Reads that preserve order or
+            files across tasks. Setting it explicitly disables the minimum block
+            size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
+            and respects the minimum block size. Reads that preserve order or
             shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if

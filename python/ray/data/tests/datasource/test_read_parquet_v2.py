@@ -997,20 +997,31 @@ def test_read_parquet_v2_uses_footer_indexer_with_bin_packer(tmp_path, restore_c
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 @pytest.mark.parametrize(
-    "target, shuffle, expected_tasks",
+    "target, min_size, shuffle, expected_tasks",
     [
-        pytest.param(None, None, 3, id="context"),
-        pytest.param(2, None, 2, id="override"),
-        pytest.param(1, None, 1, id="single-task"),
+        pytest.param(None, 1, None, 3, id="context"),
+        pytest.param(None, 2**20, None, 1, id="below-minimum"),
+        pytest.param(2, 2**20, None, 2, id="override"),
+        pytest.param(1, 1, None, 1, id="single-task"),
         pytest.param(
-            2, FileShuffleConfig(seed=1, small_chunks_shuffle=True), 1, id="row-groups"
+            2,
+            1,
+            FileShuffleConfig(seed=1, small_chunks_shuffle=True),
+            1,
+            id="row-groups",
         ),
     ],
 )
 def test_small_file_read_tasks(
-    tmp_path, datasource_v2, restore_data_context, target, shuffle, expected_tasks
+    tmp_path,
+    datasource_v2,
+    restore_data_context,
+    target,
+    min_size,
+    shuffle,
+    expected_tasks,
 ):
-    restore_data_context.target_min_block_size = 1
+    restore_data_context.target_min_block_size = min_size
     restore_data_context.read_op_min_num_blocks = 3
     for i in range(4):
         _write(tmp_path / f"f{i}.parquet", pa.table({"a": [i]}))

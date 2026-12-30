@@ -477,11 +477,10 @@ def row_group_table(tmp_path) -> str:
     return path
 
 
-def test_small_files_respect_read_task_hint(tmp_path, restore_data_context):
+def test_small_files_respect_read_task_hint(tmp_path):
     path = str(tmp_path / "table")
     for i in range(3):
         deltalake.write_deltalake(path, pa.table({"id": [i]}), mode="append")
-    restore_data_context.target_min_block_size = 1
     ds = _read(path, override_num_blocks=2).materialize()
     (read_op,) = ds.get_stats_summary().operators_stats
     assert read_op.task_rows is not None and read_op.task_rows.count == 2

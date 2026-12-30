@@ -13,7 +13,8 @@ class PartitionHints:
 
     Attributes:
         min_bucket_size: Lower bound on estimated bytes per read unit, from
-            ``DataContext.target_min_block_size`` (``0`` when unset).
+            ``DataContext.target_min_block_size``. Set to ``0`` when the minimum is
+            unset or the caller specifies the number of blocks.
         max_bucket_size: Upper bound on estimated bytes per read unit, from
             ``DataContext.target_max_block_size`` (``sys.maxsize`` when unset).
         num_buckets: Target read-unit count: ``override_num_blocks`` when the
