@@ -3474,7 +3474,8 @@ class Dataset:
                 Must be between 0.0 and 1.0.
             split_type: The type of split to perform. Can be "hash" or "random".
             hash_column: The column to use for the hash split. Required for hash split and
-                ignored for random split.
+                ignored for random split. Rows with equal keys go to the same subset,
+                and so do all rows with a null key.
             seed: The seed to use for the random split. Ignored for hash split.
             **ray_remote_kwargs: Additional kwargs to pass to the Ray remote function.
 
@@ -3531,13 +3532,27 @@ class Dataset:
                 )
                 return True if h < (1 - test_size) * (1 << 64) else False
 
-            if hash_column in batch.column_names:
-                # Use provided key for hashing
-                keys = batch[hash_column].to_numpy()
-            else:
+            # NumPy turns integers into floats when there's a null among them, and then
+            # 5 hashes as "5.0". So never convert a key together with a null.
+            def chunk_to_buckets(chunk: pa.Array) -> pa.Array:
+                try:
+                    encoded = chunk.dictionary_encode()
+                except pa.ArrowNotImplementedError:
+                    # Arrow can't encode structs and lists. Convert them row by row.
+                    column = pa.chunked_array([chunk])
+                    keys = (column.slice(i, 1).to_numpy()[0] for i in range(len(chunk)))
+                    return pa.array(map(key_to_bucket, keys), type=pa.bool_())
+                # The distinct keys, without nulls.
+                keys = encoded.dictionary.to_numpy(zero_copy_only=False)
+                buckets = pa.array(map(key_to_bucket, keys), type=pa.bool_())
+                return buckets.take(encoded.indices).fill_null(key_to_bucket(None))
+
+            if hash_column not in batch.column_names:
                 raise ValueError(f"Key column {hash_column} not found in batch")
 
-            bucket_arr = pa.array([key_to_bucket(key) for key in keys], type=pa.bool_())
+            bucket_arr = pa.chunked_array(
+                map(chunk_to_buckets, batch[hash_column].chunks), type=pa.bool_()
+            )
             return batch.append_column(_TRAIN_TEST_SPLIT_COLUMN, bucket_arr)
 
         if split_type == "random":

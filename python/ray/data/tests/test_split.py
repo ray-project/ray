@@ -937,6 +937,39 @@ def test_streaming_train_test_split_hash(ray_start_regular_shared_2_cpus):
     )
 
 
+@pytest.mark.parametrize(
+    "keys, train_rows",
+    [
+        (pa.array(range(10)), [2, 4, 6]),
+        (pa.array(np.arange(10) / 10, type=pa.float32()), [2, 5]),
+        (pa.array([f"ep{i}" for i in range(10)]), [0, 4, 5, 6, 8, 9]),
+        (pa.array([{"rec": "a", "ep": i} for i in range(10)]), [0, 3, 4, 5, 7, 8]),
+    ],
+    ids=["int", "float32", "string", "struct"],
+)
+@pytest.mark.parametrize("has_null", [False, True])
+def test_streaming_train_test_split_hash_same_side_with_nulls(
+    ray_start_regular_shared_2_cpus, keys, train_rows, has_null
+):
+    """A key's side depends only on the key, not on nulls elsewhere in its block.
+
+    ``train_rows`` pins the sides, so that existing splits don't change.
+    """
+    null = {"rec": "a", "ep": None} if pa.types.is_struct(keys.type) else None
+    block_keys = pa.concat_arrays([keys, pa.array([null] * has_null, type=keys.type)])
+    ds = ray.data.from_arrow(pa.table({"key": block_keys, "row": range(10 + has_null)}))
+
+    train, test = ds.streaming_train_test_split(
+        0.5, split_type="hash", hash_column="key"
+    )
+
+    def keyed_rows(split):
+        return sorted(r["row"] for r in split.take_all() if r["row"] < 10)
+
+    assert keyed_rows(train) == train_rows
+    assert keyed_rows(test) == sorted(set(range(10)) - set(train_rows))
+
+
 @pytest.mark.parametrize("seed", [None, 42])
 def test_streaming_train_test_split_random(ray_start_regular_shared_2_cpus, seed):
     ds = ray.data.range(10000000, override_num_blocks=10)
