@@ -5,6 +5,7 @@ cluster."""
 
 import sys
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Sequence, Tuple, cast
 
@@ -695,6 +696,34 @@ def test_wanted_change_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
         ).rule
         is OpRule.NONE
     )
+
+
+@pytest.mark.parametrize(
+    "no_input_ready, expected",
+    [
+        pytest.param(0.5, OpRule.UPSCALE_SUPPLIER, id="queue-often-empty"),
+        # The bottleneck waits to fetch input it already has.
+        pytest.param(0.0, OpRule.NONE, id="input-always-ready"),
+    ],
+)
+def test_wanted_change_upscales_a_supplier_only_if_its_bottleneck_lacks_input(
+    no_input_ready, expected
+):
+    supplier, bottleneck = _op("supplier"), _op("bottleneck")
+    ops = [supplier, bottleneck]
+    policy, _ = _policy(ops, next_ops={supplier: [bottleneck]})
+    snapshot = replace(
+        _bottleneck_snapshot(
+            {supplier: (1.0, 0, 0), bottleneck: (1.0, 0, 0)},
+            bottlenecks=[(bottleneck, 0.8)],
+        ),
+        waiting_for_input_shares={bottleneck: 0.2},
+        no_input_ready_shares={bottleneck: no_input_ready},
+    )
+    decision = policy.wanted_change(
+        op=supplier, ctx=_ctx(ops, bottleneck_snapshot=snapshot)
+    )
+    assert decision.rule is expected
 
 
 def test_wanted_change_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
