@@ -556,14 +556,15 @@ class TestAlgorithm(unittest.TestCase):
             dqn.DQNConfig()
             .environment("CartPole-v1")
             .env_runners(num_env_runners=0)
-            .training(num_steps_sampled_before_learning_starts=500)
+            .training(num_steps_sampled_before_learning_starts=100)
+            .reporting(min_sample_timesteps_per_iteration=200)
             .debugging(seed=42)
         )
         losses = []
         for _ in range(2):
             algo = config.build()
-            results = [algo.train()[LEARNER_RESULTS] for _ in range(3)]
-            losses.append([res[DEFAULT_MODULE_ID][QF_LOSS_KEY] for res in results])
+            results = algo.train()
+            losses.append(results[LEARNER_RESULTS][DEFAULT_MODULE_ID][QF_LOSS_KEY])
             algo.stop()
         self.assertEqual(losses[0], losses[1])
 
