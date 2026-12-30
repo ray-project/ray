@@ -611,8 +611,12 @@ class MultiAgentEnvRunner(EnvRunner, Checkpointable):
 
         # Try resetting the environment.
         observations, infos = self._try_env_reset(
-            # Only seed (if seed provided) upon initial reset.
-            seed=self._seed if self._needs_initial_reset else None,
+            # Only seed (if seed provided) the first reset of an env. Evaluation seeds
+            # every initial reset to always start from the same states.
+            seed=self._seed
+            if self.env is not self._seeded_env
+            or (self.config.in_evaluation and self._needs_initial_reset)
+            else None,
             # TODO (sven): Support options?
             options=None,
         )
