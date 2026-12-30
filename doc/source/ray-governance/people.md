@@ -98,6 +98,7 @@ This page lists the key people involved in the governance and maintenance of the
 
 ## Technical Steering Committee
 
+- Andrew Sy Kim
 - Edward Oakes
 - Ion Stoica*
 - Philipp Moritz*
