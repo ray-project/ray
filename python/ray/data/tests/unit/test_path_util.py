@@ -334,14 +334,17 @@ class TestIsFilesystemCompatibleWithScheme:
         assert _is_filesystem_compatible_with_scheme(retrying_fs, "s3") is True
         assert _is_filesystem_compatible_with_scheme(retrying_fs, "gs") is False
 
-    @pytest.mark.parametrize("wrapper", [WholeFileCacheFileSystem, DirFileSystem])
-    def test_fsspec_wrapper_around_s3(self, wrapper):
+    @pytest.mark.parametrize(
+        "wrapper, kwargs",
+        [(WholeFileCacheFileSystem, {}), (DirFileSystem, {"path": "/"})],
+    )
+    def test_fsspec_wrapper_around_s3(self, wrapper, kwargs):
         """A fsspec cache or directory wrapper is compatible with its target's schemes."""
 
         class S3LikeFileSystem(MemoryFileSystem):
             protocol = ("s3", "s3a")
 
-        fs = PyFileSystem(FSSpecHandler(wrapper(fs=S3LikeFileSystem())))
+        fs = PyFileSystem(FSSpecHandler(wrapper(fs=S3LikeFileSystem(), **kwargs)))
         assert _is_filesystem_compatible_with_scheme(fs, "s3") is True
         assert _is_filesystem_compatible_with_scheme(fs, "gs") is False
 
