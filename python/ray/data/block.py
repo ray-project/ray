@@ -34,7 +34,6 @@ from ray.util.annotations import DeveloperAPI
 if TYPE_CHECKING:
     import cudf
     import pandas
-    import polars
     import pyarrow
 
     from ray.data._internal.block_builder import BlockBuilder
@@ -93,13 +92,15 @@ class BatchFormat(str, Enum):
 
 
 # User-facing data batch type. This is the data type for data that is supplied to and
-# returned from batch UDFs.
+# returned from batch UDFs. ``batch_format="polars"`` batches (``polars.DataFrame``)
+# aren't listed: where polars is installed, type checkers would then read
+# ``batch["x"]`` as possibly a ``polars.Series`` and reject code like
+# ``batch["x"].astype(...)`` that doesn't use polars.
 DataBatch = Union[
     "pyarrow.Table",
     "pandas.DataFrame",
     Dict[str, np.ndarray],
     "cudf.DataFrame",
-    "polars.DataFrame",
 ]
 
 # User-facing data column type. This is the data type for data that is supplied to and

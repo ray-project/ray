@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from typing import List
 
 import pandas as pd
 import polars as pl
@@ -19,10 +20,16 @@ def test_take_and_iter_batches_polars(ray_start_regular_shared, block_type):
         ds = ray.data.from_pandas(df)
     else:
         ds = ray.data.from_arrow(pa.Table.from_pandas(df, preserve_index=False))
-    expected = pl.from_pandas(df)
+    expected = pl.DataFrame({"id": [0, 1, 2, 3], "s": ["a", "b", None, "d"]})
 
-    assert_frame_equal(ds.take_batch(4, batch_format="polars"), expected)
-    batches = list(ds.iter_batches(batch_size=3, batch_format="polars"))
+    batch = ds.take_batch(4, batch_format="polars")
+    assert isinstance(batch, pl.DataFrame)
+    assert_frame_equal(batch, expected)
+
+    batches: List[pl.DataFrame] = []
+    for b in ds.iter_batches(batch_size=3, batch_format="polars"):
+        assert isinstance(b, pl.DataFrame)
+        batches.append(b)
     assert [len(b) for b in batches] == [3, 1]
     assert_frame_equal(pl.concat(batches), expected)
 
@@ -35,7 +42,7 @@ def test_polars_batch_format_rejects_tensor_columns(ray_start_regular_shared):
 
 
 def test_map_batches_polars_in_and_out(ray_start_regular_shared):
-    def add_one(df: pl.DataFrame) -> pl.DataFrame:
+    def add_one(df):
         assert isinstance(df, pl.DataFrame)
         return df.with_columns(pl.col("id") + 1)
 
@@ -46,7 +53,7 @@ def test_map_batches_polars_in_and_out(ray_start_regular_shared):
 
 @pytest.mark.parametrize("batch_format", ["numpy", "pandas", "pyarrow"])
 def test_map_batches_udf_returns_polars(ray_start_regular_shared, batch_format):
-    def double(batch) -> pl.DataFrame:
+    def double(batch):
         return (pl.Series("id", batch["id"]) * 2).to_frame()
 
     ds = ray.data.range(5, override_num_blocks=1)
@@ -55,7 +62,7 @@ def test_map_batches_udf_returns_polars(ray_start_regular_shared, batch_format):
 
 
 def test_map_batches_polars_empty_output(ray_start_regular_shared):
-    def drop_all(df: pl.DataFrame) -> pl.DataFrame:
+    def drop_all(df):
         return df.filter(pl.col("id") < 0)
 
     ds = ray.data.range(5).map_batches(drop_all, batch_format="polars")
@@ -64,7 +71,7 @@ def test_map_batches_polars_empty_output(ray_start_regular_shared):
 
 
 def test_map_groups_polars(ray_start_regular_shared):
-    def total(df: pl.DataFrame) -> pl.DataFrame:
+    def total(df):
         return df.select(pl.col("g").first(), pl.col("v").sum())
 
     ds = ray.data.from_items([{"g": i % 2, "v": i} for i in range(6)])
@@ -76,7 +83,7 @@ def test_map_groups_polars(ray_start_regular_shared):
 
 
 def test_map_batches_rejects_lazyframe(ray_start_regular_shared):
-    def lazy(df: pl.DataFrame) -> pl.LazyFrame:
+    def lazy(df):
         return df.lazy()
 
     ds = ray.data.range(3).map_batches(lazy, batch_format="polars", max_retries=0)
