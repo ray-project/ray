@@ -541,7 +541,9 @@ def move_tensors_to_device(
             try:
                 moved[k] = concat_tensors_to_device(v, device, non_blocking)
             except AssertionError as e:
-                raise AssertionError(f"Failed to combine the tensors of {k}: {e}") from e
+                raise AssertionError(
+                    f"Failed to combine the tensors of {k}: {e}"
+                ) from e
         return moved
     else:
         raise ValueError(
