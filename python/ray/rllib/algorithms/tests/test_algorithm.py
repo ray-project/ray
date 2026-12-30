@@ -30,7 +30,18 @@ from ray.rllib.utils.metrics import (
     LEARNER_RESULTS,
 )
 from ray.rllib.utils.metrics.learner_info import LEARNER_INFO
+from ray.rllib.utils.replay_buffers.episode_replay_buffer import EpisodeReplayBuffer
 from ray.tune import register_env
+
+
+class EpisodeReplayBufferWithoutSeedArg(EpisodeReplayBuffer):
+    """A custom buffer whose constructor has neither `seed` nor `**kwargs`."""
+
+    def __init__(self, capacity, metrics_num_episodes_for_smoothing):
+        super().__init__(
+            capacity=capacity,
+            metrics_num_episodes_for_smoothing=metrics_num_episodes_for_smoothing,
+        )
 
 
 class TestAlgorithm(unittest.TestCase):
@@ -567,6 +578,25 @@ class TestAlgorithm(unittest.TestCase):
             losses.append(results[LEARNER_RESULTS][DEFAULT_MODULE_ID][QF_LOSS_KEY])
             algo.stop()
         self.assertEqual(losses[0], losses[1])
+
+    def test_custom_replay_buffer_without_seed_arg(self):
+        """Tests whether custom buffers work without a `seed` argument if none is set."""
+        config = (
+            dqn.DQNConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=0)
+            .training(
+                replay_buffer_config={
+                    "type": f"{__name__}.EpisodeReplayBufferWithoutSeedArg",
+                    "capacity": 1000,
+                }
+            )
+        )
+        algo = config.build()
+        self.assertIsInstance(
+            algo.local_replay_buffer, EpisodeReplayBufferWithoutSeedArg
+        )
+        algo.stop()
 
     def test_counters_after_checkpoint(self):
         # We expect algorithm to no start counters from zero after loading a
