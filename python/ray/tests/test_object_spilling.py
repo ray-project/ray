@@ -469,6 +469,27 @@ def test_node_id_in_spill_dir_name():
     storage.destroy_external_storage()
 
 
+def test_restore_rejects_truncated_file(tmp_path, monkeypatch):
+    storage = FileSystemStorage("node_id", str(tmp_path))
+    refs = [ray.ObjectRef.from_random() for _ in range(2)]
+    monkeypatch.setattr(
+        storage, "_get_objects_from_store", lambda refs: [(b"data", b"", None)] * 2
+    )
+    restored = []
+    monkeypatch.setattr(
+        storage, "_put_object_to_store", lambda *args: restored.append(args[3])
+    )
+    urls = storage.spill_objects(refs, [b"owner", b"owner"])
+    path = parse_url_with_offset(urls[1].decode()).base_url
+    os.truncate(path, os.path.getsize(path) - 1)
+
+    # The first object is complete. The second one is a byte short.
+    storage.restore_spilled_objects(refs[:1], urls[:1])
+    with pytest.raises(ValueError, match=f"truncated: object {refs[1].hex()}"):
+        storage.restore_spilled_objects(refs[1:], urls[1:])
+    assert restored == refs[:1]
+
+
 @pytest.mark.skipif(platform.system() == "Windows", reason="Hangs on Windows.")
 def test_spilling_not_done_for_pinned_object(object_spilling_config, shutdown_only):
     # Limit our object store to 75 MiB of memory.
