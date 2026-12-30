@@ -598,8 +598,10 @@ class RequestRouter(ABC):
         self._pending_requests_to_route: Deque[PendingRequest] = deque()
 
         # Dict indices for O(1) lookups of pending requests.
-        # Maps internal_request_id -> PendingRequest for fast lookup by request ID.
-        self._pending_requests_by_id: Dict[str, PendingRequest] = {}
+        # Maps internal_request_id -> PendingRequests for fast lookup by request ID.
+        # Calls a replica makes while handling one request share that request's
+        # internal_request_id, so one ID can have several pending requests.
+        self._pending_requests_by_id: Dict[str, List[PendingRequest]] = {}
         # Maps multiplexed_model_id -> deque of PendingRequests for fast lookup by model.
         # Using deque allows O(1) popleft for cleaning done entries at the front.
         self._pending_requests_by_model_id: DefaultDict[
@@ -882,12 +884,13 @@ class RequestRouter(ABC):
         self._queue_len_gauge_last_update.pop(replica_id, None)
 
     def _add_pending_request_to_indices(self, pending_request: PendingRequest):
-        """Add a pending request to the dict indices for O(1) lookups."""
+        """Add a pending request to the dict indices."""
         internal_id = pending_request.metadata.internal_request_id
-        if internal_id in self._pending_requests_by_id:
-            # Retry path: avoid duplicating entries (especially for model_id lists).
+        pending_requests = self._pending_requests_by_id.setdefault(internal_id, [])
+        if any(pr is pending_request for pr in pending_requests):
+            # Never index the same request twice (especially for model_id lists).
             return
-        self._pending_requests_by_id[internal_id] = pending_request
+        pending_requests.append(pending_request)
         model_id = pending_request.metadata.multiplexed_model_id
         if model_id:
             self._pending_requests_by_model_id[model_id].append(pending_request)
@@ -895,7 +898,13 @@ class RequestRouter(ABC):
     def _remove_pending_request_from_indices(self, pending_request: PendingRequest):
         """Remove a pending request from the dict indices."""
         internal_id = pending_request.metadata.internal_request_id
-        self._pending_requests_by_id.pop(internal_id, None)
+        pending_requests = self._pending_requests_by_id.get(internal_id)
+        if pending_requests is not None:
+            pending_requests[:] = [
+                pr for pr in pending_requests if pr is not pending_request
+            ]
+            if not pending_requests:
+                del self._pending_requests_by_id[internal_id]
 
         model_id = pending_request.metadata.multiplexed_model_id
         if model_id:
@@ -1230,7 +1239,9 @@ class RequestRouter(ABC):
     ) -> Optional[PendingRequest]:
         """Get the pending request that matches on the internal request id.
 
-        Uses dict index for O(1) lookup by internal_request_id.
+        Uses the dict index keyed by internal_request_id. Several pending requests
+        can share an ID; the one that owns `request_metadata` is preferred, then
+        the first indexed one that is not done.
 
         If no request metadata is provided or no request is found that matches
         the internal request ID, return None.
@@ -1238,11 +1249,18 @@ class RequestRouter(ABC):
         if request_metadata is None:
             return None
 
-        pr = self._pending_requests_by_id.get(request_metadata.internal_request_id)
-        if pr is not None and not pr.future.done():
-            return pr
+        pending_requests = [
+            pr
+            for pr in self._pending_requests_by_id.get(
+                request_metadata.internal_request_id, []
+            )
+            if not pr.future.done()
+        ]
+        for pr in pending_requests:
+            if pr.metadata is request_metadata:
+                return pr
 
-        return None
+        return pending_requests[0] if pending_requests else None
 
     def _record_queue_wait_time(self, pending_request: PendingRequest):
         """Records the time a request spent in the queue."""
@@ -1270,7 +1288,7 @@ class RequestRouter(ABC):
         If a pending request has been cancelled, it will be popped from the queue
         and not assigned.
         """
-        # Find the pending request that matches exactly using O(1) dict lookup.
+        # Find the pending request that matches exactly using the dict index.
         matched_pending_request = (
             self._get_pending_request_matching_internal_request_id(request_metadata)
         )
