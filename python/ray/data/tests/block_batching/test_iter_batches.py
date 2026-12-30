@@ -633,6 +633,46 @@ def test_iter_batches_e2e(
         assert concat_df["foo"].iloc[i + 1] >= concat_df["foo"].iloc[i]
 
 
+class Panic(BaseException):
+    """Like the errors of Rust extensions (PyO3), this isn't an ``Exception``."""
+
+
+@pytest.mark.parametrize(
+    "error, raised_type, match",
+    [(StopIteration(), RuntimeError, "StopIteration"), (Panic("boom"), Panic, "boom")],
+)
+@pytest.mark.parametrize("failing_fn", ["collate_fn", "finalize_fn"])
+@pytest.mark.parametrize("prefetch_batches", [0, 1, 4])
+@pytest.mark.parametrize("preserve_order", [True, False])
+def test_iter_batches_raises_error_of_user_fn(
+    ray_start_regular_shared,
+    error,
+    raised_type,
+    match,
+    failing_fn,
+    prefetch_batches,
+    preserve_order,
+):
+    """An error in ``collate_fn`` or ``finalize_fn`` must reach the consumer. It must
+    not look like the end of the data, which would drop the remaining batches."""
+
+    def fail_on_third_batch(batch: pd.DataFrame):
+        if batch["foo"].iloc[0] == 2:
+            raise error
+        return FinalizedData(data=batch) if failing_fn == "finalize_fn" else batch
+
+    batches = BatchIterator(
+        ref_bundle_generator(num_blocks=8, num_rows=1),
+        batch_size=1,
+        batch_format="pandas",
+        prefetch_batches=prefetch_batches,
+        preserve_order=preserve_order,
+        **{failing_fn: fail_on_third_batch},
+    )
+    with pytest.raises(raised_type, match=match):
+        list(batches)
+
+
 def test_iter_batches_counts_rows_at_pipeline_exit(ray_start_regular_shared):
     stats = DatasetStats(metadata={}, parent=None)
     ref_bundles_iter = ref_bundle_generator(num_blocks=4, num_rows=2)
