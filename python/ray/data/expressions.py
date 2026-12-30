@@ -1878,6 +1878,28 @@ def _create_pyarrow_wrapper(
             else:
                 return val, False
 
+        # Arrow combines columns by position, but pandas aligns them by index. A UDF
+        # can return its rows in another order, so put every Series in the order of
+        # the first one.
+        index = next(
+            (v.index for v in (*args, *kwargs.values()) if isinstance(v, pd.Series)),
+            None,
+        )
+
+        def align(val):
+            if (
+                isinstance(val, pd.Series)
+                and not val.index.equals(index)
+                and len(val) == len(index)
+                and val.index.is_unique
+                and index.isin(val.index).all()
+            ):
+                return val.reindex(index)
+            return val
+
+        args = [align(arg) for arg in args]
+        kwargs = {k: align(v) for k, v in kwargs.items()}
+
         # Convert inputs to PyArrow and track pandas flags
         args_results = [to_arrow(arg) for arg in args]
         kwargs_results = {k: to_arrow(v) for k, v in kwargs.items()}
@@ -1894,11 +1916,6 @@ def _create_pyarrow_wrapper(
             result = result.to_pandas()
             # Arrow drops the pandas index. Restore it, because pandas aligns on it
             # when the result is combined with other columns of the block.
-            index = next(
-                val.index
-                for val in (*args, *kwargs.values())
-                if isinstance(val, pd.Series)
-            )
             if len(result) == len(index):
                 result.index = index
 

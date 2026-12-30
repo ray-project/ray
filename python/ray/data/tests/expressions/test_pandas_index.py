@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 import ray
@@ -10,6 +11,7 @@ from ray.data.datatype import DataType
 from ray.data.expressions import (
     col,
     monotonically_increasing_id,
+    pyarrow_udf,
     random,
     udf,
     uuid,
@@ -62,6 +64,40 @@ def negate_in_sorted_order(x):
 def test_with_column_after_filter(filtered_ds, expr, expected):
     rows = filtered_ds.with_column("y", expr).take_all()
     assert {row["id"]: row["y"] for row in rows} == dict(zip([1, 2, 3], expected))
+
+
+@pyarrow_udf(return_dtype=DataType.float64())
+def subtract(a, b):
+    return pc.subtract(a, b)
+
+
+@pytest.mark.parametrize("first_id", [0, 1], ids=["default_index", "after_filter"])
+@pytest.mark.parametrize("project_input", [False, True])
+@pytest.mark.parametrize(
+    "make_expr, factor",
+    [
+        (lambda x, reordered: subtract(reordered, x), -2),
+        (lambda x, reordered: subtract(x, reordered), 2),
+        (lambda x, reordered: subtract(x, b=reordered), 2),
+    ],
+    ids=["reordered_first", "reordered_second", "reordered_keyword"],
+)
+def test_arrow_udf_on_differently_ordered_series(
+    ray_start_regular_shared, first_id, project_input, make_expr, factor
+):
+    df = pd.DataFrame({"id": [0, 1, 2, 3], "x": [-10.0, -20.0, -30.0, -40.0]})
+    ds = ray.data.from_pandas(df).filter(expr=col("id") >= first_id)
+    reordered = negate_in_sorted_order(col("x"))
+    # Keep a single use of `reordered` unless it is projected. Sharing it between
+    # expressions materializes it in block order, which hides the problem.
+    exprs = {"y": make_expr(col("x"), reordered)}
+    if project_input:
+        exprs["reordered"] = reordered
+
+    rows = ds.with_columns(exprs).take_all()
+
+    assert [row["id"] for row in rows] == list(range(first_id, 4))
+    assert [row["y"] for row in rows] == [factor * row["x"] for row in rows]
 
 
 @pytest.mark.parametrize(
