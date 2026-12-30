@@ -1,12 +1,13 @@
+import os
 import sys
 
 import duckdb
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pytest
 
 import ray
+from ray._common.test_utils import run_string_as_driver
 from ray.data._internal.util import rows_same
 from ray.exceptions import UserCodeException
 
@@ -37,29 +38,33 @@ def test_map_sql_runs_the_query_on_each_batch(ray_start_2_cpus_shared):
     assert rows_same(actual, pd.DataFrame({"n": [4, 4, 2]}))
 
 
-@pytest.mark.parametrize(
-    "ray_start_2_cpus_shared",
-    # Workers in a time zone other than UTC.
-    [{"runtime_env": {"env_vars": {"TZ": "Asia/Tokyo"}}}],
-    indirect=True,
+def test_map_sql_duckdb_settings(tmp_path):
+    # Its own driver and workers, in a time zone other than UTC, and unable to
+    # install DuckDB extensions, as on a machine without network access: DuckDB
+    # keeps them under ~/.duckdb/extensions, and here ~/.duckdb is a file.
+    (tmp_path / ".duckdb").touch()
+    env = {**os.environ, "HOME": str(tmp_path), "TZ": "Asia/Tokyo"}
+    script = """
+import pyarrow as pa
+import ray
+
+ray.init(address="local", num_cpus=2)
+ds = ray.data.from_arrow(
+    pa.table({"ts": pa.array([0], pa.timestamp("s", tz="Asia/Tokyo"))})
 )
-def test_map_sql_duckdb_settings(ray_start_2_cpus_shared):
-    ds = ray.data.from_arrow(
-        pa.table({"ts": pa.array([0], pa.timestamp("s", tz="Asia/Tokyo"))})
-    )
-
-    mapped = ds.map_sql(
-        "SELECT ts, current_setting('threads') AS threads FROM batch", num_cpus=2
-    )
-    actual = pa.concat_tables(ray.get(mapped.to_arrow_refs()))
-
-    expected = pa.table(
-        {
-            "ts": pa.array([0], pa.timestamp("us", tz="UTC")),
-            "threads": pa.array([2], pa.int64()),
-        }
-    )
-    assert actual.equals(expected)
+mapped = ds.map_sql(
+    "SELECT ts, current_setting('threads') AS threads FROM batch", num_cpus=2
+)
+actual = pa.concat_tables(ray.get(mapped.to_arrow_refs()))
+expected = pa.table(
+    {
+        "ts": pa.array([0], pa.timestamp("us", tz="UTC")),
+        "threads": pa.array([2], pa.int64()),
+    }
+)
+assert actual.equals(expected), actual
+"""
+    run_string_as_driver(script, env)
 
 
 @pytest.mark.parametrize(

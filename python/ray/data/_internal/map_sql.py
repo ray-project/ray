@@ -46,9 +46,20 @@ def _database(threads: int) -> "duckdb.DuckDBPyConnection":
     # thread count, and each batch gets its own cursor.
     import duckdb
 
-    # UTC, so a timestamp with a time zone doesn't come back in the local time
-    # zone of whichever node ran the batch.
-    return duckdb.connect(config={"threads": threads, "TimeZone": "UTC"})
+    database = duckdb.connect(config={"threads": threads})
+    # Timestamps with a time zone follow DuckDB's TimeZone setting, which the
+    # ICU extension adds with the node's local time zone as its default. Set
+    # UTC so they don't depend on which node ran the batch. Set it here, not in
+    # connect()'s config: DuckDB applies that config before it loads the ICU it
+    # ships with, so it would try to download ICU, which fails offline. LOAD
+    # only uses a copy that's built in or already installed, and a build
+    # without ICU has no TimeZone setting.
+    try:
+        database.execute("LOAD icu")
+    except duckdb.IOException:
+        return database
+    database.execute("SET GLOBAL TimeZone = 'UTC'")
+    return database
 
 
 def map_sql(batch: "pa.Table", query: str) -> "pa.Table":
