@@ -152,10 +152,10 @@ def _find_listed(values: List[Any], lows: pa.Array, highs: pa.Array) -> _Possibl
     listed = pa.array([v for v in values if v is not None])
     if len(listed) == 0:
         return _only(False)
-    # ``is_in`` casts its list to the column's type. Give up if that changes a value,
-    # or if one is NaN, which min and max skip. NaN isn't equal to itself here.
+    # ``is_in`` matches the values cast to the column's type. Give up if one is NaN,
+    # which min and max skip. NaN isn't equal to itself here.
     cast = listed.cast(lows.type)
-    if not cast.cast(listed.type).equals(listed):
+    if not cast.equals(cast):
         return _ANYTHING
     ordered = np.sort(cast.to_numpy(zero_copy_only=False))
 

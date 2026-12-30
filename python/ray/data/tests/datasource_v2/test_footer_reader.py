@@ -347,6 +347,26 @@ class TestReadAndChunk:
         counts = {rg.unit_ids[0]: rg.matched_rows for rg in chunks.row_groups}
         assert counts == {1: None, 2: 3}
 
+    @pytest.mark.parametrize(
+        "values, listed",
+        [
+            # As a float32, 5.1 is 5.0999999.
+            (pa.array([1, 2, 5.1, 6, 7, 8], pa.float32()), 5.1),
+            # As a date, 5 AM on January 4 is January 4, which is day 3.
+            (pa.array([1, 2, 3, 4, 5, 6], pa.date32()), datetime(1970, 1, 4, 5)),
+        ],
+    )
+    def test_not_in_is_counted_by_the_cast_value(self, tmp_path, values, listed):
+        table = pa.table({"x": values})
+        path, size = _write(tmp_path / "data.parquet", table, row_group_size=2)
+
+        chunks = _reader(filter_expr=col("x").not_in([listed]))._read_and_chunk(
+            FileInfo(path, size)
+        )
+
+        # Only row group 1 holds the value.
+        assert [rg.fully_matched for rg in chunks.row_groups] == [True, False, True]
+
     def test_fully_matched_marks_only_wholly_surviving_groups(self, four_row_groups):
         path, size = four_row_groups
 
