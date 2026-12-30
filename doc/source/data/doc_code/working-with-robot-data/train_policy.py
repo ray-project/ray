@@ -34,10 +34,11 @@ def prepare(batch):
     # Every row has the same statistics, because the rows come from one dataset.
     stats = json.loads(batch["stats"][0])
 
-    prepared = {"action_is_pad": batch["action_is_pad"]}
+    # Vectors and images arrive as one array per row, so stack them.
+    prepared = {"action_is_pad": np.stack(batch["action_is_pad"])}
     for key in ["observation.state", "action"]:
         mean, std = np.float32(stats[key]["mean"]), np.float32(stats[key]["std"])
-        prepared[key] = (batch[key] - mean) / (std + 1e-6)
+        prepared[key] = (np.stack(batch[key]) - mean) / (std + 1e-6)
     for camera in CAMERAS:
         images = torch.from_numpy(np.stack(batch[camera])).permute(0, 3, 1, 2)
         prepared[camera] = resize(images, [96, 96]).numpy()
@@ -92,26 +93,28 @@ class Policy(torch.nn.Module):
 
 
 def train_loop_per_worker(config):
-    policy = prepare_model(Policy(state_dim=8, action_dim=7))
-    optimizer = torch.optim.AdamW(policy.parameters(), lr=config["lr"])
+    policy = Policy(state_dim=8, action_dim=7)
+    # Train with `model`, and save `policy`, which has the same weights.
+    model = prepare_model(policy)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"])
 
     for epoch in range(config["epochs"]):
-        policy.train()
+        model.train()
         for batch in ray.train.get_dataset_shard("train").iter_torch_batches(
             batch_size=32, local_shuffle_buffer_size=256, drop_last=True
         ):
-            error, count = masked_l1(policy(batch), batch)
+            error, count = masked_l1(model(batch), batch)
             optimizer.zero_grad()
             (error / count).backward()
             optimizer.step()
 
-        policy.eval()
+        model.eval()
         totals = torch.zeros(2, device=get_device())
         with torch.no_grad():
             for batch in ray.train.get_dataset_shard("val").iter_torch_batches(
                 batch_size=32
             ):
-                totals += torch.stack(masked_l1(policy(batch), batch))
+                totals += torch.stack(masked_l1(model(batch), batch))
         # Each worker saw only its part of the validation episodes.
         torch.distributed.all_reduce(totals)
         metrics = {"epoch": epoch, "val_l1": (totals[0] / totals[1]).item()}
@@ -119,9 +122,7 @@ def train_loop_per_worker(config):
         with tempfile.TemporaryDirectory() as tmpdir:
             checkpoint = None
             if ray.train.get_context().get_world_rank() == 0:
-                torch.save(
-                    policy.module.state_dict(), os.path.join(tmpdir, "policy.pt")
-                )
+                torch.save(policy.state_dict(), os.path.join(tmpdir, "policy.pt"))
                 checkpoint = Checkpoint.from_directory(tmpdir)
             ray.train.report(metrics, checkpoint=checkpoint)
 

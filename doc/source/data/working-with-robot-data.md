@@ -15,7 +15,7 @@ Imitation learning trains a policy to predict what a person did next, given what
 * {ref}`Leave padded actions out of the loss <masking-padded-actions>`.
 * {ref}`Train a policy <training-a-robot-policy>`, and validate it on episodes that it hasn't seen.
 
-The example on this page trains a small policy on [LeRobot](https://huggingface.co/lerobot) data with two cameras. To run it, install LeRobot, torchcodec, and [FFmpeg](https://github.com/meta-pytorch/torchcodec#installing-torchcodec):
+The example on this page trains a small policy on [LeRobot](https://huggingface.co/lerobot) data with two cameras. To run it, use Python 3.12 or later, install [FFmpeg](https://github.com/meta-pytorch/torchcodec#installing-torchcodec), and install these packages:
 
 ```bash
 pip install "ray[data,train]" "lerobot>=0.5,<0.6" torchvision s3fs
@@ -81,7 +81,7 @@ Ray Data reads and decodes the episodes while {class}`~ray.train.torch.TorchTrai
 :end-before: __train_end__
 ```
 
-This dataset has only three episodes, so the policy can't control a robot. For a real one, train on many more episodes and replace `Policy` with your model. The rest of the example stays the same.
+This dataset has only three episodes, so the policy can't control a robot, and the validation error rises again after a few epochs. For a real one, train on many more episodes and replace `Policy` with your model. The rest of the example stays the same.
 
 :::{tip}
 A low validation error doesn't mean that the policy completes its task, because small errors add up while the robot moves. Test your policy in a simulator or on the robot too. To run such a test for each checkpoint during training, see {ref}`train-validating-checkpoints`.
