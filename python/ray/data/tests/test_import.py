@@ -37,5 +37,19 @@ assert not loaded, loaded
     run_string_as_driver(script)
 
 
+def test_import_does_not_load_sqlglot():
+    # Without sqlglot installed, the assertion below can't fail.
+    pytest.importorskip("sqlglot")
+    script = """
+import sys
+
+import ray.data
+
+# Only `ray.data.sql` needs sqlglot, so it imports sqlglot when it's called.
+assert "sqlglot" not in sys.modules
+"""
+    run_string_as_driver(script)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
