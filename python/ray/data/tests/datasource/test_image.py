@@ -150,6 +150,26 @@ class TestReadImages:
         data_size = datasource.estimate_inmemory_data_size()
         assert data_size >= 0, "estimated data size is out of expected bound"
 
+    @pytest.mark.parametrize("unsized", [["a.png"], ["a.png", "b.png"]])
+    def test_unknown_file_size(self, ray_start_regular_shared, tmp_path, unsized):
+        """A filesystem may not know a file's size, such as HTTP with a server that
+        sends no Content-Length."""
+
+        class UnsizedFileSystem(LocalFileSystem):
+            def info(self, path, **kwargs):
+                info = super().info(path, **kwargs)
+                if os.path.basename(path) in unsized:
+                    info["size"] = None
+                return info
+
+        for name in ("a.png", "b.png"):
+            Image.new("RGB", (16, 16)).save(tmp_path / name)
+
+        ds = ray.data.read_images(
+            str(tmp_path), filesystem=UnsizedFileSystem(), size=(8, 8), mode="RGB"
+        )
+        assert len(ds.take_all()) == 2
+
     def test_dynamic_block_split(ray_start_regular_shared):
         ctx = ray.data.context.DataContext.get_current()
         target_max_block_size = ctx.target_max_block_size

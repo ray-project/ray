@@ -2332,7 +2332,8 @@ def read_images(
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. Defaults to ``None``.
         size: The desired height and width of loaded images. If unspecified, images
-            retain their original shape.
+            retain their original shape. Resizing is bilinear, which blends the class
+            IDs of a segmentation mask, so don't set ``size`` when you read masks.
         mode: A `Pillow mode <https://pillow.readthedocs.io/en/stable/handbook/concepts\
             .html#modes>`_
             describing the desired type and depth of pixels. If unspecified, image
