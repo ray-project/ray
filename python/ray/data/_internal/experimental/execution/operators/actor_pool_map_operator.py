@@ -260,8 +260,7 @@ class SlotUsage:
     obp_slots: int
     # Of ``busy_slots``, those on output-backpressured actors.
     obp_busy_slots: int
-    # Tasks that actors not output-backpressured could still queue behind
-    # their busy slots, up to the pool's ``current_tasks_in_flight_limit``.
+    # num open slots for non backpressured actors up to ``current_tasks_in_flight_limit``.
     free_queue_positions: int
 
     @property
