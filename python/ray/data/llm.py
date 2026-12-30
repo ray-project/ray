@@ -132,8 +132,9 @@ class vLLMEngineProcessorConfig(_vLLMEngineProcessorConfig, ProcessorConfig):
             ``__inference_error__`` column containing the error message; the other
             output columns are populated with type-appropriate defaults
             (empty string/list, ``None``, ``0``, or ``-1``). Error rows bypass
-            postprocess. If False (default), any inference error will raise an
-            exception.
+            postprocess. A row whose media can't be fetched or decoded also fails
+            this way, but with its ``messages`` emptied and no engine output columns.
+            If False (default), any of these errors will raise an exception.
         log_engine_metrics: If True (default), export vLLM engine metrics (prefix
             cache hit rate, TTFT, TPOT, KV cache utilization, etc.) via Ray's
             Prometheus endpoint.

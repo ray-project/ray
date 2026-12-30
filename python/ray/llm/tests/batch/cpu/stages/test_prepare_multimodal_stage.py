@@ -1,8 +1,14 @@
+import asyncio
 import sys
 
+import aiohttp.web
 import pytest
 import torch
+from aiohttp.test_utils import TestServer
 
+import ray.data
+from ray.data.llm import vLLMEngineProcessorConfig
+from ray.llm._internal.batch.processor import ProcessorBuilder
 from ray.llm._internal.batch.stages.prepare_multimodal_stage import (
     PrepareMultimodalUDF,
 )
@@ -158,6 +164,77 @@ async def test_prepare_multimodal_udf_no_multimodal_content():
     assert "multimodal_data" in results[0]
     assert results[0]["multimodal_data"] is None
     assert "messages" in results[0]
+
+
+@pytest.fixture
+async def media_server():
+    """Serves a corrupt image. Any other path is a 404."""
+
+    async def corrupt(request):
+        return aiohttp.web.Response(body=b"not an image", content_type="image/jpeg")
+
+    app = aiohttp.web.Application()
+    app.router.add_get("/corrupt.jpg", corrupt)
+    server = TestServer(app)
+    await server.start_server()
+    yield server
+    await server.close()
+
+
+@pytest.mark.asyncio
+async def test_prepare_multimodal_row_errors(
+    model_smolvlm_256m, image_asset, media_server
+):
+    """With should_continue_on_error, a row with bad media doesn't fail the others."""
+
+    def row(row_id, *urls):
+        content = [{"type": "text", "text": "Hi"}]
+        content += [{"type": "image_url", "image_url": {"url": url}} for url in urls]
+        return {"id": row_id, "messages": [{"role": "user", "content": content}]}
+
+    def signed_url(path):
+        return str(media_server.make_url(f"{path}?X-Amz-Signature=secret"))
+
+    rows = [
+        row(0, image_asset[0]),
+        row(1, signed_url("/missing.jpg")),
+        row(2, signed_url("/corrupt.jpg")),
+        row(3),
+    ]
+
+    def build(should_continue_on_error):
+        processor = ProcessorBuilder.build(
+            vLLMEngineProcessorConfig(
+                model_source=model_smolvlm_256m,
+                should_continue_on_error=should_continue_on_error,
+                batch_size=1,
+                prepare_multimodal_stage=True,
+                tokenize_stage=False,
+                detokenize_stage=False,
+            ),
+            postprocess=lambda row: {"id": row["id"], "prompt": row["prompt"]},
+        )
+        # The engine needs a GPU. The chat template stage skips failed rows the
+        # same way.
+        del processor.stages["vLLMEngineStage"]
+        # Rows 2 and 3 share an output block, so a failed row has to have the same
+        # Arrow type as a row without media.
+        return processor(ray.data.from_items(rows, override_num_blocks=2))
+
+    results = await asyncio.to_thread(build(should_continue_on_error=True).take_all)
+
+    errors = {row["id"]: row["__inference_error__"] for row in results}
+    assert errors == {
+        0: "",
+        1: "Failed to prepare multimodal input: ClientResponseError (HTTP 404)",
+        2: "Failed to prepare multimodal input: UnidentifiedImageError",
+        3: "",
+    }
+    assert all(row["prompt"] for row in results if not errors[row["id"]])
+    assert "secret" not in str(results)
+
+    with pytest.raises(ray.exceptions.RayTaskError):
+        await asyncio.to_thread(build(should_continue_on_error=False).take_all)
 
 
 def test_prepare_multimodal_udf_expected_keys():

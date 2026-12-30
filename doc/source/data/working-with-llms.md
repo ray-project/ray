@@ -454,13 +454,15 @@ The following sections describe how Ray Data LLM handles row failures and actor 
 
 ### Continue processing after row failures
 
-To enable row-level fault tolerance, set the `should_continue_on_error` parameter to `True` in the processor config. If a single row fails because of a request-level error from the engine, the job continues processing the remaining rows. Use this option for long-running jobs where you want to minimize the impact of request failures.
+To enable row-level fault tolerance, set the `should_continue_on_error` parameter to `True` in the processor config. If a single row fails because of a request-level error from the engine, or because the PrepareMultimodal stage can't fetch or decode its media, the job continues processing the remaining rows. Use this option for long-running jobs where you want to minimize the impact of request failures.
 
 ```{literalinclude} doc_code/working-with-llms/basic_llm_example.py
 :language: python
 :start-after: __row_level_fault_tolerance_config_example_start__
 :end-before: __row_level_fault_tolerance_config_example_end__
 ```
+
+A failed row skips `postprocess` and keeps its input columns, with the reason in `__inference_error__`. That column is empty for successful rows. Include an ID column in the input so that you can tell which rows to retry. For media failures, the reason leaves out the media URL because it can contain signed credentials.
 
 (actor-level-fault-tolerance)=
 

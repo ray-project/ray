@@ -1,9 +1,12 @@
 """Prepare Multimodal Stage"""
 
 import asyncio
+import logging
 from typing import Any, AsyncIterator, Dict, List
 
 from ray.llm._internal.batch.stages.base import StatefulStage, StatefulStageUDF
+
+logger = logging.getLogger(__name__)
 
 
 class PrepareMultimodalUDF(StatefulStageUDF):
@@ -14,6 +17,7 @@ class PrepareMultimodalUDF(StatefulStageUDF):
         model_config_kwargs: Dict[str, Any],
         chat_template_content_format: str,
         apply_sys_msg_formatting: bool = False,
+        should_continue_on_error: bool = False,
     ):
         """Initialize the PrepareMultimodalUDF.
 
@@ -23,6 +27,9 @@ class PrepareMultimodalUDF(StatefulStageUDF):
             model_config_kwargs: The kwargs to pass to the model config.
             chat_template_content_format: The format to render message content.
             apply_sys_msg_formatting: Whether to skip formatting system messages.
+            should_continue_on_error: If True, a row whose messages can't be parsed,
+                for example because its media can't be fetched or decoded, gets
+                '__inference_error__' set instead of raising.
         """
         super().__init__(data_column, expected_input_keys)
 
@@ -44,6 +51,7 @@ class PrepareMultimodalUDF(StatefulStageUDF):
         self.model_config = ModelConfig(**model_config_kwargs)
         self.chat_template_content_format = chat_template_content_format
         self.apply_sys_msg_formatting = apply_sys_msg_formatting
+        self.should_continue_on_error = should_continue_on_error
 
     def _extract_system_messages(
         self, messages: List[Dict[str, Any]]
@@ -113,21 +121,37 @@ class PrepareMultimodalUDF(StatefulStageUDF):
 
             # Users can provide stable IDs for each multimodal item from messages to
             # enable engine to cache and reuse work across requests.
-            conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-                messages_to_parse,
-                self.model_config,
-                content_format=self.chat_template_content_format,
-            )
+            try:
+                conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+                    messages_to_parse,
+                    self.model_config,
+                    content_format=self.chat_template_content_format,
+                )
+            except Exception as e:
+                if not self.should_continue_on_error:
+                    raise
+                # str(e) can hold the media URL and any credentials signed into it,
+                # so report only the type and HTTP status of the underlying error.
+                cause = e.__cause__ or e
+                error = f"Failed to prepare multimodal input: {type(cause).__name__}"
+                if isinstance(getattr(cause, "status", None), int):
+                    error += f" (HTTP {cause.status})"
+                logger.warning(
+                    "Row %d in batch: %s", row[self.IDX_IN_BATCH_COLUMN], error
+                )
+                # Arrow can't concatenate a block of raw messages with a block of
+                # parsed ones. An empty list goes with both.
+                return row, [], None, None, error
 
             if system_messages:
                 conversation = system_messages + conversation
 
-            return row, conversation, mm_uuids, mm_data
+            return row, conversation, mm_uuids, mm_data, ""
 
         tasks = [asyncio.create_task(_process_row(row)) for row in batch]
 
         for task in asyncio.as_completed(tasks):
-            row, conversation, uuid, multimodal_data = await task
+            row, conversation, uuid, multimodal_data, error = await task
 
             output = {
                 k: v
@@ -141,6 +165,7 @@ class PrepareMultimodalUDF(StatefulStageUDF):
                     # Use the parsed conversation which has placeholders embedded instead of the original messages
                     "messages": conversation,
                     "multimodal_uuids": uuid,
+                    "__inference_error__": error,
                 }
             )
             yield output
