@@ -397,7 +397,7 @@ Episode numbers often restart in every recording, so the following example first
 
 ```{testcode}
 import ray
-from ray.data import DataType
+from ray.data.datatype import DataType
 from ray.data.expressions import col
 
 # Two recordings that both number their episodes from 0.
