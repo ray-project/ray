@@ -440,7 +440,7 @@ def test_starvation_warning_names_the_short_resource(
     reset_log_once()
     ctx = DataContext.get_current()
     ctx.op_resource_reservation_enabled = True
-    op = PhysicalOperator("map", [], ctx)
+    op = PhysicalOperator("map", [PhysicalOperator("input", [], ctx)], ctx)
     op.min_max_resource_requirements = lambda: (needed, ExecutionResources.inf())
 
     counter = StubBlockRefCounter()
