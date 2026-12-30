@@ -1,4 +1,5 @@
-"""The built-in synthesized columns: ``path`` and ``row_hash``.
+"""The built-in synthesized columns: ``path`` (or a custom DataSourceV2
+name) and ``row_hash``.
 
 The interface they implement, :class:`SynthesizedColumn`, and its input
 :class:`ReadUnitPosition` live in
@@ -58,12 +59,19 @@ def _compute_row_hashes(file_path: str, start_row: int, num_rows: int) -> np.nda
 
 
 @DeveloperAPI
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class PathColumn(SynthesizedColumn):
-    """The ``path`` column behind ``include_paths=True``: the source file path."""
+    """Source file path, named ``path`` by default.
 
-    name = INCLUDE_PATHS_COLUMN_NAME
+    Args:
+        name: Output column name. Defaults to the class's column name.
+    """
+
+    name: str = INCLUDE_PATHS_COLUMN_NAME
     type = pa.string()
+
+    def __init__(self, name: str | None = None) -> None:
+        object.__setattr__(self, "name", type(self).name if name is None else name)
 
     def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
         return pa.repeat(pa.scalar(position.unit.source, type=pa.string()), num_rows)

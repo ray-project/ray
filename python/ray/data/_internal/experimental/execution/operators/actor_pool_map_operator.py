@@ -39,6 +39,7 @@ from typing import (
     Any,
     DefaultDict,
     Dict,
+    FrozenSet,
     List,
     NoReturn,
     Optional,
@@ -90,7 +91,10 @@ from ray.data._internal.execution.interfaces.common import (
     ActorStatus,
     PlacementGroupIdStr,
 )
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskFailure,
+    TaskPullRequest,
+)
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
 )
@@ -128,8 +132,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 )
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
-from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, RayActorError
+from ray.exceptions import ActorUnschedulableError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -152,12 +155,11 @@ logger = logging.getLogger(__name__)
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 
-# Scheduling strategies Ray Data sets on its own behalf, not placement the user
-# asked for: ``DataContext.scheduling_strategy`` defaults to "SPREAD" (and is
-# deprecated in the new actor-only backend -- Data manages scheduling
-# internally), and ``read_api`` stamps it on every distributed read. They are
-# hints rather than pins, so ``_apply_default_remote_args`` drops them and the
-# sizer places actors itself.
+# Scheduling strategies the base operator fills in from
+# ``DataContext.scheduling_strategy``, not placement the user asked for. The
+# default is "SPREAD" (deprecated in the actor-only backend -- Data manages
+# scheduling internally). They are hints rather than pins, so
+# ``_apply_default_remote_args`` drops them and the sizer places actors itself.
 _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
 
 # The node-id label Ray core stamps on every node; a label_selector on it is a
@@ -296,6 +298,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
+        # Whether an actor placement failed since the last
+        # ``get_and_reset_placement_failed_flag`` call.
+        self._placement_failed = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
@@ -393,17 +398,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             PlacementGroupSchedulingStrategy,
         )
         if isinstance(strategy, str):
-            # ``read_datasource`` (read_api.py) stamps
-            # DataContext.scheduling_strategy ("SPREAD") on its read op, so a
-            # string here is the user's unless this is a read.
-            # Either way it never reaches an actor: _apply_default_remote_args
-            # drops it and the sizer places instead.
-            if not self.is_read_op:
-                self._raise_unsupported(
-                    f"scheduling_strategy={strategy!r}; this backend supports "
-                    f"only a label_selector, a placement group, and "
-                    f"num_cpus / num_gpus / memory"
-                )
+            # Only the user sets a string here: ``read_api`` doesn't stamp the
+            # default on reads under this backend. The sizer owns placement, so
+            # reject it rather than ignore it.
+            self._raise_unsupported(
+                f"scheduling_strategy={strategy!r}; this backend supports "
+                f"only a label_selector, a placement group, and "
+                f"num_cpus / num_gpus / memory"
+            )
         elif strategy is not None and not isinstance(strategy, allowed_strategies):
             self._raise_unsupported(
                 "a custom scheduling_strategy (the sizer owns actor placement)"
@@ -432,24 +434,63 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
+    def get_and_reset_placement_failed_flag(self) -> bool:
+        """Whether an actor placement failed since the last call: the
+        placement was rejected, or the actor was lost while starting.
+
+        Reading clears it, so each failure is acted on once. The executor
+        is the only caller: it refreshes the allocation before its next sizing
+        decision.
+        """
+        failed, self._placement_failed = self._placement_failed, False
+        return failed
+
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
-        """Charge ``max_consecutive_actor_init_deaths`` for every startup
-        failure except a lost process or node. A broken UDF (``__init__``
-        raised) or a bad ``runtime_env`` (``RuntimeEnvSetupError``) fails every
-        replacement, so it must exhaust the budget and fail the dataset. A
-        process or node loss while starting (OOM, preemption, chaos) is not the
-        user's fault; the pool already dropped the pending actor and the sizer
-        re-places it.
+        """Charge the init-death budget for constructor/runtime-env failures.
+
+        Rejected placements and actors lost while starting don't charge the
+        budget. Both request a fresh allocation before the sizer retries,
+        since the actor's node may be gone. The pool has already rolled back
+        the failed pending actor's resource claims in every case.
         """
-        if isinstance(error, RayActorError) and not error.actor_init_failed:
+        if isinstance(error, ActorUnschedulableError):
+            self._placement_failed = True
             logger.debug(
-                f"{self.name}: an actor was lost while starting; the sizer "
-                "replaces it.",
+                f"{self.name}: actor placement failed; refreshing the allocation.",
+                exc_info=error,
+            )
+            return
+        if isinstance(error, RayActorError) and not error.actor_init_failed:
+            # The node's death is one cause, but the error doesn't say which:
+            # Python's ActorDiedError drops the NODE_DIED reason. Refreshing
+            # costs one skipped sizing step, so refresh on any cause.
+            # TODO(Justin): Refresh only on node death once ActorDiedError
+            # exposes the reason.
+            self._placement_failed = True
+            logger.debug(
+                f"{self.name}: an actor was lost while starting; refreshing the "
+                "allocation before the sizer replaces it.",
                 exc_info=error,
             )
             return
         super()._on_actor_init_death(error)
+
+    @override
+    def _recoverable_failures(self) -> FrozenSet[TaskFailure]:
+        """Get the failures that lineage reconstruction recovers a task from.
+
+        Returns:
+            The base failures, plus ``OUT_OF_MEMORY`` if
+            ``lineage_reconstruction_max_consecutive_oom_retries`` is above 0.
+
+        NOTE: Ray Core can't retry a task whose actor ran out of memory, because it
+        never restarts actors on this backend.
+        """
+        failures = super()._recoverable_failures()
+        if self.data_context.lineage_reconstruction_max_consecutive_oom_retries > 0:
+            failures |= {TaskFailure.OUT_OF_MEMORY}
+        return failures
 
     @override
     def extra_resource_usage(self) -> ExecutionResources:
@@ -729,9 +770,25 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def _on_withheld_outputs_released(self, refs: List["BlockRef"]) -> None:
         # Still charged (the queued child input holds them), just no longer
         # withheld: the child's consumption uncharges them later.
+        self._clear_withheld_marks(refs)
+
+    def _clear_withheld_marks(self, refs: List["BlockRef"]) -> None:
+        """Clear the withheld mark of each block, then re-sync the actors that
+        produced them.
+
+        Args:
+            refs: The blocks that lineage reconstruction no longer withholds.
+        """
+        producers: Set[ActorId] = set()
         for ref in refs:
             self.resource_bank.on_output_released(ref=ref)
-            self._withheld_producer.pop(_ref_hex(ref), None)
+            producer = self._withheld_producer.pop(_ref_hex(ref), None)
+            if producer is not None:
+                producers.add(producer)
+        # The pool caches whether an actor is backpressured without its withheld
+        # outputs, and these blocks now count toward that.
+        for producer in producers:
+            self.actor_pool.on_output_budget_changed(producer)
 
     @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -742,11 +799,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for held in self._iter_reconstruction_outputs()
             for ref in held.block_refs
         }
-        for entry in bundle.blocks:
-            if _ref_hex(entry.ref) in still_withheld:
-                continue
-            self.resource_bank.on_output_released(ref=entry.ref)
-            self._withheld_producer.pop(_ref_hex(entry.ref), None)
+        self._clear_withheld_marks(
+            [ref for ref in bundle.block_refs if _ref_hex(ref) not in still_withheld]
+        )
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override
@@ -778,12 +833,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Breakdown of actor counts per node, pendings included (at their
         target node). Part of the ResourceBank's ``ActorPoolOperator``
         protocol."""
-        counts = {
-            node_id: Counter(status_counts)
-            for node_id, status_counts in (
-                self.actor_pool.running_actor_status_counts_by_node().items()
-            )
-        }
+        # Already a copy, so the pendings can be added to it.
+        counts = self.actor_pool.running_actor_status_counts_by_node()
         for (
             node_id,
             pending_ids,
@@ -1229,28 +1280,29 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         exception: Optional[Exception],
         actor_to_return: ActorHandle,
     ) -> None:
-        """Reverse the in-flight accounting a finished task held, and release
-        the actor right away if the task failed because it died, so nothing
-        else is dispatched to it before the next state refresh.
+        """Reverse the in-flight accounting of a finished task. If the task failed
+        and its actor is dead, also release the actor.
 
-        The bank and pool calls are tolerant of an already-released actor (a
-        forced shutdown, or an earlier failed task on the same dead actor,
-        releases it before its other in-flight tasks finish).
+        Args:
+            inputs: The input bundle of the task.
+            task_index: The index of the task within this operator.
+            exception: The error of the task, or None if the task succeeded.
+            actor_to_return: The actor that ran the task.
 
-        A dead actor is released before its in-flight count is reversed, so a
-        draining actor that dies on its last task records the drain as
-        interrupted, not completed."""
+        NOTE: The pool may have released the actor already, for example after
+        another task on the same dead actor failed. The bank and pool calls allow
+        that.
+
+        NOTE: Release a dead actor before reversing its in-flight count. Otherwise,
+        a draining actor that dies on its last task records a completed drain.
+        """
         ray_task_id = self._task_ray_id.pop(task_index)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
-        if isinstance(exception, LineageReconstructionError):
-            # Reconstruction couldn't start and aborted the task with this
-            # wrapper; the actor's death is the wrapped error.
-            exception = exception.lost_error
-        if isinstance(exception, RayActorError) and not isinstance(
-            exception, ActorUnavailableError
-        ):
-            self.actor_pool.release_dead_actor(actor_to_return)
+        if exception is not None:
+            # The exception can't tell whether this actor died: a lost input block
+            # can carry the death of the actor that produced the block.
+            self.actor_pool.release_if_dead(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
         for entry in inputs.blocks:
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
@@ -1567,16 +1619,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 return True
         return False
 
-    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
-        """Return how many bytes to pull from streaming generators."""
+    def task_actor_id(self, task_idx: int) -> ActorId:
+        """The actor running the task ``task_idx``."""
         ray_task_id = self._task_ray_id.get(task_idx)
         actor_id = self.resource_bank.get_actor_id_from_task_id(
             op=self, task_id=ray_task_id
         )
         assert actor_id is not None
+        return actor_id
+
+    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
+        """Return how many bytes to pull from streaming generators."""
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self.actor_pool.output_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(self.task_actor_id(task_idx))
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their
@@ -1639,7 +1695,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Output backpressure here leaves out outputs that lineage
         reconstruction withholds: they wait for the plan's other tasks, not
         for this op's consumers, so holding the op's size doesn't free them.
-        Task dispatch still counts them.
+        Task dispatch still counts them. Reads the pool's cached answer rather
+        than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
         serving = busy = obp_actors = obp_busy = 0

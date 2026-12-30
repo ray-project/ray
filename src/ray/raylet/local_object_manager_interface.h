@@ -51,6 +51,8 @@ class LocalObjectManagerInterface {
 
   virtual void FlushFreeObjects() = 0;
 
+  /// Returns true if the object is queued for deletion, or if it was freed but
+  /// its entry is still waiting for spill cleanup.
   virtual bool ObjectPendingDeletion(const ObjectID &) = 0;
 
   /**
@@ -89,7 +91,12 @@ class LocalObjectManagerInterface {
   /// isn't pinned here or was pinned without one.
   virtual WorkerID GetProducerWorkerId(const ObjectID &object_id) const = 0;
 
-  /// Whether the object is spilled to disk or being spilled.
+  /**
+   * @brief Whether the object has a copy on disk.
+   *
+   * @param object_id The object to look up.
+   * @return True if the object is spilled or being spilled.
+   **/
   virtual bool HasDiskCopy(const ObjectID &object_id) const = 0;
 
   virtual std::string DebugString() const = 0;

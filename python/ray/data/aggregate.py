@@ -980,12 +980,13 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
         if count == 0 or count is None:
             # Empty or all null.
             return None
-        sum_ = block_acc.sum(self._target_col_name, self._ignore_nulls)
-        if is_null(sum_):
-            # If sum is null (e.g., ignore_nulls=False and a null was encountered),
+        # Take the mean from the block rather than `sum / count`: an integer
+        # sum can overflow and wrap around.
+        mean = block_acc.mean(self._target_col_name, self._ignore_nulls)
+        if is_null(mean):
+            # If mean is null (e.g., ignore_nulls=False and a null was encountered),
             # return as is to prevent type conversions.
-            return sum_
-        mean = sum_ / count
+            return mean
         M2 = block_acc.sum_of_squared_diffs_from_mean(
             self._target_col_name, self._ignore_nulls, mean
         )

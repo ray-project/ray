@@ -39,9 +39,10 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
     OpTask,
+    TaskFailure,
     TaskPullRequest,
     Waitable,
-    is_data_lineage_recoverable_error,
+    classify_task_failure,
 )
 from ray.data._internal.execution.lineage_tracker import (
     LineageTaskId,
@@ -64,7 +65,7 @@ from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
 from ray.data.exceptions import InputBlockRowCountMismatch, LineageReconstructionError
-from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
+from ray.exceptions import UserCodeException
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.external_consumer_tasks import (
@@ -540,7 +541,6 @@ class OpState:
         self.output_queue.append(ref)
         self.num_completed_tasks += 1
 
-        self.refresh_actor_metrics()
         # Near zero under the actor-only backend, which moves inputs into the
         # operator as soon as they arrive.
         for next_op in self.op.output_dependencies:
@@ -962,19 +962,36 @@ def recover_or_count_lost_output(
     max_errored_blocks: int,
     num_errored_blocks: int,
 ) -> Tuple[int, bool]:
-    """Start lineage reconstruction for a task whose output was lost (or whose
-    actor died), else count ``error`` against ``max_errored_blocks``.
+    """Reconstruct a failed task if lineage reconstruction can recover it.
+    Otherwise, count the error against ``max_errored_blocks``.
 
-    Reconstruction applies only to a still-live, lineage-tracked task and a
-    recoverable error (see ``is_data_lineage_recoverable_error``). Returns the
-    updated errored-block count and whether a reconstruction started.
+    Args:
+        topology: The executor's operator topology.
+        lineage_tracker: The tracker of the dataset's task lineage. ``None``
+            disables reconstruction.
+        state: The state of the task's operator.
+        task: The failed task.
+        error: The error of the failed task.
+        max_errored_blocks: Max number of errored blocks to allow, unlimited if
+            negative.
+        num_errored_blocks: The number of errored blocks so far.
+
+    Returns:
+        The updated number of errored blocks, and whether a reconstruction started.
+
+    NOTE: Only an unfinished, lineage-tracked task can be reconstructed, and only
+    from a failure in its ``recoverable_failures``.
+
+    NOTE: ``_count_out_of_memory_failure`` limits how many times in a row a task
+    that runs out of memory is reconstructed.
     """
+    failure = classify_task_failure(error)
     if (
         lineage_tracker is None
         or not isinstance(task, DataOpTask)
         or not task.is_lineage_tracked
         or task.has_finished
-        or not is_data_lineage_recoverable_error(error)
+        or failure not in task.recoverable_failures
     ):
         num_errored_blocks = _handle_data_op_task_exception(
             error, state.op.name, max_errored_blocks, num_errored_blocks
@@ -987,8 +1004,15 @@ def recover_or_count_lost_output(
         task.task_index(),
         state.op.name,
     )
-    lineage_tracker.num_object_reconstruction_attempts += 1
     try:
+        if failure is TaskFailure.OUT_OF_MEMORY:
+            _count_out_of_memory_failure(
+                lineage_tracker=lineage_tracker, state=state, task=task, error=error
+            )
+        else:
+            # Any other failure breaks the task's run of out-of-memory kills.
+            lineage_tracker.reset_task_out_of_memory(task.lineage_task_id)
+        lineage_tracker.num_object_reconstruction_attempts += 1
         _reconstruct_lost_object(
             topology,
             lineage_tracker,
@@ -1002,13 +1026,65 @@ def recover_or_count_lost_output(
             ),
         )
     except LineageReconstructionError as recon_error:
-        # Reconstruction could not start: abort the task once and count it.
+        # Reconstruction could not start, or the task ran out of memory too many times
+        # in a row: abort the task once and count it.
         task.mark_aborted(recon_error)
         num_errored_blocks = _handle_data_op_task_exception(
             recon_error, state.op.name, max_errored_blocks, num_errored_blocks
         )
         return num_errored_blocks, False
     return num_errored_blocks, True
+
+
+def _count_out_of_memory_failure(
+    *,
+    lineage_tracker: "LineageTracker",
+    state: "OpState",
+    task: DataOpTask,
+    error: Exception,
+) -> None:
+    """Count an out-of-memory kill of a task, and check the task against
+    ``lineage_reconstruction_max_consecutive_oom_retries``.
+
+    Args:
+        lineage_tracker: The tracker that counts the task's kills.
+        state: The state of the task's operator.
+        task: The killed task.
+        error: The error of the killed task.
+
+    Raises:
+        LineageReconstructionError: If the task ran out of memory too many times in a
+            row to reconstruct it again.
+    """
+    max_retries = (
+        state.op.data_context.lineage_reconstruction_max_consecutive_oom_retries
+    )
+    try:
+        num_ooms = lineage_tracker.register_task_out_of_memory(task.lineage_task_id)
+    except ValueError as err:
+        raise LineageReconstructionError(
+            error,
+            f"task {task.lineage_task_id} is not registered with the lineage "
+            f"graph ({err}).",
+        ) from error
+    if num_ooms > max_retries:
+        raise LineageReconstructionError(
+            error,
+            f"task {task.task_index()} of operator {state.op.name!r} was killed "
+            f"for running out of memory {num_ooms} times in a row, so it is not "
+            "re-run again. Reduce the memory each task uses, for example with a "
+            "smaller batch_size, or reserve more with the `memory` argument. To "
+            "allow more re-runs, raise "
+            "DataContext.lineage_reconstruction_max_consecutive_oom_retries.",
+        ) from error
+    logger.warning(
+        "Task %s of operator %r was killed for running out of memory; re-running "
+        "it (re-run %d of %d allowed in a row).",
+        task.task_index(),
+        state.op.name,
+        num_ooms,
+        max_retries,
+    )
 
 
 def recover_or_count_fetch_failures(
@@ -1243,7 +1319,7 @@ def process_completed_tasks(
                                     0,
                                 )
                             op_data_tasks.append(task)
-                        except (ObjectLostError, RayActorError) as e:
+                        except Exception as e:
                             num_errored_blocks, _ = recover_or_count_lost_output(
                                 topology=topology,
                                 lineage_tracker=lineage_tracker,
@@ -1252,13 +1328,6 @@ def process_completed_tasks(
                                 error=e,
                                 max_errored_blocks=max_errored_blocks,
                                 num_errored_blocks=num_errored_blocks,
-                            )
-                        except Exception as e:
-                            num_errored_blocks = _handle_data_op_task_exception(
-                                e,
-                                state.op.name,
-                                max_errored_blocks,
-                                num_errored_blocks,
                             )
                     else:
                         assert isinstance(task, MetadataOpTask)
@@ -1286,10 +1355,15 @@ def process_completed_tasks(
         num_errored_blocks=num_errored_blocks,
     )
 
-    # Pull any operator outputs into the streaming op state.
+    # Pull any operator outputs into the streaming op state. Refresh the actor
+    # counts once per operator, not per output: each refresh reads the whole
+    # actor pool.
     for op, op_state in topology.items():
+        if not op.has_next():
+            continue
         while op.has_next():
             op_state.add_output(op.get_next())
+        op_state.refresh_actor_metrics()
 
     return CompletedTasks(
         num_errored_blocks, idle=not waitables and num_bytes_read == 0

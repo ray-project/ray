@@ -27,6 +27,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       IMAGE_TYPE: "ray"
@@ -34,7 +35,7 @@ steps:
     depends_on: raycpubase($)
 
   - name: raytpubase
-    label: "wanda: ray-py{{array.python}}-tpu-base"
+    label: "wanda: ray-py{{array.python}}-{{array.tpu}}-base"
     tags:
       - python_dependencies
       - docker
@@ -45,8 +46,12 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     env:
       PYTHON_VERSION: "{{array.python}}"
+      TPU_PLATFORM: "{{array.tpu}}"
       ARCH_SUFFIX: ""
 
   - name: raycudabase
@@ -61,6 +66,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -86,6 +92,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -205,6 +212,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -222,6 +230,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0"
         - "12.1.1"

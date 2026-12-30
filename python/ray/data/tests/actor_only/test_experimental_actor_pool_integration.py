@@ -7,12 +7,14 @@ import pytest
 from typing_extensions import override
 
 import ray
+import ray.exceptions
 from ray.actor import ActorHandle
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
     AutoscalingActorConfig,
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
+from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.execution.resource_bank import (
     LiveObjStore,
@@ -217,7 +219,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     op._ray_remote_args = {"_actor_generator_backpressure_num_objects": 0}
     op._ray_actor_task_remote_args = {}
     task_id_1 = _tid(1)
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=ray.data.DataContext.get_current())
     pool, _ = _build_pool(_ProbeWorker)
     pool._actor_to_id[actor] = actor_id
     pool._id_to_actor[actor_id] = actor
@@ -228,10 +230,10 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         actor_location=node_id,
         max_num_output_bytes=250,
         max_num_outputs=2,
-        max_tasks_in_flight=4,
         latest_task_submission_ts=0,
         status=ActorStatus.ACTIVE,
     )
+    pool._running_state_by_id[actor_id] = pool._running_actors[actor]
     pool._node_to_actor_states[node_id] = {actor_id: pool._running_actors[actor]}
     pool.set_resource_bank(bank)
     op._actor_pool = pool
@@ -242,7 +244,14 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     bank.maybe_register_actor(op=op, actor_id=actor_id, node_id=node_id)
     bank.on_task_submitted(actor_id=actor_id, task_id=task_id_1, input_bms=[])
 
-    assert pool.is_output_backpressured(actor_id) is False
+    def budget_used_up() -> bool:
+        # The bank changes below reach no pool hook, so check the budget the
+        # pool computes from them rather than its cached answer.
+        return not pool.output_pull_budget(actor_id).all_fields_gt(
+            TaskPullRequest.zero()
+        )
+
+    assert budget_used_up() is False
 
     bm = BlockMetadata(
         num_rows=1,
@@ -256,7 +265,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         bm=bm,
         task_id=task_id_1,
     )
-    assert pool.is_output_backpressured(actor_id) is False
+    assert budget_used_up() is False
 
     bank.on_new_output(
         op=op,
@@ -265,12 +274,12 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         task_id=task_id_1,
     )
     # Two unconsumed outputs fill the 2-output limit.
-    assert pool.is_output_backpressured(actor_id) is True
+    assert budget_used_up() is True
 
     # Completing the task leaves its outputs unconsumed: still backpressured.
     op._data_tasks.pop(1)
     bank.on_task_completed(op=op, task_id=task_id_1)
-    assert pool.is_output_backpressured(actor_id) is True
+    assert budget_used_up() is True
 
 
 def test_relieve_backpressure_deadlock_even_without_object_store_headroom():
@@ -672,6 +681,55 @@ def test_output_limits_tolerate_released_actor(two_node_cluster):
         assert pool.output_count_limit("does-not-exist") == float("inf")
     finally:
         pool.shutdown(force=True)
+
+
+def test_placement_on_removed_node_is_unschedulable(ray_start_cluster):
+    """An actor hard-pinned to a removed node fails with
+    ``ActorUnschedulableError``, which the operator treats as a rejected
+    placement: the init-death budget is not charged and the op is flagged to
+    refresh its allocation."""
+    from ray._common.test_utils import wait_for_condition
+
+    cluster = ray_start_cluster
+    cluster.add_node(
+        num_cpus=0,
+        _system_config={
+            "health_check_initial_delay_ms": 0,
+            "health_check_period_ms": 100,
+            "health_check_timeout_ms": 1000,
+            "health_check_failure_threshold": 2,
+        },
+    )
+    ray.init(address=cluster.address)
+    cluster.add_node(num_cpus=4, resources={"node_a": 1})
+    cluster.wait_for_nodes()
+    target = _node_id("node_a")
+    target_node = next(n for n in cluster.list_all_nodes() if n.node_id == target)
+    cluster.remove_node(target_node, allow_graceful=False)
+    wait_for_condition(
+        lambda: not any(n["NodeID"] == target and n["Alive"] for n in ray.nodes())
+    )
+    pool, created = _build_pool(_ProbeWorker)
+
+    try:
+        assert pool.scale(ScaleUpRequest.on_nodes((target,), reason="test")) == 1
+        _, ready_ref = created[-1]
+        assert ray.wait([ready_ref], timeout=30)[0]
+        with pytest.raises(ray.exceptions.ActorUnschedulableError) as caught:
+            pool.pending_to_running(ready_ref)
+
+        op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+        op._name = "test"
+        op._additional_split_factor = None
+        op._consecutive_actor_init_deaths = 0
+        op._on_actor_init_death(caught.value)
+        assert (
+            op._consecutive_actor_init_deaths,
+            op.get_and_reset_placement_failed_flag(),
+        ) == (0, True)
+    finally:
+        for actor, _ in created:
+            ray.kill(actor)
 
 
 if __name__ == "__main__":

@@ -337,10 +337,12 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   ///
   /// \param object_id The moved object.
   /// \param owner_address The address of the object's owner.
+  /// \param producer_worker_id The producer to record with the pin, or Nil.
   /// \return Whether the object is pinned and, if not, why. An object that is
   /// not pinned is left alone.
   MovedObjectPinResult PinAndReportMovedObject(const ObjectID &object_id,
-                                               const rpc::Address &owner_address);
+                                               const rpc::Address &owner_address,
+                                               const WorkerID &producer_worker_id);
 
   /// Get the local drain request.
   std::optional<rpc::DrainRayletRequest> GetLocalDrainRequest() const {

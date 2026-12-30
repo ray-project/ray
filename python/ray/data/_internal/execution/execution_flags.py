@@ -146,18 +146,23 @@ SIZER_BOTTLENECK_MIN_SEVERITY: float = env_float(
 SIZER_WARMUP_TIMEOUT_S: float = env_float("RAY_DATA_SIZER_WARMUP_TIMEOUT_S", 300.0)
 
 
-def actor_only_backend_enabled(
-    data_context: Optional["DataContext"] = None,
-) -> bool:
+def actor_only_backend_enabled(data_context: "DataContext") -> bool:
     """Return whether the actor-only Ray Data backend is enabled.
 
-    ``data_context._actor_only_backend_override`` wins when set. Otherwise reads
-    ``RAY_DATA_ACTOR_ONLY_BACKEND`` on every call (not cached) so tests can
-    toggle the backend through the environment without clearing a cache.
+    Takes the context of the dataset being planned or run, not the current
+    one: a dataset captures its context at creation, and its override must
+    win over the environment.
+
+    Args:
+        data_context: The dataset's context. Its
+            ``_actor_only_backend_override`` wins when set. Otherwise reads
+            ``RAY_DATA_ACTOR_ONLY_BACKEND`` on every call (not cached) so tests
+            can toggle the backend through the environment without clearing a
+            cache.
+
+    Returns:
+        Whether the dataset runs on the actor-only backend.
     """
-    if (
-        data_context is not None
-        and data_context._actor_only_backend_override is not None
-    ):
+    if data_context._actor_only_backend_override is not None:
         return data_context._actor_only_backend_override
     return env_bool("RAY_DATA_ACTOR_ONLY_BACKEND", False)

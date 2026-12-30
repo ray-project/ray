@@ -47,6 +47,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     OpState,
     Topology,
 )
+from ray.data._internal.execution.util import FireAndForgetRunner
 from ray.data._internal.experimental.execution.actor_only_metrics import (
     ActorOnlyMetrics,
 )
@@ -76,14 +77,20 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # more may be) and doubles after a miss, within these bounds.
     MIN_IDLE_DETECTION_INTERVAL_S: float = 0.1
     MAX_IDLE_DETECTION_INTERVAL_S: float = 2.0
-    # ``_launch_tasks`` can run long on a large backlog; refresh progress from
-    # inside it at this cadence so the display keeps moving.
+    # How often the progress display and its resource line refresh. Each
+    # refresh reads every operator's object store use, too costly for every
+    # step. ``_launch_tasks`` can run long on a large backlog, so it also
+    # refreshes from inside at this cadence to keep the display moving.
     PROGRESS_REFRESH_INTERVAL_S: float = 1.0
+    # How long shutdown waits for the queued kills of drained actors.
+    ACTOR_KILLER_SHUTDOWN_TIMEOUT_S: float = 5.0
 
     # Handles actor pool sizing and placement
     _sizer: Optional[OperatorSizer] = None
     _resource_reporter: Optional[ActorOnlyResourceReporter] = None
     _actor_only_metrics: Optional[ActorOnlyMetrics] = None
+    # Kills drained actors off the scheduling loop, since ``ray.kill`` can block.
+    _actor_killer: Optional[FireAndForgetRunner] = None
     # Used to ensure shutting down the executor is thread-safe
     _finalized: bool = False
     # Whether this step's escape hatch raised an output limit.
@@ -131,7 +138,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._sizer = OperatorSizer(dataset_id=self._dataset_id)
         self._sizer.bootstrap(topology=self._topology)
 
-        # 3. Metrics
+        # 3. Metrics and the actor killer
+        self._actor_killer = FireAndForgetRunner(
+            name=f"ray-data-actor-killer-{self._dataset_id}"
+        )
         self._actor_only_metrics = ActorOnlyMetrics(
             dataset_id=self._dataset_id,
             update_interval=self.UPDATE_METRICS_INTERVAL_S,
@@ -139,6 +149,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         for op, op_state in self._topology.items():
             if isinstance(op, ExperimentalActorPoolMapOperator):
                 op.set_actor_only_metrics(self._actor_only_metrics, op_state.op_tag())
+                op.actor_pool.set_actor_killer(self._actor_killer)
 
     @override
     def _scheduling_loop_step(self, topology: Topology) -> bool:
@@ -155,7 +166,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._scheduler_wakeup.clear()
 
         # 1. Get the cluster snapshot view. This holds current, pending
-        # pg, and other node resource usage.
+        # pg, and other node resource usage. A failed actor placement (step 3)
+        # asks for a recomputed one, which a later step's view picks up.
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
@@ -173,20 +185,29 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
-        # 3. If there are any operators that are IDLE, execute escape hatch
+        # 3. If an actor placement failed, ask for a recomputed
+        # reservation. The step doesn't wait for it.
+        if self._any_placement_failed(topology):
+            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
+
+        # 4. If there are any operators that are IDLE, execute escape hatch
         self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
-        # 4. Build a cluster snapshot if ready for sizing decision.
-        cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
-            cluster_view=cluster_view,
-            seconds_since_allocation_change=(
-                self._resource_reporter.seconds_since_allocation_change()
-            ),
-        )
-        if cluster_state_snapshot is not None:
-            self._sizer.perform_sizing_decision(
-                cluster_state_snapshot=cluster_state_snapshot
+        # 5. Build a cluster snapshot if ready for sizing decision. Sizing
+        # waits while a recomputed reservation is on its way: this step's view
+        # may still list the node a placement just failed on. Tasks
+        # keep launching meanwhile.
+        if not cluster_view.recompute_inflight:
+            cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
+                cluster_view=cluster_view,
+                seconds_since_allocation_change=(
+                    self._resource_reporter.seconds_since_allocation_change()
+                ),
             )
+            if cluster_state_snapshot is not None:
+                self._sizer.perform_sizing_decision(
+                    cluster_state_snapshot=cluster_state_snapshot
+                )
 
         # TODO(Justin): This is only here until the old backend is gone, but otherwise,
         # this can be shunted inside op.refresh_state() in the base class.
@@ -194,21 +215,41 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._release_drained_actors_of_completed_ops(topology)
         self._resource_bank.drain_consumed_blocks()
 
-        # 5. Launch tasks
+        # 6. Launch tasks
         num_launched = self._launch_tasks()
 
-        # 6. Update metrics and logs
+        # 7. Update metrics and logs
         self._sizer.observe_after_launch()
         self._sample_output_backpressure(topology)
         self._actor_only_metrics.maybe_update(
             topology=topology, resource_bank=self._resource_bank
         )
-        self._report_current_usage()
 
-        # 7. Node-level cluster autoscaling.
+        # 8. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
+
+    @staticmethod
+    def _any_placement_failed(topology: Topology) -> bool:
+        """Whether any op had an actor placement fail since the last step.
+        Clears every op's flag.
+
+        Args:
+            topology: The operators to check.
+
+        Returns:
+            True if at least one op's placement failed.
+        """
+        # A list, not ``any()``: every op's flag must be taken (and so
+        # cleared), or one left set would ask for another recompute later.
+        failed = [
+            op
+            for op in topology
+            if isinstance(op, ExperimentalActorPoolMapOperator)
+            and op.get_and_reset_placement_failed_flag()
+        ]
+        return bool(failed)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:
@@ -322,13 +363,6 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             while op.can_submit_task():
                 op.launch_task()
                 num_launched += 1
-                now = time.perf_counter()
-                if (
-                    now - self._last_progress_refresh_timestamp
-                    >= self.PROGRESS_REFRESH_INTERVAL_S
-                ):
-                    self._refresh_progress_manager(self._topology)
-                    self._last_progress_refresh_timestamp = now
             # Classic metric, kept for backwards compatibility: a ready bundle
             # no serving actor will take is this backend's submission
             # backpressure. While no actor is serving yet the op is starting
@@ -389,6 +423,12 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                         )
                 finally:
                     self._resource_bank.finalize_dataset(ops=set(self._topology.keys()))
+                    # Runs after the base shutdown has stopped the scheduling
+                    # loop, which submits the kills.
+                    if self._actor_killer is not None:
+                        self._actor_killer.shutdown(
+                            timeout=self.ACTOR_KILLER_SHUTDOWN_TIMEOUT_S
+                        )
             # The base shutdown cancels the coordinator allocation through the
             # cluster autoscaler; the sizer holds no coordinator lifecycle.
             self._sizer = None
@@ -411,6 +451,20 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 if isinstance(op, ExperimentalActorPoolMapOperator):
                     op_state.refresh_actor_metrics()
         super()._update_stats_metrics(state, force_update=force_update)
+
+    @override
+    def _refresh_progress_manager(self, topology: Topology) -> None:
+        """Refresh the progress display and its resource line at most once
+        per ``PROGRESS_REFRESH_INTERVAL_S``, and once more when every operator
+        has completed, so the display ends on the final counts."""
+        now = time.perf_counter()
+        if now - self._last_progress_refresh_timestamp < (
+            self.PROGRESS_REFRESH_INTERVAL_S
+        ) and not all(op.has_completed() for op in topology):
+            return
+        self._last_progress_refresh_timestamp = now
+        self._report_current_usage()
+        super()._refresh_progress_manager(topology)
 
     @override
     def _get_operator_progress_extra(self, op_state: OpState) -> str:

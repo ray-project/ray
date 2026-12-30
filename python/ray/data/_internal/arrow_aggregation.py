@@ -569,7 +569,9 @@ def absmax_spec() -> ArrowAggSpec:
 def _std_input(column):
     """Std's input as float64 (booleans count as 0/1). NaN is a value, so it
     makes the result NaN, as with the vectorized Mean and Sum."""
-    return pc.cast(_decode(column), pa.float64())
+    column = _decode(column)
+    # A checked cast rejects integers beyond 2**53; float64 rounding is fine here.
+    return pc.cast(column, pa.float64(), safe=not pa.types.is_integer(column.type))
 
 
 def _merge_std(

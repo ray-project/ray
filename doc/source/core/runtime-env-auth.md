@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "Authenticate private remote URIs in runtime_env with a netrc file or HTTPS bearer tokens, on VMs and with KubeRay secrets."
+    description: "Authenticate private remote URIs in runtime_env with a netrc file, bearer tokens, or Kerberos on VMs and KubeRay."
 ---
 
 (runtime-env-auth)=
@@ -33,12 +33,7 @@ runtime_env = {"working_dir": (
 }
 ```
 
-In this example, `personal_access_token` is a secret credential that authenticates this URI. Ray can access your dependencies through authenticated URIs, but don't include secret credentials in your URIs, for the following two reasons:
-
-1. Ray might log the URIs in your `runtime_env`, so the Ray logs could contain your credentials.
-1. Ray stores your remote dependency package in a local directory and uses a parsed version of the remote URI, including your credential, as the directory's name.
-
-In short, Ray doesn't treat your remote URI as a secret, so the URI shouldn't contain secret information. Use a `netrc` file instead.
+In this example, `personal_access_token` is a secret. Ray might log the URIs in your `runtime_env`, so keep credentials out of the URI. Use a `netrc` file, a bearer token, or Kerberos instead.
 
 (running-on-vms-the-netrc-file)=
 
@@ -194,4 +189,34 @@ workerGroupSpecs:
 3\. Apply your KubeRay config.
 
 Your KubeRay application uses the bearer token to authenticate HTTPS requests when it downloads remote URIs in the `runtime_env`.
+
+(runtime-env-kerberos)=
+## Use Kerberos for HTTP or HTTPS downloads
+
+Ray can use the downloading process's existing Kerberos credentials to fetch `working_dir` and `py_modules` packages. Kerberos is off by default.
+
+Before you start Ray, install the dependencies on every node and give the Ray process access to a valid Kerberos ticket cache. Use the system default cache or set `KRB5CCNAME`. Ray doesn't acquire or renew tickets. Setting `pip` or `env_vars` in `runtime_env` is too late for the download.
+
+```bash
+pip install 'smart_open[http]' requests-kerberos
+export RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS=httpfs1.example.org,httpfs2.example.org
+```
+
+List exact, comma-separated DNS names without schemes, ports, wildcards, or IP addresses. Ray matches the hostname of the initial URL regardless of case or port. Other hosts keep their usual authentication settings. For a matching host, Ray rejects URLs with embedded credentials and fails if you set `RAY_RUNTIME_ENV_BEARER_TOKEN`.
+
+For example, use a direct Hadoop HttpFS URL to download a ZIP archive.
+
+```python
+runtime_env = {
+    "working_dir": "https://httpfs1.example.org:14000/webhdfs/v1/artifacts/code.zip?op=OPEN"
+}
+```
+
+Use HTTPS with a certificate whose subject alternative names include the gateway's DNS name. If your gateway uses a private certificate authority, set `REQUESTS_CA_BUNDLE` to the path of its certificate bundle on every node. Ray keeps the default certificate, hostname, and Kerberos mutual authentication checks.
+
+:::{warning}
+Plain HTTP doesn't protect the package contents from inspection or modification. The host list selects Kerberos for the initial request only. It doesn't restrict redirects. Use a trusted endpoint that serves the package directly.
+:::
+
+Ray uses one URL per package. It doesn't manage WebHDFS delegation tokens or retry another gateway in the list. For failover, use a load balancer and configure its DNS name in the host list, certificate, and HTTP service principal.
 

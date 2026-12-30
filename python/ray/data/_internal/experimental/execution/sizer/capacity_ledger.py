@@ -33,6 +33,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
     PLACEMENT_RESOURCE_DIMS,
+    max_placeable_actors,
     pack_actors,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -150,6 +151,30 @@ class ConstraintAwareCapacityLedger:
         schedulable = self._capacity.schedulable_nodes_by_op.get(op, frozenset())
         return [node for node in self.free if node in schedulable]
 
+    def _actor_upscale_cap(
+        self, op: ExperimentalActorPoolMapOperator, fraction_of_placeable_actors: float
+    ) -> Optional[int]:
+        """Count the whole actors of ``op`` that fit in each schedulable
+        node's free resources, summed over the nodes.
+
+        Args:
+            op: The operator whose actors to count.
+            fraction_of_placeable_actors: The fraction of the count to return.
+
+        Returns:
+            ``fraction_of_placeable_actors`` of the count, at least one. None
+            when ``op``'s actors request no resources, since free room doesn't
+            limit them.
+        """
+        per_actor = op.actor_pool.per_actor_resource_usage()
+        fits = sum(
+            max_placeable_actors(self.free[node_id], per_actor)
+            for node_id in self.free_nodes(op)
+        )
+        if math.isinf(fits):
+            return None
+        return max(1, math.floor(fits * fraction_of_placeable_actors + FIT_EPS))
+
     def _schedulable_slots(
         self, op: ExperimentalActorPoolMapOperator
     ) -> Tuple[Dict, List[Hashable]]:
@@ -168,18 +193,33 @@ class ConstraintAwareCapacityLedger:
     # --- spending -------------------------------------------------------------
 
     def grant_op_up_to(
-        self, op: ExperimentalActorPoolMapOperator, request: ActorPoolScalingRequest
+        self,
+        op: ExperimentalActorPoolMapOperator,
+        request: ActorPoolScalingRequest,
+        *,
+        fraction_of_placeable_actors: Optional[float] = None,
     ) -> Optional[ScaleUpRequest]:
-        """Grant as many of the upscale ``request``'s actors as fit, as a
-        request that says where they go, or None if none fit. Debits the grant
-        so later decisions see less room. The rest is ``op``'s shortfall, which
-        ``make_room`` makes room for.
+        """Grant as many of ``request``'s actors as fit, and debit them so
+        later grants see less room.
 
-        Reclaimable draining actors come first and use no free capacity. The
-        new actors beyond them are taken from the op's unknown PG headroom,
-        packed into its PG bundles or slots, or placed on nodes, and the grant
-        is cut to the ones that fit. A non-PG op's request names the nodes; a
-        PG op's is untargeted, since its placement group picks.
+        Reclaimed draining actors come first and use no free room. New actors
+        then come from the op's PG headroom, PG bundles or slots, or, for a
+        non-PG op, free room on its nodes. The actors that don't fit are
+        ``op``'s shortfall, which ``make_room`` makes room for.
+
+        NOTE: ``fraction_of_placeable_actors`` caps only a non-PG op's new
+        actors.
+
+        Args:
+            op: The operator to grant actors to.
+            request: The upscale to grant.
+            fraction_of_placeable_actors: The most of ``op``'s fitting actors
+                one grant may take (``_actor_upscale_cap``). None takes every
+                actor that fits.
+
+        Returns:
+            The granted actors, on named nodes for a non-PG op. None when no
+            actor fits.
         """
         assert not self._upscales_done, "upscale granted after room making began"
         want = request.delta
@@ -214,6 +254,13 @@ class ConstraintAwareCapacityLedger:
                 )
             )
         else:
+            actor_upscale_cap = (
+                self._actor_upscale_cap(op, fraction_of_placeable_actors)
+                if fraction_of_placeable_actors is not None
+                else None
+            )
+            if actor_upscale_cap is not None:
+                num_new = min(num_new, actor_upscale_cap)
             nodes = (
                 self._placement.place_upscale(
                     op,

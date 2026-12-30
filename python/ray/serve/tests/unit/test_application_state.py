@@ -470,6 +470,56 @@ def test_build_serve_application_puts_router_marker_on_ingress_args():
     } == {"Helper": False, "Router": True}
 
 
+def test_build_serve_application_puts_router_route_timeout_on_ingress_args():
+    @serve.deployment
+    class Helper:
+        pass
+
+    @serve.deployment
+    @serve._router_application
+    class Router:
+        def __init__(self, helper):
+            pass
+
+    app = Router.bind(Helper.bind())._with_router_route_timeout(120)
+    deploy_args = _build_serve_application_deploy_args(app)
+    assert {
+        args["deployment_name"]: args["router_route_timeout_s"] for args in deploy_args
+    } == {"Helper": None, "Router": 120}
+
+
+def test_manager_reads_router_route_timeout_from_ingress_deployment(
+    mocked_application_state_manager,
+):
+    app_state_manager, _, _ = mocked_application_state_manager
+    ingress_params = deployment_params("router", "/")
+    ingress_params["router_route_timeout_s"] = 120.0
+    app_state_manager.deploy_app(
+        "app1",
+        [ingress_params, deployment_params("other")],
+        ApplicationArgsProto(external_scaler_enabled=False),
+    )
+
+    assert app_state_manager.get_router_route_timeout_s("app1") == 120.0
+    assert app_state_manager.get_router_route_timeout_s("missing") is None
+
+
+def test_deployment_info_keeps_router_route_timeout():
+    params = deployment_params("router", "/")
+    params["router_route_timeout_s"] = 120.0
+    info = deploy_args_to_deployment_info(**params, app_name="app1")
+
+    assert info.update(route_prefix="/new").router_route_timeout_s == 120.0
+    assert cloudpickle.loads(cloudpickle.dumps(info)).router_route_timeout_s == 120.0
+    assert DeploymentInfo.from_proto(info.to_proto()).router_route_timeout_s == 120.0
+    assert (
+        DeploymentInfo.from_proto(
+            deployment_info("a", "/").to_proto()
+        ).router_route_timeout_s
+        is None
+    )
+
+
 class TestRouterApplicationState:
     def test_manager_reads_marker_from_ingress_deployment(
         self, mocked_application_state_manager

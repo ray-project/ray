@@ -327,5 +327,26 @@ def test_reporter_drives_cluster_autoscaler_scale_up(
         assert allocated == ExecutionResources.zero()
 
 
+def test_cluster_view_passes_recompute_through():
+    """The reporter forwards a recompute request to the coordinator, and the
+    view carries whether it's still on its way."""
+    from unittest.mock import Mock
+
+    from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
+        ReservedResourcesBreakdown,
+    )
+
+    coordinator = Mock()
+    coordinator.get_reserved_resources.return_value = ReservedResourcesBreakdown(
+        {}, {}, recompute_inflight=True
+    )
+    reporter = _reporter({}, coordinator, _FakeResourceBank())
+
+    view = reporter.get_cluster_view(recompute=True)
+
+    coordinator.get_reserved_resources.assert_called_once_with(recompute=True)
+    assert view.recompute_inflight is True
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

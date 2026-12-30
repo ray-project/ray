@@ -207,9 +207,9 @@ anyio==4.16.0 \
     #   starlette
     #   taskiq
     #   watchfiles
-anyscale==0.26.110 \
-    --hash=sha256:8216a4ac067afa874a6cc0bcabb4430cff48d061339ba5ef4e20f6d6ff4a4906 \
-    --hash=sha256:8472baef910d872dd8724115fe8fde433894a558985b55cfb8b68647cbf684dd
+anyscale==0.26.125 \
+    --hash=sha256:2613b5dfe36cc4b3f021817553127167de2fd009b1bfccf7b6f3faa725d7f520 \
+    --hash=sha256:d3b4558c18f3f46e7dacac4662274ea5be38e785444f518e63d56657ada569f6
     # via -r docker/base-extra/requirements.in
 argon2-cffi==25.1.0 \
     --hash=sha256:694ae5cc8a42f4c4e2bf2ca0e64e51e23a040c6a517a85074683d3959e1346c1 \
@@ -825,10 +825,10 @@ cryptography==50.0.2 \
     #   msal
     #   pyjwt
     #   pyopenssl
-cuda-pathfinder==1.5.4 ; python_full_version < '3.15' and sys_platform != 'darwin' \
+cuda-pathfinder==1.5.4 ; sys_platform != 'darwin' \
     --hash=sha256:9563d3175ce1828531acf4b94e1c1c7d67208c347ca002493e2654878b26f4b7
     # via cupy-cuda12x
-cupy-cuda12x==14.0.1 ; python_full_version < '3.15' and sys_platform != 'darwin' \
+cupy-cuda12x==14.0.1 ; sys_platform != 'darwin' \
     --hash=sha256:21fcb4e917e43237edcc5e3a1a1241e2a2946ba9e577ce36fd580bd9856f91e8 \
     --hash=sha256:31e6a33579a06fde3ff238b8b6b72446384d17554b2a3b14f818c9ee44b0c2e6 \
     --hash=sha256:3be87da86d808d9fec23b0a1df001f15f8f145698bc4bebc6d6938fa7e11519f \

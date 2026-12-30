@@ -57,6 +57,18 @@ message DeleteRuntimeEnvIfPossibleReply {
   string error_message = 2;
 }
 
+message RemoveWorkerContainerRequest {
+  /// Hex format of the [WorkerID] whose container to remove.
+  string worker_id = 1;
+  /// Json serialized [RuntimeEnv] the worker was started with.
+  string serialized_runtime_env = 2;
+}
+
+message RemoveWorkerContainerReply {
+  AgentRpcStatus status = 1;
+  string error_message = 2;
+}
+
 message GetRuntimeEnvsInfoRequest {
   // Maximum number of entries to return.
   // If not specified, return the whole entries without truncation.

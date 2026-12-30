@@ -19,7 +19,7 @@ _PRESERVE_ORDER_ERROR = "preserve_order=True is not supported for actor only bac
 def test_preserve_order_rejected_with_actor_only_backend(
     ray_start_2_cpus_shared, restore_data_context
 ):
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(ray.data.DataContext.get_current())
     ray.data.DataContext.get_current().execution_options.preserve_order = True
     with pytest.raises(ValueError, match=_PRESERVE_ORDER_ERROR):
         ray.data.range(10).materialize()
@@ -50,7 +50,7 @@ def test_all_to_all_apis_rejected_with_actor_only_backend(
     ray_start_2_cpus_shared, build_op
 ):
     """Unsupported shuffle ops are rejected when the executor boots the topology."""
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(ray.data.DataContext.get_current())
     ds = ray.data.range(10)
     with pytest.raises(ValueError, match=_UNSUPPORTED_ERROR):
         result = build_op(ds)

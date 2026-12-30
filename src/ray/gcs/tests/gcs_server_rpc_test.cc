@@ -14,11 +14,16 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -717,11 +722,17 @@ class GcsServerWithThread {
 // A lease always held by another head, so the GCS stays passive until a test promotes it.
 class HeldElsewhereLeaseClient : public gcs::LeaderLeaseClientInterface {
  public:
-  Status TryAcquire(const std::string &, int, std::string &current_leader) override {
+  Status TryAcquire(const std::string &,
+                    int,
+                    std::string &current_leader,
+                    int64_t &) override {
     current_leader = "another-head";
     return Status::OK();
   }
-  Status Renew(const std::string &, int, std::string &current_leader) override {
+  Status Renew(const std::string &,
+               int,
+               std::string &current_leader,
+               int64_t &) override {
     current_leader = "another-head";
     return Status::OK();
   }
@@ -733,23 +744,31 @@ class InMemoryLeaseClient : public gcs::LeaderLeaseClientInterface {
  public:
   Status TryAcquire(const std::string &holder_id,
                     int ttl_seconds,
-                    std::string &current_leader) override {
+                    std::string &current_leader,
+                    int64_t &lease_transitions) override {
     absl::MutexLock lock(&mutex_);
     if (unreachable_) {
       return Status::IOError("Lease store unreachable.");
     }
     auto now = absl::Now();
     if (holder_.empty() || holder_ == holder_id || now >= expires_at_) {
+      // Like the Kubernetes Lease: every change of holder is a transition, also
+      // after a release.
+      if (holder_ != holder_id) {
+        ++transitions_;
+      }
       holder_ = holder_id;
       expires_at_ = now + absl::Seconds(ttl_seconds);
     }
     current_leader = holder_;
+    lease_transitions = transitions_;
     return Status::OK();
   }
 
   Status Renew(const std::string &holder_id,
                int ttl_seconds,
-               std::string &current_leader) override {
+               std::string &current_leader,
+               int64_t &lease_transitions) override {
     absl::MutexLock lock(&mutex_);
     if (unreachable_) {
       return Status::IOError("Lease store unreachable.");
@@ -758,6 +777,7 @@ class InMemoryLeaseClient : public gcs::LeaderLeaseClientInterface {
       expires_at_ = absl::Now() + absl::Seconds(ttl_seconds);
     }
     current_leader = holder_;
+    lease_transitions = transitions_;
     return Status::OK();
   }
 
@@ -773,11 +793,18 @@ class InMemoryLeaseClient : public gcs::LeaderLeaseClientInterface {
     return holder_;
   }
 
+  // The epoch of the lease: how many times it has changed holder.
+  int64_t Transitions() {
+    absl::MutexLock lock(&mutex_);
+    return transitions_;
+  }
+
   // Another head takes the lease, as it would once this holder's lease expired.
   void TakeOver(const std::string &holder_id) {
     absl::MutexLock lock(&mutex_);
     holder_ = holder_id;
     expires_at_ = absl::InfiniteFuture();
+    ++transitions_;
   }
 
   void SetUnreachable(bool unreachable) {
@@ -789,17 +816,25 @@ class InMemoryLeaseClient : public gcs::LeaderLeaseClientInterface {
   absl::Mutex mutex_;
   std::string holder_ ABSL_GUARDED_BY(mutex_);
   absl::Time expires_at_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
+  int64_t transitions_ ABSL_GUARDED_BY(mutex_) = 0;
   bool unreachable_ ABSL_GUARDED_BY(mutex_) = false;
 };
 
-// With leader election on and no `lease_client`, the lease is held elsewhere.
+// With leader election on and no `lease_client`, the lease is held elsewhere, and
+// the GCS only leads once a test promotes it.
 gcs::GcsServerConfig MakeGcsServerConfig(
     const std::string &name,
     bool leader_elect,
     std::shared_ptr<gcs::LeaderLeaseClientInterface> lease_client = nullptr) {
   gcs::GcsServerConfig config;
-  // Distinct per server, since the leader election holder ID is derived from it.
-  config.node_id = NodeID::FromRandom().Hex();
+  // The leader election holder ID is derived from the node ID. Servers that compete
+  // for a lease need distinct ones. Servers that only a test promotes share one:
+  // Redis records the holder ID with the leader epoch and refuses a second leader with
+  // the same epoch and another holder ID, and several tests keep two such servers
+  // leading side by side with one epoch.
+  static const std::string promoted_by_test_node_id = NodeID::FromRandom().Hex();
+  config.node_id = leader_elect && lease_client == nullptr ? promoted_by_test_node_id
+                                                           : NodeID::FromRandom().Hex();
   if (leader_elect) {
     config.lease_client = lease_client != nullptr
                               ? std::move(lease_client)
@@ -932,6 +967,51 @@ std::string WatermarkIncarnation(const std::string &field = "gcs_tables") {
        field});
   return value.substr(0, value.find(':'));
 }
+
+// What Redis records about the last leader of the storage namespace,
+// "<epoch>:<lease holder ID>", or "" if nothing.
+std::string StoredLeaderRecord() {
+  return RedisCommandText(
+      {"GET",
+       absl::StrCat("RAY",
+                    RayConfig::instance().external_storage_namespace(),
+                    "@GCS_LEADER_EPOCH")});
+}
+
+// The leader epoch Redis holds for the storage namespace, or "" if none.
+std::string StoredLeaderEpoch() {
+  const std::string record = StoredLeaderRecord();
+  return record.substr(0, record.find(':'));
+}
+
+// How many HSCANs Redis has run, asked over `redis`. Loading the GCS tables is what
+// sends them.
+int64_t HscanCalls(redisContext *redis) {
+  auto *reply = static_cast<redisReply *>(redisCommand(redis, "INFO commandstats"));
+  RAY_CHECK(reply != nullptr && reply->type == REDIS_REPLY_STRING);
+  const std::string stats(reply->str, reply->len);
+  freeReplyObject(reply);
+  const std::string prefix = "cmdstat_hscan:calls=";
+  const size_t at = stats.find(prefix);
+  return at == std::string::npos ? 0 : std::stoll(stats.substr(at + prefix.size()));
+}
+
+// The same, over a connection of its own.
+int64_t HscanCalls() {
+  std::shared_ptr<redisContext> redis(
+      redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front()), redisFree);
+  RAY_CHECK(redis != nullptr && redis->err == 0);
+  return HscanCalls(redis.get());
+}
+
+// Whether a line of MONITOR output is `verb` sent by a client, not run by a script.
+// A client's command reads `<time> [<db> <address>] "<verb>" ...`, one run from a
+// script `<time> [<db> lua] "<verb>" ...`.
+bool IsClientCommand(const std::string &monitor_line, std::string_view verb) {
+  const std::string upper = absl::AsciiStrToUpper(monitor_line);
+  return absl::StrContains(upper, absl::StrCat("] \"", verb, "\"")) &&
+         !absl::StrContains(upper, " LUA] ");
+}
 }  // namespace
 
 // Starts no GCS of its own, so storage is empty and nothing has claimed leadership.
@@ -970,19 +1050,26 @@ class GcsLeaderElectionTestBase : public GcsServerTest {
 
   // PromoteToLeader() must run on the promoted server's own io context. The leader
   // election client will post it the same way once it is wired up.
-  void Promote(gcs::GcsServer &server, instrumented_io_context &io_service) {
+  //
+  // Every head promoted by a test gets the same leader epoch unless the test says
+  // otherwise, and they share a lease holder ID (see MakeGcsServerConfig), so that
+  // none of them is fenced by another: several of these tests keep two leaders
+  // running side by side.
+  void Promote(gcs::GcsServer &server,
+               instrumented_io_context &io_service,
+               int64_t epoch = 1) {
     std::promise<void> posted;
     io_service.post(
-        [&server, &posted] {
-          server.PromoteToLeader();
+        [&server, &posted, epoch] {
+          server.PromoteToLeader(epoch);
           posted.set_value();
         },
         "test.PromoteToLeader");
     posted.get_future().wait();
   }
 
-  void Promote(GcsServerWithThread &server) {
-    Promote(server.server(), server.io_service());
+  void Promote(GcsServerWithThread &server, int64_t epoch = 1) {
+    Promote(server.server(), server.io_service(), epoch);
   }
 
   // Stops the server and then promotes it, in one handler on its io context, the way the
@@ -994,7 +1081,7 @@ class GcsLeaderElectionTestBase : public GcsServerTest {
         [&server, &is_leader] {
           server.io_service().stop();
           server.server().Stop();
-          server.server().PromoteToLeader();
+          server.server().PromoteToLeader(/*epoch=*/1);
           is_leader.set_value(server.server().IsLeader());
         },
         "test.StopThenPromote");
@@ -1121,11 +1208,47 @@ class GcsLeaderElectionTestBase : public GcsServerTest {
     RunUntil(io_context, done);
   }
 
+  // Runs `fn` on the server's io context once the server's promotion is loading the
+  // GCS tables, before the load can complete. Call it before the promotion starts.
+  // The load has started once Redis has run an HSCAN, and its continuation takes
+  // several more handlers on this io context. This check runs between any two of
+  // them, by posting itself again, so `fn` gets in before the continuation, which
+  // cannot run until `fn` returns.
+  void RunOnceTableLoadStarts(GcsServerWithThread &server, std::function<void()> fn) {
+    std::shared_ptr<redisContext> redis(
+        redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front()), redisFree);
+    RAY_CHECK(redis != nullptr && redis->err == 0);
+    const int64_t hscans_before = HscanCalls(redis.get());
+    PollForTableLoad(server.io_service(),
+                     std::move(redis),
+                     hscans_before,
+                     std::chrono::steady_clock::now() + std::chrono::seconds(30),
+                     std::move(fn));
+  }
+
  private:
   static void RunUntil(instrumented_io_context &io_context, const bool &done) {
     while (!done) {
       io_context.run_one();
     }
+  }
+
+  static void PollForTableLoad(instrumented_io_context &io_service,
+                               std::shared_ptr<redisContext> redis,
+                               int64_t hscans_before,
+                               std::chrono::steady_clock::time_point deadline,
+                               std::function<void()> fn) {
+    io_service.post(
+        [&io_service, redis, hscans_before, deadline, fn]() {
+          if (HscanCalls(redis.get()) > hscans_before) {
+            fn();
+            return;
+          }
+          RAY_CHECK(std::chrono::steady_clock::now() < deadline)
+              << "The GCS did not start loading its tables.";
+          PollForTableLoad(io_service, redis, hscans_before, deadline, fn);
+        },
+        "test.PollForTableLoad");
   }
 };
 
@@ -1216,6 +1339,9 @@ TEST_F(GcsLeaderElectionTestBase, TestStoppedLeaderHandsOverToStandby) {
   // Client() caches the port, which is only bound once startup finishes.
   ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
   const std::string leader_holder = lease->Holder();
+  EXPECT_EQ(lease->Transitions(), 1);
+  // The leader recorded its epoch in Redis under its lease holder ID.
+  EXPECT_EQ(StoredLeaderRecord(), absl::StrCat("1:", leader_holder));
 
   // Both heads run in this process, so their real pids match; a sentinel makes the
   // takeover's rewrite observable. Wait for the leader's own write first so it cannot
@@ -1243,6 +1369,10 @@ TEST_F(GcsLeaderElectionTestBase, TestStoppedLeaderHandsOverToStandby) {
   EXPECT_NE(lease->Holder(), leader_holder);
   EXPECT_FALSE(lease->Holder().empty());
   EXPECT_EQ(standby->server().GetClusterId(), cluster_id);
+  // The new leader acquired the lease after a release, which is a transition too, and
+  // claimed that epoch in Redis.
+  EXPECT_EQ(lease->Transitions(), 2);
+  EXPECT_EQ(StoredLeaderRecord(), absl::StrCat("2:", lease->Holder()));
 
   // The cluster ID is untouched, the active-only keys now belong to the new leader, and
   // the node the old leader persisted is visible through the new one.
@@ -1408,8 +1538,191 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringStartupPromotionAbortsIt) {
       "Startup promotion aborted after lease loss");
 }
 
-// The same when the lease is lost while the promotion is loading tables: the load's
-// continuation must not finish the promotion or take the write watermark over.
+// The same when the lease is lost while the promotion is claiming its epoch in Redis,
+// before the table load: it must not start the load or take the write watermark over.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringEpochClaimAbortsPromotion) {
+  EXPECT_DEATH(
+      {
+        PutInStorage("cluster", kClusterIdKey, ClusterID::FromRandom().Binary());
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+        const int64_t hscans_before = HscanCalls();
+
+        // Hold the exit on lease loss until the aborted promotion has been checked.
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Send the epoch claim once the lease is won, then hold the io context so the
+        // claim's continuation cannot run until the lease is lost.
+        std::promise<void> won;
+        std::promise<void> claiming;
+        std::promise<void> release;
+        auto won_future = won.get_future();
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&passive, &won_future, &claiming, &release_future] {
+              won_future.wait();
+              passive->server().PromoteToLeader(/*epoch=*/1);
+              claiming.set_value();
+              release_future.wait();
+            },
+            "test.PromoteThenBlockIoContext");
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        won.set_value();
+        claiming.get_future().wait();
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        RAY_CHECK(!WaitForLeader(*passive, std::chrono::seconds(3)));
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        // The table load did not even start. Without this, the check after the load
+        // would hide a missing check after the claim.
+        RAY_CHECK(HscanCalls() == hscans_before);
+        std::cerr << "Promotion aborted after lease loss during the epoch claim."
+                  << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Promotion aborted after lease loss during the epoch claim");
+}
+
+// The same for a GCS that has not finished starting, stopped while it claims its
+// epoch. No table load follows the claim there, so the check after the claim is what
+// keeps a stopped GCS from marking itself the leader.
+TEST_F(GcsLeaderElectionTestBase, TestStopDuringStartupEpochClaimAbortsPromotion) {
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  lease->TakeOver("another-head");
+  // Empty storage, so it stays parked on the cluster-ID wait.
+  auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+  ASSERT_FALSE(passive->WaitForStarted(std::chrono::seconds(2)));
+
+  // Same handler, so the claim cannot complete before Stop(). The io context keeps
+  // running, so the claim's continuation does run afterwards.
+  std::promise<void> posted;
+  passive->io_service().post(
+      [&passive, &posted] {
+        passive->server().PromoteToLeader(/*epoch=*/1);
+        passive->server().Stop();
+        posted.set_value();
+      },
+      "test.PromoteThenStop");
+  posted.get_future().wait();
+
+  EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
+  EXPECT_FALSE(StorageHas("cluster", kClusterIdKey));
+}
+
+// The same for a GCS that has not finished starting and loses the lease while it
+// claims its epoch. Later checks keep it from booting as the leader, but only the
+// check after the claim keeps it from taking the write watermark over.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringStartupEpochClaimAbortsPromotion) {
+  EXPECT_DEATH(
+      {
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        // Empty storage, so it stays parked on the cluster-ID wait.
+        auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(2)));
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Send the epoch claim once the lease is won, then hold the io context so the
+        // claim's continuation cannot run until the lease is lost.
+        std::promise<void> won;
+        std::promise<void> claiming;
+        std::promise<void> release;
+        auto won_future = won.get_future();
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&passive, &won_future, &claiming, &release_future] {
+              won_future.wait();
+              passive->server().PromoteToLeader(/*epoch=*/1);
+              claiming.set_value();
+              release_future.wait();
+            },
+            "test.PromoteThenBlockIoContext");
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        won.set_value();
+        claiming.get_future().wait();
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        // The cluster-ID wait retries every second, so this covers several attempts.
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(3)));
+        RAY_CHECK(!passive->server().IsLeader());
+        RAY_CHECK(!StorageHas("cluster", kClusterIdKey));
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        std::cerr << "Startup promotion aborted after lease loss during the epoch claim."
+                  << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Startup promotion aborted after lease loss during the epoch claim");
+}
+
+// Fenced writes cannot carry a batch larger than the script can unpack. A standby
+// configured with one must fail when it starts, not when it is promoted in the middle
+// of a failover.
+TEST_F(GcsLeaderElectionTestBase, TestStandbyWithTooLargeABatchSizeFailsAtStartup) {
+  EXPECT_DEATH(
+      {
+        RayConfig::instance().maximum_gcs_storage_operation_batch_size() =
+            gcs::RedisAsyncContext::kMaxFencedWriteArguments + 1;
+        // Another head holds the lease, so this one is never promoted.
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+      },
+      "maximum_gcs_storage_operation_batch_size must not exceed");
+}
+
+// The same when the lease is lost while the promotion is loading tables, after its
+// epoch claim succeeded: the load's continuation must not finish the promotion or take
+// the write watermark over.
 TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringTableLoadAbortsPromotion) {
   EXPECT_DEATH(
       {
@@ -1433,31 +1746,22 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringTableLoadAbortsPromotion) {
               checked_future.wait();
             }});
 
-        // Start the table load once the lease is won, then hold the io context so the
-        // load's continuation cannot run until the lease is lost.
-        std::promise<void> won;
+        // Once the promotion is loading the tables, hold the io context so the load's
+        // continuation cannot run until the lease is lost.
         std::promise<void> loading;
         std::promise<void> release;
-        auto won_future = won.get_future();
-        auto release_future = release.get_future();
-        passive->io_service().post(
-            [&passive, &won_future, &loading, &release_future] {
-              won_future.wait();
-              passive->server().PromoteToLeader();
-              loading.set_value();
-              release_future.wait();
-            },
-            "test.PromoteThenBlockIoContext");
+        auto release_future = release.get_future().share();
+        RunOnceTableLoadStarts(*passive, [&loading, release_future] {
+          loading.set_value();
+          release_future.wait();
+        });
 
+        // The elector wins the lease and promotes the server.
         lease->Release("another-head");
-        RAY_CHECK(WaitForCondition(
-            [&lease]() {
-              auto holder = lease->Holder();
-              return !holder.empty() && holder != "another-head";
-            },
-            /*timeout_ms=*/10000));
-        won.set_value();
-        loading.get_future().wait();
+        RAY_CHECK(loading.get_future().wait_for(std::chrono::seconds(30)) ==
+                  std::future_status::ready);
+        // The claim went through, so this is past the check that follows it.
+        RAY_CHECK(StoredLeaderRecord() == absl::StrCat("2:", lease->Holder()));
         lease->TakeOver("another-head");
         RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
                   std::future_status::ready);
@@ -1488,7 +1792,10 @@ TEST_F(GcsLeaderElectionTestBase, TestColdStartWritesActiveOnlyKeysOnce) {
 
   int pid_writes = 0;
   for (const auto &command : monitor.Drain()) {
-    if (absl::StrContains(absl::AsciiStrToUpper(command), "\"HSET\"") &&
+    // The write goes out inside the fencing script. MONITOR also lists the HSET the
+    // script runs, so count what the GCS sent.
+    if (IsClientCommand(command, "EVAL") &&
+        absl::StrContains(absl::AsciiStrToUpper(command), "\"HSET\"") &&
         absl::StrContains(command, kGcsPidKey)) {
       ++pid_writes;
     }
@@ -1612,6 +1919,235 @@ TEST_F(GcsLeaderElectionTestBase, TestStopWithOpenSyncerStreamReleasesLease) {
   auto stopped = std::async(std::launch::async, [&leader]() { leader->Stop(); });
   ASSERT_EQ(stopped.wait_for(std::chrono::seconds(30)), std::future_status::ready);
   EXPECT_TRUE(lease->Holder().empty());
+}
+
+// With leader election off, nothing about leader epochs reaches Redis: writes go out
+// as plain commands, as before.
+TEST_F(GcsServerTest, TestWritesAreNotFencedWithoutLeaderElection) {
+  auto node = GenNodeInfo(1, "127.0.0.1", "node");
+  rpc::RegisterNodeRequest request;
+  request.mutable_node_info()->CopyFrom(*node);
+  ASSERT_TRUE(RegisterNode(request));
+  EXPECT_TRUE(InternalKVGet("", kGcsPidKey).has_value());
+
+  EXPECT_EQ(StoredLeaderEpoch(), "");
+  EXPECT_FALSE(
+      absl::StrContains(RedisCommandText({"INFO", "commandstats"}), "cmdstat_eval"));
+}
+
+// A cold start through the elector: the winner claims the lease's epoch before it
+// writes anything, and from then on every write of both its Redis clients -- the GCS
+// tables, the internal KV, and their write watermark markers -- goes through the
+// fencing script.
+TEST_F(GcsLeaderElectionTestBase, TestColdStartPromotionFencesBothRedisClients) {
+  RedisCommandMonitor monitor;
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+  ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
+  auto node = GenNodeInfo(1, "127.0.0.1", "node");
+  ASSERT_TRUE(RegisterNodeOn(leader->Client(), *node).ok());
+  EXPECT_EQ(lease->Transitions(), 1);
+  EXPECT_EQ(StoredLeaderEpoch(), "1");
+  // A running leader keeps writing to Redis, so the monitor would never go quiet.
+  leader->Stop();
+
+  const std::string ns = RayConfig::instance().external_storage_namespace();
+  const std::string epoch_key = absl::StrCat("RAY", ns, "@GCS_LEADER_EPOCH");
+  bool claimed = false;
+  bool wrote_tables = false;
+  bool wrote_kv = false;
+  bool wrote_watermark = false;
+  for (const auto &command : monitor.Drain()) {
+    for (std::string_view verb : {"HSET", "HSETNX", "HDEL", "INCRBY", "SET"}) {
+      EXPECT_FALSE(IsClientCommand(command, verb)) << "unfenced write: " << command;
+    }
+    if (!IsClientCommand(command, "EVAL")) {
+      continue;
+    }
+    // Every script names the epoch key and the epoch.
+    EXPECT_TRUE(absl::StrContains(command, absl::StrCat("\"", epoch_key, "\" \"1\"")))
+        << command;
+    if (absl::StrContains(command, "\"SETNX\"")) {
+      // The claim comes before any other write.
+      EXPECT_FALSE(wrote_tables || wrote_kv || wrote_watermark) << command;
+      claimed = true;
+      continue;
+    }
+    EXPECT_TRUE(claimed) << "write before the epoch was claimed: " << command;
+    wrote_tables |= absl::StrContains(command, absl::StrCat("\"RAY", ns, "@NODE\""));
+    wrote_kv |= absl::StrContains(command, absl::StrCat("\"RAY", ns, "@KV\""));
+    wrote_watermark |=
+        absl::StrContains(command, absl::StrCat("\"RAY", ns, "@WriteWatermark\""));
+  }
+  EXPECT_TRUE(claimed);
+  EXPECT_TRUE(wrote_tables);
+  EXPECT_TRUE(wrote_kv);
+  EXPECT_TRUE(wrote_watermark);
+}
+
+// The split brain the fencing is for. The old leader does not notice that it was
+// replaced -- its lease client never tells it -- and keeps writing: every leader
+// reports its usage counters to the internal KV on a timer, which no RPC gate is in
+// the way of. Once the new leader has claimed its epoch, Redis refuses the old
+// leader's next write without changing anything, and the old leader exits.
+//
+// No RPC clients in here: a gRPC client created in the forked death test child never
+// connects.
+TEST_F(GcsLeaderElectionTestBase, TestStaleLeaderIsFencedAndExits) {
+  EXPECT_DEATH(
+      {
+        // The timer above runs at half this interval; this runs in the forked child
+        // only.
+        RayConfig::instance().metrics_report_interval_ms() = 400;
+        // Both heads use a lease that never promotes or demotes them, so the test
+        // decides who leads and with which epoch.
+        auto old_leader = MakePassiveServer("MockedOldLeaderGcsServer");
+        Promote(*old_leader, /*epoch=*/1);
+        RAY_CHECK(old_leader->WaitForStarted(std::chrono::seconds(30)));
+        RAY_CHECK(old_leader->server().IsLeader());
+        RAY_CHECK(StoredLeaderEpoch() == "1");
+        const std::string old_tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string old_kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+        RAY_CHECK(!old_tables_watermark.empty() && !old_kv_watermark.empty());
+
+        // Hold the exit until the outcome has been checked. Either Redis client of
+        // the old leader can be the one fenced, and both can be, on their own threads.
+        std::mutex mutex;
+        std::string fatal_message;
+        std::promise<void> fenced;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&mutex, &fatal_message, &fenced, checked_future](
+                 const std::string &, const std::string &message) {
+              {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (fatal_message.empty()) {
+                  fatal_message = message;
+                  fenced.set_value();
+                }
+              }
+              checked_future.wait();
+            }});
+
+        auto new_leader = StartPassiveServer("MockedNewLeaderGcsServer");
+        Promote(*new_leader, /*epoch=*/2);
+        RAY_CHECK(WaitForLeader(*new_leader, std::chrono::seconds(30)));
+
+        // The old leader's next periodic write is refused.
+        RAY_CHECK(fenced.get_future().wait_for(std::chrono::seconds(30)) ==
+                  std::future_status::ready);
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          RAY_CHECK(absl::StrContains(fatal_message, "GCS Redis write fenced"))
+              << fatal_message;
+          RAY_CHECK(absl::StrContains(fatal_message, "@GCS_LEADER_EPOCH"))
+              << fatal_message;
+        }
+        // The leader gate closes before the exit.
+        RAY_CHECK(!old_leader->server().IsLeader());
+
+        // Long enough for several more timer rounds of both heads. The refused write
+        // and the watermark marker behind it left no trace: both watermark fields
+        // belong to the new leader, whose reconnect check would otherwise fail, and
+        // the epoch is still the new leader's.
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+        RAY_CHECK(!tables_watermark.empty() && tables_watermark != old_tables_watermark);
+        RAY_CHECK(!kv_watermark.empty() && kv_watermark != old_kv_watermark);
+        RAY_CHECK(StoredLeaderEpoch() == "2");
+        RAY_CHECK(new_leader->server().IsLeader());
+        std::cerr << "Stale leader fenced without touching storage." << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Stale leader fenced without touching storage");
+}
+
+// Two heads with the same lease epoch, which can happen if the lease is deleted and
+// created again within the same second while the first leader is still running. Redis
+// has the first leader's lease holder ID on record with the epoch, so the second
+// head is refused when it claims the epoch and exits before it loads or writes
+// anything; the first carries on.
+TEST_F(GcsLeaderElectionTestBase, TestPromotionWithAnotherLeadersEpochExits) {
+  EXPECT_DEATH(
+      {
+        auto leader = MakePassiveServer("MockedLeaderGcsServer");
+        Promote(*leader, /*epoch=*/1);
+        RAY_CHECK(leader->WaitForStarted(std::chrono::seconds(30)));
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        const std::string record = StoredLeaderRecord();
+        RAY_CHECK(absl::StartsWith(record, "1:")) << record;
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        std::promise<void> fenced;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&fenced, checked_future](const std::string &, const std::string &) {
+              fenced.set_value();
+              checked_future.wait();
+            }});
+
+        // Given a lease client of its own, this head gets a lease holder ID of its
+        // own, unlike the heads that share the one the tests promote with.
+        auto other = StartPassiveServer("MockedOtherGcsServer",
+                                        std::make_shared<HeldElsewhereLeaseClient>());
+        Promote(*other, /*epoch=*/1);
+        RAY_CHECK(fenced.get_future().wait_for(std::chrono::seconds(30)) ==
+                  std::future_status::ready);
+        RAY_CHECK(!other->server().IsLeader());
+        RAY_CHECK(leader->server().IsLeader());
+        RAY_CHECK(StoredLeaderRecord() == record);
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "GCS Redis write fenced: this GCS writes with leader epoch 1 as lease holder");
+}
+
+// A head whose lease epoch is lower than the one Redis holds must not become the
+// leader. That is a lease that was deleted and created again by a head whose clock is
+// behind the recorded epoch, or a head that was paused between winning the
+// lease and promoting while a successor took over. It exits before it loads or writes
+// anything.
+TEST_F(GcsLeaderElectionTestBase, TestPromotionWithAStaleEpochExits) {
+  EXPECT_DEATH(
+      {
+        auto leader = MakePassiveServer("MockedLeaderGcsServer");
+        Promote(*leader, /*epoch=*/5);
+        RAY_CHECK(leader->WaitForStarted(std::chrono::seconds(30)));
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        std::promise<void> fenced;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&fenced, checked_future](const std::string &, const std::string &) {
+              fenced.set_value();
+              checked_future.wait();
+            }});
+
+        auto stale = StartPassiveServer("MockedStaleGcsServer");
+        Promote(*stale, /*epoch=*/1);
+        RAY_CHECK(fenced.get_future().wait_for(std::chrono::seconds(30)) ==
+                  std::future_status::ready);
+        RAY_CHECK(!stale->server().IsLeader());
+        RAY_CHECK(StoredLeaderEpoch() == "5");
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "GCS Redis write fenced: this GCS writes with leader epoch 1");
 }
 
 // Adds a promoted leader, for the cases that need a standing leader to observe or to
@@ -1829,24 +2365,55 @@ TEST_F(GcsLeaderElectionTest, TestPromotionAfterStopIsIgnored) {
   EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
 }
 
-// A Stop() that lands while promotion is still loading tables must abort the promotion:
-// the lease is released by then, so finishing it could overlap the next leader.
-TEST_F(GcsLeaderElectionTest, TestStopDuringPromotionAbortsIt) {
+// A Stop() that lands while promotion is still claiming its epoch in Redis must abort
+// the promotion: the lease is released by then, so finishing it could overlap the next
+// leader.
+TEST_F(GcsLeaderElectionTest, TestStopDuringEpochClaimAbortsPromotion) {
   PutInStorage("", kGcsPidKey, "leader-pid");
   auto passive = StartPassiveServer();
   ASSERT_FALSE(passive->server().IsLeader());
 
-  // Same handler, so the table load cannot complete before Stop(). The io context keeps
-  // running, so the load's continuation does run afterwards.
+  const int64_t hscans_before = HscanCalls();
+  // Same handler, so the claim cannot complete before Stop(). The io context keeps
+  // running, so the claim's continuation does run afterwards.
   std::promise<void> posted;
   passive->io_service().post(
       [&passive, &posted] {
-        passive->server().PromoteToLeader();
+        passive->server().PromoteToLeader(/*epoch=*/1);
         passive->server().Stop();
         posted.set_value();
       },
       "test.PromoteThenStop");
   posted.get_future().wait();
+
+  EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
+  EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
+  // The table load did not even start. Without this, the check after the load would
+  // hide a missing check after the claim.
+  EXPECT_EQ(HscanCalls(), hscans_before);
+}
+
+// The same for a Stop() that lands while promotion is loading tables, after the claim.
+TEST_F(GcsLeaderElectionTest, TestStopDuringPromotionAbortsIt) {
+  auto passive = StartPassiveServer();
+  ASSERT_FALSE(passive->server().IsLeader());
+  // The promotion below uses a higher epoch than the leader's, to show in Redis that
+  // its claim went through. That fences the leader, so the leader goes first.
+  leader_->Stop();
+  PutInStorage("", kGcsPidKey, "leader-pid");
+
+  // Stops the server on its io context while the table load is in flight. The io
+  // context keeps running, so the load's continuation does run afterwards.
+  std::promise<void> stopped;
+  RunOnceTableLoadStarts(*passive, [&passive, &stopped] {
+    passive->server().Stop();
+    stopped.set_value();
+  });
+  Promote(*passive, /*epoch=*/2);
+  ASSERT_EQ(stopped.get_future().wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+  // The claim went through, so this is past the check that follows it.
+  EXPECT_EQ(StoredLeaderEpoch(), "2");
 
   EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
   EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
@@ -1866,8 +2433,8 @@ TEST_F(GcsLeaderElectionTest, TestPromotionIsIdempotent) {
   std::promise<void> posted;
   passive->io_service().post(
       [&passive, &posted] {
-        passive->server().PromoteToLeader();
-        passive->server().PromoteToLeader();
+        passive->server().PromoteToLeader(/*epoch=*/1);
+        passive->server().PromoteToLeader(/*epoch=*/1);
         posted.set_value();
       },
       "test.PromoteToLeaderTwice");
@@ -1886,6 +2453,42 @@ TEST_F(GcsLeaderElectionTest, TestPromotionIsIdempotent) {
   EXPECT_TRUE(leader_->server().IsLeader());
 
   passive->Stop();
+}
+
+// A standby's promotion claims its epoch in Redis before it loads the tables: a
+// previous leader that still writes is fenced out first, so the tables cannot change
+// under the load.
+TEST_F(GcsLeaderElectionTest, TestPromotionClaimsTheEpochBeforeLoadingTables) {
+  auto seeded_node = GenNodeInfo(1, "127.0.0.1", "seeded_node");
+  ASSERT_TRUE(RegisterNodeOn(LeaderClient(), *seeded_node).ok());
+  ASSERT_EQ(StoredLeaderEpoch(), "1");
+  auto passive = StartPassiveServer();
+  // Otherwise its periodic writes would show up between the standby's commands.
+  leader_->Stop();
+
+  RedisCommandMonitor monitor;
+  Promote(*passive, /*epoch=*/4);
+  ASSERT_TRUE(WaitForLeader(*passive, std::chrono::seconds(30)));
+  EXPECT_EQ(StoredLeaderEpoch(), "4");
+  EXPECT_EQ(GetAllNodeInfoFrom(passive->Client()).size(), 1);
+  passive->Stop();
+
+  const auto commands = monitor.Drain();
+  auto first = [&commands](const std::function<bool(const std::string &)> &matches) {
+    return std::find_if(commands.begin(), commands.end(), matches) - commands.begin();
+  };
+  const auto claim = first([](const std::string &command) {
+    return IsClientCommand(command, "EVAL") && absl::StrContains(command, "\"SETNX\"");
+  });
+  const auto load =
+      first([](const std::string &command) { return IsClientCommand(command, "HSCAN"); });
+  const auto write = first([](const std::string &command) {
+    return IsClientCommand(command, "EVAL") && !absl::StrContains(command, "\"SETNX\"");
+  });
+  ASSERT_LT(claim, static_cast<std::ptrdiff_t>(commands.size()));
+  ASSERT_LT(load, static_cast<std::ptrdiff_t>(commands.size()));
+  EXPECT_LT(claim, load);
+  EXPECT_LT(claim, write);
 }
 
 }  // namespace ray

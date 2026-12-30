@@ -82,7 +82,18 @@ logger = logging.getLogger(__name__)
 
 # Reader features this reader handles. ``columnMapping`` only with the mapping
 # mode ``none``, which ``check_column_mapping`` checks.
-_SUPPORTED_READER_FEATURES = frozenset({"timestampNtz", "columnMapping"})
+#
+# `v2Checkpoint` only changes how the log is stored: checkpoints can list the
+# data files in sidecar files. deltalake replays them when it lists the add
+# actions, so the V2 reader sees every file. The V1 reader's
+# `to_pyarrow_dataset` refuses these tables, and Databricks turns v2
+# checkpoints on for new tables by default.
+#
+# `vacuumProtocolCheck` only changes how VACUUM checks the protocol; the Delta
+# protocol asks nothing of readers. The V1 reader refuses these tables too.
+_SUPPORTED_READER_FEATURES = frozenset(
+    {"timestampNtz", "columnMapping", "v2Checkpoint", "vacuumProtocolCheck"}
+)
 
 # PyArrow scan options that only tune how the V1 reader read; the V2 reader
 # sets its own batch size, readahead and threads, so it ignores them.
@@ -405,7 +416,8 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
 
         Raises:
             ValueError: For a ``partition_filters`` value that can't be cast
-                to its column's type, or NaN.
+                to its column's type, or NaN, and for ``columns`` that don't
+                exist or repeat.
         """
         super().__init__(name="DeltaV2", category=DatasourceCategory.DATA_LAKE)
         # Pinned here so every listing task, retry and re-execution reads the
@@ -447,6 +459,12 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
                     f"Columns {unknown} don't exist in the Delta table "
                     f"{table_info.table_uri!r}, whose columns are "
                     f"{self._table_schema.names}."
+                )
+            # The reader selects columns by name, which fails on repeats.
+            if len(columns) != len(set(columns)):
+                raise ValueError(
+                    "read_delta expected unique column names, got duplicate "
+                    f"column names: {columns}"
                 )
         # Pinned on the scanner so the output keeps the table's (or the
         # caller's) column order: unprojected, the reader would append the

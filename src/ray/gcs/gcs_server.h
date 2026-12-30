@@ -139,9 +139,16 @@ class GcsServer {
 
   /// Promote this GCS from passive to active.
   ///
+  /// Before it loads the GCS tables or writes anything, it records `epoch` in Redis
+  /// as the leader epoch, and from then on Redis rejects the writes of every other
+  /// GCS with the same or a lower one; see EnableRedisFencing().
+  ///
   /// Must be called on the default io context, which is single threaded and therefore
   /// serializes this against every other control-plane task.
-  void PromoteToLeader();
+  ///
+  /// \param epoch The epoch of the leader lease this GCS acquired, larger than that
+  /// of every earlier leader; see LeaderLeaseClientInterface::TryAcquire.
+  void PromoteToLeader(int64_t epoch);
 
   /// Retrieve cluster ID
   const ClusterID &GetClusterId() const { return rpc_server_.GetClusterId(); }
@@ -324,6 +331,17 @@ class GcsServer {
   /// leader election is enabled.
   void EnableRedisWriteWatermarks();
 
+  /// Have both Redis store clients write with the leader epoch `epoch` as the
+  /// holder of the leader lease, so that Redis rejects their writes once another
+  /// GCS with the same or a higher epoch has written; see
+  /// RedisStoreClient::EnableFencing. A GCS whose write is rejected has been
+  /// replaced as the leader without noticing, and exits. Only called with leader
+  /// election enabled, on promotion.
+  void EnableRedisFencing(int64_t epoch);
+
+  /// The rest of PromoteToLeader(), once Redis has recorded this GCS's leader epoch.
+  void ContinuePromotion();
+
   const ray::gcs::GcsServerMetrics &metrics_;
 
   /// NOTE: the declaration order for data members must follow the dependency structure
@@ -415,18 +433,21 @@ class GcsServer {
   /// config_.enable_gcs_leader_election: leader election disabled => always leader
   /// (legacy behavior); enabled => starts passive until promoted.
   std::atomic<bool> is_leader_;
-  /// Whether PromoteToLeader() has begun loading the GCS tables. Closes the window
-  /// where is_leader_ is still false but a promotion is already in flight. Unlike the
+  /// Whether PromoteToLeader() has begun claiming the leader epoch, after which it
+  /// loads the GCS tables. Closes the window where is_leader_ is still false but a
+  /// promotion is already in flight. Unlike the
   /// flags above it is touched only by PromoteToLeader(), which is pinned to the default
   /// io context, so a plain bool is correct; making it atomic would imply the rest of
   /// that function is safe to call from another thread, and it is not.
   bool promotion_started_ = false;
   bool active_only_keys_written_ = false;
-  /// The Redis store clients, for EnableRedisWriteWatermarks(). Null unless
+  /// The Redis store clients, for EnableRedisWriteWatermarks() and
+  /// EnableRedisFencing(). Null unless
   /// storage is Redis; owned by the table storage and the KV manager.
   RedisStoreClient *redis_tables_client_ = nullptr;
   RedisStoreClient *redis_kv_client_ = nullptr;
-  /// Set from the elector's thread when the leader lease is lost.
+  /// Set from the elector's thread when the leader lease is lost, and from a Redis
+  /// client's io context when Redis rejects a write as fenced.
   std::atomic<bool> lease_lost_ = false;
   /// Flag to ensure InitMetricsExporter is only called once.
   std::atomic<bool> metrics_exporter_initialized_ = false;

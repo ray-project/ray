@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "ray/common/status.h"
@@ -31,20 +32,29 @@ class LeaderLeaseClientInterface {
   /// \param holder_id The identity of the participant attempting to acquire the lease.
   /// \param ttl_seconds The requested lease duration in seconds.
   /// \param[out] current_leader Stored identity of the current lease holder.
+  /// \param[out] lease_transitions The epoch of the lease. It goes up every time the
+  /// lease changes holder and never goes down. Set only if holder_id holds the lease
+  /// after the call.
   /// \return Status::OK() if the API call succeeded (check current_leader == holder_id
   /// for ownership).
   virtual Status TryAcquire(const std::string &holder_id,
                             int ttl_seconds,
-                            std::string &current_leader) = 0;
+                            std::string &current_leader,
+                            int64_t &lease_transitions) = 0;
 
-  /// Attempt to renew an existing lease.
+  /// Attempt to renew an existing lease. It only renews: it must not acquire a lease
+  /// that holder_id no longer holds.
   /// \param holder_id The identity of the participant attempting to renew the lease.
   /// \param ttl_seconds The requested lease duration in seconds.
   /// \param[out] current_leader Stored identity of the current lease holder.
-  /// \return Status::OK() if the API call succeeded and lease was renewed.
+  /// \param[out] lease_transitions The epoch of the lease, as for TryAcquire(). A
+  /// renewal does not change it. Set only if holder_id holds the lease after the call.
+  /// \return Status::OK() if the API call succeeded (check current_leader == holder_id
+  /// for whether the lease was renewed).
   virtual Status Renew(const std::string &holder_id,
                        int ttl_seconds,
-                       std::string &current_leader) = 0;
+                       std::string &current_leader,
+                       int64_t &lease_transitions) = 0;
 
   /// Release the distributed lock/lease voluntarily.
   virtual void Release(const std::string &holder_id) = 0;

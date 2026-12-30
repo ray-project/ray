@@ -3,6 +3,7 @@ import time
 import pytest
 
 import ray
+import ray.data._internal.execution.metadata_fetcher as metadata_fetcher
 from ray.data.tests.conftest import *  # noqa
 
 
@@ -50,6 +51,40 @@ def test_max_errored_blocks(
         assert res == list(range(num_errored_blocks, num_tasks))
         stats = ds._get_stats_summary()
         assert stats.extra_metrics["num_tasks_failed"] == num_errored_blocks
+
+
+@pytest.mark.parametrize(
+    "prefetch_on_thread", [False, True], ids=["inline", "threaded"]
+)
+def test_skipped_metadata_failure_does_not_exhaust_error_budget(
+    restore_data_context, monkeypatch, prefetch_on_thread
+):
+    """Count a metadata failure once and keep output from subsequent inputs."""
+    import pandas as pd
+
+    # The executor builds its fetcher from this module constant, so patching it
+    # selects the mode in-process.
+    monkeypatch.setattr(metadata_fetcher, "_PREFETCH_ON_THREAD", prefetch_on_thread)
+    ctx = ray.data.DataContext.get_current()
+    ctx.max_errored_blocks = 1
+    ctx.batch_to_block_arrow_format = False
+
+    def encode(batch):
+        if batch["id"][0] != 0:
+            return pd.DataFrame({"id": batch["id"]})
+
+        class LocalValue:
+            pass
+
+        # Ray's cloudpickle can serialize the DataFrame, but standard pickle
+        # cannot encode the local class in its categorical schema. The task
+        # fails after yielding the block and before yielding its metadata.
+        return pd.DataFrame({"id": pd.Categorical([LocalValue()])})
+
+    dataset = ray.data.range(2, override_num_blocks=2).map_batches(
+        encode, batch_size=1, max_retries=0
+    )
+    assert dataset.take_all() == [{"id": 1}]
 
 
 def test_map_retry_after_partial_output_returns_every_row_once(restore_data_context):
