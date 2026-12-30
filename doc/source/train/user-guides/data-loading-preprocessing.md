@@ -387,6 +387,47 @@ my_trainer = TorchTrainer(
 my_trainer.fit()
 ```
 
+(train-split-by-episode)=
+
+### Split by episode
+
+{meth}`Dataset.train_test_split <ray.data.Dataset.train_test_split>` splits by row. If your rows belong to groups, such as the frames of robot episodes or videos, a group can end up in both datasets, and validation then rewards a model for memorizing it. To keep each group whole, call {meth}`Dataset.streaming_train_test_split <ray.data.Dataset.streaming_train_test_split>` with `split_type="hash"` and the column that identifies the group.
+
+Episode numbers often restart in every recording, so the following example first builds a key from both:
+
+```{testcode}
+import ray
+from ray.data import DataType
+from ray.data.expressions import col
+
+# Two recordings that both number their episodes from 0.
+frames = ray.data.from_items(
+    [
+        {"recording": recording, "episode": episode, "frame": frame}
+        for recording in ("kitchen", "lab")
+        for episode in range(50)
+        for frame in range(5)
+    ]
+)
+frames = frames.with_column(
+    "episode_key", col("recording") + "/" + col("episode").cast(DataType.string())
+)
+
+train_ds, val_ds = frames.streaming_train_test_split(
+    0.2, split_type="hash", hash_column="episode_key"
+)
+
+# No episode is in both datasets.
+assert not set(train_ds.unique("episode_key")) & set(val_ds.unique("episode_key"))
+```
+
+Only the hash of the key decides where an episode goes, so it stays in the same dataset in every run and when you add more episodes. When you use this split, keep the following in mind:
+
+- `test_size` is the expected share of episodes, not an exact one. Small datasets can end up further from it.
+- Split before you decode video or build windows of frames. Each dataset runs every step before the split on all of the rows.
+- Compute normalization statistics on `train_ds` only. For example, fit a {ref}`preprocessor <preprocessor-ref>` on `train_ds`, and use it to transform both datasets.
+- To train on fewer episodes, use the same method and keep only one of the datasets. {meth}`Dataset.random_sample <ray.data.Dataset.random_sample>` picks single rows instead.
+- To split one of the datasets again by the same column, give `test_size` as a share of the original dataset. For example, `val_ds` holds 20% of the episodes, so `test_size=0.1` splits it into halves.
 
 (full-customization-advanced)=
 
