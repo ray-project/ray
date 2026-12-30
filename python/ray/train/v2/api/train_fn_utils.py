@@ -79,6 +79,13 @@ def report(
         workers. This method acts as a barrier across all workers, so be sure
         that every worker reaches this method.
 
+    .. note::
+
+        Ray Train reads one report from each worker about every 2 seconds. If you
+        call this method more often, with or without a checkpoint, it blocks until
+        Ray Train reads the previous report. Don't call it on every training step.
+        Log per-step metrics to an experiment tracking tool instead.
+
     Examples:
         >>> import tempfile  # doctest: +SKIP_EXAMPLE
         >>> import ray.train

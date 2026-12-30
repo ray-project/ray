@@ -53,6 +53,8 @@ Ray Train doesn't persist metrics that you report with `ray.train.report(metrics
 
 Ray Train keeps only the slim set of experiment tracking features that fault tolerance needs. To track metrics over the course of training, report them directly from the workers to experiment tracking tools such as MLflow and W&B. See {ref}`train-experiment-tracking-native` for examples.
 
+Don't call `ray.train.report` on every training step. Ray Train reads one report from each worker about every 2 seconds, so more frequent calls block the training loop until Ray Train reads the previous report.
+
 Ray Train still passes the metrics from every `ray.train.report` call, with or without a checkpoint, to {meth}`UserCallback.after_report <ray.train.UserCallback.after_report>`. Use a callback to implement custom metric-handling logic, as the following example shows:
 
 ```{literalinclude} ../doc_code/metric_logging.py
