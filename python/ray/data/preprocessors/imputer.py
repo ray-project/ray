@@ -21,18 +21,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _is_fractional_number(value: Any) -> bool:
-    """Return whether ``value`` is a number with a fractional part.
+def _is_float_number(value: Any) -> bool:
+    """Return whether ``value`` is a floating-point number.
 
-    Non-finite numbers (inf, -inf, NaN) also count, since they cannot be
-    represented in an integer dtype either.
+    A float fill value (for example, a mean) promotes an integer column
+    to float64 even when it is integral, so the output dtype does not
+    depend on whether the mean happens to have a fractional part.
+    Integer fill values (constant, most_frequent) keep the integer dtype.
     """
-    if isinstance(value, bool) or not isinstance(value, Number):
-        return False
-    try:
-        return value != int(value)
-    except (OverflowError, ValueError):
-        return True
+    return isinstance(value, (float, np.floating))
 
 
 @PublicAPI(stability="alpha")
@@ -237,13 +234,15 @@ class SimpleImputer(SerializablePreprocessorBase):
                 ):
                     df[output_column] = df[output_column].cat.add_categories([value])
 
-                if is_integer_dtype(
-                    df.dtypes[output_column]
-                ) and _is_fractional_number(value):
-                    # ``fillna`` casts a fractional fill value (for example, a
+                if is_integer_dtype(df.dtypes[output_column]) and _is_float_number(
+                    value
+                ):
+                    # ``fillna`` casts a float fill value (for example, a
                     # mean of 0.75) to the integer dtype, silently truncating
                     # it to a whole number. Promote the column to float64
-                    # first so the fill value is preserved. Integral fill
+                    # first so the fill value is preserved. Integral floats
+                    # promote too, so the output dtype does not depend on
+                    # whether the mean has a fractional part. Integer fill
                     # values keep the integer dtype.
                     df[output_column] = df[output_column].astype("float64")
 

@@ -201,12 +201,28 @@ def test_simple_imputer_fractional_fill_integer_column(imputer, expected_fill):
     assert rows_same(out_df, expected_df)
 
 
-def test_simple_imputer_integral_fill_keeps_integer_dtype():
-    """An integral fill value is representable in an integer column, so the
-    column keeps its integer dtype."""
+def test_simple_imputer_integral_mean_promotes_integer_column():
+    """An integral mean is still a float fill value, so the column promotes
+    to float64. The output dtype must not depend on whether the mean
+    happens to have a fractional part."""
     ds = ray.data.from_arrow(pa.table({"clicked": pa.array([1, 3, None])}))
     imputer = SimpleImputer(["clicked"]).fit(ds)
     assert imputer.stats_ == {"mean(clicked)": 2.0}
+
+    df = pd.DataFrame({"clicked": pd.array([1, None], dtype="Int64")})
+    out_df = imputer.transform_batch(df)
+
+    expected_df = pd.DataFrame({"clicked": [1.0, 2.0]})
+    pd.testing.assert_frame_equal(out_df, expected_df)
+
+
+def test_simple_imputer_integer_constant_keeps_integer_dtype():
+    """An integer constant fill value is representable in an integer
+    column, so the column keeps its integer dtype."""
+    ds = ray.data.from_arrow(pa.table({"clicked": pa.array([1, None])}))
+    imputer = SimpleImputer(
+        ["clicked"], strategy="constant", fill_value=2
+    ).fit(ds)
 
     df = pd.DataFrame({"clicked": pd.array([1, None], dtype="Int64")})
     out_df = imputer.transform_batch(df)
