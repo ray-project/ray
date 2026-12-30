@@ -1,5 +1,4 @@
 import logging
-import shutil
 import uuid
 from typing import Optional
 from unittest.mock import DEFAULT, Mock, create_autospec
@@ -207,7 +206,7 @@ async def test_old_checkpoint_already_deleted(tmp_path):
     old_report, new_report = create_dummy_training_reports(2, storage_context)
 
     checkpoint_manager.register_checkpoint(old_report)
-    shutil.rmtree(old_report.checkpoint.path)
+    storage_context.storage_filesystem.delete_dir(old_report.checkpoint.path)
     checkpoint_manager.register_checkpoint(new_report)
 
     loaded_checkpoint_manager = CheckpointManager(
