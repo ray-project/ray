@@ -29,9 +29,18 @@ TASK_RESOURCE_USAGE_METRICS: List[str] = [
     "task_gpu_utilization_percent",
     "task_gpu_memory_peak_bytes",
 ]
+ACTOR_RESOURCE_USAGE_METRICS: List[str] = [
+    "actor_cpu_cores_avg",
+    "actor_cpu_cores_peak",
+    "actor_memory_peak_bytes",
+]
+RESOURCE_USAGE_METRICS: List[str] = (
+    TASK_RESOURCE_USAGE_METRICS + ACTOR_RESOURCE_USAGE_METRICS
+)
 # How many label sets the metrics agent keeps for each of these metrics, at every
 # level, including the one for overflow. Every process that submits tasks can report
-# names of its own, so a node could collect any number.
+# names of its own, so a node could collect any number. Tasks and actors share the
+# limit.
 MAX_TASK_RESOURCE_USAGE_SERIES = 500
 # The task name of the series that names beyond the limit are recorded under. Owners use
 # the same name, see kOtherName in src/ray/core_worker/task_resource_usage_metrics.h.
@@ -48,13 +57,14 @@ class MetricCardinality(str, Enum):
     of thousands of workers and millions of tasks.
 
     - LEGACY: Keep all labels. This was the default behavior before `recommended`.
-    The task resource usage histograms still drop WorkerId: they're newer than this
-    level, and every process that submits tasks would add series that never expire.
+    The task and actor resource usage histograms still drop WorkerId: they're newer
+    than this level, and every process that submits tasks or runs an actor would add
+    series that never expire.
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
     behavior. Currently, this includes the following labels: WorkerId
     - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors, task
-    retries and task resource usage.
+    retries and resource usage.
     """
 
     LEGACY = "legacy"
@@ -102,7 +112,7 @@ class MetricCardinality(str, Enum):
         return (
             list(HIGH_CARDINALITY_GAUGE_AGGREGATION.keys())
             + HIGH_CARDINALITY_COUNTER_METRICS
-            + TASK_RESOURCE_USAGE_METRICS
+            + RESOURCE_USAGE_METRICS
         )
 
     @staticmethod
@@ -114,7 +124,7 @@ class MetricCardinality(str, Enum):
         cardinality_level = MetricCardinality.get_cardinality_level()
         if metric_name not in MetricCardinality.get_high_cardinality_metrics() or (
             cardinality_level == MetricCardinality.LEGACY
-            and metric_name not in TASK_RESOURCE_USAGE_METRICS
+            and metric_name not in RESOURCE_USAGE_METRICS
         ):
             _HIGH_CARDINALITY_LABELS[metric_name] = []
             return []
@@ -124,7 +134,7 @@ class MetricCardinality(str, Enum):
             "tasks",
             "actors",
             "task_retry_submissions",
-            *TASK_RESOURCE_USAGE_METRICS,
+            *RESOURCE_USAGE_METRICS,
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
         return _HIGH_CARDINALITY_LABELS[metric_name]

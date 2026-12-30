@@ -16,9 +16,9 @@ Starting with Ray 2.53+, the `WorkerId` label is no longer exported by default d
 
 You can restore or adjust label behavior using the environment variable `RAY_metric_cardinality_level`:
 
-- `legacy`: Preserve all labels, except `WorkerId` on the task resource usage histograms. (This was the default behavior before Ray 2.53.)
+- `legacy`: Preserve all labels, except `WorkerId` on the task and actor resource usage histograms. (This was the default behavior before Ray 2.53.)
 - `recommended`: Drop high-cardinality labels. Ray internally determines specific labels; currently this includes only `WorkerId`. (This is the default behavior since Ray 2.53.)
-- `low`: Same as `recommended`, but also drops the Name label for tasks and actors, and for task resource usage with OpenTelemetry metrics, the default.
+- `low`: Same as `recommended`, but also drops the Name label for tasks and actors, and for task and actor resource usage with OpenTelemetry metrics, the default.
 :::
 
 :::{note}
@@ -168,6 +168,15 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
 * - `ray_task_gpu_memory_peak_bytes`
   - `Name`
   - Histogram of the peak GPU memory in use on each successful normal task's GPUs, added up over the GPUs and including other processes on them, for Python tasks that requested whole NVIDIA GPUs. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_actor_cpu_cores_avg`
+  - `Name`
+  - Histogram of the average number of CPU cores that each actor used in each minute that it ran, including child processes. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
+* - `ray_actor_cpu_cores_peak`
+  - `Name`
+  - Histogram of the average number of CPU cores over the busiest second of each minute that an actor ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
+* - `ray_actor_memory_peak_bytes`
+  - `Name`
+  - Histogram of the peak memory of each actor's process, excluding the object store, in each minute that it ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
 * - `ray_actors`
   - `Name`, `State`
   - Current number of actors in each state described in [rpc::ActorTableData::ActorState](https://github.com/ray-project/ray/blob/b3799a53dcabd8d1a4d20f22faa98e781b0059c7/src/ray/protobuf/gcs.proto#L79). ALIVE has two sub-states: ALIVE_IDLE, and ALIVE_RUNNING_TASKS. An actor is considered ALIVE_IDLE if it is not running any tasks.

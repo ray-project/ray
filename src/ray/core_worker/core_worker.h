@@ -34,6 +34,7 @@
 #include "ray/common/buffer.h"
 #include "ray/core_worker/actor_management/actor_handle.h"
 #include "ray/core_worker/actor_management/actor_manager.h"
+#include "ray/core_worker/actor_resource_usage_recorder.h"
 #include "ray/core_worker/common.h"
 #include "ray/core_worker/context.h"
 #include "ray/core_worker/core_worker_options.h"
@@ -2292,6 +2293,10 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// Measures the resources that tasks and actor methods use. Null if that's disabled,
   /// or if this worker can't read its usage.
   std::unique_ptr<TaskResourceUsageTracker> task_resource_usage_tracker_;
+
+  /// Records the resources that this worker's actor uses, if it has one. Null in the same
+  /// cases as task_resource_usage_tracker_.
+  std::unique_ptr<ActorResourceUsageRecorder> actor_resource_usage_recorder_;
 
   // Interface that receives tasks from direct actor calls.
   std::unique_ptr<TaskReceiver> task_receiver_;

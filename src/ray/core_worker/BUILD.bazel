@@ -20,6 +20,7 @@ ray_cc_library(
         "//src/ray/core_worker/lib/java:__pkg__",
     ],
     deps = [
+        ":actor_resource_usage_recorder",
         ":common",
         ":core_worker_context",
         ":core_worker_options",
@@ -504,6 +505,19 @@ ray_cc_library(
         "//src/ray/protobuf/public:task_resource_usage_cc_proto",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+ray_cc_library(
+    name = "actor_resource_usage_recorder",
+    srcs = ["actor_resource_usage_recorder.cc"],
+    hdrs = ["actor_resource_usage_recorder.h"],
+    visibility = [":__subpackages__"],
+    deps = [
+        "//src/ray/core_worker/task_execution:task_resource_usage_tracker",
+        "//src/ray/observability:metric_interface",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/synchronization",
     ],
 )

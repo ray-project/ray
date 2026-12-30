@@ -91,6 +91,20 @@ Ray doesn't read an actor's GPUs.
 
 An actor holds its `num_cpus` and `memory` for its whole life, so size it by its calls. Their peak memory includes what `__init__` loaded, such as a model, because each call starts with that memory. Their growth shows what each call adds.
 
+### Measure the whole actor
+
+For an actor whose calls overlap or that runs a background thread, use the usage of the whole actor instead. Ray measures it for every actor and records it by class name:
+
+| Metric | What it tells you |
+| --- | --- |
+| `ray_actor_cpu_cores_avg` | The average number of cores the actor used, including child processes. |
+| `ray_actor_cpu_cores_peak` | The average number of cores over the busiest second. |
+| `ray_actor_memory_peak_bytes` | The highest memory of the actor's process, excluding the object store. |
+
+Ray records these about once a minute while an actor runs, and once more when it exits. Each value covers only the time since the last one, so an actor that runs for an hour counts about 60 times, and a mean is over the minutes that actors ran, not over actors. If the process dies without warning, such as in a crash or when Linux kills it, Ray loses only the values since the last minute.
+
+A minute that starts or ends while the actor has a child process running has no values, and one in which a child process ran has only the average cores.
+
 ## Look at a single task
 
 To see what one task used, get its details from the state API or open its page in the Ray dashboard:

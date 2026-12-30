@@ -225,5 +225,43 @@ inline ray::stats::Histogram GetTaskGpuMemoryPeakBytesHistogramMetric() {
   };
 }
 
+// The histograms of the resources that actors use, which the actor's own worker records
+// by class name, one value per window of about a minute. Keep their names in sync with
+// ACTOR_RESOURCE_USAGE_METRICS in python/ray/_private/telemetry/metric_cardinality.py.
+
+inline ray::stats::Histogram GetActorCpuCoresAvgHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"actor_cpu_cores_avg",
+      /*description=*/
+      "Average number of CPU cores that an actor used in each minute of its life, "
+      "including its child processes.",
+      /*unit=*/"",
+      /*boundaries=*/GetTaskCpuCoresBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetActorCpuCoresPeakHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"actor_cpu_cores_peak",
+      /*description=*/
+      "Number of CPU cores that an actor used in the busiest second of each minute.",
+      /*unit=*/"",
+      /*boundaries=*/GetTaskCpuCoresBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetActorMemoryPeakBytesHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"actor_memory_peak_bytes",
+      /*description=*/
+      "Peak memory of an actor, excluding the object store, in each minute of its life.",
+      /*unit=*/"bytes",
+      /*boundaries=*/GetTaskMemoryBytesBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
 }  // namespace core
 }  // namespace ray

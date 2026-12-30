@@ -19,6 +19,8 @@ from ray._common.test_utils import (
 )
 from ray._private.telemetry import metric_cardinality
 from ray._private.telemetry.metric_cardinality import (
+    ACTOR_RESOURCE_USAGE_METRICS,
+    RESOURCE_USAGE_METRICS,
     TASK_RESOURCE_USAGE_METRICS,
     MetricCardinality,
 )
@@ -405,6 +407,56 @@ def test_actor_with_a_background_thread(ray_with_usage):
     assert _samples("count")["count"]["task_cpu_cores_avg"]["Trainer.poll"] == 2
 
 
+def _actor_usage(class_name: str) -> Dict[str, float]:
+    """Wait until an actor that exited has every metric, and return their means."""
+    usage = {}
+
+    def exported():
+        samples = _scrape()
+        for metric in ACTOR_RESOURCE_USAGE_METRICS:
+            values = {}
+            for suffix in ("sum", "count"):
+                for sample in samples.get(f"ray_{metric}_{suffix}", []):
+                    # The agent merges the series of all workers.
+                    assert "WorkerId" not in sample.labels
+                    if sample.labels["Name"] == class_name:
+                        values[suffix] = sample.value
+            if not values.get("count"):
+                return False
+            usage[metric] = values["sum"] / values["count"]
+        return True
+
+    wait_for_condition(exported, timeout=30)
+    return usage
+
+
+@pytest.mark.parametrize("kill", [True, False], ids=["killed", "out_of_scope"])
+def test_whole_actor_with_overlapping_calls(ray_with_usage, kill):
+    """An actor whose calls overlap reports its usage as a whole, by class name, also
+    when it's killed with ray.kill."""
+
+    class Base:
+        def __init__(self):
+            self.weights = np.ones(200 * MB, dtype=np.uint8)
+
+        def busy(self):
+            _use_cpu(3)
+
+    name = "KilledActor" if kill else "OutOfScopeActor"
+    actor_class = ray.remote(max_concurrency=2)(type(name, (Base,), {}))
+    actor = actor_class.remote()
+    ray.get([actor.busy.remote() for _ in range(2)])
+    if kill:
+        ray.kill(actor)
+    del actor
+
+    usage = _actor_usage(name)
+    # Two threads that are busy at the same time.
+    assert 1.2 < usage["actor_cpu_cores_avg"] < 2.5
+    assert 1.5 < usage["actor_cpu_cores_peak"] < 2.7
+    assert usage["actor_memory_peak_bytes"] > 200 * MB
+
+
 def test_generator_and_single_use_worker(ray_with_usage):
     @ray.remote(num_returns="streaming")
     def generator():
@@ -568,7 +620,7 @@ def test_cardinality_levels(monkeypatch):
     ]:
         monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", level)
         monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
-        for metric in TASK_RESOURCE_USAGE_METRICS:
+        for metric in RESOURCE_USAGE_METRICS:
             assert (
                 MetricCardinality.get_high_cardinality_labels_to_drop(metric) == labels
             )
@@ -603,7 +655,7 @@ def test_off_by_default():
         assert not [
             name
             for name in names
-            if any(name.startswith(f"ray_{m}") for m in TASK_RESOURCE_USAGE_METRICS)
+            if any(name.startswith(f"ray_{m}") for m in RESOURCE_USAGE_METRICS)
         ]
         assert _task_usage("task") == [None]
     finally:

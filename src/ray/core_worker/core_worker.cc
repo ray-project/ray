@@ -534,8 +534,19 @@ CoreWorker::CoreWorker(
                  "running, so its tasks won't report CPU, memory or disk usage.";
         }
         task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
+        // A metric can't be moved, so each is created in place from its definition.
+        actor_resource_usage_recorder_ = std::make_unique<ActorResourceUsageRecorder>(
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorCpuCoresAvgHistogramMetric())),
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorCpuCoresPeakHistogramMetric())),
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorMemoryPeakBytesHistogramMetric())));
         periodical_runner_->RunFnPeriodically(
-            [this] { task_resource_usage_tracker_->Sample(); },
+            [this] {
+              task_resource_usage_tracker_->Sample();
+              actor_resource_usage_recorder_->Sample();
+            },
             TaskResourceUsageTracker::kSampleIntervalMs,
             "CoreWorker.SampleTaskResourceUsage");
       }
@@ -3330,7 +3341,11 @@ Status CoreWorker::ExecuteTask(
   if (task_spec.IsActorCreationTask()) {
     task_type = TaskType::ACTOR_CREATION_TASK;
     SetActorId(task_spec.ActorCreationId());
-    task_counter_.BecomeActor(task_spec.FunctionDescriptor()->ClassName());
+    const std::string actor_class_name = task_spec.FunctionDescriptor()->ClassName();
+    task_counter_.BecomeActor(actor_class_name);
+    if (actor_resource_usage_recorder_ != nullptr) {
+      actor_resource_usage_recorder_->Start(actor_class_name);
+    }
     {
       auto self_actor_handle =
           std::make_unique<ActorHandle>(task_spec.GetSerializedActorHandle());

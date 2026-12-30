@@ -135,6 +135,18 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "actor_resource_usage_recorder_test",
+    size = "small",
+    srcs = ["actor_resource_usage_recorder_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/core_worker:actor_resource_usage_recorder",
+        "//src/ray/observability:fake_metric",
+        "@com_google_absl//absl/time",
+    ],
+)
+
+ray_cc_test(
     name = "task_resource_usage_metrics_test",
     size = "small",
     srcs = ["task_resource_usage_metrics_test.cc"],

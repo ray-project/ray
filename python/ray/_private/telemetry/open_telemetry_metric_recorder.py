@@ -21,8 +21,8 @@ from ray._private.telemetry.aggregated_histogram import (
 )
 from ray._private.telemetry.metric_cardinality import (
     MAX_TASK_RESOURCE_USAGE_SERIES,
+    RESOURCE_USAGE_METRICS,
     TASK_OR_ACTOR_NAME_TAG_KEY,
-    TASK_RESOURCE_USAGE_METRICS,
     TASK_RESOURCE_USAGE_OVERFLOW_NAME,
     MetricCardinality,
 )
@@ -456,7 +456,7 @@ class OpenTelemetryMetricRecorder:
             high_cardinality_labels = (
                 MetricCardinality.get_high_cardinality_labels_to_drop(name)
             )
-            limit_series = name in TASK_RESOURCE_USAGE_METRICS
+            limit_series = name in RESOURCE_USAGE_METRICS
             for dp in data_points:
                 if not histogram.accepts(dp["explicit_bounds"], dp["bucket_counts"]):
                     if name not in self._histogram_bucket_mismatch_warned:
