@@ -903,6 +903,7 @@ def _read_lerobot_segment(
     if full is None or full.num_rows == 0:
         return
     n_rows = full.num_rows
+    camera_keys = root.video_keys + root.image_keys
 
     task_idx_col = full.column("task_index")
     unique_task_indices = pc.unique(task_idx_col).to_pylist()
@@ -958,7 +959,13 @@ def _read_lerobot_segment(
                     **_decode_video_batch(root, batch, video_meta, tolerance_s, cache),
                     **_decode_image_frames(root, batch),
                 }
-                yield _build_batch(root, batch, frame_buffers, dataset_index)
+                yield _build_batch(
+                    root,
+                    camera_keys,
+                    batch,
+                    frame_buffers,
+                    dataset_index,
+                )
     finally:
         if cache is not None:
             cache.clear()
@@ -1479,12 +1486,13 @@ def _dataset_columns(
 
 def _build_batch(
     root: _LeRobotRoot,
+    camera_keys: List[str],
     table: pa.Table,
     frame_buffers: dict,
     dataset_index: int,
 ) -> pa.Table:
     """Assemble one Arrow batch from a parquet-row table, decoded camera
-    frames, tasks, and per-dataset stats.  ``frame_buffers`` holds both video
+    frames, tasks, and per-dataset stats.  ``camera_keys`` covers both video
     and image cameras: image columns already exist in the parquet rows as
     encoded-byte structs and are overwritten in place by their decoded
     tensors, while video columns are added."""
@@ -1493,8 +1501,8 @@ def _build_batch(
     columns: dict = {
         table.schema.field(i).name: table.column(i) for i in range(table.num_columns)
     }
-    for k, frames in frame_buffers.items():
-        columns[k] = ArrowVariableShapedTensorArray.from_numpy(frames)
+    for k in camera_keys:
+        columns[k] = ArrowVariableShapedTensorArray.from_numpy(frame_buffers[k])
     columns.update(_dataset_columns(root, table, dataset_index))
     return pa.table(columns)
 
