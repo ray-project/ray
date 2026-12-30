@@ -54,6 +54,15 @@ class TestSAC(unittest.TestCase):
     def tearDownClass(cls) -> None:
         ray.shutdown()
 
+    def test_rollout_fragment_length_with_n_step(self):
+        for n_step in (5, (2, 5)):
+            config = sac.SACConfig().training(n_step=n_step)
+            config.env_runners(rollout_fragment_length=4)
+            with self.assertRaisesRegex(ValueError, "rollout_fragment_length=5`"):
+                config.validate()
+            config.env_runners(rollout_fragment_length=5)
+            config.validate()
+
     def test_sac_compilation(self):
         """Test whether SAC can be built and trained."""
         config = (
