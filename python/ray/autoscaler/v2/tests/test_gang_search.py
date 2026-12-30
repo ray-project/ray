@@ -280,10 +280,15 @@ def _sched(
     return s.schedule(req)
 
 
+def _unmet_gangs(rep: SchedulingReply) -> List[GangResourceRequest]:
+    """Gangs that weren't placed, whether max_workers is the reason or not."""
+    return rep.infeasible_gang_resource_requests + rep.capped_gang_resource_requests
+
+
 def _sg(cfgs, gangs, insts=None, avail=None):
     rep = _sched(cfgs, insts, gangs=gangs, avail=avail)
     lmap = {r.instance_type: r.count for r in rep.to_launch}
-    return lmap, len(rep.infeasible_gang_resource_requests)
+    return lmap, len(_unmet_gangs(rep))
 
 
 def _mk_ctx(cfgs, insts, gangs=None, max_num_nodes=None):
@@ -477,9 +482,10 @@ def _check(
     if cause is not None:
         assert rep.to_terminate and all(t.cause == cause for t in rep.to_terminate)
     if inf_g is not None:
-        assert len(rep.infeasible_gang_resource_requests) == inf_g
+        assert len(_unmet_gangs(rep)) == inf_g
     if inf_r is not None:
-        assert len(rep.infeasible_resource_requests) == inf_r
+        unmet = rep.infeasible_resource_requests + rep.capped_resource_requests
+        assert len(unmet) == inf_r
     return rep
 
 
@@ -1837,11 +1843,7 @@ def test_pinned_rescheduling_gang_pairs_booting_replacement_when_survivors_full(
     rep = _pend("gpu", "g-rep", _ALLOC, cid="pod-rep")
     g = [_sp(_CK, _GPU4, 1, "_pg_r", "clique-0")]
     r1, r2, sched = _two_tick(cfgs, surv + [rep], gangs=g, pending_idle_s=10.0)
-    assert (
-        not r1.to_terminate
-        and not r2.to_terminate
-        and not r1.infeasible_gang_resource_requests
-    )
+    assert not r1.to_terminate and not r2.to_terminate and not _unmet_gangs(r1)
     assert "gpu" not in sched._pending_unneeded_since_s
     free_blk = [
         _run("gpu", f"fb-{i}", _G4R, {_CK: "clique-0", "_pg_r": ""}) for i in range(3)
@@ -1884,9 +1886,9 @@ def test_pinned_gang_outranks_unpinned_multi_constraint_not_in_gang():
         [(_CK, _NOT_IN, ["c-bad"]), ("zone", _IN, ["us-a"])],
     )
     rep = _sched(cfgs, xs, gangs=[unpin, pinned_g])
-    assert len(rep.infeasible_gang_resource_requests) == 1
+    assert len(rep.capped_gang_resource_requests) == 1
     inf_cs = (
-        rep.infeasible_gang_resource_requests[0]
+        rep.capped_gang_resource_requests[0]
         .bundle_selectors[0]
         .locality_requirement.label_selector.label_constraints
     )
@@ -2037,8 +2039,11 @@ def test_sibling_reuse_missing_label_guard_and_pinned_domain_types():
         _run("gpu", "g-0", _G4R, {_CK: "c1"})
     ]
     _up(c_g, g0, {"gpu": 1}, [_sp(_CK, _GPU4, 2)])
-    c_c, c0 = {"cpu": _nt("cpu", _C4, mx=4)}, [_run("cpu", "c-0", _C4)]
-    _inf0(c_c, c0, [_sp("missing_domain_key", _C4, 2)])
+    # More nodes don't help here, so max_workers is never the reason.
+    for mx in (1, 4):
+        c_c, c0 = {"cpu": _nt("cpu", _C4, mx=mx)}, [_run("cpu", "c-0", _C4)]
+        rep = _inf0(c_c, c0, [_sp("missing_domain_key", _C4, 2)])
+        assert len(rep.infeasible_gang_resource_requests) == 1
     cfgs_pin = {
         "gpu_a": _nt("gpu_a", _G4R, mx=2),
         "gpu_b": _nt("gpu_b", _G4R, mx=2, labels={_CK: "c2"}),

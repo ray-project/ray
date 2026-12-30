@@ -2030,31 +2030,43 @@ class ResourceDemandScheduler(IResourceScheduler):
         Returns:
             The infeasible demand and the capped demand.
         """
+        if not unmet:
+            return [], []
+
+        def count_launches(ctx: "ResourceDemandScheduler.ScheduleContext") -> Counter:
+            return Counter(
+                node.node_type
+                for node in ctx.peek_nodes()
+                if node.status == SchedulingNodeStatus.TO_LAUNCH
+            )
+
+        # Try one of each distinct demand again, without the limits. A node type with
+        # max_workers=0 is turned off, so it doesn't count.
+        keys = [demand.SerializeToString(deterministic=True) for demand in unmet]
         configs = ctx.get_node_type_configs()
+        unlimited = ctx.restricted_to(
+            ctx.peek_nodes(),
+            node_type_available={
+                node_type: sys.maxsize
+                for node_type, config in configs.items()
+                if config.max_worker_nodes > 0
+            },
+        )
+        unlimited._headroom = None
+        infeasible_keys = {
+            demand.SerializeToString(deterministic=True)
+            for demand in schedule_fn(unlimited, list(dict(zip(keys, unmet)).values()))
+        }
+        # A higher max_workers doesn't add head nodes.
+        capped_node_types.update(
+            node_type
+            for node_type in count_launches(unlimited) - count_launches(ctx)
+            if not configs[node_type].is_head_node_type
+        )
+
         infeasible, capped = [], []
-        is_capped: Dict[bytes, bool] = {}
-        for demand in unmet:
-            key = demand.SerializeToString(deterministic=True)
-            if key not in is_capped:
-                # Try it alone on an empty cluster without limits. A node type with
-                # max_workers=0 is turned off, so it doesn't count.
-                unlimited = ctx.restricted_to(
-                    [],
-                    node_type_available={
-                        node_type: sys.maxsize
-                        for node_type, config in configs.items()
-                        if config.max_worker_nodes > 0
-                    },
-                )
-                unlimited._headroom = None
-                is_capped[key] = not schedule_fn(unlimited, [demand])
-                # A higher max_workers doesn't add head nodes.
-                capped_node_types.update(
-                    node.node_type
-                    for node in unlimited.peek_nodes()
-                    if not configs[node.node_type].is_head_node_type
-                )
-            (capped if is_capped[key] else infeasible).append(demand)
+        for key, demand in zip(keys, unmet):
+            (infeasible if key in infeasible_keys else capped).append(demand)
         return infeasible, capped
 
     @staticmethod
