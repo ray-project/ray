@@ -533,7 +533,15 @@ def prefetch_batches_locally(
         while sliding_window:
             entry = sliding_window.popleft()
             current_window_size -= entry.metadata.num_rows
-            if batch_size is None or current_window_size < num_rows_to_prefetch:
+            # Add up to two bundles for each block yielded. With one, blocks that are
+            # smaller than the ones before them never fill the window again. Filling it
+            # at once would hold back this block, which is ready.
+            for _ in range(1 if batch_size is None else 2):
+                if (
+                    batch_size is not None
+                    and current_window_size >= num_rows_to_prefetch
+                ):
+                    break
                 try:
                     next_ref_bundle = get_next_ref_bundle()
                     for next_entry in next_ref_bundle.blocks:
@@ -541,7 +549,7 @@ def prefetch_batches_locally(
                         current_window_size += next_entry.metadata.num_rows
                     prefetcher.prefetch_blocks([entry.ref for entry in sliding_window])
                 except StopIteration:
-                    pass
+                    break
             if stats:
                 stats.iter_prefetched_bytes = sum(
                     entry.metadata.size_bytes or 0 for entry in sliding_window

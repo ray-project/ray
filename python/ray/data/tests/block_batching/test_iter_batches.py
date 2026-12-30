@@ -122,6 +122,41 @@ class _StopRecordingPrefetcher(BlockPrefetcher):
         self.num_stops += 1
 
 
+def test_prefetch_batches_locally_refills_window(ray_start_regular_shared):
+    """A large block can fill the window alone. The small blocks after it must fill
+    the window again, a little with each block yielded."""
+    ref_bundles = [
+        *ref_bundle_generator(num_rows=8, num_blocks=1),
+        *ref_bundle_generator(num_rows=1, num_blocks=20),
+    ]
+    num_pulled = 0
+
+    def pull_ref_bundles():
+        nonlocal num_pulled
+        for ref_bundle in ref_bundles:
+            num_pulled += 1
+            yield ref_bundle
+
+    # The window holds 8 rows.
+    block_iter = prefetch_batches_locally(
+        pull_ref_bundles(),
+        prefetcher=_StopRecordingPrefetcher(),
+        num_batches_to_prefetch=2,
+        batch_size=4,
+    )
+    yielded_blocks = []
+    # After the first block, every block in the window has one row.
+    window_sizes = []
+    for block_ref in block_iter:
+        yielded_blocks.append(block_ref)
+        window_sizes.append(num_pulled - len(yielded_blocks))
+
+    assert window_sizes == [2, 3, 4, 5, 6, 7] + [8] * 7 + [7, 6, 5, 4, 3, 2, 1, 0]
+    assert yielded_blocks == [
+        ref for bundle in ref_bundles for ref in bundle.block_refs
+    ]
+
+
 @pytest.mark.parametrize("num_batches_to_prefetch", [0, 2])
 def test_prefetch_batches_locally_stops_prefetcher_on_close(
     ray_start_regular_shared, num_batches_to_prefetch
