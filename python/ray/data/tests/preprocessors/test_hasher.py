@@ -5,6 +5,19 @@ import ray
 from ray.data.preprocessors import FeatureHasher
 
 
+@pytest.mark.parametrize(
+    "dtype, counts",
+    [("uint8", [180, 100]), ("int8", [120, 100]), ("uint16", [40000, 30000])],
+)
+def test_feature_hasher_accumulates_colliding_integer_counts(dtype, counts):
+    batch = pd.DataFrame({"image": [counts[0], 10], "ml": [counts[1], 14]}, dtype=dtype)
+    hasher = FeatureHasher(["image", "ml"], num_features=1, output_column="hashed")
+
+    result = hasher.transform_batch(batch)
+
+    assert [row.tolist() for row in result["hashed"]] == [[sum(counts)], [24]]
+
+
 def test_feature_hasher():
     """Tests basic FeatureHasher functionality."""
     # This dataframe represents the counts from the documents "I like Python" and "I

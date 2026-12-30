@@ -135,6 +135,10 @@ class FeatureHasher(SerializablePreprocessorBase):
                 # NumPy-backed column produced.
                 if pd.isna(value):
                     value = np.nan
+                elif isinstance(value, np.integer):
+                    # Colliding counts can exceed the input dtype before pandas
+                    # has a chance to infer the dtype of the output vector.
+                    value = int(value)
                 hash_counts[hashed_value] += value
             return {f"hash_{i}": hash_counts[i] for i in range(self._num_features)}
 
