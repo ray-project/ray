@@ -444,6 +444,16 @@ def test_batching_metrics(metrics_start_shutdown):
         ),
     )
 
+    # Check batch_queue_wait_time_ms histogram was recorded for all 8 requests
+    wait_for_metric(
+        lambda: check_metric_float(
+            metric="ray_serve_batch_queue_wait_time_ms_count",
+            expected=8,
+            expected_tags=expected_tags,
+            timeseries=timeseries,
+        ),
+    )
+
     # Check batch_execution_time_ms histogram was recorded for 2 batches
     wait_for_metric(
         lambda: check_metric_float(
