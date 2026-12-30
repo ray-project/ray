@@ -855,7 +855,12 @@ class TestEnvRunnerFailures(unittest.TestCase):
         config = (
             PPOConfig()
             .environment("fault_env")
-            .env_runners(num_env_runners=0)
+            .env_runners(
+                num_env_runners=0,
+                env_to_module_connector=lambda env, spaces, device: (
+                    FlattenObservations()
+                ),
+            )
             .rl_module(model_config=DefaultModelConfig(fcnet_hiddens=[4]))
             .evaluation(
                 evaluation_num_env_runners=3,
