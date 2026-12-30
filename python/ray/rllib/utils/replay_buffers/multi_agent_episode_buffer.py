@@ -586,9 +586,7 @@ class MultiAgentEpisodeReplayBuffer(EpisodeReplayBuffer):
         Args:
             state: The state to restore the buffer from.
         """
-        # Set the episodes.
-        self._set_episodes(state)
-        # Set the super's state.
+        # Set the super's state (including the episodes, see `_set_episodes()`).
         super().set_state(state)
         # Now set the remaining attributes.
         self._module_to_indices = defaultdict(list, dict(state["_module_to_indices"]))
@@ -607,18 +605,14 @@ class MultiAgentEpisodeReplayBuffer(EpisodeReplayBuffer):
             int, dict(state["_num_module_episodes_evicted"])
         )
         self.sampled_timesteps_per_module = defaultdict(
-            list, dict(state["sampled_timesteps_per_module"])
+            int, dict(state["sampled_timesteps_per_module"])
         )
 
     def _set_episodes(self, state: Dict[str, Any]) -> None:
         """Sets the episodes from the state."""
-        if not self.episodes:
-            self.episodes = deque(
-                [
-                    MultiAgentEpisode.from_state(eps_data)
-                    for eps_data in state["episodes"]
-                ]
-            )
+        self.episodes = deque(
+            [MultiAgentEpisode.from_state(eps_data) for eps_data in state["episodes"]]
+        )
 
     def _sample_independent(
         self,
@@ -769,7 +763,7 @@ class MultiAgentEpisodeReplayBuffer(EpisodeReplayBuffer):
                 # from list to `numpy.ndarray` is also complexity O(n) and we do this
                 # at many places - also in the `MultiAgentEpisode`s.
                 ma_episode_ts = ma_episode.env_t_to_agent_t[agent_id].data.index(
-                    sa_episode_ts
+                    sa_episode.t_started + sa_episode_ts
                 )
                 sampled_env_step_idxs.add(
                     hashlib.sha256(

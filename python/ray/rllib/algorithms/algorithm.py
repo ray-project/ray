@@ -3327,6 +3327,14 @@ class Algorithm(Checkpointable, Trainable):
                 **kwargs,
             )
 
+        # Get the replay buffer's contents, only if user has configured this.
+        if (
+            self.local_replay_buffer is not None
+            and self.config.get("store_buffer_in_checkpoints")
+            and self._check_component("local_replay_buffer", components, not_components)
+        ):
+            state["local_replay_buffer"] = self.local_replay_buffer.get_state()
+
         # Get entire MetricsLogger state.
         # TODO (sven): Make `MetricsLogger` a Checkpointable.
         state[COMPONENT_METRICS_LOGGER] = self.metrics.get_state()
@@ -3393,6 +3401,16 @@ class Algorithm(Checkpointable, Trainable):
 
         if TRAINING_ITERATION in state:
             self._iteration = state[TRAINING_ITERATION]
+
+        # Skip states with neither key, for example from `set_weights()`.
+        if TRAINING_ITERATION in state or "local_replay_buffer" in state:
+            if self._set_replay_buffer_state(state) and self.env_runner_group:
+                # Start new episodes. The restored buffer may hold only an earlier
+                # part of the running ones, so their next chunks would not fit.
+                def _start_new_episodes(env_runner):
+                    env_runner._needs_initial_reset = True
+
+                self.env_runner_group.foreach_env_runner(_start_new_episodes)
 
     @override(Checkpointable)
     def get_checkpointable_components(self) -> List[Tuple[str, "Checkpointable"]]:
@@ -4291,6 +4309,33 @@ class Algorithm(Checkpointable, Trainable):
 
         return state
 
+    def _set_replay_buffer_state(self, state: Dict) -> bool:
+        """Restores the local replay buffer from an Algorithm state, if configured.
+
+        Returns:
+            True, if the buffer's contents were restored.
+        """
+        if self.local_replay_buffer is not None:
+            # TODO: Experimental functionality: Restore contents of replay
+            #  buffer from checkpoint, only if user has configured this.
+            if self.config.get("store_buffer_in_checkpoints"):
+                if "local_replay_buffer" in state:
+                    self.local_replay_buffer.set_state(state["local_replay_buffer"])
+                    return True
+                else:
+                    logger.warning(
+                        "`store_buffer_in_checkpoints` is True, but no replay "
+                        "data found in state!"
+                    )
+            elif "local_replay_buffer" in state and log_once(
+                "no_store_buffer_in_checkpoints_but_data_found"
+            ):
+                logger.warning(
+                    "`store_buffer_in_checkpoints` is False, but some replay "
+                    "data found in state!"
+                )
+        return False
+
     @OldAPIStack
     def __setstate__(self, state: Dict) -> None:
         """Sets the algorithm to the provided state.
@@ -4329,24 +4374,7 @@ class Algorithm(Checkpointable, Trainable):
                 self.eval_env_runner_group.foreach_env_runner(_setup_eval_worker)
 
         # Restore replay buffer data.
-        if self.local_replay_buffer is not None:
-            # TODO: Experimental functionality: Restore contents of replay
-            #  buffer from checkpoint, only if user has configured this.
-            if self.config.store_buffer_in_checkpoints:
-                if "local_replay_buffer" in state:
-                    self.local_replay_buffer.set_state(state["local_replay_buffer"])
-                else:
-                    logger.warning(
-                        "`store_buffer_in_checkpoints` is True, but no replay "
-                        "data found in state!"
-                    )
-            elif "local_replay_buffer" in state and log_once(
-                "no_store_buffer_in_checkpoints_but_data_found"
-            ):
-                logger.warning(
-                    "`store_buffer_in_checkpoints` is False, but some replay "
-                    "data found in state!"
-                )
+        self._set_replay_buffer_state(state)
 
         if "counters" in state:
             self._counters = state["counters"]

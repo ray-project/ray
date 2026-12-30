@@ -4,6 +4,7 @@ import numpy as np
 
 from ray.rllib.env.multi_agent_episode import MultiAgentEpisode
 from ray.rllib.utils.replay_buffers import (
+    MultiAgentEpisodeReplayBuffer,
     MultiAgentPrioritizedEpisodeReplayBuffer,
 )
 from ray.rllib.utils.test_utils import check
@@ -324,6 +325,56 @@ class TestMultiAgentPrioritizedEpisodeReplayBuffer(unittest.TestCase):
                 buffer._module_to_tree_idx_to_sample_idx[module_id],
                 buffer2._module_to_tree_idx_to_sample_idx[module_id],
             )
+
+    def test_continue_after_set_state(self):
+        """A restored buffer evicts, and samples modules it has not seen before."""
+        buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100)
+        for id_ in ["A", "B"]:
+            buffer.add(self._get_episode(id_=id_, episode_len=50))
+        # The contents of a used buffer are replaced.
+        restored_buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100)
+        restored_buffer.add(self._get_episode(id_="old", episode_len=10))
+        restored_buffer.set_state(buffer.get_state())
+        self.assertEqual([eps.id_ for eps in restored_buffer.episodes], ["A", "B"])
+
+        episode = MultiAgentEpisode(
+            id_="C",
+            observations=[{"agent_3": 0.0}],
+            infos=[{"agent_3": {}}],
+            agent_module_ids={"agent_3": "module_3"},
+        )
+        for t in range(50):
+            episode.add_env_step(
+                observations={"agent_3": float(t + 1)},
+                actions={"agent_3": t},
+                rewards={"agent_3": 0.1},
+                infos={"agent_3": {}},
+            )
+        restored_buffer.add(episode)
+
+        self.assertEqual([eps.id_ for eps in restored_buffer.episodes], ["B", "C"])
+        restored_buffer.sample(num_items=16, n_step=1, beta=0.4)
+        self.assertEqual(restored_buffer.get_sampled_timesteps("module_3"), 16)
+
+    def test_sample_episode_without_its_first_chunk(self):
+        """Episodes can be sampled if the buffer does not hold their beginning."""
+        episode = self._get_episode(id_="A", episode_len=20)
+        episode.is_terminated = episode.is_truncated = False
+        chunk = episode.cut()
+        for t in range(20, 30):
+            chunk.add_env_step(
+                observations={"agent_1": float(t + 1), "agent_2": float(t + 1)},
+                actions={"agent_1": t, "agent_2": t},
+                rewards={"agent_1": 0.1, "agent_2": 0.1},
+                infos={"agent_1": {}, "agent_2": {}},
+            )
+        for cls in [
+            MultiAgentEpisodeReplayBuffer,
+            MultiAgentPrioritizedEpisodeReplayBuffer,
+        ]:
+            buffer = cls(capacity=100)
+            buffer.add(chunk)
+            buffer.sample(num_items=64, n_step=1)
 
 
 if __name__ == "__main__":

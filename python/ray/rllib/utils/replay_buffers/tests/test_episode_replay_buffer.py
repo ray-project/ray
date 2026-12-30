@@ -188,6 +188,21 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 # Assert that all n-steps are 1.0 as passed into `sample`.
                 check(n_step, 1.0, atol=tolerance)
 
+    def test_set_state_replaces_contents(self):
+        """`set_state()` replaces everything a used buffer already holds."""
+        buffer = EpisodeReplayBuffer(capacity=100)
+        buffer.add([self._get_episode(id_="A", episode_len=30)])
+        state = buffer.get_state()
+
+        used_buffer = EpisodeReplayBuffer(capacity=100)
+        for id_ in ["B", "C"]:
+            used_buffer.add([self._get_episode(id_=id_, episode_len=10)])
+        used_buffer.set_state(state)
+
+        self.assertEqual([eps.id_ for eps in used_buffer.episodes], ["A"])
+        self.assertEqual(used_buffer.get_num_timesteps(), 30)
+        used_buffer.sample(batch_size_B=16, n_step=1)
+
 
 if __name__ == "__main__":
     import sys
