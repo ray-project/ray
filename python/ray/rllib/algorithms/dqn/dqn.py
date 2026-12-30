@@ -447,16 +447,17 @@ class DQNConfig(AlgorithmConfig):
             self._value_error("`td_error_loss_fn` must be 'huber' or 'mse'!")
 
         # Check rollout_fragment_length to be compatible with n_step.
+        max_n_step = self.n_step[1] if isinstance(self.n_step, tuple) else self.n_step
         if (
             not self.in_evaluation
             and self.rollout_fragment_length != "auto"
-            and self.rollout_fragment_length < self.n_step
+            and self.rollout_fragment_length < max_n_step
         ):
             self._value_error(
                 f"Your `rollout_fragment_length` ({self.rollout_fragment_length}) is "
                 f"smaller than `n_step` ({self.n_step})! "
                 "Try setting config.env_runners(rollout_fragment_length="
-                f"{self.n_step})."
+                f"{max_n_step})."
             )
 
         # Check, if the `max_seq_len` is longer then the burn-in.
