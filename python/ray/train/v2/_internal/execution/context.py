@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -5,7 +6,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -450,7 +450,7 @@ class TrainContext:
             self.current_report_index += 1
             self.report_order_condition.notify_all()
 
-    @contextmanager
+    @contextlib.contextmanager
     def _take_turn_on_failure(self, metrics: Dict[str, Any], report_call_index: int):
         """Report without a checkpoint if saving the checkpoint fails, then re-raise.
 
