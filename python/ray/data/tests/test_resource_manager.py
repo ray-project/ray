@@ -123,6 +123,7 @@ def mock_all_to_all_op(input_op, name="MockShuffle"):
 def _resource_manager_for_limits_only_test(
     options: ExecutionOptions,
     get_total_resources,
+    is_initial_reservation_pending=lambda: False,
 ):
     """``ResourceManager`` requires a valid single-sink topology; these tests only
     call ``get_global_limits()`` and never iterate real operators."""
@@ -135,6 +136,7 @@ def _resource_manager_for_limits_only_test(
         get_total_resources,
         DataContext.get_current(),
         BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+        is_initial_reservation_pending=is_initial_reservation_pending,
     )
 
 
@@ -331,6 +333,82 @@ class TestResourceManager:
             # ray.cluster_resources() again.
             assert resource_manager.get_global_limits() == expected_resource
             assert get_total_resources.call_count == 2
+
+    def test_global_limits_collects_pending_initial_reservation_promptly(self):
+        """An empty cold-start response from a pending initial async reservation
+        must not lock the steady-state refresh interval; once the first
+        reservation arrives, normal caching takes over."""
+        pending = [True]
+        resources = [ExecutionResources.zero()]
+
+        def get_total_resources():
+            return resources[0]
+
+        mock_get_total = MagicMock(side_effect=get_total_resources)
+        cache_interval_s = 10.0
+        with patch.object(
+            ResourceManager,
+            "GLOBAL_LIMITS_UPDATE_INTERVAL_S",
+            cache_interval_s,
+        ):
+            resource_manager = _resource_manager_for_limits_only_test(
+                ExecutionOptions(),
+                mock_get_total,
+                is_initial_reservation_pending=lambda: pending[0],
+            )
+            # First call: async reservation is still in flight -> returns zero
+            # without arming the cache interval.
+            assert resource_manager.get_global_limits() == ExecutionResources.zero()
+            assert mock_get_total.call_count == 1
+
+            # Second call while still pending re-polls immediately.
+            assert resource_manager.get_global_limits() == ExecutionResources.zero()
+            assert mock_get_total.call_count == 2
+
+            # Initial reservation arrives: picked up immediately and arms cache.
+            resources[0] = ExecutionResources(cpu=4, gpu=0, object_store_memory=0)
+            pending[0] = False
+            assert resource_manager.get_global_limits() == ExecutionResources(
+                cpu=4, gpu=0, object_store_memory=0
+            )
+            assert mock_get_total.call_count == 3
+
+            # Steady-state calls hit the cache for the full refresh interval.
+            resources[0] = ExecutionResources(cpu=8, gpu=0, object_store_memory=0)
+            assert resource_manager.get_global_limits() == ExecutionResources(
+                cpu=4, gpu=0, object_store_memory=0
+            )
+            assert mock_get_total.call_count == 3
+
+    def test_global_limits_caches_confirmed_zero_reservation(self):
+        """Once the initial reservation query completes with zero resources
+        (e.g. another workload holds the cluster), the zero limit is cached for
+        the steady-state interval so we do not repeatedly poll the actor."""
+        pending = [True]
+        mock_get_total = MagicMock(return_value=ExecutionResources.zero())
+
+        with patch.object(
+            ResourceManager,
+            "GLOBAL_LIMITS_UPDATE_INTERVAL_S",
+            10.0,
+        ):
+            resource_manager = _resource_manager_for_limits_only_test(
+                ExecutionOptions(),
+                mock_get_total,
+                is_initial_reservation_pending=lambda: pending[0],
+            )
+            # Initial call while RPC is in flight is not cached.
+            assert resource_manager.get_global_limits() == ExecutionResources.zero()
+            assert mock_get_total.call_count == 1
+
+            # First completed response legitimately returns zero -> arm cache.
+            pending[0] = False
+            assert resource_manager.get_global_limits() == ExecutionResources.zero()
+            assert mock_get_total.call_count == 2
+
+            # Subsequent call within interval must hit cache.
+            assert resource_manager.get_global_limits() == ExecutionResources.zero()
+            assert mock_get_total.call_count == 2
 
     def test_update_usage(self):
         """Test calculating op_usage."""

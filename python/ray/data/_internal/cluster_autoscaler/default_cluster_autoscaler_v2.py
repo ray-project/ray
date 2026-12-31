@@ -450,3 +450,6 @@ class DefaultClusterAutoscalerV2(ClusterAutoscaler):
         for res in resources.values():
             total = total.add(ExecutionResources.from_resource_dict(res))
         return total
+
+    def has_pending_initial_reservation(self) -> bool:
+        return self._autoscaling_coordinator.is_initial_reservation_pending

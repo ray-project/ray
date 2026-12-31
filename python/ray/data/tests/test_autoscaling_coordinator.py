@@ -1657,6 +1657,88 @@ def test_failed_recompute_keeps_the_cache_and_stops_pending(monkeypatch):
     assert coordinator.get_reserved_resources() == cached
 
 
+@pytest.mark.parametrize(
+    "first_response",
+    [
+        ReservedResourcesBreakdown({"n1": {"CPU": 4}}, {}),
+        ReservedResourcesBreakdown({}, {}),
+    ],
+    ids=["non_empty_reservation", "confirmed_empty_reservation"],
+)
+def test_is_initial_reservation_pending_lifecycle(monkeypatch, first_response):
+    """``is_initial_reservation_pending`` is True only while the very first
+    async poll (or first poll after ``cancel_request``) is still in flight,
+    without sending extra RPCs while waiting."""
+    actor = Mock()
+    first_ref = Mock()
+    second_ref = Mock()
+    third_ref = Mock()
+    actor.get_reserved_resources.remote.side_effect = [
+        first_ref,
+        second_ref,
+        third_ref,
+    ]
+    coordinator = DefaultAutoscalingCoordinator(
+        "test", autoscaling_coordinator_actor=actor
+    )
+    ready: list = []
+    monkeypatch.setattr(ray, "wait", lambda refs, timeout: (ready, refs))
+    monkeypatch.setattr(ray, "get", Mock(return_value=first_response))
+
+    # Before any poll is submitted.
+    assert coordinator.is_initial_reservation_pending is False
+
+    # First call dispatches initial RPC; pending until it completes.
+    assert coordinator.get_reserved_resources() == ReservedResourcesBreakdown({}, {})
+    assert coordinator.is_initial_reservation_pending is True
+    assert actor.get_reserved_resources.remote.call_count == 1
+
+    # Polling again while in flight does not submit extra RPCs.
+    assert coordinator.get_reserved_resources() == ReservedResourcesBreakdown({}, {})
+    assert coordinator.is_initial_reservation_pending is True
+    assert actor.get_reserved_resources.remote.call_count == 1
+
+    # Once the initial RPC finishes (even with an empty reservation), pending clears.
+    ready.append(first_ref)
+    assert coordinator.get_reserved_resources() == first_response
+    assert coordinator.is_initial_reservation_pending is False
+    assert actor.get_reserved_resources.remote.call_count == 2  # next steady-state poll
+
+    # Subsequent calls with the steady-state poll in flight keep pending False.
+    ready.clear()
+    assert coordinator.get_reserved_resources() == first_response
+    assert coordinator.is_initial_reservation_pending is False
+
+    # Cancelling resets client state so a subsequent poll is treated as initial again.
+    coordinator.cancel_request()
+    assert coordinator.is_initial_reservation_pending is False
+    assert coordinator.get_reserved_resources() == ReservedResourcesBreakdown({}, {})
+    assert coordinator.is_initial_reservation_pending is True
+    assert actor.get_reserved_resources.remote.call_count == 3
+
+
+def test_is_initial_reservation_pending_clears_on_actor_error(monkeypatch):
+    """If the initial reservation RPC fails with RayError, pending clears so
+    callers fall back to steady-state retry cadence instead of tight-looping."""
+    actor = Mock()
+    first_ref = Mock()
+    retry_ref = Mock()
+    actor.get_reserved_resources.remote.side_effect = [first_ref, retry_ref]
+    coordinator = DefaultAutoscalingCoordinator(
+        "test", autoscaling_coordinator_actor=actor
+    )
+    ready: list = []
+    monkeypatch.setattr(ray, "wait", lambda refs, timeout: (ready, refs))
+    monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.RayActorError()))
+
+    coordinator.get_reserved_resources()
+    assert coordinator.is_initial_reservation_pending is True
+
+    ready.append(first_ref)
+    assert coordinator.get_reserved_resources() == ReservedResourcesBreakdown({}, {})
+    assert coordinator.is_initial_reservation_pending is False
+
+
 if __name__ == "__main__":
     import sys
 

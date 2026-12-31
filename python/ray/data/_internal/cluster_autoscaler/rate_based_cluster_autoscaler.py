@@ -741,6 +741,9 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
             total = total.add(ExecutionResources.from_resource_dict(res))
         return total
 
+    def has_pending_initial_reservation(self) -> bool:
+        return self._autoscaling_coordinator.is_initial_reservation_pending
+
 
 def _get_normalization_factor(op: SupportsClusterAutoscaling) -> float:
     """Calculate the normalization factor for an operator.

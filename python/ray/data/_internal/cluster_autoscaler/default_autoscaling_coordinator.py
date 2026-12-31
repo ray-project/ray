@@ -305,6 +305,9 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         # (``get_reserved_resources(recompute=True)``). Results carry it as
         # ``recompute_inflight``, which callers can use to hold off placing actors.
         self._recompute_inflight = False
+        # Whether at least one async reservation poll has completed since
+        # initialization or the last ``cancel_request()``.
+        self._has_completed_poll = False
         if autoscaling_coordinator_actor is not None:
             # Bypass the cached_property by injecting the actor directly.
             # Used in tests to avoid the shared named actor.
@@ -348,6 +351,7 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         """
         self._pending_reserved_resources = None
         self._recompute_inflight = False
+        self._has_completed_poll = False
         self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         self._autoscaling_coordinator.cancel_request.remote(self._requester_id)
 
@@ -361,6 +365,14 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         self._autoscaling_coordinator.set_placement_groups.remote(
             requester_id=self._requester_id,
             placement_group_ids=frozenset(placement_group_ids),
+        )
+
+    @property
+    def is_initial_reservation_pending(self) -> bool:
+        """Whether the initial asynchronous reservation query is still in flight."""
+        return (
+            not self._has_completed_poll
+            and self._pending_reserved_resources is not None
         )
 
     def get_reserved_resources(
@@ -402,6 +414,7 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
                 # reads as still pending, even when it failed.
                 kind = "recomputed" if self._recompute_inflight else "reserved"
                 self._recompute_inflight = False
+                self._has_completed_poll = True
                 try:
                     self._cached_reserved_resources = ray.get(ref, timeout=0)
                 except ray.exceptions.RayError:
