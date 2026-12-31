@@ -33,6 +33,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
     PLACEMENT_RESOURCE_DIMS,
+    UNLIMITED_ACTORS,
     max_placeable_actors,
     pack_actors,
 )
@@ -171,7 +172,7 @@ class ConstraintAwareCapacityLedger:
             max_placeable_actors(self.free[node_id], per_actor)
             for node_id in self.free_nodes(op)
         )
-        if math.isinf(fits):
+        if fits >= UNLIMITED_ACTORS:
             return None
         return max(1, math.floor(fits * fraction_of_placeable_actors + FIT_EPS))
 

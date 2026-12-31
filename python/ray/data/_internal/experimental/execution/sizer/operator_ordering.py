@@ -87,7 +87,7 @@ class ScarcityFirstOrdering:
     """
 
     @staticmethod
-    def _tier(signals: OpOrderingSignals) -> int:
+    def tier(signals: OpOrderingSignals) -> int:
         if signals.has_placement_group:
             return 0
         if signals.has_label_selector:
@@ -109,7 +109,7 @@ class ScarcityFirstOrdering:
             # fits on 1 node must be placed before one that fits on 5, or the
             # wider op can take the narrow op's only node.
             return (
-                self._tier(op_signals),
+                self.tier(op_signals),
                 op_signals.num_schedulable_nodes,
                 -op_signals.topo_index,
             )
@@ -118,6 +118,13 @@ class ScarcityFirstOrdering:
 
 
 _SCARCITY_FIRST = ScarcityFirstOrdering()
+
+
+def scarcity_tier(op: "ExperimentalActorPoolMapOperator") -> int:
+    """Return ``op``'s tier in ``ScarcityFirstOrdering``. A lower tier is
+    scarcer."""
+    # The tier doesn't depend on the op's position.
+    return _SCARCITY_FIRST.tier(OpOrderingSignals.from_operator(op, topo_index=0))
 
 
 def ordered_actor_pool_ops(

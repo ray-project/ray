@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import abc
 import math
+import sys
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import (
     AbstractSet,
+    Callable,
+    DefaultDict,
     Dict,
     Hashable,
     Iterable,
@@ -40,21 +44,24 @@ PLACEMENT_RESOURCE_DIMS = ("cpu", "gpu", "memory")
 # overfit.
 FIT_EPS = 1e-6
 
+# How many actors fit where nothing limits them: the actor requests no resources.
+UNLIMITED_ACTORS = sys.maxsize
+
 
 def max_placeable_actors(
     free: ExecutionResources, per_actor: ExecutionResources
-) -> float:
+) -> int:
     """How many actors of shape ``per_actor`` fit into ``free``.
 
     Dimensions the actor doesn't request don't constrain it; an actor with no
-    resource requests at all fits anywhere (``inf``).
+    resource requests at all fits anywhere (``UNLIMITED_ACTORS``).
     """
-    count = float("inf")
+    count = UNLIMITED_ACTORS
     for dim in PLACEMENT_RESOURCE_DIMS:
         per_actor_dim = getattr(per_actor, dim)
         if per_actor_dim > 0:
             count = min(count, math.floor(getattr(free, dim) / per_actor_dim + FIT_EPS))
-    return count
+    return max(0, count)
 
 
 # A capacity slot: a node, or a placement-group bundle.
@@ -76,10 +83,93 @@ def pack_actors(
         if wanted <= 0:
             break
         fit = max_placeable_actors(free[slot], per_actor)
-        n = wanted if math.isinf(fit) else min(int(fit), wanted)
+        n = min(fit, wanted)
         if n > 0:
             free[slot] = free[slot].subtract(per_actor.scale(n))
             placed.extend([slot] * n)
+    return placed
+
+
+def split_in_proportion(
+    *,
+    max_actors_by_node: CountByNode,
+    count: int,
+    tie_break: Callable[[NodeIdStr], Tuple],
+) -> CountByNode:
+    """Split ``count`` actors over nodes in proportion to how many each fits.
+
+    A node that fits twice as many actors gets about twice as many. Actors left
+    over from rounding down go to the nodes with the largest remainders.
+
+    Args:
+        max_actors_by_node: How many actors fit on each node.
+        count: The most actors to split.
+        tie_break: Sort key for nodes with equal remainders. The lowest key gets
+            a leftover actor first.
+
+    Returns:
+        How many actors each node gets, without the nodes that get none. The sum
+        is below ``count`` if fewer actors fit.
+    """
+    total = sum(max_actors_by_node.values())
+    if total == 0:
+        return {}
+    count = min(count, total)
+    actors_by_node: CountByNode = {}
+    remainders: CountByNode = {}
+    for node_id, max_actors in max_actors_by_node.items():
+        actors_by_node[node_id], remainders[node_id] = divmod(count * max_actors, total)
+    leftover = count - sum(actors_by_node.values())
+    for node_id in sorted(
+        max_actors_by_node,
+        key=lambda node_id: (-remainders[node_id], *tie_break(node_id)),
+    )[:leftover]:
+        actors_by_node[node_id] += 1
+    return {node_id: n for node_id, n in actors_by_node.items() if n > 0}
+
+
+def spread_actors(
+    *,
+    free: ExecutionResourcesByNode,
+    node_ids: Iterable[NodeIdStr],
+    contention: ContentionByNode,
+    per_actor: ExecutionResources,
+    count: int,
+) -> List[NodeIdStr]:
+    """Spread up to ``count`` actors over the least contended of ``node_ids``.
+
+    A node takes actors only once no less contended node fits one. Equally
+    contended nodes share the actors in proportion to how many each one fits
+    (``split_in_proportion``), like the actors of a real upscale.
+
+    Args:
+        free: Free capacity per node. MUTATED in place: each actor's resources
+            are deducted.
+        node_ids: The nodes to choose from.
+        contention: How contended each node is. A missing node counts as 0.
+        per_actor: Resources one actor takes.
+        count: The most actors to place.
+
+    Returns:
+        One node per placed actor, fewer than ``count`` if no more fit.
+    """
+    max_actors_by_contention: DefaultDict[float, CountByNode] = defaultdict(dict)
+    for node_id in node_ids:
+        max_actors_by_contention[contention.get(node_id, 0.0)][
+            node_id
+        ] = max_placeable_actors(free[node_id], per_actor)
+    placed: List[NodeIdStr] = []
+    for _, max_actors_by_node in sorted(
+        max_actors_by_contention.items(), key=lambda item: item[0]
+    ):
+        actors_by_node = split_in_proportion(
+            max_actors_by_node=max_actors_by_node,
+            count=count - len(placed),
+            tie_break=lambda node_id: (node_id,),
+        )
+        for node_id, n in actors_by_node.items():
+            free[node_id] = free[node_id].subtract(per_actor.scale(n))
+            placed.extend([node_id] * n)
     return placed
 
 
