@@ -429,6 +429,11 @@ class FuseOperators(Rule):
         self._op_map.pop(down_op)
 
         if isinstance(up_op, DiskHashShuffleReduceOp):
+            # A seeded shuffle keeps its output in order, a map after it doesn't have to.
+            only_shuffle_ordered = (
+                up_op.data_context.execution_options.preserve_order
+                and not down_op.data_context.execution_options.preserve_order
+            )
             fused_op = DiskHashShuffleReduceOp(
                 up_op.input_dependencies[0],
                 up_op.data_context,
@@ -436,7 +441,9 @@ class FuseOperators(Rule):
                 reduce_fn=up_op._reduce_fn,
                 disallow_block_splitting=up_op._disallow_block_splitting,
                 reduce_ray_remote_args=up_op._reduce_ray_remote_args,
-                preserve_partition_order=up_op._preserve_partition_order,
+                preserve_partition_order=(
+                    up_op._preserve_partition_order and not only_shuffle_ordered
+                ),
                 peak_memory_multiplier=up_op._peak_memory_multiplier,
                 should_emit_empty_partitions=up_op._emit_empty_partitions,
                 # The fused map (filter/flat_map/...) may change the row count.

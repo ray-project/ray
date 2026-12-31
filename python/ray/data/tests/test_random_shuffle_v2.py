@@ -134,8 +134,10 @@ def test_random_shuffle_v2_reads_local_and_remote_files(
     assert len({row["node"] for row in rows}) == 2
 
 
+# ``concurrency`` keeps the map from being fused into the shuffle.
+@pytest.mark.parametrize("concurrency", [None, 2])
 def test_seeded_random_shuffle_does_not_order_later_operators(
-    ray_start_regular_shared_2_cpus, disk_shuffle_v2
+    ray_start_regular_shared_2_cpus, disk_shuffle_v2, concurrency
 ):
     """A later operator's output doesn't wait for that operator's first task."""
     shuffled = ray.data.range(20, override_num_blocks=2).random_shuffle(seed=0)
@@ -147,8 +149,9 @@ def test_seeded_random_shuffle_does_not_order_later_operators(
             ray.get(signal.wait.remote(), timeout=30)
         return batch
 
-    # ``concurrency`` keeps the map from being fused into the shuffle.
-    ds = shuffled.map_batches(hold_first_block, batch_size=None, concurrency=2)
+    ds = shuffled.map_batches(
+        hold_first_block, batch_size=None, concurrency=concurrency
+    )
     batches = iter(ds.iter_batches(batch_size=None, prefetch_batches=0))
     ids = list(next(batches)["id"])
     assert first_id not in ids
@@ -158,8 +161,9 @@ def test_seeded_random_shuffle_does_not_order_later_operators(
     assert sorted(ids) == list(range(20))
 
 
+@pytest.mark.parametrize("concurrency", [None, 2])
 def test_zip_orders_operators_after_seeded_random_shuffle(
-    ray_start_regular_shared_2_cpus, disk_shuffle_v2
+    ray_start_regular_shared_2_cpus, disk_shuffle_v2, concurrency
 ):
     ds = ray.data.range(20, override_num_blocks=2)
     shuffled = ds.random_shuffle(seed=0)
@@ -169,7 +173,9 @@ def test_zip_orders_operators_after_seeded_random_shuffle(
         time.sleep(expected[0] in batch["id"])
         return batch
 
-    later = shuffled.map_batches(delay_first_block, batch_size=None, concurrency=2)
+    later = shuffled.map_batches(
+        delay_first_block, batch_size=None, concurrency=concurrency
+    )
     rows = ds.zip(later).take_all()
     assert [(row["id"], row["id_1"]) for row in rows] == list(enumerate(expected))
 
