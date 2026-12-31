@@ -20,7 +20,7 @@ from ray._common.utils import env_integer
 from ray.data._internal.arrow_ops.transform_pyarrow import concat, concat_and_sort
 from ray.data._internal.block_builder import BlockBuilder
 from ray.data._internal.size_estimator import SizeEstimator
-from ray.data._internal.util import find_insertion_index
+from ray.data._internal.util import _check_import, find_insertion_index
 from ray.data.block import (
     AggType,
     Block,
@@ -36,6 +36,8 @@ from ray.data.block import (
 from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE
 
 if TYPE_CHECKING:
+    import polars
+
     from ray.data._internal.planner.exchange.sort_task_spec import SortKey
     from ray.data.aggregate import AggregateFn
 
@@ -200,6 +202,31 @@ class TableBlockAccessor(BlockAccessor):
             )
 
         return cudf.DataFrame.from_arrow(self.to_arrow())
+
+    def to_polars(self) -> "polars.DataFrame":
+        """Convert this block to a polars.DataFrame (requires polars to be installed).
+
+        Returns:
+            The block as a polars.DataFrame, built with ``polars.from_arrow``.
+
+        Raises:
+            ValueError: If a column has an Arrow extension type, such as a tensor
+                column. Polars keeps only the storage type, so a tensor would
+                lose its shape.
+        """
+        _check_import(self, module="polars", package="polars")
+        import polars
+        import pyarrow
+
+        table = self.to_arrow()
+        for field in table.schema:
+            if isinstance(field.type, pyarrow.BaseExtensionType):
+                raise ValueError(
+                    f"Column {field.name!r} has type {field.type}, which "
+                    "batch_format='polars' doesn't support. Drop the column "
+                    "first, or use batch_format='numpy' or 'pyarrow'."
+                )
+        return polars.from_arrow(table)
 
     def column_names(self) -> List[str]:
         raise NotImplementedError

@@ -826,6 +826,8 @@ class Dataset:
                 ``pandas.DataFrame``. If ``"pyarrow"``, batches are
                 ``pyarrow.Table``. If ``"cudf"`` [Experimental], batches are
                 ``cudf.DataFrame`` (requires cudf to be installed).
+                If ``"polars"`` [Experimental], batches are ``polars.DataFrame``
+                (requires polars to be installed).
                 If ``batch_format`` is set to ``None`` input block format
                 will be used.
             zero_copy_batch: Whether ``fn`` should be provided zero-copy, read-only
@@ -4613,7 +4615,8 @@ class Dataset:
                 ``Dict[str, numpy.ndarray]``. If ``"pandas"``, batches are
                 ``pandas.DataFrame``. If ``"pyarrow"``, batches are
                 ``pyarrow.Table``. If ``"cudf"`` [Experimental], batches are
-                ``cudf.DataFrame``.
+                ``cudf.DataFrame``. If ``"polars"`` [Experimental], batches are
+                ``polars.DataFrame``.
 
         Returns:
             A batch of up to ``batch_size`` rows from the dataset.
@@ -7111,7 +7114,8 @@ class Dataset:
                 ``Dict[str, numpy.ndarray]``. If ``"pandas"``, batches are
                 ``pandas.DataFrame``. If ``"pyarrow"``, batches are
                 ``pyarrow.Table``. If ``"cudf"`` [Experimental], batches are
-                ``cudf.DataFrame``.
+                ``cudf.DataFrame``. If ``"polars"`` [Experimental], batches are
+                ``polars.DataFrame``.
             drop_last: Whether to drop the last batch if it's incomplete.
             local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
                 data using a local in-memory shuffle buffer, and this value serves as

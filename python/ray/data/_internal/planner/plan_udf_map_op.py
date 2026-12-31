@@ -61,6 +61,7 @@ from ray.data.block import (
     DataBatch,
     UserDefinedFunction,
     _is_cudf_dataframe,
+    _is_polars_dataframe,
 )
 from ray.data.context import DataContext
 from ray.data.exceptions import UserCodeException
@@ -544,23 +545,27 @@ def _try_wrap_udf_exception(e: Exception, item: Any = None):
 
 
 def _validate_batch_output(batch: Block) -> None:
-    allowed = isinstance(
-        batch,
-        (
-            list,
-            pa.Table,
-            np.ndarray,
-            collections.abc.Mapping,
-            pd.core.frame.DataFrame,
-            dict,
-        ),
-    ) or _is_cudf_dataframe(batch)
+    allowed = (
+        isinstance(
+            batch,
+            (
+                list,
+                pa.Table,
+                np.ndarray,
+                collections.abc.Mapping,
+                pd.core.frame.DataFrame,
+                dict,
+            ),
+        )
+        or _is_cudf_dataframe(batch)
+        or _is_polars_dataframe(batch)
+    )
     if not allowed:
         raise ValueError(
             "The `fn` you passed to `map_batches` returned a value of type "
             f"{type(batch)}. This isn't allowed -- `map_batches` expects "
             "`fn` to return a `pandas.DataFrame`, `pyarrow.Table`, "
-            "`cudf.DataFrame`, `numpy.ndarray`, `list`, or "
+            "`cudf.DataFrame`, `polars.DataFrame`, `numpy.ndarray`, `list`, or "
             "`dict[str, numpy.ndarray]`."
         )
 
@@ -629,6 +634,7 @@ class _TransformingBatchIterator(Iterator[DataBatch]):
             if (
                 not isinstance(input_batch, collections.abc.Mapping)
                 and not _is_cudf_dataframe(input_batch)
+                and not _is_polars_dataframe(input_batch)
                 and BlockAccessor.for_block(input_batch).num_rows() == 0
             ):
                 # For empty input blocks, we directly output them without

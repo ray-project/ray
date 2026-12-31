@@ -88,10 +88,14 @@ class BatchFormat(str, Enum):
     PANDAS = "pandas"
     NUMPY = "numpy"
     CUDF = "cudf"
+    POLARS = "polars"
 
 
 # User-facing data batch type. This is the data type for data that is supplied to and
-# returned from batch UDFs.
+# returned from batch UDFs. ``batch_format="polars"`` batches (``polars.DataFrame``)
+# aren't listed: where polars is installed, type checkers would then read
+# ``batch["x"]`` as possibly a ``polars.Series`` and reject code like
+# ``batch["x"].astype(...)`` that doesn't use polars.
 DataBatch = Union[
     "pyarrow.Table",
     "pandas.DataFrame",
@@ -128,7 +132,7 @@ BlockPartition = List[Tuple[ObjectRef[Block], "BlockMetadata"]]
 # same type as the metadata that describes each block in the partition.
 BlockPartitionMetadata = List["BlockMetadata"]
 
-VALID_BATCH_FORMATS = ["pandas", "pyarrow", "numpy", "cudf", None]
+VALID_BATCH_FORMATS = ["pandas", "pyarrow", "numpy", "cudf", "polars", None]
 DEFAULT_BATCH_FORMAT = "numpy"
 # Sentinel used when BlockStats/BlockMetadata is constructed before Ray init.
 UNKNOWN_NODE_ID = "unknown"
@@ -147,6 +151,22 @@ def _is_cudf_dataframe(obj: Any) -> bool:
         import cudf
 
         return isinstance(obj, cudf.DataFrame)
+    except ImportError:
+        return False
+
+
+def _is_polars_dataframe(obj: Any) -> bool:
+    """Check if the object is a polars.DataFrame without importing polars.
+
+    If polars isn't in ``sys.modules``, no object in the process can be a
+    polars DataFrame, so this skips the import on the per-batch hot path.
+    """
+    if "polars" not in sys.modules:
+        return False
+    try:
+        import polars
+
+        return isinstance(obj, polars.DataFrame)
     except ImportError:
         return False
 
@@ -656,6 +676,8 @@ class BlockAccessor:
             return self.to_numpy()
         elif batch_format == "cudf":
             return self.to_cudf()
+        elif batch_format == "polars":
+            return self.to_polars()
         else:
             raise ValueError(
                 f"The batch format must be one of {VALID_BATCH_FORMATS}, got: "
@@ -716,6 +738,9 @@ class BlockAccessor:
         # to_arrow() instead of the slow column-by-column Mapping path.
         elif _is_cudf_dataframe(batch):
             return batch.to_arrow(preserve_index=False)
+
+        elif _is_polars_dataframe(batch):
+            return batch.to_arrow()
 
         elif isinstance(batch, pandas.DataFrame):
             if (block_type == BlockType.ARROW) or (

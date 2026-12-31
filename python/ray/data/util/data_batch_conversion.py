@@ -36,6 +36,7 @@ class BatchFormat(str, Enum):
     ARROW = "arrow"
     NUMPY = "numpy"  # Either a single numpy array or a Dict of numpy arrays.
     CUDF = "cudf"
+    POLARS = "polars"
 
 
 _CUDF_UNSET = object()

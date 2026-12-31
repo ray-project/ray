@@ -127,14 +127,15 @@ ds = (
 
 ### Configuring batch format
 
-Ray Data represents batches as dicts of NumPy ndarrays, pandas DataFrames or Arrow Tables. By default, Ray Data represents batches as dicts of NumPy ndarrays. To configure the batch type, specify `batch_format` in {meth}`~ray.data.Dataset.map_batches`. You can return either format from your function, but `batch_format` should match the input of your function.
+Ray Data represents batches as dicts of NumPy ndarrays, pandas DataFrames, Arrow Tables, or Polars DataFrames. By default, Ray Data represents batches as dicts of NumPy ndarrays. To configure the batch type, specify `batch_format` in {meth}`~ray.data.Dataset.map_batches`. You can return either format from your function, but `batch_format` should match the input of your function.
 
-When applying transformations to batches of rows, Ray Data could represent these batches as either NumPy's `ndarrays`, Pandas `DataFrame` or PyArrow `Table`.
+When applying transformations to batches of rows, Ray Data could represent these batches as NumPy's `ndarrays`, Pandas `DataFrame`, PyArrow `Table`, or Polars `DataFrame`.
 
 When using
 : * `batch_format=numpy`, the input to the function is a dictionary where keys correspond to column names and values to column values represented as `ndarrays`.
   * `batch_format=pyarrow`, the input to the function is a Pyarrow `Table`.
   * `batch_format=pandas`, the input to the function is a Pandas `DataFrame`.
+  * `batch_format=polars`, the input to the function is a Polars `DataFrame`. Polars is an optional dependency, so install it with `pip install polars`.
 
 ::::{tab-set}
 :::{tab-item} NumPy
@@ -183,9 +184,23 @@ ds = (
 )
 ```
 :::
+:::{tab-item} polars
+```{testcode}
+import polars as pl
+import ray
+
+def drop_nas(batch: pl.DataFrame) -> pl.DataFrame:
+    return batch.drop_nulls()
+
+ds = (
+    ray.data.read_csv("s3://anonymous@air-example-data/iris.csv")
+    .map_batches(drop_nas, batch_format="polars")
+)
+```
+:::
 ::::
 
-The user defined function can also be a Python generator that yields batches, so the function can also be of type `Callable[DataBatch, Iterator[[DataBatch]]`, where `DataBatch = Union[pd.DataFrame, Dict[str, np.ndarray], pyarrow.Table]`. In this case, your function would look like:
+The user defined function can also be a Python generator that yields batches, so the function can also be of type `Callable[DataBatch, Iterator[[DataBatch]]`, where `DataBatch = Union[pd.DataFrame, Dict[str, np.ndarray], pyarrow.Table, pl.DataFrame]`. In this case, your function would look like:
 
 ```{testcode}
 from typing import Dict, Iterator
@@ -208,19 +223,9 @@ For example, if the underlying block type is Arrow, specifying `batch_format="nu
 
 Ray Data also strives to minimize the amount of data conversions: for example, if your `map_batches` operation returns Pandas batches, then these batches are combined into blocks *without* conversion and propagated further as Pandas blocks. Most Ray Data datasources produce Arrow blocks, so using batch format `pyarrow` can avoid unnecessary data conversions.
 
-If you'd like to use a more ergonomic API for transformations but avoid performance overheads, you can consider using Polars inside your `map_batches` operation with `batch_format="pyarrow"` as follows:
+If you'd like to use Polars' API for transformations, use `batch_format="polars"`. Ray Data builds each batch with `polars.from_arrow`, which shares memory with the block for numeric, boolean, temporal, struct, and fixed-size list columns. It copies string and binary columns, and the offsets of list columns, into Polars' own layout. It also copies a batch that spans several blocks into one contiguous chunk. `batch_format="polars"` doesn't support columns with Arrow extension types, such as tensor columns, so drop them first or use another batch format.
 
-```{testcode}
-import pyarrow as pa
-
-def udf(table: pa.Table):
-    import polars as pl
-    df = pl.from_arrow(table)
-    df.describe()
-    return df.to_arrow()
-
-ds.map_batches(udf, batch_format="pyarrow").materialize()
-```
+Your function can return a Polars `DataFrame` with any batch format, and Ray Data converts it back to an Arrow block. Polars uses 64-bit offsets, so string, binary, and list columns come back as `large_string`, `large_binary`, and `large_list`.
 
 
 ### Configuring batch size
