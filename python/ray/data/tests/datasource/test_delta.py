@@ -1,5 +1,6 @@
 import json
 import os
+import pickle
 from unittest import mock
 
 import pandas as pd
@@ -12,9 +13,11 @@ from ray.data import DataContext, Schema
 from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectArray,
 )
+from ray.data._internal.untrusted_unpickling import UntrustedUnpicklingError
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.delta_test_utils import (
+    rewrite_first_commit,
     write_column_mapped_table,
     write_deletion_vector_table,
 )
@@ -235,19 +238,85 @@ def test_delta_read_does_not_unpickle_a_tampered_data_file(tmp_path):
     )
     # Whoever can swap a data file can also change its size in the log, which
     # readers trust when they open the file.
-    log_path = os.path.join(path, "_delta_log", f"{0:020d}.json")
-    with open(log_path) as f:
-        actions = [json.loads(line) for line in f]
-    for action in actions:
+    def set_size(action):
         if "add" in action:
             action["add"]["size"] = os.path.getsize(os.path.join(path, data_file))
-    with open(log_path, "w") as f:
-        f.write("".join(json.dumps(action) + "\n" for action in actions))
+        return action
+
+    rewrite_first_commit(path, set_size)
 
     with pytest.raises(Exception, match="arrow_pickled_object"):
         ray.data.read_delta(path).materialize()
 
     assert not marker.exists(), "pickle.load executed attacker code"
+
+
+_PICKLED_OBJECT_METADATA = {
+    "ARROW:extension:name": "ray.data.arrow_pickled_object",
+    "ARROW:extension:metadata": "",
+}
+
+
+class _Exploit:
+    def __init__(self, marker: str):
+        self._marker = marker
+
+    def __reduce__(self):
+        return (open, (self._marker, "w"))
+
+
+@pytest.mark.parametrize(
+    "make_table,field_path",
+    [
+        pytest.param(
+            lambda payload: pa.table({"obj": pa.array([payload], pa.binary())}),
+            ["obj"],
+            id="top_level",
+        ),
+        pytest.param(
+            lambda payload: pa.table(
+                {
+                    "payload": pa.array(
+                        [{"obj": payload}], pa.struct([("obj", pa.binary())])
+                    )
+                }
+            ),
+            ["payload", "obj"],
+            id="nested",
+        ),
+    ],
+)
+def test_delta_read_refuses_a_log_declared_pickled_object_column(
+    tmp_path, make_table, field_path
+):
+    """The Delta log, not the data file, declares a pickled-object column.
+
+    The data file holds plain binary values, so its own schema passes the
+    footer checks. Both readers take the read schema from the log, so they
+    must refuse it before casting the file's bytes to that type.
+    """
+    from deltalake import write_deltalake
+
+    marker = tmp_path / "exploit_marker"
+    path = os.path.join(tmp_path, "tmp_test_delta_log_declared")
+    write_deltalake(path, make_table(pickle.dumps(_Exploit(str(marker)))))
+
+    def declare_pickled_object(action):
+        if "metaData" in action:
+            schema = json.loads(action["metaData"]["schemaString"])
+            fields = schema["fields"]
+            for name in field_path[:-1]:
+                fields = next(f for f in fields if f["name"] == name)["type"]["fields"]
+            field = next(f for f in fields if f["name"] == field_path[-1])
+            field["metadata"] = _PICKLED_OBJECT_METADATA
+            action["metaData"]["schemaString"] = json.dumps(schema)
+        return action
+
+    rewrite_first_commit(path, declare_pickled_object)
+
+    with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
+        ray.data.read_delta(path).take_all()
+    assert not marker.exists()
 
 
 @_V1_ONLY

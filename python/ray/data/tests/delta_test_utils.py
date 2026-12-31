@@ -2,6 +2,7 @@
 
 import json
 import os
+from typing import Callable, Dict
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -107,3 +108,16 @@ def write_column_mapped_table(path: str, mode: str) -> None:
     ]
     with open(os.path.join(path, "_delta_log", f"{0:020d}.json"), "w") as f:
         f.write("\n".join(json.dumps(action) for action in actions) + "\n")
+
+
+def rewrite_first_commit(path: str, rewrite: Callable[[Dict], Dict]) -> None:
+    """Apply ``rewrite`` to each action of a table's first commit, in place.
+
+    For tests that tamper with a table the way someone with write access to its
+    storage could.
+    """
+    log_path = os.path.join(path, "_delta_log", f"{0:020d}.json")
+    with open(log_path) as f:
+        actions = [json.loads(line) for line in f]
+    with open(log_path, "w") as f:
+        f.write("".join(json.dumps(rewrite(action)) + "\n" for action in actions))
