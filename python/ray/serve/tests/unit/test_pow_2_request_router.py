@@ -149,6 +149,31 @@ async def verify_replicas_chosen(
 
 
 @pytest.mark.asyncio
+async def test_sample_full_pool_after_membership_changes(pow_2_router):
+    """Full-pool sampling should not scan IDs or return a stale replica."""
+    router = pow_2_router
+
+    class NoIteration(set):
+        def __iter__(self):
+            raise AssertionError("Sampling two replicas scanned the entire pool")
+
+    first, second, third = [FakeRunningReplica(str(i)) for i in range(3)]
+    router.update_replicas([first, second, third])
+    router._replica_id_set = NoIteration(router._replica_id_set)
+    (pair,) = await router.choose_replicas(router._replicas_list)
+    assert len(pair) == 2 and pair[0] is not pair[1]
+
+    router.on_replica_actor_died(first.replica_id)
+    (pair,) = await router.choose_replicas(router._replicas_list)
+    assert {r.replica_id for r in pair} == {second.replica_id, third.replica_id}
+
+    replacement = FakeRunningReplica("1")
+    router.update_replicas([replacement, third])
+    (pair,) = await router.choose_replicas(router._replicas_list)
+    assert any(r is replacement for r in pair)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pow_2_router",
     [
