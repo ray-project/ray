@@ -49,7 +49,7 @@ def test_score_stage_kwargs(hf_config):
     processor = ProcessorBuilder.build(
         _score_config(
             task_kwargs={"label_token_ids": [10, 20], "apply_softmax": True},
-            engine_kwargs={"enable_mis": True, "skip_tokenizer_init": False},
+            engine_kwargs={"enable_mis": True},
             tokenize_stage={"batch_size": 13, "model_source": "other-tokenizer"},
         )
     )
@@ -105,6 +105,11 @@ def test_task_kwargs_validation(hf_config, task_kwargs, kwargs, match):
             {"label_token_ids": [10]},
             {"engine_kwargs": {"apply_softmax": True}},
             r"Move \['apply_softmax'\]",
+        ),
+        (
+            {"label_token_ids": [10]},
+            {"engine_kwargs": {"skip_tokenizer_init": False}},
+            r"requires engine_kwargs\['skip_tokenizer_init'\]=True",
         ),
         (
             {"label_token_ids": [10], "embed_override_token_id": 9999},
