@@ -1034,7 +1034,8 @@ def test_streaming_split_reports_and_clears_prefetched_bytes(
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=60)
+        assert not t.is_alive(), "Split consumer thread timed out"
 
     # Verify both splits consumed all data (epoch completed via StopIteration)
     total_rows = sum(r[1] for r in results)
@@ -1059,7 +1060,8 @@ def test_streaming_split_reports_and_clears_prefetched_bytes(
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=60)
+        assert not t.is_alive(), "Split consumer thread timed out"
 
     # Second epoch should also consume all data
     total_rows = sum(r[1] for r in results)
@@ -1073,6 +1075,45 @@ def test_streaming_split_reports_and_clears_prefetched_bytes(
         ), f"Split {split_idx} stale bytes after 2nd epoch: {bytes_val}"
 
 
+def test_streaming_split_stale_eof_preserves_active_schema_guard(restore_data_context):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from ray.data._internal.iterator.stream_split_iterator import SplitCoordinator
+
+    # Hold a prefetched get() until the next epoch starts.
+    pending = threading.Event()
+    release = threading.Event()
+
+    def delayed_eof(split_idx):
+        pending.set()
+        assert release.wait(timeout=10)
+        raise StopIteration
+
+    dataset = Mock(context=DataContext.get_current())
+    dataset._create_executor.return_value.is_alive.return_value = False
+    old, current = Mock(), Mock()
+    old.get_next.side_effect = delayed_eof
+    current._topology = {}
+    dataset._build_bundle_iterator.side_effect = [old, current]
+    coordinator = SplitCoordinator.__ray_metadata__.modified_class(dataset, 1, None)
+    epoch = coordinator.start_epoch(0)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(coordinator.get, epoch, 0)
+        try:
+            assert pending.wait(timeout=10)
+            coordinator.notify_split_finished(epoch, 0)
+            coordinator.start_epoch(0)
+            coordinator._client_prefetched_bytes[0] = 1234
+        finally:
+            release.set()
+        assert result.result(timeout=10) is None
+
+    assert coordinator._client_prefetched_bytes[0] == 1234
+    with pytest.raises(RuntimeError, match="Cannot call schema"):
+        coordinator.get_dataset_schema()
+
+
 def test_streaming_splits_schema_access(ray_start_regular_shared_2_cpus):
     ds = ray.data.range(20, override_num_blocks=4)
 
@@ -1081,6 +1122,218 @@ def test_streaming_splits_schema_access(ray_start_regular_shared_2_cpus):
     expected_schema = pa.schema([pa.field("id", pa.int64())])
 
     assert expected_schema.equals(iter_1.schema().base_schema)
+
+
+@pytest.mark.parametrize(
+    "num_splits,early_query_splits",
+    [
+        (1, [0]),
+        (2, []),
+        (2, [0]),
+        (2, [0, 1]),
+    ],
+)
+def test_streaming_split_schema_reconciled_after_early_query(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    num_splits,
+    early_query_splits,
+):
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = True
+    ctx.execution_options.preserve_order = True
+
+    @ray.remote(num_cpus=0)
+    class CallCounter:
+        def __init__(self):
+            self.calls = 0
+
+        def inc(self) -> int:
+            self.calls += 1
+            return self.calls
+
+        def get(self) -> int:
+            return self.calls
+
+    counter = CallCounter.remote()
+
+    def transform(batch: pa.Table) -> pa.Table:
+        ray.get(counter.inc.remote())
+        seed = batch.column("seed")[0].as_py()
+        return pa.table(
+            {
+                "id": pa.array([seed * 2, seed * 2 + 1], type=pa.int64()),
+                "score": [None, None] if seed == 0 else [0.8, 0.9],
+            }
+        )
+
+    ds = ray.data.from_arrow(
+        [pa.table({"seed": [0]}), pa.table({"seed": [1]})]
+    ).map_batches(
+        transform,
+        batch_format="pyarrow",
+        batch_size=None,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    splits = ds.streaming_split(num_splits)
+
+    initial_expected = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("score", pa.null())]
+    )
+    for idx in early_query_splits:
+        assert splits[idx].schema().base_schema.equals(initial_expected)
+        # Repeated schema() calls must hit the coordinator cache without
+        # triggering another limit(1) execution.
+        assert splits[idx].schema().base_schema.equals(initial_expected)
+
+    expected_pre_calls = 1 if early_query_splits else 0
+    assert ray.get(counter.get.remote()) == expected_pre_calls
+
+    row_counts = [0] * num_splits
+    errors = []
+
+    def consume(split, idx):
+        try:
+            for batch in split.iter_batches(batch_size=None, batch_format="pyarrow"):
+                row_counts[idx] += batch.num_rows
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=consume, args=(splits[i], i)) for i in range(num_splits)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+        assert not t.is_alive(), "Split consumer thread timed out"
+    assert not errors, errors
+    assert sum(row_counts) == 4
+
+    calls_after_epoch = expected_pre_calls + 2
+    assert ray.get(counter.get.remote()) == calls_after_epoch
+
+    reconciled_expected = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("score", pa.float64())]
+    )
+    for split in splits:
+        reported = split.schema().base_schema
+        assert reported.equals(reconciled_expected)
+        assert split.schema().base_schema.equals(reconciled_expected)
+        assert pa.array([0.8], type=reported.field("score").type).to_pylist() == [0.8]
+
+    # Post-consumption schema() calls must not trigger extra dataset runs.
+    assert ray.get(counter.get.remote()) == calls_after_epoch
+
+
+def test_streaming_split_schema_evolution_across_epochs(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = True
+    ctx.execution_options.preserve_order = True
+
+    @ray.remote(num_cpus=0)
+    class EpochState:
+        def __init__(self):
+            self.epoch = 0
+            self.calls = 0
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = epoch
+
+        def record_call(self) -> int:
+            self.calls += 1
+            return self.epoch
+
+        def get_calls(self) -> int:
+            return self.calls
+
+    state = EpochState.remote()
+
+    def transform(batch: pa.Table) -> pa.Table:
+        epoch = ray.get(state.record_call.remote())
+        seed = batch.column("seed")[0].as_py()
+        if epoch == 0:
+            vals = pa.array([seed + 1, seed + 2], type=pa.int32())
+        else:
+            vals = pa.array([2**40 + seed, 2**40 + seed + 1], type=pa.int64())
+        return pa.table(
+            {
+                "id": pa.array([seed * 2, seed * 2 + 1], type=pa.int64()),
+                "val": vals,
+            }
+        )
+
+    ds = ray.data.from_arrow(
+        [pa.table({"seed": [0]}), pa.table({"seed": [1]})]
+    ).map_batches(
+        transform,
+        batch_format="pyarrow",
+        batch_size=None,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    splits = ds.streaming_split(2)
+    int32_schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int32())])
+    int64_schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())])
+
+    # Query schema before Epoch 0 (repeatedly and across both consumers).
+    assert splits[0].schema().base_schema.equals(int32_schema)
+    assert splits[0].schema().base_schema.equals(int32_schema)
+    assert splits[1].schema().base_schema.equals(int32_schema)
+    assert ray.get(state.get_calls.remote()) == 1
+
+    def run_epoch():
+        counts = [0, 0]
+        errors = []
+
+        def consume(split, idx):
+            try:
+                for batch in split.iter_batches(
+                    batch_size=None, batch_format="pyarrow"
+                ):
+                    counts[idx] += batch.num_rows
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=consume, args=(splits[0], 0)),
+            threading.Thread(target=consume, args=(splits[1], 1)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        assert sum(counts) == 4
+
+    # Epoch 0: emits int32.
+    run_epoch()
+    assert ray.get(state.get_calls.remote()) == 3
+
+    # Switch UDF state for Epoch 1, then query schema between epochs:
+    # cached Epoch 0 schema is returned without triggering a limit(1) run.
+    ray.get(state.set_epoch.remote(1))
+    assert splits[0].schema().base_schema.equals(int32_schema)
+    assert splits[1].schema().base_schema.equals(int32_schema)
+    assert ray.get(state.get_calls.remote()) == 3
+
+    # Epoch 1: emits int64.
+    run_epoch()
+    assert ray.get(state.get_calls.remote()) == 5
+
+    # After Epoch 1, both consumers report the updated int64 runtime schema
+    # without extra dataset executions.
+    for split in splits:
+        reported = split.schema().base_schema
+        assert reported.equals(int64_schema)
+        assert split.schema().base_schema.equals(int64_schema)
+        assert pa.array([2**40], type=reported.field("val").type).to_pylist() == [
+            2**40
+        ]
+    assert ray.get(state.get_calls.remote()) == 5
 
 
 if __name__ == "__main__":
