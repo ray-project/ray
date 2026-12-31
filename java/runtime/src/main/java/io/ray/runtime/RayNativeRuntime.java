@@ -105,6 +105,7 @@ public final class RayNativeRuntime extends AbstractRayRuntime {
             JobConfig.newBuilder()
                 .addAllJvmOptions(rayConfig.jvmOptionsForJavaWorker)
                 .addAllCodeSearchPath(rayConfig.codeSearchPath)
+                .putAllMetadata(JobSubmissionConfig.getMetadata())
                 .setRayNamespace(rayConfig.namespace);
         jobConfigBuilder.setRuntimeEnvInfo(rayConfig.runtimeEnvImpl.GenerateRuntimeEnvInfo());
         jobConfigBuilder.setDefaultActorLifetime(

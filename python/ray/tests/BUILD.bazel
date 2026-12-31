@@ -383,6 +383,7 @@ py_test_module_list(
 py_test_module_list(
     size = "medium",
     files = [
+        "test_java_task_events.py",
         "test_logging_java.py",
     ],
     tags = [

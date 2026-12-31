@@ -308,7 +308,8 @@ Java_io_ray_runtime_RayNativeRuntime_nativeInitialize(JNIEnv *env,
   options.task_execution_callback = task_execution_callback;
   options.gc_collect = gc_collect;
   options.serialized_job_config = serialized_job_config;
-  options.metrics_agent_port = -1;
+  // Resolve the local event aggregator port from the raylet at startup.
+  options.metrics_agent_port = 0;
   options.worker_id = JavaByteArrayToId<WorkerID>(env, workerId);
   options.runtime_env_hash = runtimeEnvHash;
   options.object_allocator =

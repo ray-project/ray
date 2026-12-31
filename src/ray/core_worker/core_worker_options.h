@@ -187,7 +187,8 @@ struct CoreWorkerOptions {
   /// Serialized representation of JobConfig.
   std::string serialized_job_config;
   /// The port number of a metrics agent that imports metrics from core workers.
-  /// -1 means there's no such agent.
+  /// -1 means there's no such agent. Java uses 0 to request the local raylet's
+  /// port for task event export.
   int metrics_agent_port;
   /// The hash of the runtime env for this worker.
   int runtime_env_hash;
