@@ -72,6 +72,11 @@ void UnorderedActorTaskExecutionQueue::CancelAllQueuedTasks(const std::string &m
   }
 }
 
+bool UnorderedActorTaskExecutionQueue::Empty() const {
+  absl::MutexLock lock(&mu_);
+  return pending_task_id_to_is_canceled.empty();
+}
+
 void UnorderedActorTaskExecutionQueue::Stop() {
   if (pool_manager_) {
     pool_manager_->Stop();
@@ -159,9 +164,12 @@ void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
     // Process async actor task.
     auto fiber = fiber_state_manager_->GetExecutor(request.ConcurrencyGroupName(),
                                                    request.FunctionDescriptor());
-    fiber->EnqueueFiber([this, request = std::move(request), task_id]() mutable {
-      AcceptRequestOrRejectIfCanceled(task_id, request);
-    });
+    fiber->EnqueueFiber(
+        [weak_queue = weak_from_this(), request = std::move(request), task_id]() mutable {
+          if (auto queue = weak_queue.lock()) {
+            queue->AcceptRequestOrRejectIfCanceled(task_id, request);
+          }
+        });
   } else {
     // Process actor tasks.
     RAY_CHECK(pool_manager_ != nullptr);
@@ -170,8 +178,12 @@ void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
     if (pool == nullptr) {
       AcceptRequestOrRejectIfCanceled(task_id, request);
     } else {
-      pool->Post([this, request = std::move(request), task_id]() mutable {
-        AcceptRequestOrRejectIfCanceled(task_id, request);
+      pool->Post([weak_queue = weak_from_this(),
+                  request = std::move(request),
+                  task_id]() mutable {
+        if (auto queue = weak_queue.lock()) {
+          queue->AcceptRequestOrRejectIfCanceled(task_id, request);
+        }
       });
     }
   }
@@ -282,8 +294,10 @@ void UnorderedActorTaskExecutionQueue::AcceptRequestOrRejectIfCanceled(
 
   if (request_to_run.has_value()) {
     task_execution_service_.post(
-        [this, request = std::move(*request_to_run)]() mutable {
-          RunRequest(std::move(request));
+        [weak_queue = weak_from_this(), request = std::move(*request_to_run)]() mutable {
+          if (auto queue = weak_queue.lock()) {
+            queue->RunRequest(std::move(request));
+          }
         },
         "UnorderedActorTaskExecutionQueue.RunRequest");
   }

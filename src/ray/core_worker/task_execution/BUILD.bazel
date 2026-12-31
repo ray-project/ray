@@ -17,6 +17,7 @@ ray_cc_library(
         ":thread_pool",
         ":unordered_actor_task_execution_queue",
         "//src/ray/asio:instrumented_io_context",
+        "//src/ray/asio:periodical_runner",
         "//src/ray/common:id",
         "//src/ray/common:ray_object",
         "//src/ray/common:task_common",
@@ -26,6 +27,8 @@ ray_cc_library(
         "//src/ray/raylet_rpc_client:raylet_client_interface",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/synchronization",
     ],
 )
 
