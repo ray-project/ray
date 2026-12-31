@@ -3104,7 +3104,9 @@ class TestMultiAgentEpisode(unittest.TestCase):
             extra_model_outputs={"a1": {"x": 21}},
         )
         check(episode.get_extra_model_outputs("x", -1), {"a1": 21})
-        check(episode.get_extra_model_outputs("x", [0, 1]), {"a0": [10], "a1": [11, 21]})
+        check(
+            episode.get_extra_model_outputs("x", [0, 1]), {"a0": [10], "a1": [11, 21]}
+        )
 
         successor = episode.cut(len_lookback_buffer=1)
         check(successor.agent_episodes["a1"].actions.data, [2])
