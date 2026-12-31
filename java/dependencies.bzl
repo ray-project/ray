@@ -4,7 +4,7 @@ load("@rules_jvm_external//:specs.bzl", "maven")
 def gen_java_deps():
     maven_install(
         artifacts = [
-            "com.fasterxml.jackson.core:jackson-databind:2.18.11",
+            "com.fasterxml.jackson.core:jackson-databind:2.18.12",
             "com.github.java-json-tools:json-schema-validator:2.2.14",
             "com.google.code.gson:gson:2.11.0",
             "com.google.guava:guava:33.7.2-jre",

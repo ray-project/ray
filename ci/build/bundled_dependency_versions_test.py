@@ -65,4 +65,4 @@ def test_ray_dist_jar_uses_patched_jackson_databind_version():
     )
 
     assert match is not None
-    assert match.group(1) == "2.18.11"
+    assert match.group(1) == "2.18.12"
