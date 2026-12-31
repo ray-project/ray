@@ -57,6 +57,9 @@ _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
 _ALREADY_BOOKED_STATUS_CODE = 409
 _NOT_BOOKED_STATUS_CODE = 404
 
+# Status code of its error when none of the allowed workers can be scheduled now.
+_NO_WORKER_STATUS_CODE = 503
+
 
 @contextlib.contextmanager
 def _override_env(overrides: Dict[str, str]):
@@ -613,7 +616,7 @@ class KVTokenTracker:
         expected_output_tokens: Optional[int] = None,
         lora_name: Optional[str] = None,
         session_id: Optional[str] = None,
-    ) -> WorkerSelection:
+    ) -> Optional[WorkerSelection]:
         """Score the allowed workers for a request based on KV-cache overlap and
         load and pick the best one.
 
@@ -633,7 +636,9 @@ class KVTokenTracker:
             session_id: The request's session, if any.
 
         Returns:
-            The selected worker (see ``WorkerSelection``).
+            The selected worker (see ``WorkerSelection``), or ``None`` when no
+            allowed worker is registered with the selection service, e.g. right
+            after its replica started. Nothing is booked then.
         """
         if token_ids is None or len(token_ids) == 0:
             raise ValueError("KV aware routing requires non-empty token_ids.")
@@ -663,6 +668,10 @@ class KVTokenTracker:
             # service booked the request but before this coroutine resumes. Free
             # that booking, or it stays booked until the service's own expiry.
             self._schedule(self._free_abandoned_reservation(request_id, reserve))
+            raise
+        except Exception as e:
+            if getattr(e, "status_code", None) == _NO_WORKER_STATUS_CODE:
+                return None
             raise
         self._publish_autoscaling_snapshot()
         return {
