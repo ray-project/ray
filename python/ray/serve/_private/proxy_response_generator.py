@@ -139,15 +139,22 @@ class ProxyResponseGenerator(_ProxyResponseGeneratorBase):
         if self._disconnected_task is not None:
             tasks.append(self._disconnected_task)
 
-        done, _ = await asyncio.wait(
-            tasks,
-            return_when=FIRST_COMPLETED,
-            timeout=calculate_remaining_timeout(
-                timeout_s=self._timeout_s,
-                start_time_s=self._start_time_s,
-                curr_time_s=time.time(),
-            ),
-        )
+        try:
+            done, _ = await asyncio.wait(
+                tasks,
+                return_when=FIRST_COMPLETED,
+                timeout=calculate_remaining_timeout(
+                    timeout_s=self._timeout_s,
+                    start_time_s=self._start_time_s,
+                    curr_time_s=time.time(),
+                ),
+            )
+        except asyncio.CancelledError:
+            # The gRPC client cancelled, or its deadline passed. `wait` leaves its
+            # tasks running, and `__anext__` cancels the response.
+            next_result_task.cancel()
+            next_result_task.add_done_callback(swallow_cancelled)
+            raise
         if next_result_task in done:
             return next_result_task.result()
         elif self._disconnected_task in done:
@@ -184,9 +191,13 @@ class ProxyResponseGenerator(_ProxyResponseGeneratorBase):
         if self._disconnected_task is not None:
             tasks.append(self._disconnected_task)
 
-        done, _ = await asyncio.wait(
-            tasks, return_when=FIRST_COMPLETED, timeout=self._timeout_s
-        )
+        try:
+            done, _ = await asyncio.wait(
+                tasks, return_when=FIRST_COMPLETED, timeout=self._timeout_s
+            )
+        except asyncio.CancelledError:
+            await self._cancel_result_task(result_task)
+            raise
         if result_task in done:
             return result_task.result()
         elif self._disconnected_task in done:
