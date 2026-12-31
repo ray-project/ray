@@ -4,6 +4,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import ray
+from ray.data._internal.util import rows_same
 from ray.data.expressions import col
 from ray.tests.conftest import *  # noqa
 
@@ -413,6 +414,31 @@ def test_filter_predicate_with_different_block_formats(ray_start_regular_shared)
         expected_df.reset_index(drop=True),
         check_dtype=False,
     )
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        # An Arrow-backed expression gives None where the predicate is null,
+        # which pandas can't mask with.
+        pytest.param(col("s").str.starts_with("a"), id="arrow_backed"),
+        # A nullable pandas dtype gives pd.NA, which pandas masks as false.
+        pytest.param(col("x") > 1, id="nullable_dtype"),
+    ],
+)
+def test_filter_drops_null_predicate_rows_on_pandas_blocks(
+    ray_start_regular_shared, predicate
+):
+    df = pd.DataFrame(
+        {
+            "s": ["ab", None, "cd", "ae"],
+            "x": pd.array([2, None, 1, 3], dtype="Int64"),
+        }
+    )
+
+    actual = ray.data.from_pandas(df).filter(expr=predicate).to_pandas()
+
+    assert rows_same(actual, df.iloc[[0, 3]])
 
 
 def test_filter_expression_display_names(ray_start_regular_shared):
