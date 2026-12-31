@@ -209,11 +209,45 @@ def _arrow_chunked_array_reduce(
     expected to be reconstructed by the Arrow Table reconstructor.
     """
     # Convert chunks to serialization payloads.
+    chunks = ca.chunks
+    if len(chunks) > 1:
+        import pyarrow as pa
+
+        if isinstance(chunks[0], pa.DictionaryArray):
+            value_type = ca.type.value_type
+            if pa.types.is_string(value_type) or pa.types.is_large_string(value_type):
+                return _reduce_string_dictionary_chunks(chunks), ca.type
+
     chunk_payloads = []
-    for chunk in ca.chunks:
+    for chunk in chunks:
         chunk_payload = PicklableArrayPayload.from_array(chunk)
         chunk_payloads.append(chunk_payload)
     return chunk_payloads, ca.type
+
+
+def _reduce_string_dictionary_chunks(
+    chunks: List["pyarrow.DictionaryArray"],
+) -> List["PicklableArrayPayload"]:
+    # Dictionary values are UTF-8 in every chunk of this column. Only identical
+    # views of the same buffers may share a payload, including the validity mask.
+    previous = payload = None
+    result = []
+    for chunk in chunks:
+        values = chunk.dictionary
+        key = (
+            values.offset,
+            len(values),
+            values.null_count,
+            tuple(
+                (buf.address, buf.size, buf.is_mutable) if buf is not None else None
+                for buf in values.buffers()
+            ),
+        )
+        if key != previous:
+            payload = _binary_array_to_array_payload(values)
+            previous = key
+        result.append(_dictionary_array_to_array_payload(chunk, payload))
+    return result
 
 
 def _reconstruct_chunked_array(
@@ -567,12 +601,14 @@ def _union_array_to_array_payload(a: "pyarrow.UnionArray") -> "PicklableArrayPay
 
 def _dictionary_array_to_array_payload(
     a: "pyarrow.DictionaryArray",
+    dictionary_payload: Optional[PicklableArrayPayload] = None,
 ) -> "PicklableArrayPayload":
     """Serialize dictionary arrays to PicklableArrayPayload."""
     # Dedicated path for DictionaryArrays.
     # Buffer scheme: [indices_bitmap, indices_data] (dictionary stored separately)
     indices_payload = _array_to_array_payload(a.indices)
-    dictionary_payload = _array_to_array_payload(a.dictionary)
+    if dictionary_payload is None:
+        dictionary_payload = _array_to_array_payload(a.dictionary)
     return PicklableArrayPayload(
         type=a.type,
         length=len(a),
