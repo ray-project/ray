@@ -1,5 +1,7 @@
+import threading
 import time
 import unittest
+from queue import Queue
 from unittest import mock
 
 import gymnasium as gym
@@ -9,6 +11,7 @@ import torch
 
 import ray
 import ray.rllib.algorithms.impala as impala
+from ray.rllib.algorithms.impala.impala_learner import _GPULoaderThread
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.policy.sample_batch import DEFAULT_POLICY_ID, SampleBatch
@@ -150,6 +153,105 @@ class TestIMPALA(unittest.TestCase):
 
         self.assertEqual(len(num_updates), num_calls)
         barrier.assert_not_called()
+
+    def test_learner_thread_error_is_raised_in_update(self):
+        """An error in the learner thread fails `update()` instead of hanging.
+
+        Regression test: an unhandled exception in `_LearnerThread` (e.g. a CUDA
+        error during the gradient update) killed the thread silently and left
+        `update()` blocked forever, so the training job hung until its timeout
+        instead of failing with the original error.
+        """
+        config = (
+            impala.IMPALAConfig()
+            .environment("CartPole-v1")
+            .learners(num_learners=0)
+            .training(broadcast_interval=1)
+        )
+        env = gym.make("CartPole-v1")
+        learner_group = config.build_learner_group(
+            spaces={DEFAULT_MODULE_ID: (env.observation_space, env.action_space)}
+        )
+        self.addCleanup(learner_group.shutdown)
+        learner = learner_group._learner
+
+        def failing_update(**kwargs):
+            raise RuntimeError("boom in the learner thread")
+
+        learner._learner_thread._update_method = failing_update
+        batch = SampleBatch(
+            {
+                Columns.OBS: np.zeros((10, 4), dtype=np.float32),
+                Columns.ACTIONS: np.zeros((10,), dtype=np.int64),
+            }
+        ).as_multi_agent()
+
+        errors = []
+
+        def call_update():
+            try:
+                learner_group.update(batch=batch, timesteps={})
+            except Exception as e:
+                errors.append(e)
+
+        # Run the update in a thread so a regression fails the test instead of
+        # hanging it. With `broadcast_interval=1`, `update()` waits for the
+        # learner thread's aggregation, which the failing thread never reaches.
+        updater = threading.Thread(target=call_update, daemon=True)
+        updater.start()
+        updater.join(timeout=10)
+        self.assertFalse(
+            updater.is_alive(),
+            "`update()` hung after the learner thread died with an error.",
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertIn("boom in the learner thread", str(errors[0]))
+
+        # Later calls raise the same error immediately.
+        with self.assertRaisesRegex(RuntimeError, "boom in the learner thread"):
+            learner_group.update(batch=batch, timesteps={})
+
+    def test_gpu_loader_thread_error_is_raised_in_update(self):
+        """An error in a GPU loader thread fails `update()` instead of hanging.
+
+        Same regression as above for `_GPULoaderThread`: its error must reach the
+        main thread instead of leaving `update()` blocked on the queues it feeds.
+        """
+        config = (
+            impala.IMPALAConfig().environment("CartPole-v1").learners(num_learners=0)
+        )
+        env = gym.make("CartPole-v1")
+        learner_group = config.build_learner_group(
+            spaces={DEFAULT_MODULE_ID: (env.observation_space, env.action_space)}
+        )
+        self.addCleanup(learner_group.shutdown)
+        learner = learner_group._learner
+
+        loader_in_queue = Queue()
+        loader = _GPULoaderThread(
+            in_queue=loader_in_queue,
+            out_queue=learner._learner_thread_in_queue,
+            learner=learner,
+        )
+        loader._to_device_safe = mock.Mock(
+            side_effect=RuntimeError("boom in the loader thread")
+        )
+        loader.start()
+        loader_in_queue.put((None, {}))
+        loader.join(timeout=10)
+        self.assertFalse(
+            loader.is_alive(), "The GPU loader thread did not exit on error."
+        )
+
+        batch = SampleBatch(
+            {
+                Columns.OBS: np.zeros((10, 4), dtype=np.float32),
+                Columns.ACTIONS: np.zeros((10,), dtype=np.int64),
+            }
+        ).as_multi_agent()
+        with self.assertRaisesRegex(RuntimeError, "boom in the loader thread"):
+            learner_group.update(batch=batch, timesteps={})
 
 
 if __name__ == "__main__":
