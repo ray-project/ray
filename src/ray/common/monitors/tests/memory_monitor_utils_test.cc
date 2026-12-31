@@ -904,6 +904,13 @@ TEST_F(MemoryMonitorUtilsTest, TestShortStringNotTruncated) {
 TEST_F(MemoryMonitorUtilsTest, TestLongStringTruncated) {
   std::string out = MemoryMonitorUtils::TruncateString(std::string(7, 'k'), 5);
   ASSERT_EQ(out, "kkkkk...");
+
+  // A multi-byte UTF-8 character is either kept whole or dropped.
+  const std::string value = "kkk\xE2\x80\xA6kkk";
+  ASSERT_EQ(MemoryMonitorUtils::TruncateString(value, 3), "kkk...");
+  ASSERT_EQ(MemoryMonitorUtils::TruncateString(value, 4), "kkk...");
+  ASSERT_EQ(MemoryMonitorUtils::TruncateString(value, 5), "kkk...");
+  ASSERT_EQ(MemoryMonitorUtils::TruncateString(value, 6), "kkk\xE2\x80\xA6...");
 }
 
 TEST_F(MemoryMonitorUtilsTest, TestTopNLessThanNReturnsMemoryUsedDesc) {

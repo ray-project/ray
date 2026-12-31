@@ -125,7 +125,11 @@ std::string LogEventReporter::EventToString(const rpc::Event &event,
   // 1","event_id":"de150792ceb151c815d359d4b675fcc6266a","source_type":"CORE_WORKER","host_name":"Macbool.local","pid":"20830","message":"send
   // message 1","custom_fields":{"task_id":"task 1","job_id":"job 1","node_id":"node 1"}}
 
-  return j.dump();
+  // The message can contain invalid UTF-8. Replace it, dump() would throw otherwise.
+  return j.dump(/*indent=*/-1,
+                /*indent_char=*/' ',
+                /*ensure_ascii=*/false,
+                json::error_handler_t::replace);
 }
 
 std::string LogEventReporter::ExportEventToString(const rpc::ExportEvent &export_event) {
