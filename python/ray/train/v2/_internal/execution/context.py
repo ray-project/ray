@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -153,6 +153,8 @@ class TrainContext:
     checkpoint_upload_threadpool: ThreadPoolExecutor = ThreadPoolExecutor(
         max_workers=MAX_CHECKPOINT_UPLOAD_THREADS
     )
+    # The latest report whose checkpoint is uploaded in the background.
+    async_checkpoint_report: Optional[Future] = None
     # The worker health sent on each status poll: the latest reading of each
     # sampled WorkerProbe, and the latest health.report().
     health_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -665,13 +667,19 @@ class TrainContext:
                             construct_user_exception_with_traceback(e)
                         )
 
-                self.checkpoint_upload_threadpool.submit(
+                # Upload one checkpoint at a time, so that checkpoints waiting for their
+                # upload don't fill up the disk.
+                if checkpoint and self.async_checkpoint_report:
+                    self.async_checkpoint_report.result()
+                future = self.checkpoint_upload_threadpool.submit(
                     _upload_checkpoint_and_report,
                     checkpoint_dir_name,
                     metrics,
                     checkpoint,
                     report_call_index,
                 )
+                if checkpoint:
+                    self.async_checkpoint_report = future
             else:
                 raise ValueError(
                     f"Invalid checkpoint upload mode: {checkpoint_upload_mode}"

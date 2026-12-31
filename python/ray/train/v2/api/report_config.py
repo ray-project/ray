@@ -8,7 +8,7 @@ class CheckpointUploadMode(Enum):
     """The manner in which we want to upload the checkpoint.
 
     Members:
-        ASYNC: Upload checkpoint asynchronously.
+        ASYNC: Upload checkpoint asynchronously. The next upload waits for this one.
         SYNC: Upload checkpoint synchronously.
         NO_UPLOAD: Do not upload checkpoint.
     """

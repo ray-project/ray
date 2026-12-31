@@ -218,7 +218,7 @@ By default, when you call {func}`~ray.train.report`, Ray Train synchronously pus
 
 To start the next training step while the checkpoint uploads, use `ray.train.CheckpointUploadMode.ASYNC`, which starts a new thread to upload the checkpoint. Asynchronous uploading helps with larger checkpoints that might take longer to upload. If you want to immediately upload only a small checkpoint, it might add unnecessary complexity, as the following paragraphs describe.
 
-Each `report` call blocks until the previous call's checkpoint upload completes, then starts a new checkpoint upload thread. Ray Train does this to avoid accumulating too many upload threads and potentially running out of memory.
+Each `report` call that has a checkpoint blocks until the previous checkpoint's upload completes, then starts the next upload. Ray Train does this so that checkpoints waiting for their upload don't fill up the disk or memory.
 
 Because `report` returns before the checkpoint upload completes, keep the local checkpoint directory alive until the upload finishes. Don't write the checkpoint to a `tempfile.TemporaryDirectory`, because Python deletes that directory when its `with` block exits, which can happen before the upload finishes. A `tempfile.TemporaryDirectory` works with `ray.train.CheckpointUploadMode.SYNC`, because `report` returns only after the upload completes. The following example uses `tempfile.mkdtemp` instead. `report` also has a `delete_local_checkpoint_after_upload` parameter, which defaults to `True` with `ray.train.CheckpointUploadMode.ASYNC`, so Ray Train deletes the local checkpoint directory after the upload completes.
 
