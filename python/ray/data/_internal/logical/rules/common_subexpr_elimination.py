@@ -17,6 +17,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data.expressions import (
     AliasExpr,
     BinaryExpr,
+    CaseExpr,
     ColumnExpr,
     DownloadExpr,
     Expr,
@@ -324,6 +325,20 @@ class _CSEExpressionRewriter:
                     key: self._rewrite(value, allow_root_replacement=True)
                     for key, value in expr.kwargs.items()
                 },
+            )
+
+        if isinstance(expr, CaseExpr):
+            # Every branch is computed for every row, so hoisting one into a
+            # temp column doesn't change what is computed.
+            return CaseExpr(
+                tuple(
+                    (
+                        self._rewrite(condition, allow_root_replacement=True),
+                        self._rewrite(value, allow_root_replacement=True),
+                    )
+                    for condition, value in expr.when_clauses
+                ),
+                self._rewrite(expr.default, allow_root_replacement=True),
             )
 
         if isinstance(

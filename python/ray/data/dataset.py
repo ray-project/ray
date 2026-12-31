@@ -183,7 +183,7 @@ if TYPE_CHECKING:
     from ray.data.grouped_data import GroupedData
     from ray.data.stats import DatasetSummary
 
-from ray.data.expressions import Expr, StarExpr, UnnestExpr, col
+from ray.data.expressions import Expr, StarExpr, UnnestExpr, _check_expr, col
 
 logger = logging.getLogger(__name__)
 
@@ -1126,6 +1126,8 @@ class Dataset:
             if isinstance(arg, UnnestExpr):
                 projection_exprs.append(arg)
             elif isinstance(arg, Mapping):
+                for name, expr in arg.items():
+                    _check_expr(expr, f"Column {name!r}")
                 if any(isinstance(expr, DownloadExpr) for expr in arg.values()):
                     raise ValueError(
                         "`with_columns` does not support DownloadExpr. "
@@ -2264,7 +2266,7 @@ class Dataset:
                 # str -> Ray Data's Expression
                 predicate_expr = ExpressionEvaluator.parse_native_expression(expr)
             else:
-                # expr is an Expr object (predicate expression)
+                _check_expr(expr, "filter()")
                 predicate_expr = expr
 
             filter_compute = get_compute_strategy(

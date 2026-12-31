@@ -40,7 +40,7 @@ from ray.data._internal.util import _resolve_custom_scheme, rows_same
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.data.datatype import DataType
-from ray.data.expressions import col, lit, udf
+from ray.data.expressions import col, lit, udf, when
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.test_execution_optimizer_limit_pushdown import (
     _check_valid_plan_and_result,
@@ -644,6 +644,8 @@ def gt5(value: pa.Array) -> pa.Array:
 _UDF_RESIDUAL = "Filter[Filter(gt5(col('sepal.length')))]"
 _OR_WITH_UDF = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
 _OR_RESIDUAL = "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]"
+_CASE = when(col("sepal.width") > 3.0, True).otherwise(False)
+_CASE_RESIDUAL = "Filter[Filter(when(col('sepal.width') > 3.0, True).otherwise(False))]"
 
 
 @pytest.mark.parametrize(
@@ -713,6 +715,19 @@ _OR_RESIDUAL = "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length
             "Filter[Filter(~gt5(col('sepal.length')))]",
             lambda r: r["sepal.length"] <= 5.0,
             id="negated_udf_not_pushed",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=_CASE),
+            _CASE_RESIDUAL,
+            lambda r: r["sepal.width"] > 3.0,
+            id="case_not_pushed",
+        ),
+        # ``sepal.length > 5.0`` pushes into the Read; the CASE conjunct stays.
+        pytest.param(
+            lambda ds: ds.filter(expr=_CASE & (col("sepal.length") > 5.0)),
+            _CASE_RESIDUAL,
+            lambda r: r["sepal.width"] > 3.0 and r["sepal.length"] > 5.0,
+            id="and_with_case_splits",
         ),
     ],
 )

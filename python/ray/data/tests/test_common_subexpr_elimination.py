@@ -19,6 +19,7 @@ from ray.data.expressions import (
     UDFExpr,
     col,
     udf,
+    when,
 )
 
 
@@ -144,6 +145,21 @@ def test_pyarrow_compute_udf_reuse():
     assert len(optimized.get_common_sub_exprs()) == 1
     common_inner = _unwrap_alias(optimized.get_common_sub_exprs()[0])
     assert isinstance(common_inner, PyArrowComputeUDFExpr)
+
+
+def test_common_expression_inside_case():
+    subexpr = add_one(col("a"))
+    project = Project(
+        exprs=[when(subexpr > 0, subexpr).otherwise(0).alias("y")],
+        input_dependencies=[_input_op()],
+    )
+
+    optimized = _apply_cse(project)
+
+    temp = col(_temp_names(optimized)[0])
+    assert optimized.exprs[0].structurally_equals(
+        when(temp > 0, temp).otherwise(0).alias("y")
+    )
 
 
 def test_output_schema_uses_visible_expressions_only(ray_start_regular_shared_2_cpus):

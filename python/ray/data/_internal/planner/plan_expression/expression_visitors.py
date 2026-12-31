@@ -6,6 +6,7 @@ from typing import Collection, Dict, Hashable, List, TypeVar
 from ray.data.expressions import (
     AliasExpr,
     BinaryExpr,
+    CaseExpr,
     ColumnExpr,
     DownloadExpr,
     Expr,
@@ -24,6 +25,7 @@ from ray.data.expressions import (
 from ray.data.util.expression_utils import (
     _alias_fingerprint_key,
     _binary_fingerprint_key,
+    _case_fingerprint_key,
     _column_fingerprint_key,
     _download_fingerprint_key,
     _literal_fingerprint_key,
@@ -77,6 +79,13 @@ class _ExprVisitorBase(_ExprVisitor[None]):
     def visit_alias(self, expr: "AliasExpr") -> None:
         """Default implementation: recursively visit the inner expression."""
         super().visit(expr.expr)
+
+    def visit_case(self, expr: "CaseExpr") -> None:
+        """Default implementation: recursively visit each condition and value."""
+        for condition, value in expr.when_clauses:
+            super().visit(condition)
+            super().visit(value)
+        super().visit(expr.default)
 
     def visit_udf(self, expr: "UDFExpr") -> None:
         """Default implementation: recursively visit all arguments."""
@@ -225,6 +234,9 @@ class _NullRejectionVisitor(_ExprVisitor[_NullRejection]):
             return _NullRejection.FALSE_OR_NULL
         return _NullRejection.UNKNOWN
 
+    def visit_case(self, expr: CaseExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
     def visit_udf(self, expr: UDFExpr) -> _NullRejection:
         return _NullRejection.UNKNOWN
 
@@ -311,6 +323,15 @@ class _IdempotencyVisitor(_ExprVisitor[bool]):
 
     def visit_binary(self, expr: BinaryExpr) -> bool:
         return expr.left.is_idempotent() and expr.right.is_idempotent()
+
+    def visit_case(self, expr: CaseExpr) -> bool:
+        return (
+            all(
+                condition.is_idempotent() and value.is_idempotent()
+                for condition, value in expr.when_clauses
+            )
+            and expr.default.is_idempotent()
+        )
 
     def visit_udf(self, expr: UDFExpr) -> bool:
         # FUTURE EXTENSION POINT: today UDFs are assumed idempotent and we only recurse
@@ -430,6 +451,23 @@ class _ColumnSubstitutionVisitor(_ExprVisitor[Expr]):
             A new unary expression with rewritten operand.
         """
         return UnaryExpr(expr.op, self.visit(expr.operand))
+
+    def visit_case(self, expr: CaseExpr) -> Expr:
+        """Visit a CASE expression and rewrite its conditions and values.
+
+        Args:
+            expr: The CASE expression.
+
+        Returns:
+            A new CASE expression with rewritten conditions and values.
+        """
+        return CaseExpr(
+            tuple(
+                (self.visit(condition), self.visit(value))
+                for condition, value in expr.when_clauses
+            ),
+            self.visit(expr.default),
+        )
 
     def visit_udf(self, expr: UDFExpr) -> Expr:
         """Visit a UDF expression and rewrite its arguments.
@@ -624,6 +662,13 @@ class _TreeReprVisitor(_ExprVisitor[str]):
             expr=expr,
         )
 
+    def visit_case(self, expr: "CaseExpr") -> str:
+        children = []
+        for condition, value in expr.when_clauses:
+            children += [("when", condition), ("then", value)]
+        children.append(("otherwise", expr.default))
+        return self._make_tree_lines("CASE", children=children, expr=expr)
+
     def visit_udf(self, expr: "UDFExpr") -> str:
         # Get function name for better readability
         fn_name = getattr(expr.fn, "__name__", str(expr.fn))
@@ -736,6 +781,14 @@ class _InlineExprReprVisitor(_ExprVisitor[str]):
         inner_str = self.visit(expr.expr)
         return f"{inner_str}.alias({expr.name!r})"
 
+    def visit_case(self, expr: "CaseExpr") -> str:
+        """Visit a CASE expression and return it as the ``when`` calls that build it."""
+        clauses = [
+            f"when({self.visit(condition)}, {self.visit(value)})"
+            for condition, value in expr.when_clauses
+        ]
+        return ".".join(clauses + [f"otherwise({self.visit(expr.default)})"])
+
     def visit_udf(self, expr: "UDFExpr") -> str:
         """Visit a UDF expression and return its inline representation."""
         # Get function name for better readability
@@ -812,6 +865,15 @@ class _StructuralFingerprintVisitor(_ExprVisitor[Hashable]):
 
     def visit_alias(self, expr: AliasExpr) -> Hashable:
         return _alias_fingerprint_key(expr, self.visit(expr.expr))
+
+    def visit_case(self, expr: CaseExpr) -> Hashable:
+        return _case_fingerprint_key(
+            tuple(
+                (self.visit(condition), self.visit(value))
+                for condition, value in expr.when_clauses
+            ),
+            self.visit(expr.default),
+        )
 
     def visit_download(self, expr: DownloadExpr) -> Hashable:
         return _download_fingerprint_key(expr)
@@ -904,6 +966,18 @@ class _StructuralFingerprintOccurrenceCollector(_ExprVisitor[Hashable]):
         return self._record(
             expr,
             _alias_fingerprint_key(expr, self._visit_child(expr.expr)),
+        )
+
+    def visit_case(self, expr: CaseExpr) -> Hashable:
+        return self._record(
+            expr,
+            _case_fingerprint_key(
+                tuple(
+                    (self._visit_child(condition), self._visit_child(value))
+                    for condition, value in expr.when_clauses
+                ),
+                self._visit_child(expr.default),
+            ),
         )
 
     def visit_download(self, expr: DownloadExpr) -> Hashable:

@@ -24,6 +24,8 @@ Public API
     unnest
     col
     lit
+    when
+    CaseBuilder
     udf
     pyarrow_udf
     download
@@ -46,6 +48,7 @@ instantiate them directly, but you may encounter them when working with expressi
     LiteralExpr
     BinaryExpr
     UnaryExpr
+    CaseExpr
     UDFExpr
     StarExpr
     UnnestExpr
