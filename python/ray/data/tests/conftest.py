@@ -40,6 +40,9 @@ from ray.util.state import list_actors
 # can override with monkeypatch.setenv. Mirrored in python/ray/data/test.bzl
 # for bazel test targets.
 os.environ.setdefault("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+# Read footers on the actors, as large listings do: almost every test lists few enough
+# files that none would start.
+os.environ.setdefault("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "0")
 
 # One Hypothesis profile for every Ray Data property-based test, defined here so
 # it cannot drift between files: `load_profile` is process-global, so two test

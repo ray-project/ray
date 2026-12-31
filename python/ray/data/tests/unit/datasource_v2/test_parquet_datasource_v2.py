@@ -814,6 +814,7 @@ class _FakeFooterActor:
 
     def __init__(self):
         self.read_footers = self
+        self.__ray_ready__ = Mock()
 
     def remote(self, batch, *, result_batch_size, partition_values):
         return [
@@ -918,6 +919,93 @@ def test_footer_indexer_preserves_listing_order_across_batches(
 
     listed = [str(p) for m in manifests for p in m.paths]
     assert listed == datasource.paths
+
+
+@pytest.mark.parametrize("num_files, starts_actors", [(2, False), (6, True)])
+def test_footer_indexer_reads_inline_until_the_actors_are_up(
+    tmp_path, monkeypatch, fake_footer_actors, num_files, starts_actors
+):
+    import ray
+    from ray.data._internal.datasource_v2.formats.parquet import footer_file_indexer
+
+    actor_class = Mock(wraps=footer_file_indexer.FooterReaderActor)
+    monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", actor_class)
+    actors_up = False
+    monkeypatch.setattr(
+        ray, "wait", lambda refs, **_: (refs, []) if actors_up else ([], refs)
+    )
+    read_by_actors = []
+    read = _FakeFooterActor.remote
+
+    def remote(self, batch, **kwargs):
+        read_by_actors.extend(file.path for file in batch)
+        return read(self, batch, **kwargs)
+
+    monkeypatch.setattr(_FakeFooterActor, "remote", remote)
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "2")
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_BATCH_SIZE", "2")
+    # One batch at a time, so the listing is still going when the actors come up.
+    monkeypatch.setattr(footer_file_indexer, "_MAX_INLINE_IO_CONCURRENCY", 1)
+    for i in range(num_files):
+        _write_parquet(str(tmp_path / f"f{i}.parquet"), pa.table({"a": [i]}))
+    paths = [str(tmp_path / f"f{i}.parquet") for i in range(num_files)]
+    datasource = ParquetDatasourceV2(paths)
+    io_thread_count = pa.io_thread_count()
+
+    manifests = iter(
+        datasource._get_file_indexer().list_files(
+            pa.array(datasource.paths),
+            filesystem=datasource.filesystem,
+            preserve_order=True,
+        )
+    )
+    listed = [next(manifests)]
+    assert actor_class.options.called == starts_actors
+    assert not read_by_actors
+    actors_up = True
+    listed.extend(manifests)
+
+    assert [str(path) for manifest in listed for path in manifest.paths] == paths
+    assert read_by_actors == paths[2:]
+    # The inline reader resizes this pool, and the worker goes on to run other tasks.
+    assert pa.io_thread_count() == io_thread_count
+
+
+@pytest.mark.parametrize(
+    "num_columns, threads", [(2, 32), (500, 16), (1000, 8), (5000, 8)]
+)
+def test_footer_indexer_reads_fewer_wide_footers_at_a_time(num_columns, threads):
+    schema = pa.schema([(f"c{i}", pa.int64()) for i in range(num_columns)])
+    indexer = FooterFileIndexer(ignore_missing_paths=False).with_read_schema(schema)
+
+    assert indexer._inline_io_concurrency() == threads
+
+
+def test_footer_indexer_restores_io_threads_when_the_inline_reader_fails(
+    tmp_path, monkeypatch
+):
+    from ray.data.datatype import DataType
+    from ray.data.expressions import udf
+
+    @udf(return_dtype=DataType.bool())  # pyrefly: ignore[missing-attribute]
+    def keep(column):
+        return column
+
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_MAX_INLINE_FILES", "1")
+    _write_parquet(str(tmp_path / "f.parquet"), pa.table({"a": [1]}))
+    datasource = ParquetDatasourceV2([str(tmp_path)])
+    io_thread_count = pa.io_thread_count()
+
+    manifests = datasource._get_file_indexer().list_files(
+        pa.array(datasource.paths),
+        filesystem=datasource.filesystem,
+        predicate=keep(col("a")),  # pyrefly: ignore[not-callable]
+    )
+    # The reader resizes the pool, then can't lower the UDF to PyArrow.
+    with pytest.raises(TypeError, match="cannot be converted to PyArrow"):
+        list(manifests)
+
+    assert pa.io_thread_count() == io_thread_count
 
 
 def _write_multi_row_group_parquet(path, num_rows: int, row_group_size: int):
