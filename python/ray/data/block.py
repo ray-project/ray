@@ -1054,66 +1054,36 @@ class BlockColumnAccessor:
 
 
 def _get_group_boundaries_sorted_numpy(columns: list[np.ndarray]) -> np.ndarray:
-    # There are 3 categories: general, numerics with NaN, and categorical with None.
-    # We only needed to check the last element for NaNs/None, as they are assumed to
-    # be sorted.
-    general_arrays = []
-    num_arrays_with_nan = []
-    cat_arrays_with_none = []
+    num_rows = len(columns[0])
+    if num_rows == 0:
+        return np.array([], dtype=np.int32)
+    if num_rows == 1:
+        return np.array([0, 1], dtype=int)
+
+    any_diff = None
     for arr in columns:
-        if np.issubdtype(arr.dtype, np.number) and np.isnan(arr[-1]):
-            num_arrays_with_nan.append(arr)
-        elif not np.issubdtype(arr.dtype, np.number) and arr[-1] is None:
-            cat_arrays_with_none.append(arr)
+        prev = arr[:-1]
+        curr = arr[1:]
+        if arr.dtype.kind in "fcmM":
+            # Treat adjacent NaNs/NaTs as one group while separating -inf, +inf, and NaN.
+            is_na = np.isnan(arr)
+            col_diff = (curr != prev) & ~(is_na[:-1] & is_na[1:])
+        elif arr.dtype == object:
+            import pandas as pd
+
+            is_na = pd.isna(arr)
+            if not is_na.any():
+                col_diff = curr != prev
+            else:
+                prev_na, curr_na = is_na[:-1], is_na[1:]
+                col_diff = prev_na != curr_na
+                np.not_equal(curr, prev, out=col_diff, where=~prev_na & ~curr_na)
         else:
-            general_arrays.append(arr)
+            col_diff = curr != prev
 
-    # Compute the difference between each pair of elements. Handle the cases
-    # where neighboring elements are both NaN or None. Output as a list of
-    # boolean arrays.
-    diffs = []
-    if len(general_arrays) > 0:
-        diffs.append(
-            np.vstack([arr[1:] != arr[:-1] for arr in general_arrays]).any(axis=0)
-        )
-    if len(num_arrays_with_nan) > 0:
-        # Two neighboring numeric elements belong to the same group when they are
-        # 1) both finite and equal
-        # or 2) both np.nan
-        diffs.append(
-            np.vstack(
-                [
-                    (arr[1:] != arr[:-1])
-                    & (np.isfinite(arr[1:]) | np.isfinite(arr[:-1]))
-                    for arr in num_arrays_with_nan
-                ]
-            ).any(axis=0)
-        )
-    if len(cat_arrays_with_none) > 0:
-        # Two neighboring str/object elements belong to the same group when they are
-        # 1) both finite and equal
-        # or 2) both None
-        diffs.append(
-            np.vstack(
-                [
-                    (arr[1:] != arr[:-1])
-                    & ~(np.equal(arr[1:], None) & np.equal(arr[:-1], None))
-                    for arr in cat_arrays_with_none
-                ]
-            ).any(axis=0)
-        )
+        if any_diff is None:
+            any_diff = col_diff
+        else:
+            np.logical_or(any_diff, col_diff, out=any_diff)
 
-    # A series of vectorized operations to compute the boundaries:
-    # - column_stack: stack the bool arrays into a single 2D bool array
-    # - any() and nonzero(): find the indices where any of the column diffs are True
-    # - add 1 to get the index of the first element of the next group
-    # - hstack(): include the 0 and last indices to the boundaries
-    boundaries = np.hstack(
-        [
-            [0],
-            (np.column_stack(diffs).any(axis=1).nonzero()[0] + 1),
-            [len(columns[0])],
-        ]
-    ).astype(int)
-
-    return boundaries
+    return np.concatenate(([0], np.flatnonzero(any_diff) + 1, [num_rows]))

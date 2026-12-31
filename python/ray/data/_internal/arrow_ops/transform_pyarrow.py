@@ -228,10 +228,38 @@ def _get_nullable_dtypes() -> Dict["pyarrow.DataType", Any]:
     }
 
 
+def _normalize_signed_zeros(table: "pyarrow.Table") -> "pyarrow.Table":
+    import pyarrow.compute as pac
+
+    for i, field in enumerate(table.schema):
+        val_type = (
+            field.type.value_type
+            if pyarrow.types.is_dictionary(field.type)
+            else field.type
+        )
+        if not pyarrow.types.is_floating(val_type):
+            continue
+        col = table.column(i)
+        # Arrow's add has no halffloat kernel; float32 is lossless.
+        target_type = (
+            pyarrow.float32() if pyarrow.types.is_float16(val_type) else val_type
+        )
+        if target_type != col.type:
+            col = pac.cast(col, target_type)
+        table = table.set_column(
+            i, field.name, pac.add(col, pyarrow.scalar(0.0, type=target_type))
+        )
+    return table
+
+
 def _hash_partition(
     table: "pyarrow.Table",
     num_partitions: int,
 ) -> np.ndarray:
+    # Canonicalize -0.0 to +0.0 before bit-pattern hashing (e.g. pandas < 3.0
+    # hash_pandas_object or halffloat PyArrow scalar hash) so equal zeros land
+    # in the same partition.
+    table = _normalize_signed_zeros(table)
     if _has_unhashable_pandas_types(table.schema):
         # Struct/list/map columns become dicts/lists in pandas, which are
         # unhashable. Use row-by-row hashing on PyArrow scalars instead.
