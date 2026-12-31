@@ -12,7 +12,6 @@ from ray.rllib.env.env_runner import StepFailedRecreateEnvError
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.examples.envs.classes.simple_corridor import SimpleCorridor
 from ray.rllib.examples.envs.classes.ten_step_error_env import TenStepErrorEnv
-from ray.rllib.utils.metrics import NUM_EPISODES
 from ray.tune.registry import ENV_CREATOR, _global_registry
 
 
@@ -244,7 +243,7 @@ class TestSingleAgentEnvRunner(unittest.TestCase):
             # Ignored episodes don't reach the callbacks and metrics.
             self.assertEqual(ended, [eps.id_ for eps in episodes])
             metrics = env_runner.get_metrics()
-            self.assertEqual(metrics[NUM_EPISODES].peek(), num_episodes)
+            self.assertEqual(metrics["num_episodes"].peek(), num_episodes)
 
     def test_sample_with_env_error(self):
         config = (
