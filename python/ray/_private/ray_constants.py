@@ -677,6 +677,11 @@ ENABLE_RAY_CLUSTER = env_bool(
 )
 
 SESSION_LATEST = "session_latest"
+# Name new session dirs `session_<yymmdd>_<HHMMSS>_<ms>_<pid>` instead of
+# `session_<yyyy-mm-dd>_<HH-MM-SS>_<us>_<pid>`. The session dir is part of every
+# Unix socket path, which Linux limits to 107 bytes, so a long temp dir can make
+# the dashboard and other components fail to start. Set to 0 for the old format.
+RAY_ENABLE_SHORT_SESSION_DIR = env_bool("RAY_ENABLE_SHORT_SESSION_DIR", True)
 NUM_PORT_RETRIES = 40
 NUM_REDIS_GET_RETRIES = int(os.environ.get("RAY_NUM_REDIS_GET_RETRIES", "20"))
 
