@@ -38,6 +38,62 @@ if TYPE_CHECKING:
 _WRITE_LANCE_FRAGMENTS_DESCRIPTION = "write lance fragments"
 
 
+class _DefaultInt(int):
+    """Sentinel int subclass for distinguishing omitted vs explicit defaults."""
+
+
+_DEFAULT_MIN_ROWS_PER_FILE: int = _DefaultInt(1024 * 1024)
+DEFAULT_MAX_ROWS_PER_FILE: int = 64 * 1024 * 1024
+
+
+def _validate_optional_positive_int(value: Optional[int], name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _resolve_and_validate_file_sizing_args(
+    *,
+    min_rows_per_file: Optional[int],
+    max_rows_per_file: Optional[int],
+    min_bytes_per_file: Optional[int],
+    max_bytes_per_file: Optional[int],
+) -> Optional[int]:
+    """Validate file/fragment sizing options and resolve ``min_rows_per_file``.
+
+    Preserves the historical ``1024 * 1024`` default when neither
+    ``min_rows_per_file`` nor ``min_bytes_per_file`` is provided, switches to
+    byte-based bundling (``min_rows_per_file=None``) when ``min_bytes_per_file``
+    is set without an explicit ``min_rows_per_file``, honors explicit
+    ``min_rows_per_file=None``, and rejects setting both ``min_bytes_per_file``
+    and an explicit ``min_rows_per_file``.
+    """
+    min_rows_explicit = not isinstance(min_rows_per_file, _DefaultInt)
+
+    _validate_optional_positive_int(min_bytes_per_file, "min_bytes_per_file")
+
+    if (
+        min_bytes_per_file is not None
+        and min_rows_explicit
+        and min_rows_per_file is not None
+    ):
+        raise ValueError("min_bytes_per_file cannot be used with min_rows_per_file")
+
+    if min_bytes_per_file is not None:
+        effective_min_rows_per_file = None
+    elif not min_rows_explicit:
+        effective_min_rows_per_file = int(min_rows_per_file)
+    else:
+        effective_min_rows_per_file = min_rows_per_file
+
+    _validate_optional_positive_int(effective_min_rows_per_file, "min_rows_per_file")
+    _validate_optional_positive_int(max_rows_per_file, "max_rows_per_file")
+    _validate_optional_positive_int(max_bytes_per_file, "max_bytes_per_file")
+
+    return effective_min_rows_per_file
+
+
 def _declare_table_with_fallback(
     namespace, table_id: List[str]
 ) -> Tuple[str, Optional[Dict[str, str]]]:
@@ -136,7 +192,7 @@ def _write_fragment(
     *,
     schema: Optional["pa.Schema"] = None,
     fill_missing_columns: bool = False,
-    max_rows_per_file: int = 64 * 1024 * 1024,
+    max_rows_per_file: Optional[int] = DEFAULT_MAX_ROWS_PER_FILE,
     max_bytes_per_file: Optional[int] = None,
     max_rows_per_group: int = 1024,  # Only useful for v1 writer.
     data_storage_version: Optional[str] = None,
@@ -185,6 +241,8 @@ def _write_fragment(
                     tbl = reorder_columns_by_schema(tbl, schema)
             yield from tbl.to_batches()
 
+    if max_rows_per_file is None:
+        max_rows_per_file = DEFAULT_MAX_ROWS_PER_FILE
     max_bytes_per_file = (
         DEFAULT_MAX_BYTES_PER_FILE if max_bytes_per_file is None else max_bytes_per_file
     )
@@ -423,8 +481,12 @@ class LanceDatasink(_BaseLanceDatasink):
             writes currently support only SaveMode.CREATE. In SaveMode.APPEND, if
             the data provides only a subset of the existing dataset's columns, the
             missing columns are written as null for the newly appended rows.
-        min_rows_per_file: The minimum number of rows per file. Default is 1024 * 1024.
-        max_rows_per_file: The maximum number of rows per file. Default is 64 * 1024 * 1024.
+        min_rows_per_file: The minimum number of rows to bundle per write task.
+            Defaults to 1024 * 1024 when ``min_bytes_per_file`` is not set. Pass
+            ``None`` to disable row-based write bundling. Cannot be combined with
+            ``min_bytes_per_file``.
+        max_rows_per_file: The maximum number of rows per Lance data file.
+            Default is 64 * 1024 * 1024.
         data_storage_version: The version of the data storage format to use. Newer versions are more
             efficient but require newer versions of lance to read. The default is "legacy",
             which will use the legacy v1 version. See the user guide for more details.
@@ -437,6 +499,11 @@ class LanceDatasink(_BaseLanceDatasink):
             When namespace params are provided, only SaveMode.CREATE is currently
             supported.
         *args: Additional positional arguments forwarded to the base class.
+        min_bytes_per_file: The minimum in-memory size, in bytes, of input blocks
+            to bundle per write task. Cannot be combined with an explicit
+            ``min_rows_per_file``.
+        max_bytes_per_file: The soft maximum number of bytes per Lance data file
+            before rolling over to a new fragment. If None, uses Lance's default.
         **kwargs: Additional keyword arguments forwarded to the base class.
     """
 
@@ -447,16 +514,24 @@ class LanceDatasink(_BaseLanceDatasink):
         uri: Optional[str] = None,
         schema: Optional[pa.Schema] = None,
         mode: SaveMode = SaveMode.CREATE,
-        min_rows_per_file: int = 1024 * 1024,
-        max_rows_per_file: int = 64 * 1024 * 1024,
+        min_rows_per_file: Optional[int] = _DEFAULT_MIN_ROWS_PER_FILE,
+        max_rows_per_file: Optional[int] = DEFAULT_MAX_ROWS_PER_FILE,
         data_storage_version: Optional[str] = None,
         storage_options: Optional[Dict[str, Any]] = None,
         table_id: Optional[List[str]] = None,
         namespace_impl: Optional[str] = None,
         namespace_properties: Optional[Dict[str, str]] = None,
         *args: Any,
+        min_bytes_per_file: Optional[int] = None,
+        max_bytes_per_file: Optional[int] = None,
         **kwargs: Any,
     ):
+        effective_min_rows_per_file = _resolve_and_validate_file_sizing_args(
+            min_rows_per_file=min_rows_per_file,
+            max_rows_per_file=max_rows_per_file,
+            min_bytes_per_file=min_bytes_per_file,
+            max_bytes_per_file=max_bytes_per_file,
+        )
         super().__init__(
             uri,
             schema=schema,
@@ -469,8 +544,10 @@ class LanceDatasink(_BaseLanceDatasink):
             **kwargs,
         )
 
-        self.min_rows_per_file = min_rows_per_file
+        self.min_rows_per_file = effective_min_rows_per_file
         self.max_rows_per_file = max_rows_per_file
+        self.min_bytes_per_file = min_bytes_per_file
+        self.max_bytes_per_file = max_bytes_per_file
         self.data_storage_version = data_storage_version
         # if mode is append, read_version is read from existing dataset.
         self.read_version: Optional[int] = None
@@ -488,8 +565,12 @@ class LanceDatasink(_BaseLanceDatasink):
         }
 
     @property
-    def min_rows_per_write(self) -> int:
+    def min_rows_per_write(self) -> Optional[int]:
         return self.min_rows_per_file
+
+    @property
+    def min_bytes_per_write(self) -> Optional[int]:
+        return self.min_bytes_per_file
 
     def get_name(self) -> str:
         return self.NAME
@@ -505,6 +586,7 @@ class LanceDatasink(_BaseLanceDatasink):
             schema=self.schema,
             fill_missing_columns=(self.mode == SaveMode.APPEND),
             max_rows_per_file=self.max_rows_per_file,
+            max_bytes_per_file=self.max_bytes_per_file,
             data_storage_version=self.data_storage_version,
             storage_options=self.storage_options,
             namespace_impl=self._namespace_impl,

@@ -711,6 +711,155 @@ def test_lance_random_filter_split(tmp_path, ray_start_regular_shared):
     assert len(test_ids) == total - int(total * 0.8)
 
 
+def test_write_lance_min_bytes_per_file_coalesces_small_blocks(
+    tmp_path, ray_start_regular_shared
+):
+    path = str(tmp_path / "min_bytes.lance")
+    ds = ray.data.range(100, override_num_blocks=10)
+    block_sizes = [bundle.size_bytes() for bundle in ds.iter_internal_ref_bundles()]
+    assert len(block_sizes) == 10
+    assert len(set(block_sizes)) == 1
+
+    datasink = LanceDatasink(path, min_bytes_per_file=2 * block_sizes[0])
+    assert datasink.min_bytes_per_write == 2 * block_sizes[0]
+    assert datasink.min_rows_per_write is None
+
+    ds.write_lance(path, min_bytes_per_file=2 * block_sizes[0])
+
+    lance_ds = lance.dataset(path)
+    assert lance_ds.count_rows() == 100
+    rows_per_fragment = sorted(frag.count_rows() for frag in lance_ds.get_fragments())
+    assert rows_per_fragment == [20, 20, 20, 20, 20]
+
+
+def test_write_lance_explicit_min_rows_per_file_none(
+    tmp_path, ray_start_regular_shared
+):
+    path = str(tmp_path / "unbundled.lance")
+    datasink = LanceDatasink(path, min_rows_per_file=None)
+    assert datasink.min_rows_per_write is None
+    assert datasink.min_bytes_per_write is None
+
+    ray.data.range(40, override_num_blocks=4).write_lance(path, min_rows_per_file=None)
+
+    lance_ds = lance.dataset(path)
+    assert lance_ds.count_rows() == 40
+    assert len(lance_ds.get_fragments()) == 4
+
+
+@pytest.mark.parametrize(
+    "invalid_kwargs",
+    [
+        {"min_bytes_per_file": 0},
+        {"min_bytes_per_file": -1},
+        {"min_bytes_per_file": True},
+        {"min_bytes_per_file": 1.5},
+        {"min_bytes_per_file": 100, "min_rows_per_file": 10},
+        {"min_bytes_per_file": 100, "min_rows_per_file": 1024 * 1024},
+        {"min_rows_per_file": 0},
+        {"min_rows_per_file": False},
+        {"max_rows_per_file": 0},
+        {"max_bytes_per_file": 0},
+    ],
+)
+def test_write_lance_file_sizing_validation(
+    tmp_path, ray_start_regular_shared, invalid_kwargs
+):
+    path = str(tmp_path / "invalid.lance")
+    with pytest.raises(ValueError):
+        LanceDatasink(path, **invalid_kwargs)
+    with pytest.raises(ValueError):
+        ray.data.range(1).write_lance(path, **invalid_kwargs)
+
+
+def test_write_lance_min_bytes_per_file_allows_explicit_none_min_rows(
+    tmp_path, ray_start_regular_shared
+):
+    # Positional constructor arguments remain backward compatible.
+    pos_sink = LanceDatasink(
+        str(tmp_path / "positional.lance"), None, SaveMode.CREATE, 1024, 2048, "2.1"
+    )
+    assert pos_sink.min_rows_per_file == 1024
+    assert pos_sink.max_rows_per_file == 2048
+    assert pos_sink.data_storage_version == "2.1"
+
+    path = str(tmp_path / "min_bytes_explicit_none.lance")
+    ray.data.range(10, override_num_blocks=2).write_lance(
+        path,
+        min_bytes_per_file=1024,
+        min_rows_per_file=None,
+    )
+    assert lance.dataset(path).count_rows() == 10
+
+
+def test_write_lance_forwards_max_bytes_per_file(
+    tmp_path, monkeypatch, ray_start_regular_shared
+):
+    import lance.fragment
+
+    captured_calls = []
+    real_write_fragments = lance.fragment.write_fragments
+
+    def spy_write_fragments(reader, uri, **kwargs):
+        captured_calls.append({"max_bytes_per_file": kwargs.get("max_bytes_per_file")})
+        return real_write_fragments(reader, uri, **kwargs)
+
+    monkeypatch.setattr(lance.fragment, "write_fragments", spy_write_fragments)
+
+    datasink = LanceDatasink(
+        str(tmp_path / "unit_forwarded.lance"),
+        max_bytes_per_file=2048,
+    )
+    datasink.write(
+        [pa.table({"id": list(range(16)), "payload": [b"x" * 512] * 16})],
+        None,
+    )
+    assert captured_calls == [{"max_bytes_per_file": 2048}]
+
+    # End-to-end write_lance: Lance v2 flushes pages at ~8 MiB boundaries before
+    # checking max_bytes_per_file, so two ~9 MiB incompressible blocks bundled
+    # into one write task roll over into multiple fragments at max_bytes_per_file=4 MiB.
+    e2e_path = str(tmp_path / "e2e_max_bytes.lance")
+    rand_buf = os.urandom(9 * 1024 * 1024 + 64)
+    chunk_len = 256 * 1024
+    blocks = [
+        pa.table(
+            {
+                "id": list(range(i * 36, (i + 1) * 36)),
+                "payload": [
+                    rand_buf[j * chunk_len + i : (j + 1) * chunk_len + i]
+                    for j in range(36)
+                ],
+            }
+        )
+        for i in range(2)
+    ]
+    ray.data.from_blocks(blocks).write_lance(
+        e2e_path,
+        min_rows_per_file=1000,
+        max_bytes_per_file=4 * 1024 * 1024,
+        concurrency=1,
+    )
+    lance_ds = lance.dataset(e2e_path)
+    assert lance_ds.count_rows() == 72
+    assert len(lance_ds.get_fragments()) > 1
+
+
+def test_write_lance_docstring_covers_all_params():
+    import inspect
+    import re
+
+    sig_params = [
+        name
+        for name in inspect.signature(ray.data.Dataset.write_lance).parameters
+        if name != "self"
+    ]
+    doc = ray.data.Dataset.write_lance.__doc__ or ""
+    documented = set(re.findall(r"^\s+([A-Za-z_]\w*)\s*:", doc, flags=re.M))
+    missing = [p for p in sig_params if p not in documented]
+    assert not missing, f"Undocumented write_lance parameters: {missing}"
+
+
 if __name__ == "__main__":
     import sys
 
