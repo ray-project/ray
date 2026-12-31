@@ -3,9 +3,9 @@
 ``test_grpc_facade.py`` speaks the wire contract through the vendored stubs;
 these tests run an unmodified ``modal`` client against the facade instead, on
 the same fake resolver and runtime as the REST tests, so a mismatch between
-the vendored contract and the SDK shows up here. They also cover importing
-the facade and the SDK in one process. Skipped when ``modal`` is not
-installed (it is not in the default CI image).
+the vendored contract and the SDK shows up here, in each host mode. They
+also cover importing the facade and the SDK in one process. Skipped when
+``modal`` is not installed (it is not in the default CI image).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from typing import Any, Iterator, Tuple
+from typing import Any, Callable, Iterator, Tuple
 
 import grpc
 import pytest
@@ -21,7 +21,6 @@ import pytest
 from ray.experimental.sandbox.http import grpc_facade
 from ray.experimental.sandbox.http.tests.conftest import (
     FakeExecResult,
-    FakeResolver,
     FakeSandboxRuntime,
 )
 
@@ -43,7 +42,6 @@ pytestmark = pytest.mark.skipif(
     not _HAVE_MODAL, reason="modal is not installed (optional; absent in CI)"
 )
 
-_next_port = iter(range(50961, 50991))
 _IMAGE = "python:3.12-slim"
 
 
@@ -55,28 +53,34 @@ class _FacadeThread:
     must be on localhost.
     """
 
-    def __init__(self, resolver: FakeResolver, port: int) -> None:
-        self._resolver = resolver
-        self._port = port
+    def __init__(self, hosting: Callable[[], Any]) -> None:
+        self._hosting = hosting
+        self.url: str
         self._loop = asyncio.new_event_loop()
         self._server: Any = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._started = threading.Event()
+        # The fakes behind the facade, made on its loop.
+        self.fakes: Any = None
 
     def _run(self) -> None:
         asyncio.set_event_loop(self._loop)
-        facade = grpc_facade.RaySandboxFacade(
-            handle_resolver=self._resolver,
-            advertise_url=f"http://127.0.0.1:{self._port}",
-        )
-        self._loop.run_until_complete(self._start(facade))
+        self._loop.run_until_complete(self._start())
         self._started.set()
         self._loop.run_forever()
 
-    async def _start(self, facade: Any) -> None:
+    async def _start(self) -> None:
+        self.fakes = self._hosting()
         self._server = grpc.aio.server(options=grpc_facade._SERVER_OPTIONS)
+        # Bind first so the SDK and the command router use the same free port.
+        port = self._server.add_insecure_port("127.0.0.1:0")
+        self.url = f"http://127.0.0.1:{port}"
+        facade = grpc_facade.RaySandboxFacade(
+            self.fakes.settings,
+            handle_resolver=self.fakes.resolver,
+            advertise_url=self.url,
+        )
         grpc_facade.add_servicers_to_server(facade, self._server)
-        self._server.add_insecure_port(f"127.0.0.1:{self._port}")
         await self._server.start()
 
     def __enter__(self) -> "_FacadeThread":
@@ -99,14 +103,13 @@ def _original_sandbox_api(monkeypatch) -> None:
 
 
 @pytest.fixture
-def facade(monkeypatch) -> Iterator[Tuple[FakeResolver, Any]]:
-    port = next(_next_port)
-    resolver = FakeResolver()
-    # The SDK reads its server URL from the environment when a client opens.
-    monkeypatch.setenv("MODAL_SERVER_URL", f"http://127.0.0.1:{port}")
-    with _FacadeThread(resolver, port):
+def facade(hosting, monkeypatch) -> Iterator[Tuple[Any, Any]]:
+    """The fakes behind a facade, and an SDK client of it."""
+    with _FacadeThread(hosting) as server:
+        # The SDK reads its server URL when a client opens.
+        monkeypatch.setenv("MODAL_SERVER_URL", server.url)
         client = modal.Client.from_credentials("ak-test", "as-test")
-        yield resolver, client
+        yield server.fakes, client
 
 
 def _create(client: Any, **kwargs: Any) -> Any:
@@ -120,18 +123,14 @@ def _create(client: Any, **kwargs: Any) -> Any:
     )
 
 
-def _host(resolver: FakeResolver, sandbox: Any) -> Any:
-    return resolver.handles[sandbox.object_id].host
-
-
-def test_create_exec_and_terminate(facade) -> None:
-    resolver, client = facade
+def test_create_exec_and_terminate(facade, host_mode) -> None:
+    fakes, client = facade
     runtime = FakeSandboxRuntime()
     runtime.exec_results = [
         FakeExecResult(stdout="hello\n"),
         FakeExecResult(exit_code=3, stderr="boom\n"),
     ]
-    resolver.next_runtime = runtime
+    fakes.next_runtime = runtime
 
     sandbox = _create(client, cpu=0.5, memory=512)
     process = sandbox.exec("echo", "hello")
@@ -146,9 +145,13 @@ def test_create_exec_and_terminate(facade) -> None:
         ["sh", "-c", "exit 3"],
     ]
     assert runtime.create_calls[0]["image"] == _IMAGE
-    (options,) = resolver.create_options
-    assert options["num_cpus"] == 0.5
-    assert options["memory"] == 512 * 1024 * 1024
+    if host_mode == "node":
+        (group,) = fakes.groups
+        assert group.shape == {"CPU": 0.5, "memory": 512 * 1024 * 1024}
+    else:
+        (options,) = fakes.create_options
+        assert options["num_cpus"] == 0.5
+        assert options["memory"] == 512 * 1024 * 1024
 
     sandbox.terminate()
     assert runtime.deleted == [runtime.instance_id]
@@ -156,10 +159,10 @@ def test_create_exec_and_terminate(facade) -> None:
 
 
 def test_filesystem_roundtrip(facade) -> None:
-    resolver, client = facade
+    fakes, client = facade
     runtime = FakeSandboxRuntime()
     runtime.readable_files["/work/in.txt"] = b"from the sandbox"
-    resolver.next_runtime = runtime
+    fakes.next_runtime = runtime
 
     sandbox = _create(client)
     sandbox.filesystem.write_bytes(b"\x00payload\xff", "/work/data.bin")
@@ -171,28 +174,28 @@ def test_filesystem_roundtrip(facade) -> None:
 
 
 def test_reading_a_file_over_max_file_bytes_is_typed(facade) -> None:
-    resolver, client = facade
+    fakes, client = facade
     runtime = FakeSandboxRuntime()
     runtime.readable_files["/work/big.bin"] = b"12345"
-    resolver.next_runtime = runtime
+    fakes.next_runtime = runtime
 
     sandbox = _create(client)
-    _host(resolver, sandbox)._max_file_bytes = 4
+    fakes.sandbox(sandbox.object_id)._max_file_bytes = 4
     with pytest.raises(SandboxFilesystemFileTooLargeError):
         sandbox.filesystem.read_bytes("/work/big.bin")
     sandbox.terminate()
 
 
 def test_network_policies_map_onto_the_runtime(facade) -> None:
-    resolver, client = facade
+    fakes, client = facade
 
     blocked = _create(client, block_network=True)
     open_egress = _create(client)
     allowlisted = _create(client, outbound_cidr_allowlist=["1.1.1.1/32"])
-    assert _host(resolver, blocked)._spec["network"] == "none"
-    open_spec = _host(resolver, open_egress)._spec
+    assert fakes.sandbox(blocked.object_id)._spec["network"] == "none"
+    open_spec = fakes.sandbox(open_egress.object_id)._spec
     assert (open_spec["network"], open_spec["cidr_allowlist"]) == ("public", None)
-    allow_spec = _host(resolver, allowlisted)._spec
+    allow_spec = fakes.sandbox(allowlisted.object_id)._spec
     assert (allow_spec["network"], allow_spec["cidr_allowlist"]) == (
         "public",
         ["1.1.1.1/32"],
@@ -205,9 +208,9 @@ def test_network_policies_map_onto_the_runtime(facade) -> None:
 
 
 def test_runtime_network_policy_updates(facade) -> None:
-    resolver, client = facade
+    fakes, client = facade
     runtime = FakeSandboxRuntime()
-    resolver.next_runtime = runtime
+    fakes.next_runtime = runtime
 
     allowlisted = _create(client, outbound_cidr_allowlist=["1.1.1.1/32"])
     allowlisted._experimental_set_outbound_network_policy(
@@ -222,7 +225,7 @@ def test_runtime_network_policy_updates(facade) -> None:
     # Every public sandbox has a ruleset, so one created with open egress can
     # be narrowed later.
     open_runtime = FakeSandboxRuntime()
-    resolver.next_runtime = open_runtime
+    fakes.next_runtime = open_runtime
     open_egress = _create(client)
     open_egress._experimental_set_outbound_network_policy(
         outbound_cidr_allowlist=["1.1.1.1/32"]
@@ -242,25 +245,22 @@ _TOKEN = "facade-sdk-token"
 
 
 @pytest.fixture
-def token_facade(monkeypatch) -> Iterator[Tuple[FakeResolver, str]]:
-    """A facade that requires a token; yields its resolver and server URL."""
-    port = next(_next_port)
-    url = f"http://127.0.0.1:{port}"
-    resolver = FakeResolver()
+def token_facade(hosting, monkeypatch) -> Iterator[Tuple[Any, str]]:
+    """A facade that requires a token; yields its fakes and server URL."""
     monkeypatch.setenv("RAY_SANDBOX_API_TOKEN", _TOKEN)
-    monkeypatch.setenv("MODAL_SERVER_URL", url)
-    with _FacadeThread(resolver, port):
-        yield resolver, url
+    with _FacadeThread(hosting) as server:
+        monkeypatch.setenv("MODAL_SERVER_URL", server.url)
+        yield server.fakes, server.url
 
 
 def test_token_secret_authenticates_both_planes(token_facade) -> None:
     """The SDK's token secret opens the control plane, and the command
     router accepts the credential the facade hands out for it."""
-    resolver, _ = token_facade
+    fakes, _ = token_facade
     runtime = FakeSandboxRuntime()
     runtime.exec_results = [FakeExecResult(stdout="hello\n")]
     runtime.readable_files["/work/in.txt"] = b"from the sandbox"
-    resolver.next_runtime = runtime
+    fakes.next_runtime = runtime
 
     sandbox = _create(modal.Client.from_credentials("ak-test", _TOKEN))
     process = sandbox.exec("echo", "hello")
@@ -274,14 +274,14 @@ def test_token_secret_authenticates_both_planes(token_facade) -> None:
 
 
 def test_wrong_or_missing_token_is_rejected(token_facade) -> None:
-    resolver, url = token_facade
+    fakes, url = token_facade
     with pytest.raises(AuthError):
         _create(modal.Client.from_credentials("ak-test", "wrong"))
     # The SDK's anonymous client sends no credentials at all.
     with modal.Client.anonymous(url) as client:
         with pytest.raises(AuthError):
             _create(client)
-    assert resolver.create_options == []
+    assert fakes.sandbox_ids() == []
 
 
 def test_bearer_header_authenticates(token_facade, monkeypatch) -> None:

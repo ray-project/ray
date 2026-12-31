@@ -1,7 +1,10 @@
 """Wire-level tests for the gRPC facade.
 
 The facade is driven over gRPC with the vendored client stubs against the
-same fake resolver and runtime seams the REST app tests use.
+same fake resolver and runtime seams the REST app tests use. Tests that take
+``hosting`` run once per host mode: over ``FakeResolver``, and over a real
+node-mode resolver whose node hosts run on the test's event loop
+(``FakeNodeCluster``).
 """
 
 from __future__ import annotations
@@ -14,13 +17,15 @@ import os
 import sys
 import threading
 import types
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import grpc
 import pytest
 from google.protobuf import empty_pb2
 from grpc import StatusCode
 
+from ray.exceptions import ActorDiedError, ActorUnavailableError, GetTimeoutError
 from ray.experimental.sandbox.http import grpc_facade
 from ray.experimental.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
@@ -36,15 +41,17 @@ from ray.experimental.sandbox.http.grpc_facade import (
     _FS_TOOLS_PATH,
     RaySandboxFacade,
 )
+from ray.experimental.sandbox.http.resolver import (
+    _HOSTED_ID,
+    _hosted_sandbox_id,
+    _NoRoomError,
+)
 from ray.experimental.sandbox.http.tests.conftest import (
     FakeExecResult,
+    FakeNodeCluster,
     FakeResolver,
     FakeSandboxRuntime,
 )
-
-# Each test gets its own port so a leftover HTTP/2 connection from a prior test
-# can never bleed into the next one.
-_next_port = iter(range(50857, 50957))
 
 _TOKEN = "facade-test-token"
 # The token as the client SDK presents it on the control plane (its token
@@ -53,30 +60,22 @@ _SECRET = {"x-modal-token-secret": _TOKEN}
 _BEARER = {"authorization": f"Bearer {_TOKEN}"}
 
 
-class _Facade:
-    """Run the facade on a local ``grpc.aio`` server for the test."""
-
-    def __init__(self, resolver: FakeResolver, port: int, settings: Any = None) -> None:
-        self._resolver = resolver
-        self._port = port
-        self._settings = settings
-        self._server: Any = None
-        self.servicer: Optional[RaySandboxFacade] = None
-
-    async def __aenter__(self) -> "_Facade":
-        self.servicer = RaySandboxFacade(
-            self._settings,
-            handle_resolver=self._resolver,
-            advertise_url=f"http://127.0.0.1:{self._port}",
-        )
-        self._server = grpc.aio.server(options=grpc_facade._SERVER_OPTIONS)
-        grpc_facade.add_servicers_to_server(self.servicer, self._server)
-        self._server.add_insecure_port(f"127.0.0.1:{self._port}")
-        await self._server.start()
-        return self
-
-    async def __aexit__(self, *exc_info: Any) -> None:
-        await self._server.stop(None)
+@asynccontextmanager
+async def _facade(resolver: Any, settings: Any = None) -> AsyncIterator[int]:
+    """Bind an ephemeral port and keep it for the lifetime of the test server."""
+    server = grpc.aio.server(options=grpc_facade._SERVER_OPTIONS)
+    port = server.add_insecure_port("127.0.0.1:0")
+    servicer = RaySandboxFacade(
+        settings,
+        handle_resolver=resolver,
+        advertise_url=f"http://127.0.0.1:{port}",
+    )
+    grpc_facade.add_servicers_to_server(servicer, server)
+    await server.start()
+    try:
+        yield port
+    finally:
+        await server.stop(None)
 
 
 class _Present:
@@ -123,13 +122,15 @@ async def _replies(call: Any) -> List[Any]:
 
 async def _make_sandbox(
     control: ModalClientStub,
-    name: str = "test-session",
+    name: str = "",
     app_name: str = "facade-test",
     **definition: Any,
 ) -> str:
     """Drive the create handshake the client SDK performs, over the wire.
 
     ``definition`` overrides fields of the ``Sandbox`` definition message.
+    With no ``name`` the sandbox is unnamed, which a facade with
+    ``host_mode="node"`` hosts on a node host.
     """
     app = await control.AppGetOrCreate(api_pb2.AppGetOrCreateRequest(app_name=app_name))
     image = await control.ImageGetOrCreate(
@@ -143,18 +144,18 @@ async def _make_sandbox(
             env_dict={"STARTUP": "env"},
         )
     )
+    fields: Dict[str, Any] = {
+        "entrypoint_args": ["sh", "-c", "sleep infinity"],
+        "image_id": image.image_id,
+        "secret_ids": [secret.secret_id],
+        "timeout_secs": 3600,
+        "name": name,
+        "resources": api_pb2.Resources(milli_cpu=2000, memory_mb=1024),
+        **definition,
+    }
     created = await control.SandboxCreate(
         api_pb2.SandboxCreateRequest(
-            app_id=app.app_id,
-            definition=api_pb2.Sandbox(
-                entrypoint_args=["sh", "-c", "sleep infinity"],
-                image_id=image.image_id,
-                secret_ids=[secret.secret_id],
-                timeout_secs=3600,
-                name=name,
-                resources=api_pb2.Resources(milli_cpu=2000, memory_mb=1024),
-                **definition,
-            ),
+            app_id=app.app_id, definition=api_pb2.Sandbox(**fields)
         )
     )
     return created.sandbox_id
@@ -217,16 +218,15 @@ def test_wire_paths_match_contract() -> None:
     assert not routed("/ray_sandbox_facade.modal.client.ModalClient/SandboxCreate")
 
 
-def test_full_sandbox_lifecycle(tmp_path) -> None:
+def test_full_sandbox_lifecycle(hosting, host_mode) -> None:
     """Create → exec → filesystem round-trip → terminate over the wire."""
-    port = next(_next_port)
 
     async def scenario() -> dict:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
         runtime.readable_files["/tmp/data.bin"] = b"binary \x00\xff payload"
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -303,7 +303,7 @@ def test_full_sandbox_lifecycle(tmp_path) -> None:
                     "write_code": write_code.code,
                     "downloaded": downloaded,
                     "deleted": bool(runtime.deleted),
-                    "actor_killed": bool(resolver.killed),
+                    "actor_killed": fakes.killed == [sandbox_id],
                 }
             finally:
                 await channel.close()
@@ -311,6 +311,8 @@ def test_full_sandbox_lifecycle(tmp_path) -> None:
     result = asyncio.run(scenario())
     assert result["sandbox_id"].startswith("sb-")
     assert len(result["sandbox_id"]) == len("sb-") + 22  # V1 id shape
+    hosted = _HOSTED_ID.fullmatch(result["sandbox_id"]) is not None
+    assert hosted == (host_mode == "node")
     assert result["stdout"] == b"out"
     assert result["code"] == 3
     assert result["exec_call"]["command"] == ["bash", "-c", "cmd"]
@@ -323,13 +325,12 @@ def test_full_sandbox_lifecycle(tmp_path) -> None:
     assert result["actor_killed"]
 
 
-def test_named_create_is_idempotent() -> None:
+def test_named_create_is_idempotent(hosting) -> None:
     """Two creates under one sandbox name converge on one sandbox."""
-    port = next(_next_port)
 
     async def scenario() -> Tuple[str, str]:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 first = await _make_sandbox(control, name="same-name")
@@ -342,13 +343,12 @@ def test_named_create_is_idempotent() -> None:
     assert first_id == second_id
 
 
-def test_named_sandboxes_are_scoped_to_app() -> None:
+def test_named_sandboxes_are_scoped_to_app(hosting) -> None:
     """The same sandbox name under two apps yields two sandboxes."""
-    port = next(_next_port)
 
     async def scenario() -> Tuple[str, str]:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 first = await _make_sandbox(control, name="shared", app_name="app-a")
@@ -408,7 +408,6 @@ def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
     """The SDK sleeps half a second after each empty answer, so the call is
     held while the sandbox boots and answers once it runs, rather than on
     each step of the boot."""
-    port = next(_next_port)
 
     async def scenario() -> Tuple[List[Tuple], List[Tuple], str, str]:
         resolver = FakeResolver()
@@ -416,7 +415,7 @@ def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
         runtime.pull_gate = threading.Event()
         runtime.create_gate = threading.Event()
         resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        async with _facade(resolver) as port:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -458,14 +457,13 @@ def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) 
     # Far past the bound on the call below, so the answer can only be the
     # host's own at the end of its hold, not the facade giving up on the host.
     monkeypatch.setattr(grpc_facade, "_TASK_ID_GRACE_SECONDS", 60.0)
-    port = next(_next_port)
 
     async def scenario() -> Tuple[str, List[Tuple]]:
         resolver = FakeResolver()
         runtime = FakeSandboxRuntime()
         runtime.create_gate = threading.Event()
         resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        async with _facade(resolver) as port:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -493,7 +491,6 @@ def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
     """A caller whose deadline is shorter than the hold gets the empty task
     id it polls on rather than DEADLINE_EXCEEDED, whether the sandbox is
     still booting or its host has not answered."""
-    port = next(_next_port)
     deadline = 3.0
 
     async def scenario() -> Tuple[List[Tuple], List[str]]:
@@ -506,7 +503,7 @@ def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
             remote=lambda **kwargs: asyncio.get_running_loop().create_future()
         )
         resolver.handles["sb-stalled0001"] = types.SimpleNamespace(describe=never)
-        async with _Facade(resolver, port):
+        async with _facade(resolver) as port:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -535,37 +532,244 @@ def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
     assert hold == pytest.approx(deadline / 3, abs=0.2)
 
 
-def test_named_create_replaces_dead_actor() -> None:
-    """A named create whose actor died kills it and boots a fresh sandbox."""
-    port = next(_next_port)
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        # A create that waited for a node with room and found none: the
+        # client SDK retries, so a cluster that is adding nodes keeps seeing
+        # the demand.
+        (_NoRoomError("full"), StatusCode.UNAVAILABLE),
+        # A node host's failures, as for any call on a sandbox's host.
+        (ActorUnavailableError("restarting", None), StatusCode.UNAVAILABLE),
+        (ActorDiedError(), StatusCode.NOT_FOUND),
+        # Anything else is unexpected, as a sandbox actor's create failing is.
+        (GetTimeoutError("the GCS is slow"), StatusCode.UNKNOWN),
+    ],
+)
+def test_create_failures_map_to_statuses(error: Exception, code: Any) -> None:
+    class _FailingResolver(FakeResolver):
+        async def acreate(self, *args: Any, **kwargs: Any) -> Any:
+            raise error
 
-    async def scenario() -> Tuple[str, str, List[str], bool]:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+    async def scenario() -> Any:
+        async with _facade(_FailingResolver()) as port:
             channel, control, _ = _channel(port)
             try:
-                first = await _make_sandbox(control, name="same-name")
-                dead = _DeadHandle()
-                resolver.handles[first] = dead
-                second = await _make_sandbox(control, name="same-name")
-                return first, second, resolver.killed, resolver.handles[second] is dead
+                with pytest.raises(grpc.aio.AioRpcError) as failed:
+                    await _make_sandbox(control)
+                return failed.value.code()
             finally:
                 await channel.close()
 
-    first_id, second_id, killed, still_dead = asyncio.run(scenario())
+    assert asyncio.run(scenario()) == code
+
+
+def test_a_sandbox_its_node_host_lacks_is_not_found(monkeypatch) -> None:
+    """A hosted id resolves while its node's host lives, even when that host
+    never had the sandbox or has released it. GetTaskId, an exec start and a
+    network-access update then answer NOT_FOUND, as for a sandbox actor that
+    no longer exists, and a wait reports the sandbox terminated."""
+
+    async def answers(control: Any, router: Any, sandbox_id: str) -> Any:
+        codes = []
+        for call in (
+            lambda: control.SandboxGetTaskId(
+                api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+            ),
+            lambda: router.TaskExecStart(
+                sr_pb2.TaskExecStartRequest(
+                    task_id=sandbox_id, exec_id="ex", command_args=["true"]
+                )
+            ),
+            lambda: router.TaskSetNetworkAccess(
+                sr_pb2.TaskSetNetworkAccessRequest(
+                    task_id=sandbox_id, network_access=_allowlist("10.0.0.0/8")
+                )
+            ),
+        ):
+            with pytest.raises(grpc.aio.AioRpcError) as failed:
+                await call()
+            codes.append(failed.value.code())
+        wait = await control.SandboxWait(
+            api_pb2.SandboxWaitRequest(sandbox_id=sandbox_id, timeout=0)
+        )
+        return codes, wait.result.status
+
+    async def scenario() -> List[Any]:
+        cluster = FakeNodeCluster(monkeypatch)
+        async with _facade(cluster.resolver, cluster.settings) as port:
+            channel, control, router = _channel(port)
+            try:
+                released = await _make_sandbox(control)
+                await control.SandboxTerminate(
+                    api_pb2.SandboxTerminateRequest(sandbox_id=released)
+                )
+                never_placed = _hosted_sandbox_id(cluster.nodes[0])
+                return [
+                    await answers(control, router, sandbox_id)
+                    for sandbox_id in (released, never_placed)
+                ]
+            finally:
+                await channel.close()
+
+    terminated = api_pb2.GenericResult.GENERIC_STATUS_TERMINATED
+    assert asyncio.run(scenario()) == [([StatusCode.NOT_FOUND] * 3, terminated)] * 2
+
+
+def test_a_hosted_sandbox_that_ends_leaves_its_host_running(monkeypatch) -> None:
+    """A hosted sandbox that is terminated, or reaches its TTL, frees its
+    reservation and leaves its node's host, which runs on with the node's
+    other sandboxes."""
+
+    async def scenario() -> Dict[str, Any]:
+        cluster = FakeNodeCluster(monkeypatch)
+        async with _facade(cluster.resolver, cluster.settings) as port:
+            channel, control, router = _channel(port)
+            try:
+                kept = await _make_sandbox(control)
+                expired = await _make_sandbox(control, timeout_secs=1)
+                terminated = await _make_sandbox(control)
+                for sandbox_id in (kept, expired, terminated):
+                    await _wait_running(control, sandbox_id)
+                (host,) = cluster.hosts.values()
+                groups = dict(host.actor._reservations)
+                await control.SandboxTerminate(
+                    api_pb2.SandboxTerminateRequest(sandbox_id=terminated)
+                )
+                waited = await control.SandboxWait(
+                    api_pb2.SandboxWaitRequest(sandbox_id=expired, timeout=10)
+                )
+                await router.TaskExecStart(
+                    sr_pb2.TaskExecStartRequest(
+                        task_id=kept, exec_id="ex", command_args=["true"]
+                    )
+                )
+                code = await router.TaskExecWait(
+                    sr_pb2.TaskExecWaitRequest(task_id=kept, exec_id="ex")
+                )
+                # The host removes placement groups in the background.
+                await asyncio.gather(*list(host.actor._background))
+                return {
+                    "expired": waited.result.status,
+                    "exec_code": code.code,
+                    "hosts": list(cluster.hosts.values()) == [host],
+                    "hosted": list(host.actor._sandboxes) == [kept],
+                    "reserved": cluster.groups == [groups[kept]],
+                    "freed": cluster.removed == [groups[terminated], groups[expired]],
+                    # Only the terminate goes through the facade's kill.
+                    "killed": cluster.killed == [terminated],
+                }
+            finally:
+                await channel.close()
+
+    assert asyncio.run(scenario()) == {
+        "expired": api_pb2.GenericResult.GENERIC_STATUS_TERMINATED,
+        "exec_code": 0,
+        "hosts": True,
+        "hosted": True,
+        "reserved": True,
+        "freed": True,
+        "killed": True,
+    }
+
+
+def test_a_replica_follows_a_node_host_that_restarted(monkeypatch) -> None:
+    """A replica whose cached host for a node has died reaches the node's
+    next host, which another replica started: the sandboxes there are
+    served, and one that was on the dead host reads as terminated."""
+
+    async def scenario() -> Tuple[int, int, int]:
+        cluster = FakeNodeCluster(monkeypatch)
+        async with _facade(cluster.resolver, cluster.settings) as port_a, _facade(
+            cluster.add_resolver(), cluster.settings
+        ) as port_b:
+            channel_a, control_a, _ = _channel(port_a)
+            channel_b, control_b, router_b = _channel(port_b)
+            try:
+                lost = await _make_sandbox(control_a)
+                # Replica B now has the node's host cached.
+                await _wait_running(control_b, lost)
+                (node_id,) = cluster.hosts
+                cluster.kill_host(node_id)
+                # Replica A finds its cached host dead and starts another.
+                moved = await _make_sandbox(control_a)
+                await _wait_running(control_b, moved)
+                await router_b.TaskExecStart(
+                    sr_pb2.TaskExecStartRequest(
+                        task_id=moved, exec_id="ex", command_args=["true"]
+                    )
+                )
+                code = await router_b.TaskExecWait(
+                    sr_pb2.TaskExecWaitRequest(task_id=moved, exec_id="ex")
+                )
+                waited = await control_b.SandboxWait(
+                    api_pb2.SandboxWaitRequest(sandbox_id=lost, timeout=0)
+                )
+                return len(cluster.hosts), code.code, waited.result.status
+            finally:
+                await channel_a.close()
+                await channel_b.close()
+
+    assert asyncio.run(scenario()) == (
+        1,
+        0,
+        api_pb2.GenericResult.GENERIC_STATUS_TERMINATED,
+    )
+
+
+def test_a_hosted_create_no_node_has_room_for_is_unavailable(monkeypatch) -> None:
+    """A create whose reservation no node places before the scheduling grace
+    answers UNAVAILABLE and leaves no reservation and no sandbox behind."""
+
+    async def scenario() -> Tuple[Any, List[Any], List[str]]:
+        cluster = FakeNodeCluster(monkeypatch, scheduling_grace_seconds=0.2)
+        cluster.placement = lambda shape, node_id: None
+        async with _facade(cluster.resolver, cluster.settings) as port:
+            channel, control, _ = _channel(port)
+            try:
+                with pytest.raises(grpc.aio.AioRpcError) as failed:
+                    await _make_sandbox(control)
+                # The RPC deadline can fire just before the host deadline.
+                # FakeActor shields the reservation call from cancellation.
+                # Let it release the group before checking for leaks.
+                calls = [
+                    task for host in cluster.hosts.values() for task in host._calls
+                ]
+                await asyncio.wait_for(asyncio.gather(*calls), timeout=5)
+                return failed.value.code(), cluster.groups, cluster.sandbox_ids()
+            finally:
+                await channel.close()
+
+    assert asyncio.run(scenario()) == (StatusCode.UNAVAILABLE, [], [])
+
+
+def test_named_create_replaces_dead_actor(hosting) -> None:
+    """A named create whose actor died kills it and boots a fresh sandbox."""
+
+    async def scenario() -> Tuple[str, str, List[str]]:
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
+            channel, control, _ = _channel(port)
+            try:
+                first = await _make_sandbox(control, name="same-name")
+                fakes.inject(first, _DeadHandle())
+                second = await _make_sandbox(control, name="same-name")
+                await _wait_running(control, second)
+                return first, second, fakes.killed
+            finally:
+                await channel.close()
+
+    first_id, second_id, killed = asyncio.run(scenario())
     assert first_id == second_id
     assert killed == [first_id]
-    assert not still_dead
 
 
-def test_wait_with_zero_timeout_polls() -> None:
+def test_wait_with_zero_timeout_polls(hosting) -> None:
     """``timeout=0`` is the SDK's poll(): return at once with no result."""
-    port = next(_next_port)
 
     async def scenario() -> Tuple[int, float]:
-        resolver = FakeResolver()
-        resolver.next_runtime = FakeSandboxRuntime()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -583,10 +787,9 @@ def test_wait_with_zero_timeout_polls() -> None:
     assert elapsed < 1.0
 
 
-def test_wait_with_zero_timeout_returns_while_actor_is_unscheduled() -> None:
+def test_wait_with_zero_timeout_returns_while_actor_is_unscheduled(hosting) -> None:
     """A poll must not sit out the scheduling grace on an actor that has not
     been placed yet: it reports "still running" within the poll grace."""
-    port = next(_next_port)
 
     class _StalledHandle:
         def __getattr__(self, name: str):
@@ -597,9 +800,9 @@ def test_wait_with_zero_timeout_returns_while_actor_is_unscheduled() -> None:
             return _Method()
 
     async def scenario() -> Tuple[int, float]:
-        resolver = FakeResolver()
-        resolver.handles["sb-stalled0001"] = _StalledHandle()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        fakes.inject("sb-stalled0001", _StalledHandle())
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 started = asyncio.get_running_loop().time()
@@ -615,16 +818,15 @@ def test_wait_with_zero_timeout_returns_while_actor_is_unscheduled() -> None:
     assert elapsed < grpc_facade._POLL_GRACE_SECONDS + 1.0
 
 
-def test_exec_start_retry_does_not_rerun_the_command() -> None:
+def test_exec_start_retry_does_not_rerun_the_command(hosting) -> None:
     """The SDK retries TaskExecStart on UNAVAILABLE; a retry that reaches the
     facade after the first start took effect must not run the command twice."""
-    port = next(_next_port)
 
     async def scenario() -> int:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -647,18 +849,19 @@ def test_exec_start_retry_does_not_rerun_the_command() -> None:
     assert asyncio.run(scenario()) == 1
 
 
-def test_any_replica_serves_any_exec_call() -> None:
+def test_any_replica_serves_any_exec_call(hosting) -> None:
     """Two facade replicas share no state, yet a command and a file write
     started through one are retried, fed, read and waited on through the
     other."""
-    port_a, port_b = next(_next_port), next(_next_port)
 
     async def scenario() -> Dict[str, Any]:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
-        resolver.next_runtime = runtime
+        fakes.next_runtime = runtime
         runtime.exec_results.append(FakeExecResult(exit_code=3, stdout="out"))
-        async with _Facade(resolver, port_a), _Facade(resolver, port_b):
+        async with _facade(fakes.resolver, fakes.settings) as port_a, _facade(
+            fakes.add_resolver(), fakes.settings
+        ) as port_b:
             channel_a, control, router_a = _channel(port_a)
             channel_b, _, router_b = _channel(port_b)
             try:
@@ -720,23 +923,22 @@ def test_any_replica_serves_any_exec_call() -> None:
     }
 
 
-def test_exec_start_retry_joins_an_in_flight_start(monkeypatch) -> None:
+def test_exec_start_retry_joins_an_in_flight_start(hosting, monkeypatch) -> None:
     """A start whose actor call outlives the scheduling grace answers
     UNAVAILABLE; the SDK's retry reaches the host again, which joins it to
     the first start by exec id rather than run the command a second time,
     and is acknowledged once the first start lands."""
-    port = next(_next_port)
 
     async def scenario() -> Tuple[int, int]:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
                 await _wait_running(control, sandbox_id)
-                host = resolver.get(sandbox_id).host
+                host = fakes.sandbox(sandbox_id)
                 gate = asyncio.Event()
                 starts = 0
                 real_start = host.start_exec
@@ -774,23 +976,23 @@ def test_exec_start_retry_joins_an_in_flight_start(monkeypatch) -> None:
     assert asyncio.run(scenario()) == (2, 1)
 
 
-def test_a_start_that_fails_after_the_client_left_is_retrieved(monkeypatch) -> None:
+def test_a_start_that_fails_after_the_client_left_is_retrieved(
+    hosting, monkeypatch
+) -> None:
     """A start that fails after TaskExecStart stopped waiting (UNAVAILABLE)
     has its exception retrieved, not logged as never retrieved."""
-    port = next(_next_port)
     unretrieved = []
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
         loop.set_exception_handler(lambda _, ctx: unretrieved.append(ctx))
-        resolver = FakeResolver()
-        resolver.next_runtime = FakeSandboxRuntime()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
                 await _wait_running(control, sandbox_id)
-                host = resolver.get(sandbox_id).host
+                host = fakes.sandbox(sandbox_id)
                 gate = asyncio.Event()
 
                 async def failing_start(*args: Any, **kwargs: Any) -> Any:
@@ -817,14 +1019,13 @@ def test_a_start_that_fails_after_the_client_left_is_retrieved(monkeypatch) -> N
     assert not [c for c in unretrieved if "never retrieved" in c.get("message", "")]
 
 
-def test_network_policy_maps_to_runtime_config() -> None:
+def test_network_policy_maps_to_runtime_config(hosting) -> None:
     """BLOCKED (and the deprecated flag) is network="none"; OPEN is "public";
     an allowlist is "public" with the normalized CIDRs the runtime enforces."""
-    port = next(_next_port)
 
     async def scenario() -> list:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _router = _channel(port)
             try:
                 blocked = api_pb2.NetworkAccess(
@@ -840,10 +1041,10 @@ def test_network_policy_maps_to_runtime_config() -> None:
                     ),
                 ]
                 seen = []
-                for name, overrides in cases:
-                    sandbox_id = await _make_sandbox(control, name=name, **overrides)
+                for _, overrides in cases:
+                    sandbox_id = await _make_sandbox(control, **overrides)
                     await _wait_running(control, sandbox_id)
-                    call = resolver.runtimes[-1].create_calls[0]
+                    call = fakes.runtimes[-1].create_calls[0]
                     seen.append((call["network"], call["cidr_allowlist"]))
                 return seen
             finally:
@@ -857,15 +1058,14 @@ def test_network_policy_maps_to_runtime_config() -> None:
     ]
 
 
-def test_unenforceable_network_policy_is_refused() -> None:
+def test_unenforceable_network_policy_is_refused(hosting) -> None:
     """Domain allowlists and malformed CIDRs fail the create with
     INVALID_ARGUMENT before any sandbox exists, so no sandbox runs with less
     restriction than its client asked for."""
-    port = next(_next_port)
 
     async def scenario() -> Any:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _router = _channel(port)
             try:
                 results = []
@@ -874,11 +1074,9 @@ def test_unenforceable_network_policy_is_refused() -> None:
                     _allowlist("example.com"),
                 ):
                     with pytest.raises(grpc.aio.AioRpcError) as failed:
-                        await _make_sandbox(
-                            control, name="refused", network_access=access
-                        )
+                        await _make_sandbox(control, network_access=access)
                     results.append((failed.value.code(), failed.value.details()))
-                return results, len(resolver.handles)
+                return results, len(fakes.sandbox_ids())
             finally:
                 await channel.close()
 
@@ -888,17 +1086,16 @@ def test_unenforceable_network_policy_is_refused() -> None:
     assert handles == 0
 
 
-def test_set_network_access_replaces_the_allowlist() -> None:
+def test_set_network_access_replaces_the_allowlist(hosting) -> None:
     """A sandbox with network access can be narrowed or reopened at runtime,
     even one created without an allowlist; OPEN is the creation default, the
     public internet."""
-    port = next(_next_port)
 
     async def scenario() -> Any:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -925,22 +1122,19 @@ def test_set_network_access_replaces_the_allowlist() -> None:
     assert {c["instance_id"] for c in calls} == {"ray-sandbox-fake0001"}
 
 
-def test_set_network_access_refusals() -> None:
+def test_set_network_access_refusals(hosting) -> None:
     """A change the runtime cannot make is refused, never acknowledged: a
     client that believes it changed the policy must not run under the old one."""
-    port = next(_next_port)
 
     async def scenario() -> Any:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
-                blocked_id = await _make_sandbox(
-                    control, name="blocked", block_network=True
-                )
+                blocked_id = await _make_sandbox(control, block_network=True)
                 await _wait_running(control, blocked_id)
                 allow_id = await _make_sandbox(
-                    control, name="allow", network_access=_allowlist("10.0.0.0/8")
+                    control, network_access=_allowlist("10.0.0.0/8")
                 )
                 await _wait_running(control, allow_id)
                 blocked = api_pb2.NetworkAccess(
@@ -962,7 +1156,7 @@ def test_set_network_access_refusals() -> None:
                             )
                         )
                     results[label] = failed.value.code()
-                return results, [len(r.allowlist_calls) for r in resolver.runtimes]
+                return results, [len(r.allowlist_calls) for r in fakes.runtimes]
             finally:
                 await channel.close()
 
@@ -980,19 +1174,15 @@ def test_set_network_access_refusals() -> None:
 @pytest.mark.parametrize(
     "path, error_kind", [("/missing", "NotFound"), ("/big", "FileTooLarge")]
 )
-def test_read_failures_are_typed(path: str, error_kind: str) -> None:
+def test_read_failures_are_typed(hosting, path: str, error_kind: str) -> None:
     """A missing file, or one over max_file_bytes, surfaces as the client
     SDK's typed fs error on the exec's stderr."""
-    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-
-    port = next(_next_port)
 
     async def scenario() -> Tuple[int, bytes]:
-        resolver = FakeResolver()
-        resolver.next_runtime = FakeSandboxRuntime()
-        resolver.next_runtime.readable_files["/big"] = b"12345"
-        settings = SandboxAPISettings(max_file_bytes=4)
-        async with _Facade(resolver, port, settings):
+        fakes = hosting(max_file_bytes=4)
+        fakes.next_runtime = FakeSandboxRuntime()
+        fakes.next_runtime.readable_files["/big"] = b"12345"
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -1037,8 +1227,6 @@ def test_file_reads_count_against_max_exec_history_bytes() -> None:
     count cap evicted."""
     from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 
-    port = next(_next_port)
-
     async def scenario() -> Tuple[bytes, Any, bytes]:
         resolver = FakeResolver()
         resolver.next_runtime = FakeSandboxRuntime()
@@ -1046,7 +1234,7 @@ def test_file_reads_count_against_max_exec_history_bytes() -> None:
         settings = SandboxAPISettings(
             max_output_bytes=4, max_file_bytes=8, max_exec_history_bytes=8
         )
-        async with _Facade(resolver, port, settings):
+        async with _facade(resolver, settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -1080,13 +1268,12 @@ def test_file_reads_count_against_max_exec_history_bytes() -> None:
     assert second == b"b" * 4
 
 
-def test_build_step_images_are_rejected() -> None:
+def test_build_step_images_are_rejected(hosting) -> None:
     """Images needing a server-side build fail with INVALID_ARGUMENT."""
-    port = next(_next_port)
 
     async def scenario() -> str:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 await control.ImageGetOrCreate(
@@ -1120,17 +1307,16 @@ class _StalledTerminateHandle:
         return _Method()
 
 
-def test_terminate_timeout_leaves_the_host_to_finish(monkeypatch) -> None:
+def test_terminate_timeout_leaves_the_host_to_finish(hosting, monkeypatch) -> None:
     """A terminate() that outlasts the wait is left to finish: killing the
     host then could orphan a container it is still deleting."""
     monkeypatch.setattr(grpc_facade, "_SCHEDULING_GRACE_SECONDS", 0.1)
     monkeypatch.setattr(grpc_facade, "_TERMINATE_WAIT_SECONDS", 0.1)
-    port = next(_next_port)
 
     async def scenario() -> List[str]:
-        resolver = FakeResolver()
-        resolver.handles["sb-slowteardown"] = _StalledTerminateHandle()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        fakes.inject("sb-slowteardown", _StalledTerminateHandle())
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 await control.SandboxTerminate(
@@ -1138,26 +1324,28 @@ def test_terminate_timeout_leaves_the_host_to_finish(monkeypatch) -> None:
                 )
             finally:
                 await channel.close()
-        return resolver.killed
+        return fakes.killed
 
     assert asyncio.run(scenario()) == []
 
 
-def test_only_named_creates_are_get_or_create() -> None:
-    port = next(_next_port)
+def test_only_named_creates_are_get_or_create(hosting, host_mode) -> None:
+    """A named create gets or creates its sandbox actor; an unnamed one
+    creates an actor of its own, or with host_mode="node" is hosted."""
 
     async def scenario() -> List[bool]:
-        resolver = FakeResolver()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 await _make_sandbox(control, name="named")
                 await _make_sandbox(control, name="")
             finally:
                 await channel.close()
-        return [options["get_if_exists"] for options in resolver.create_options]
+        return [options["get_if_exists"] for options in fakes.create_options]
 
-    assert asyncio.run(scenario()) == [True, False]
+    expected = {"actor": [True, False], "node": [True]}[host_mode]
+    assert asyncio.run(scenario()) == expected
 
 
 def test_file_too_large_without_error_detail():
@@ -1171,14 +1359,13 @@ def test_file_too_large_without_error_detail():
     }
 
 
-def test_malformed_image_and_fs_commands_are_invalid() -> None:
+def test_malformed_image_and_fs_commands_are_invalid(hosting) -> None:
     """Malformed client input fails with INVALID_ARGUMENT, never INTERNAL."""
-    port = next(_next_port)
 
     async def scenario() -> List[Any]:
-        resolver = FakeResolver()
+        fakes = hosting()
         statuses: List[Any] = []
-        async with _Facade(resolver, port):
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 try:
@@ -1221,16 +1408,12 @@ def test_facade_imports_without_fastapi() -> None:
     assert result.returncode == 0, result.stderr.decode()
 
 
-def test_write_file_stdin_is_capped() -> None:
+def test_write_file_stdin_is_capped(hosting) -> None:
     """A WriteFile larger than max_file_bytes is refused, not buffered."""
-    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-
-    port = next(_next_port)
 
     async def scenario() -> Tuple[Any, int]:
-        resolver = FakeResolver()
-        settings = SandboxAPISettings(max_file_bytes=8)
-        async with _Facade(resolver, port, settings):
+        fakes = hosting(max_file_bytes=8)
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -1270,38 +1453,36 @@ def test_write_file_stdin_is_capped() -> None:
     assert code == 1
 
 
-class _LosesFirstBoot(FakeResolver):
-    """The first create's boot() never reaches the actor."""
+class _DropBoot:
+    """A sandbox actor's handle whose boot() never reaches the actor."""
 
-    def create(self, *args, **kwargs):
-        handle = super().create(*args, **kwargs)
-        if len(self.create_options) > 1:
-            return handle
+    def __init__(self, handle: Any) -> None:
+        self._handle = handle
 
-        class _DropBoot:
-            def __getattr__(self, name):
-                if name != "boot":
-                    return getattr(handle, name)
-
-                class _Dropped:
-                    def remote(self, *a, **k):
-                        return None
-
-                return _Dropped()
-
-        return _DropBoot()
+    def __getattr__(self, name: str) -> Any:
+        if name != "boot":
+            return getattr(self._handle, name)
+        return types.SimpleNamespace(remote=lambda *args, **kwargs: None)
 
 
-def test_named_create_retry_boots_a_stuck_sandbox() -> None:
-    port = next(_next_port)
-
+def test_named_create_retry_boots_a_stuck_sandbox(hosting) -> None:
     async def scenario() -> None:
-        resolver = _LosesFirstBoot()
-        async with _Facade(resolver, port):
+        fakes = hosting()
+        acreate = fakes.resolver.acreate
+        creates = 0
+
+        async def loses_first_boot(*args: Any, **kwargs: Any) -> Any:
+            nonlocal creates
+            creates += 1
+            handle = await acreate(*args, **kwargs)
+            return _DropBoot(handle) if creates == 1 else handle
+
+        fakes.resolver.acreate = loses_first_boot
+        async with _facade(fakes.resolver, fakes.settings) as port:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control, name="stuck")
-                assert resolver.runtimes == []
+                assert fakes.runtimes == []
                 assert await _make_sandbox(control, name="stuck") == sandbox_id
                 await _wait_running(control, sandbox_id)
             finally:
@@ -1466,10 +1647,9 @@ def test_router_url_needs_the_dialed_host(metadata: Any) -> None:
 def test_without_a_token_the_facade_stays_open() -> None:
     """Like the REST app, an unset token disables the check; main() then
     keeps the facade on loopback."""
-    port = next(_next_port)
 
     async def scenario() -> str:
-        async with _Facade(FakeResolver(), port):
+        async with _facade(FakeResolver()) as port:
             channel, control, _ = _channel(port)
             try:
                 await control.AppGetOrCreate(
@@ -1490,7 +1670,6 @@ def test_calls_without_the_token_are_rejected_on_the_wire(monkeypatch) -> None:
     without the token, and refused request bodies never stall the
     connection, which then serves an authenticated call."""
     monkeypatch.setenv("RAY_SANDBOX_API_TOKEN", _TOKEN)
-    port = next(_next_port)
 
     async def stdin_stream(router: TaskCommandRouterStub, metadata: Any) -> None:
         start = sr_pb2.TaskExecStdinWriteStreamStart(exec_id="ex")
@@ -1505,7 +1684,7 @@ def test_calls_without_the_token_are_rejected_on_the_wire(monkeypatch) -> None:
         )
 
     async def scenario() -> List[Tuple[str, Any]]:
-        async with _Facade(FakeResolver(), port):
+        async with _facade(FakeResolver()) as port:
             channel, control, router = _channel(port)
             try:
                 calls = {
@@ -1564,20 +1743,19 @@ def test_calls_without_the_token_are_rejected_on_the_wire(monkeypatch) -> None:
     assert all(status == StatusCode.UNAUTHENTICATED for _, status in rejected), rejected
 
 
-def test_the_token_authenticates_both_planes(monkeypatch) -> None:
+def test_the_token_authenticates_both_planes(hosting, monkeypatch) -> None:
     """A session with the token as the client SDK sends it: the control
     plane takes the token secret and hands the token out as the command
     router's credential, which the router accepts as a bearer token."""
     monkeypatch.setenv("RAY_SANDBOX_API_TOKEN", _TOKEN)
-    port = next(_next_port)
     payload = os.urandom(64 * 1024)
 
     async def scenario() -> dict:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
         runtime.exec_results.append(FakeExecResult(stdout="hello"))
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             sdk_channel, control, _ = _channel(port, _SECRET)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -1663,23 +1841,21 @@ def test_the_token_authenticates_both_planes(monkeypatch) -> None:
     }
 
 
-def test_rejected_calls_have_no_side_effects(monkeypatch) -> None:
+def test_rejected_calls_have_no_side_effects(hosting, monkeypatch) -> None:
     """A refused create, exec, or terminate never reaches the resolver, the
     exec table, or the sandbox."""
     monkeypatch.setenv("RAY_SANDBOX_API_TOKEN", _TOKEN)
-    port = next(_next_port)
 
     async def scenario() -> dict:
-        resolver = FakeResolver()
+        fakes = hosting()
         runtime = FakeSandboxRuntime()
-        resolver.next_runtime = runtime
-        async with _Facade(resolver, port):
+        fakes.next_runtime = runtime
+        async with _facade(fakes.resolver, fakes.settings) as port:
             authed, authed_control, _ = _channel(port, _BEARER)
             anonymous, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(authed_control)
                 await _wait_running(authed_control, sandbox_id)
-                creates = len(resolver.create_options)
                 execs = len(runtime.exec_calls)
                 calls = [
                     lambda: control.SandboxCreate(
@@ -1709,9 +1885,11 @@ def test_rejected_calls_have_no_side_effects(monkeypatch) -> None:
                     statuses.append(failed.value.code())
                 return {
                     "statuses": statuses,
-                    "new_creates": len(resolver.create_options) - creates,
+                    "new_sandboxes": [
+                        other for other in fakes.sandbox_ids() if other != sandbox_id
+                    ],
                     "new_execs": len(runtime.exec_calls) - execs,
-                    "killed": resolver.killed,
+                    "killed": fakes.killed,
                     "deleted": runtime.deleted,
                 }
             finally:
@@ -1720,7 +1898,7 @@ def test_rejected_calls_have_no_side_effects(monkeypatch) -> None:
 
     assert asyncio.run(scenario()) == {
         "statuses": [StatusCode.UNAUTHENTICATED] * 3,
-        "new_creates": 0,
+        "new_sandboxes": [],
         "new_execs": 0,
         "killed": [],
         "deleted": [],
