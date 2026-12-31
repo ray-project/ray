@@ -3,6 +3,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import pyarrow.fs
+
 import ray
 from ray._common.pydantic_compat import BaseModel
 from ray._private.ray_constants import env_float
@@ -515,11 +517,27 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
 
     def _write_state_to_storage(self):
         """Write the checkpoint manager state to storage."""
-        checkpoint_manager_snapshot = self._save_state()
-        with self._storage_context.storage_filesystem.open_output_stream(
-            self._storage_context.checkpoint_manager_snapshot_path
-        ) as f:
-            f.write(checkpoint_manager_snapshot.encode("utf-8"))
+        snapshot = self._save_state().encode("utf-8")
+        snapshot_path = self._storage_context.checkpoint_manager_snapshot_path
+        fs = self._storage_context.storage_filesystem
+
+        def write(path: str):
+            with fs.open_output_stream(path) as f:
+                f.write(snapshot)
+
+        # Object stores replace a file in one step, but a local or mounted filesystem
+        # truncates it first. Rename a new file over it instead, so that an interrupted
+        # write leaves the previous snapshot intact.
+        if isinstance(fs, pyarrow.fs.LocalFileSystem):
+            write(f"{snapshot_path}.tmp")
+            try:
+                fs.move(f"{snapshot_path}.tmp", snapshot_path)
+                return
+            except OSError:
+                # Some mounted object stores, such as Mountpoint for Amazon S3, don't
+                # support renaming.
+                pass
+        write(snapshot_path)
 
     def _assert_checkpoints_exist(self):
         """Validate the checkpoint manager state.
