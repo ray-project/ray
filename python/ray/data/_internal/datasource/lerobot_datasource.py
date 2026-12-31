@@ -754,7 +754,7 @@ def _build_lerobot_read_task(
     roots: List[_LeRobotRoot],
     root_refs: List["ray.ObjectRef"],
     episodes: List[pa.Table],
-    max_block_bytes: int,
+    max_block_bytes: Optional[int],
     per_task_row_limit: Optional[int] = None,
 ) -> ReadTask:
     """Plan one read task on the driver and wrap it as a parameterized read
@@ -811,7 +811,7 @@ def _read_lerobot_task(
     root_refs: List["ray.ObjectRef"],
     root_indices: List[int],
     segments_resolved: List[tuple],
-    max_block_bytes: int,
+    max_block_bytes: Optional[int],
 ) -> Iterator[pa.Table]:
     """Stream decoded rows as Arrow tables, iterating over all segments."""
     # Get only the roots this task needs.
@@ -882,7 +882,7 @@ def _read_lerobot_segment(
     dataset_index: int,
     parquet_segs: List[str],
     ep_slice: pa.Table,
-    max_block_bytes: int,
+    max_block_bytes: Optional[int],
 ) -> Iterator[pa.Table]:
     """Stream decoded rows for one ``[start, end)`` range within a single root.
 
@@ -926,19 +926,19 @@ def _read_lerobot_segment(
         cache = None
         tolerance_s = None
 
+    delta_segment = None
+    widest_window = 1
     if root.delta_steps:
         # Delta reads gather a window per feature; build the per-segment state once
         # and divide the batch by the widest window so blocks stay near target size.
         delta_segment = _prepare_delta_segment(root, full, ep_slice)
-        widest_window = max(
-            (len(steps) for steps in root.delta_steps.values()), default=1
-        )
+        widest_window = max(len(steps) for steps in root.delta_steps.values())
+    if max_block_bytes is None:  # No limit: the task's rows become one block.
+        rows_per_batch = n_rows
+    else:
         rows_per_batch = max(
             1, (max_block_bytes // root.row_size_bytes) // widest_window
         )
-    else:
-        delta_segment = None
-        rows_per_batch = max(1, (max_block_bytes // root.row_size_bytes))
 
     try:
         for batch_start in range(0, n_rows, rows_per_batch):
@@ -1817,7 +1817,9 @@ class LeRobotDatasource(Datasource):
             all_ranges.extend((root_idx, s, e) for s, e in sorted(ranges))
         return all_ranges
 
-    def _max_block_bytes(self, data_context: Optional[DataContext] = None) -> int:
+    def _max_block_bytes(
+        self, data_context: Optional[DataContext] = None
+    ) -> Optional[int]:
         ctx = data_context or DataContext.get_current()
         return ctx.target_max_block_size
 
@@ -1966,7 +1968,7 @@ def _read_lerobot_datasets(
     filesystem: Optional["pyarrow.fs.FileSystem | fsspec.AbstractFileSystem"],
     storage_options: Dict[str, Any],
     frame_tolerance_s: Optional[float],
-    max_block_bytes: int,
+    max_block_bytes: Optional[int],
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     delta_tolerance_s: float = 1e-4,
 ) -> Iterator[pa.Table]:
