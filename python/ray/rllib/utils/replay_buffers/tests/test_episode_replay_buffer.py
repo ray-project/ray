@@ -141,6 +141,54 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             # (reset rewards).
             assert np.all(np.where(is_terminated[:, :-1], rewards[:, 1:] == 0.0, True))
 
+    def test_n_step_at_end_of_episode(self):
+        """Compares n-step samples with transitions summed up step by step."""
+        gamma = 0.9
+        buffer = EpisodeReplayBuffer(capacity=10000)
+        buffer.rng = np.random.default_rng(0)
+        episodes = {}
+        for length in (1, 3, 10):
+            for done in ({"terminated": True}, {"truncated": True}, {}):
+                episode = SingleAgentEpisode(
+                    id_=f"{length}-{done}",
+                    observations=list(range(length + 1)),
+                    actions=list(range(length)),
+                    rewards=[float(t + 1) for t in range(length)],
+                    len_lookback_buffer=0,
+                    **done,
+                )
+                episodes[episode.id_] = episode
+                buffer.add(episode)
+
+        for n_step in (1, 3, 5, (2, 4)):
+            sample = buffer.sample(
+                num_items=1000,
+                n_step=n_step,
+                gamma=gamma,
+                sample_episodes=True,
+            )
+            self.assertEqual(len(sample), 1000)
+            for eps in sample:
+                episode, t = episodes[eps.id_], eps.t_started
+                actual_n_step = eps.get_extra_model_outputs("n_step", 0)
+                # Walk through the episode for n steps or until it ends.
+                max_steps = actual_n_step if isinstance(n_step, tuple) else n_step
+                num_steps = 0
+                ret = 0.0
+                while num_steps < max_steps and t + num_steps < len(episode):
+                    ret += gamma**num_steps * episode.get_rewards(t + num_steps)
+                    num_steps += 1
+                at_end = t + num_steps == len(episode)
+
+                check(actual_n_step, num_steps)
+                check(eps.get_observations([0, -1]), [t, t + num_steps])
+                check(eps.get_actions(0), t)
+                check(eps.get_rewards(0), ret)
+                self.assertEqual(eps.is_terminated, at_end and episode.is_terminated)
+                self.assertEqual(eps.is_truncated, at_end and episode.is_truncated)
+                if isinstance(n_step, tuple) and actual_n_step < n_step[0]:
+                    self.assertTrue(at_end)
+
     def test_episode_replay_buffer_episode_sample_logic(self):
 
         buffer = EpisodeReplayBuffer(capacity=10000)
