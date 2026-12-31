@@ -49,7 +49,7 @@ def test_svm_single_node(shutdown_only):
         def _terminate_backend(self):
             if self._backend is not None:
                 # test ObjectRef caching (PR #16879)
-                assert any(o is digits.data for o, ref in self._backend._pool._registry)
+                assert self._backend._pool._registry[id(digits.data)][0] is digits.data
                 self._backend.terminate()
 
     model = SVC(kernel="rbf")
@@ -74,7 +74,7 @@ def test_svm_multiple_nodes(ray_start_cluster_2_nodes):
         def _terminate_backend(self):
             if self._backend is not None:
                 # test ObjectRef caching (PR #16879)
-                assert any(o is digits.data for o, ref in self._backend._pool._registry)
+                assert self._backend._pool._registry[id(digits.data)][0] is digits.data
                 self._backend.terminate()
 
     model = SVC(kernel="rbf")
