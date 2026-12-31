@@ -1,7 +1,10 @@
 from enum import Enum
 from typing import Callable, Dict, List
 
-from ray._private.ray_constants import RAY_METRIC_CARDINALITY_LEVEL
+from ray._private.ray_constants import (
+    RAY_METRIC_CARDINALITY_LEVEL,
+    RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY,
+)
 from ray._private.telemetry.metric_types import MetricType
 
 # Keep in sync with the WorkerIdKey in src/ray/stats/tag_defs.cc
@@ -13,8 +16,9 @@ COMPONENT_TAG_KEY = "Component"
 # Keep in sync with GetGrpcClientNetworkLatencyMsHistogramMetric in
 # src/ray/rpc/metrics.h
 DESTINATION_NODE_IP_TAG_KEY = "DestinationNodeIp"
-# High-cardinality metrics aggregated across all processes on a node. Unless the
-# cardinality level is legacy, their cardinality labels are dropped.
+# High-cardinality metrics aggregated across all processes on a node. Their WorkerId and
+# Component labels are always dropped, regardless of the cardinality level. Their
+# DestinationNodeIp label is dropped if RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY is set.
 NODE_LEVEL_AGGREGATED_METRICS: List[str] = [
     # Keep in sync with GetGrpcClientNetworkLatencyMsHistogramMetric in
     # src/ray/rpc/metrics.h.
@@ -42,13 +46,17 @@ class MetricCardinality(str, Enum):
     cardinality labels. This is important for high scale clusters that might consist
     of thousands of workers and millions of tasks.
 
-    - LEGACY: Keep all labels. This was the default behavior before `recommended`.
+    - LEGACY: Keep all labels, except on NODE_LEVEL_AGGREGATED_METRICS. This was the
+    default behavior before `recommended`.
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
-    behavior. Currently, this includes the following labels: WorkerId,
-    and Component and DestinationNodeIp for NODE_LEVEL_AGGREGATED_METRICS
+    behavior. Currently, this includes the following labels: WorkerId
     - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors and
     task retries.
+
+    The labels dropped from NODE_LEVEL_AGGREGATED_METRICS don't depend on the level:
+    WorkerId and Component are always dropped, and DestinationNodeIp is dropped if
+    RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY is set.
     """
 
     LEGACY = "legacy"
@@ -106,25 +114,29 @@ class MetricCardinality(str, Enum):
             return _HIGH_CARDINALITY_LABELS[metric_name]
 
         cardinality_level = MetricCardinality.get_cardinality_level()
-        if (
-            cardinality_level == MetricCardinality.LEGACY
-            or metric_name not in MetricCardinality.get_high_cardinality_metrics()
-        ):
-            _HIGH_CARDINALITY_LABELS[metric_name] = []
+
+        _HIGH_CARDINALITY_LABELS[metric_name] = []
+
+        if metric_name not in MetricCardinality.get_high_cardinality_metrics():
             return []
 
-        _HIGH_CARDINALITY_LABELS[metric_name] = [WORKER_ID_TAG_KEY]
+        if metric_name in NODE_LEVEL_AGGREGATED_METRICS:
+            _HIGH_CARDINALITY_LABELS[metric_name] += [
+                WORKER_ID_TAG_KEY,
+                COMPONENT_TAG_KEY,
+            ]
+            if RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY:
+                _HIGH_CARDINALITY_LABELS[metric_name].append(
+                    DESTINATION_NODE_IP_TAG_KEY
+                )
+        elif cardinality_level != MetricCardinality.LEGACY:
+            _HIGH_CARDINALITY_LABELS[metric_name].append(WORKER_ID_TAG_KEY)
+
         if cardinality_level == MetricCardinality.LOW and metric_name in [
             "tasks",
             "actors",
             "task_retry_submissions",
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
-
-        if metric_name in NODE_LEVEL_AGGREGATED_METRICS:
-            _HIGH_CARDINALITY_LABELS[metric_name] += [
-                COMPONENT_TAG_KEY,
-                DESTINATION_NODE_IP_TAG_KEY,
-            ]
 
         return _HIGH_CARDINALITY_LABELS[metric_name]

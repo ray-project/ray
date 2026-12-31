@@ -453,20 +453,19 @@ def test_record_histogram_aggregated_batch(
     mock_logger_warning.assert_not_called()
 
 
+@pytest.mark.parametrize("cardinality_level", ["legacy", "recommended", "low"])
 @pytest.mark.parametrize(
-    "cardinality_level, expected_series",
+    "reduce_node_level_metric_cardinality, expected_series",
     [
         # Neither the process nor the destination node adds series.
-        ("recommended", {(): (3, 7.5)}),
-        ("low", {(): (3, 7.5)}),
-        # Every label is kept: one series per process and destination node.
+        (True, [({}, 3, 7.5)]),
+        # One series per destination node, still aggregated across processes.
         (
-            "legacy",
-            {
-                ("raylet", "", "10.0.0.2"): (1, 0.5),
-                ("core_worker", "abc", "10.0.0.2"): (1, 5.0),
-                ("core_worker", "abc", "10.0.0.3"): (1, 2.0),
-            },
+            False,
+            [
+                ({"DestinationNodeIp": "10.0.0.2"}, 2, 5.5),
+                ({"DestinationNodeIp": "10.0.0.3"}, 1, 2.0),
+            ],
         ),
     ],
 )
@@ -475,15 +474,22 @@ def test_record_histogram_aggregated_batch(
 def test_record_histogram_aggregated_batch_node_level_aggregation(
     mock_get_meter,
     mock_set_meter_provider,
-    cardinality_level,
+    reduce_node_level_metric_cardinality,
     expected_series,
+    cardinality_level,
     monkeypatch,
 ):
-    """Node level aggregated metrics drop the per-process labels and the destination
-    node unless the cardinality level is legacy. Data points that differ only in dropped
-    labels are added to the same series."""
+    """Node level aggregated metrics always drop the per-process labels, and drop the
+    destination node unless RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY is off, whatever the
+    cardinality level. Data points that differ only in dropped labels are added to the
+    same series."""
     monkeypatch.setattr(
         metric_cardinality, "RAY_METRIC_CARDINALITY_LEVEL", cardinality_level
+    )
+    monkeypatch.setattr(
+        metric_cardinality,
+        "RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY",
+        reduce_node_level_metric_cardinality,
     )
     # Both are caches, computed for the level the process started with.
     monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", None)
@@ -522,13 +528,8 @@ def test_record_histogram_aggregated_batch_node_level_aggregation(
         (family,) = _families(name)
         count_samples = [s for s in family.samples if s.name == f"{name}_count"]
         assert len(count_samples) == len(expected_series)
-        for label_values, (count, total) in expected_series.items():
-            tags = {
-                **source_tags,
-                **dict(
-                    zip(("Component", "WorkerId", "DestinationNodeIp"), label_values)
-                ),
-            }
+        for destination_tags, count, total in expected_series:
+            tags = {**source_tags, **destination_tags}
             assert (
                 _sample_value_without_otel_scope_labels(f"{name}_count", tags) == count
             )
