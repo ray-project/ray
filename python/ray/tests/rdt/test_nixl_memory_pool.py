@@ -219,6 +219,16 @@ class TestAllocateGroup:
         assert torch.equal(views[0], t_f32)
         assert torch.equal(views[1], t_f64)
 
+    @pytest.mark.parametrize("lengths", [[3, 0], [3, 0, 0], [0, 3, 2, 0]])
+    def test_trailing_empty_tensor(self, lengths):
+        pool = MemoryPoolManager(pool_size=1024, device=torch.device("cpu"))
+        tensors = [torch.arange(n, dtype=torch.float32) for n in lengths]
+
+        regions = pool.allocate_group("obj1", tensors)
+
+        views = _unpack(regions, tensors)
+        assert [v.tolist() for v in views] == [t.tolist() for t in tensors]
+
     def test_multidimensional_tensor(self):
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
         pool = MemoryPoolManager(pool_size=1024, device=torch.device("cpu"))

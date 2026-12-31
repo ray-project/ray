@@ -136,6 +136,11 @@ def group_tensors_by_desc(
             )
         desc_groups.append(desc_group)
 
+    # The last group closes before any empty tensors that end the object.
+    while tensor_idx < num_tensors and not tensor_layouts[tensor_idx].nbytes:
+        desc_groups[-1].append(tensor_idx)
+        tensor_idx += 1
+
     if tensor_idx != num_tensors:
         raise ValueError(
             f"Descriptor byte counts {list(packed_group_nbytes)} did not consume "

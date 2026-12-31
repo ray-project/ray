@@ -442,8 +442,8 @@ class NixlTensorTransport(TensorTransportManager):
                         stream.synchronize()
 
                 nixl_agent = self.get_nixl_agent()
-                # Use the pool when no tensor already has an existing NIXL
-                # registration (via register_nixl_memory).
+                # Use the pool when the object has any bytes and no tensor already
+                # has an existing NIXL registration (via register_nixl_memory).
                 pool_device = (
                     self._memory_pool.get_pool_tensor().device
                     if self._memory_pool is not None
@@ -451,6 +451,7 @@ class NixlTensorTransport(TensorTransportManager):
                 )
                 pool_eligible = (
                     self._memory_pool is not None
+                    and any(t.numel() for t in rdt_object)
                     and not any(self._tensor_memory_registered(t) for t in rdt_object)
                     and (
                         pool_device.type == "cpu"
