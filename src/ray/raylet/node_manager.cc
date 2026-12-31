@@ -609,11 +609,12 @@ void NodeManager::HandleJobStarted(const JobID &job_id, const JobTableData &job_
       << "HandleJobStarted Driver pid " << job_data.driver_pid()
       << " is dead: " << job_data.is_dead()
       << " driver address: " << job_data.driver_address().ip_address();
-  worker_pool_.HandleJobStarted(job_id, job_data.config());
-  // Leases of this job may already arrived but failed to pop a worker because the job
-  // config is not local yet. So we trigger granting again here to try to
-  // reschedule these leases.
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  const bool had_waiters =
+      worker_pool_.HandleJobStarted(job_id, job_data.config(), job_data.is_dead());
+  // Detached actors can still need a dead job's config during recovery.
+  if (!job_data.is_dead() || had_waiters) {
+    cluster_lease_manager_.ScheduleAndGrantLeases();
+  }
 }
 
 void NodeManager::HandleJobFinished(const JobID &job_id, const JobTableData &job_data) {
