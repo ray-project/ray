@@ -29,7 +29,9 @@ class MixStoppingCondition(enum.Enum):
     """Controls when a mix pipeline terminates.
 
     STOP_ON_SHORTEST: Pipeline ends when the shortest dataset is exhausted.
-        Other datasets are truncated.
+        Other datasets are truncated. Output waits until every input has
+        produced at least one row. If any input is empty, the result is empty.
+        An available input schema is retained even if that input produces no blocks.
     STOP_ON_LONGEST_DROP: Pipeline ends when the longest dataset is exhausted.
         Shorter datasets drop out once exhausted; later batches are drawn
         entirely from longer datasets.
