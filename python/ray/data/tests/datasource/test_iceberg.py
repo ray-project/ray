@@ -1748,6 +1748,174 @@ class TestSchemaEvolution:
         expected["col_new"] = np.array([10, 20, 30, 40], dtype=promoted_dtype)
         assert rows_same(result_df, expected)
 
+    @pytest.mark.parametrize("mode_name", ["append", "overwrite", "upsert"])
+    def test_null_typed_column_existing_table(self, clean_table, mode_name):
+        """Blocks where a table column is all-null (pa.null()) write on Iceberg v2."""
+        from ray.data import SaveMode
+
+        seed = pa.table(
+            {
+                "col_a": pa.array([1], type=pa.int32()),
+                "col_b": ["seed"],
+                "col_c": pa.array([1], type=pa.int32()),
+            }
+        )
+        ray.data.from_arrow(seed).write_iceberg(
+            f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+
+        # Explicitly build an Arrow block with pa.null() for col_b.
+        null_block = pa.table(
+            {
+                "col_a": pa.array([1, 2], type=pa.int32()),
+                "col_b": pa.array([None, None], type=pa.null()),
+                "col_c": pa.array([1, 2], type=pa.int32()),
+            }
+        )
+        ds = ray.data.from_arrow(null_block)
+        kwargs: Dict[str, Any] = {
+            "table_identifier": f"{_DB_NAME}.{_TABLE_NAME}",
+            "catalog_kwargs": _CATALOG_KWARGS.copy(),
+        }
+        if mode_name == "append":
+            kwargs["mode"] = SaveMode.APPEND
+        elif mode_name == "overwrite":
+            kwargs["mode"] = SaveMode.OVERWRITE
+        else:
+            kwargs["mode"] = SaveMode.UPSERT
+            kwargs["upsert_kwargs"] = {"join_cols": ["col_a"]}
+        ds.write_iceberg(**kwargs)
+
+        _verify_schema(
+            {
+                "col_a": pyi_types.IntegerType,
+                "col_b": pyi_types.StringType,
+                "col_c": pyi_types.IntegerType,
+            }
+        )
+        result_df = _read_from_iceberg(sort_by=["col_a", "col_c"])
+        if mode_name == "append":
+            expected_col_a = [1, 1, 2]
+            expected_col_b = ["seed", None, None]
+            expected_col_c = [1, 1, 2]
+        else:
+            expected_col_a = [1, 2]
+            expected_col_b = [None, None]
+            expected_col_c = [1, 2]
+        expected = _create_typed_dataframe(
+            {
+                "col_a": expected_col_a,
+                "col_b": expected_col_b,
+                "col_c": expected_col_c,
+            }
+        )
+        assert rows_same(result_df, expected)
+
+    def test_null_typed_column_mixed_blocks_and_evolution(self, clean_table):
+        """Mixed concrete/all-null blocks and new concrete columns succeed together."""
+        concrete_block = pa.table(
+            {
+                "col_a": pa.array([1], type=pa.int32()),
+                "col_b": pa.array(["present"], type=pa.string()),
+                "col_c": pa.array([10], type=pa.int32()),
+                "col_d": pa.array(["added_1"], type=pa.string()),
+            }
+        )
+        null_block = pa.table(
+            {
+                "col_a": pa.array([2], type=pa.int32()),
+                "col_b": pa.array([None], type=pa.null()),
+                "col_c": pa.array([20], type=pa.int32()),
+                "col_d": pa.array(["added_2"], type=pa.string()),
+            }
+        )
+        # Put the all-null block first so on_write_start also encounters pa.null()
+        # alongside the newly evolved concrete column col_d.
+        ds = ray.data.from_arrow([null_block, concrete_block])
+        ds.write_iceberg(
+            f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+
+        _verify_schema(
+            {
+                "col_a": pyi_types.IntegerType,
+                "col_b": pyi_types.StringType,
+                "col_c": pyi_types.IntegerType,
+                "col_d": pyi_types.StringType,
+            }
+        )
+        result_df = _read_from_iceberg(sort_by="col_a")
+        expected = _create_typed_dataframe(
+            {
+                "col_a": [1, 2],
+                "col_b": ["present", None],
+                "col_c": [10, 20],
+                "col_d": ["added_1", "added_2"],
+            }
+        )
+        assert rows_same(result_df, expected)
+
+    def test_null_typed_unknown_column_raises_clear_error(self, clean_table):
+        """A pa.null() column absent from the Iceberg v2 table raises with its name."""
+        bad_block = pa.table(
+            {
+                "col_a": pa.array([1], type=pa.int32()),
+                "col_b": pa.array(["ok"], type=pa.string()),
+                "col_c": pa.array([1], type=pa.int32()),
+                "col_unknown": pa.array([None], type=pa.null()),
+            }
+        )
+        with pytest.raises(ValueError, match="col_unknown"):
+            ray.data.from_arrow(bad_block).write_iceberg(
+                f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+            )
+
+    def test_strip_null_type_preserves_nested_concrete_list_and_map_fields(self):
+        """_strip_null_type strips null subfields inside list and map containers."""
+        from ray.data._internal.datasource.iceberg_datasink import (
+            _strip_null_fields_from_schema,
+        )
+
+        schema = pa.schema(
+            [
+                pa.field(
+                    "items",
+                    pa.list_(
+                        pa.struct(
+                            [
+                                pa.field("id", pa.int64()),
+                                pa.field("empty", pa.null()),
+                            ]
+                        )
+                    ),
+                ),
+                pa.field(
+                    "attrs",
+                    pa.map_(
+                        pa.string(),
+                        pa.struct(
+                            [
+                                pa.field("k", pa.string()),
+                                pa.field("v", pa.null()),
+                            ]
+                        ),
+                    ),
+                ),
+                pa.field("empty_list", pa.list_(pa.null())),
+            ]
+        )
+        stripped = _strip_null_fields_from_schema(schema)
+        assert stripped.names == ["items", "attrs"]
+        assert stripped.field("items").type == pa.list_(
+            pa.struct([pa.field("id", pa.int64())])
+        )
+        assert stripped.field("attrs").type == pa.map_(
+            pa.string(), pa.struct([pa.field("k", pa.string())])
+        )
+
 
 def _count_driver_file_reads(monkeypatch) -> Dict[str, int]:
     """Count data files read by ``ArrowScan`` in this process.
