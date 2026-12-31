@@ -1,6 +1,12 @@
 import asyncio
+import concurrent.futures
+import contextvars
+import gc
 import os
+import threading
+import weakref
 from typing import List
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -72,7 +78,7 @@ class TestMultiplexWrapper:
         multiplexer = _ModelMultiplexWrapper(None, None, max_num_models_per_replica=1)
         multiplexer.models = {"1": "1", "2": "2"}
         assert sorted(multiplexer._get_loading_and_loaded_model_ids()) == ["1", "2"]
-        multiplexer._model_load_tasks = {"3"}
+        multiplexer._model_load_tasks.update(["3"])
         assert sorted(multiplexer._get_loading_and_loaded_model_ids()) == [
             "1",
             "2",
@@ -343,6 +349,823 @@ class TestBasicAPI:
             multiplexer = getattr(model, "__serve_multiplex_wrapper", None)
             if multiplexer is not None:
                 await multiplexer.metrics_pusher.graceful_shutdown()
+
+
+@pytest.mark.parametrize("fail_first_load", [False, True], ids=["success", "retry"])
+def test_same_model_waiters_on_different_loops(serve_instance, fail_first_load):
+    @serve.deployment
+    class Deployment:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.loads = 0
+
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def load(self, model_id):
+            self.loads += 1
+            self.started.set()
+            await self.release.wait()
+            if fail_first_load and self.loads == 1:
+                raise ValueError("initial load failed")
+            return object()
+
+        async def __call__(self):
+            loop = asyncio.get_running_loop()
+            first = asyncio.create_task(self.load("shared"))
+            await self.started.wait()
+            second = asyncio.create_task(self.load("shared"))
+            await asyncio.sleep(0)  # The second request is now waiting for the first.
+
+            async def third_request():
+                # Release the first load only after this request has entered load().
+                asyncio.get_running_loop().call_soon(
+                    loop.call_soon_threadsafe, self.release.set
+                )
+                return await self.load("shared")
+
+            third = asyncio.create_task(asyncio.to_thread(asyncio.run, third_request()))
+            if fail_first_load:
+                with pytest.raises(ValueError, match="initial load failed"):
+                    await first
+            b, c = await asyncio.gather(second, third)
+            assert b is c
+            if not fail_first_load:
+                assert await first is b
+            return self.loads
+
+    handle = serve.run(Deployment.bind())
+    assert handle.remote().result(timeout_s=10) == (2 if fail_first_load else 1)
+
+
+def test_model_loader_can_await_caller_loop_future(serve_instance):
+    @serve.deployment
+    class Deployment:
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def load(self, model_id):
+            assert asyncio.current_task() is self.request_task
+            # Keep the Future pending until the loader actually awaits it.
+            asyncio.get_running_loop().call_soon(
+                self.download.get_loop().call_soon_threadsafe,
+                self.download.set_result,
+                model_id,
+            )
+            return await self.download
+
+        async def __call__(self, model_id):
+            async def request():
+                self.request_task = asyncio.current_task()
+                self.download = asyncio.get_running_loop().create_future()
+                return await self.load(model_id)
+
+            return await asyncio.to_thread(asyncio.run, request())
+
+    handle = serve.run(Deployment.bind())
+    for model_id in ("first", "second"):
+        assert handle.remote(model_id).result(timeout_s=10) == model_id
+    wait_for_condition(check_model_id_in_replicas, handle=handle, model_id="second")
+
+
+def test_cancelled_cross_loop_loader_releases_cache(serve_instance):
+    @serve.deployment
+    class Deployment:
+        def __init__(self):
+            self.cleaning_up = asyncio.Event()
+            self.cleaned_up = False
+
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def load(self, model_id):
+            if model_id == "cancelled":
+                loop = asyncio.get_running_loop()
+                self.finish_cleanup = loop.create_future()
+                try:
+                    loop.call_soon(asyncio.current_task().cancel)
+                    await loop.create_future()
+                finally:
+                    self.replica_loop.call_soon_threadsafe(self.cleaning_up.set)
+                    await self.finish_cleanup
+                    self.cleaned_up = True
+            assert self.cleaned_up
+            return model_id
+
+        async def __call__(self):
+            self.replica_loop = asyncio.get_running_loop()
+            first = asyncio.create_task(
+                asyncio.to_thread(asyncio.run, self.load("cancelled"))
+            )
+            await self.cleaning_up.wait()
+            second = asyncio.create_task(self.load("next"))
+            try:
+                await asyncio.sleep(0)
+                assert not second.done()
+            finally:
+                self.finish_cleanup.get_loop().call_soon_threadsafe(
+                    self.finish_cleanup.set_result, None
+                )
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert await second == "next"
+            wrapper = getattr(self, "__serve_multiplex_wrapper")
+            return wrapper._get_loading_and_loaded_model_ids()
+
+    handle = serve.run(Deployment.bind())
+    assert handle.remote().result(timeout_s=10) == ["next"]
+
+
+@pytest.mark.asyncio
+class TestCrossLoopCache:
+    @pytest.fixture(autouse=True)
+    async def replica_context(self, monkeypatch):
+        monkeypatch.setattr(
+            ray.serve.context,
+            "_replica_user_code_event_loop",
+            asyncio.get_running_loop(),
+        )
+        monkeypatch.setattr(
+            ray.serve.context,
+            "_INTERNAL_REPLICA_CONTEXT",
+            ray.serve.context.ReplicaContext(
+                replica_id=ReplicaID("replica", deployment_id=DeploymentID("models")),
+                servable_object=None,
+                _deployment_config=DeploymentConfig(),
+                rank=0,
+                world_size=1,
+            ),
+        )
+        monkeypatch.setattr(
+            "ray.serve.multiplex.MetricsPusher.register_or_update_task",
+            lambda *args: None,
+        )
+
+    async def test_concurrent_first_calls_create_one_cache(self):
+        both_missing = threading.Barrier(2)
+        caller = threading.local()
+        loaded = []
+
+        class Catalog:
+            def __getattr__(self, name):
+                # Let both callers observe the initial cache miss before either
+                # can publish its wrapper. Later lookups proceed normally.
+                if name == "__serve_multiplex_wrapper" and not getattr(
+                    caller, "checked", False
+                ):
+                    caller.checked = True
+                    both_missing.wait(timeout=5)
+                raise AttributeError(name)
+
+            @serve.multiplexed(max_num_models_per_replica=1)
+            async def load(self, model_id):
+                model = object()
+                loaded.append(model)
+                return model
+
+        catalog = Catalog()
+        first, second = await asyncio.gather(
+            asyncio.to_thread(asyncio.run, catalog.load("shared")),
+            asyncio.to_thread(asyncio.run, catalog.load("shared")),
+        )
+        assert len(loaded) == 1
+        assert first is second is loaded[0]
+
+    async def test_initializing_one_cache_allows_another_to_load(self):
+        loop = asyncio.get_running_loop()
+
+        class Catalog:
+            @serve.multiplexed(max_num_models_per_replica=1)
+            async def load(self, model_id):
+                return model_id
+
+        other = Catalog()
+
+        class ObservedCatalog(Catalog):
+            def __setattr__(self, name, value):
+                if name == "__serve_multiplex_wrapper":
+                    # This worker waits for a different cache on the replica loop.
+                    result = asyncio.run_coroutine_threadsafe(other.load("B"), loop)
+                    assert result.result(timeout=2) == "B"
+                super().__setattr__(name, value)
+
+        first = ObservedCatalog()
+        assert await asyncio.to_thread(asyncio.run, first.load("A")) == "A"
+
+    async def test_failed_cache_publication_can_be_retried_after_waiter_cancels(self):
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        attempts = 0
+        loaded = []
+
+        class Catalog:
+            def __setattr__(self, name, value):
+                nonlocal attempts
+                if name == "__serve_multiplex_wrapper":
+                    attempts += 1
+                    if attempts == 1:
+                        loop.call_soon_threadsafe(entered.set)
+                        assert release.wait(timeout=5)
+                        raise ValueError("publication failed")
+                super().__setattr__(name, value)
+
+            @serve.multiplexed
+            async def load(self, model_id):
+                loaded.append(model_id)
+                return object()
+
+        catalog = Catalog()
+        first = asyncio.create_task(asyncio.to_thread(asyncio.run, catalog.load("A")))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        try:
+            cancelled = asyncio.create_task(catalog.load("A"))
+            retry = asyncio.create_task(catalog.load("A"))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="publication failed"):
+            await first
+        model = await asyncio.wait_for(retry, timeout=5)
+        assert await catalog.load("A") is model
+        assert attempts == 2
+        assert loaded == ["A"]
+
+    async def test_cancelled_cache_creation_waiter_releases_loop_and_context(self):
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        request_context = contextvars.ContextVar("request")
+
+        class Request:
+            pass
+
+        class Catalog:
+            def __setattr__(self, name, value):
+                if name == "__serve_multiplex_wrapper":
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(timeout=5)
+                super().__setattr__(name, value)
+
+            @serve.multiplexed
+            async def load(self, key):
+                return key
+
+        catalog = Catalog()
+
+        async def cancelled_request():
+            request = Request()
+            request_context.set(request)
+            waiting = asyncio.create_task(catalog.load("A"))
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            return weakref.ref(request), weakref.ref(asyncio.get_running_loop())
+
+        creator = asyncio.create_task(asyncio.to_thread(asyncio.run, catalog.load("A")))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            request, caller_loop = await asyncio.to_thread(
+                asyncio.run, cancelled_request()
+            )
+            gc.collect()
+            assert request() is None
+            assert caller_loop() is None
+        finally:
+            release.set()
+            assert await creator == "A"
+
+    async def test_cross_loop_wakeup_releases_finished_request_context(self):
+        current_request = contextvars.ContextVar("current_request")
+        loading, finish_load = threading.Event(), threading.Event()
+
+        class Request:
+            pass
+
+        async def load(model_id):
+            loading.set()
+            assert finish_load.wait(timeout=5)
+            return object()
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+
+        async def first_request():
+            request = Request()
+            current_request.set(request)
+            return await wrapper.load_model("shared"), weakref.ref(request)
+
+        async def waiting_request():
+            current_request.set("waiter")
+            model = await wrapper.load_model("shared")
+            assert current_request.get() == "waiter"
+            return model
+
+        with concurrent.futures.ThreadPoolExecutor(1) as executor:
+            first = executor.submit(asyncio.run, first_request())
+            try:
+                assert loading.wait(timeout=5)
+                waiter = asyncio.create_task(waiting_request())
+                await asyncio.sleep(0)  # Let the waiter enter the cache queue.
+            finally:
+                finish_load.set()
+
+            # Keep the wakeup queued while checking the finished request's lifetime.
+            model, request_ref = first.result(timeout=5)
+            gc.collect()
+            collected_before_wakeup = request_ref() is None
+
+        assert await waiter is model
+        assert collected_before_wakeup
+
+    async def test_same_loop_waiter_uses_local_wakeup(self, monkeypatch):
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        @serve.multiplexed
+        async def load(model_id):
+            started.set()
+            await release.wait()
+            return object()
+
+        first = asyncio.create_task(load("shared"))
+        await started.wait()
+        second = asyncio.create_task(load("shared"))
+        await asyncio.sleep(0)
+
+        threadsafe_send = loop.call_soon_threadsafe
+        thread = threading.get_ident()
+        local_sends = []
+
+        def record_send(*args, **kwargs):
+            if threading.get_ident() == thread:
+                local_sends.append(args[0])
+            return threadsafe_send(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_soon_threadsafe", record_send)
+            release.set()
+            a, b = await asyncio.gather(first, second)
+        assert a is b
+        assert not local_sends
+
+    async def test_waiting_for_same_model_preserves_eviction_order(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        loads = []
+
+        async def load(model_id):
+            loads.append(model_id)
+            if model_id == "A":
+                started.set()
+                await release.wait()
+            return object()
+
+        wrapper = _ModelMultiplexWrapper(load, None, 2)
+        first = asyncio.create_task(wrapper.load_model("A"))
+        await started.wait()
+        second = asyncio.create_task(wrapper.load_model("B"))
+        repeat = asyncio.create_task(wrapper.load_model("A"))
+        await asyncio.sleep(0)
+        release.set()
+        a1, b, a2 = await asyncio.gather(first, second, repeat)
+        assert a1 is a2
+        await wrapper.load_model("C")
+        assert await wrapper.load_model("B") is b
+        assert loads == ["A", "B", "C"]
+
+    @pytest.mark.parametrize(
+        "failed_gauge", ["번역", "warm", None], ids=["translation", "warm", "count"]
+    )
+    async def test_failed_gauge_does_not_interrupt_refresh_or_routing(
+        self, monkeypatch, failed_gauge
+    ):
+        async def load(model_id):
+            return model_id
+
+        wrapper = _ModelMultiplexWrapper(load, None, 3)
+        client = Mock()
+        monkeypatch.setattr("ray.serve.multiplex._get_global_client", lambda: client)
+        refreshed = {}
+
+        def record(value, tags=None):
+            key = tags["model_id"] if tags else None
+            if key == failed_gauge:
+                raise ValueError("injected gauge write failure")
+            refreshed[key] = value
+
+        monkeypatch.setattr(wrapper.num_models_gauge, "set", record)
+        monkeypatch.setattr(wrapper.registered_model_gauge, "set", record)
+        await wrapper.load_model("warm")
+        await wrapper.load_model("번역")
+
+        expected = {None: 2, "warm": 1, "번역": 1}
+        del expected[failed_gauge]
+        # Every refresh must renew the healthy series, even when the cache is idle.
+        for _ in range(3):
+            refreshed.clear()
+            wrapper._push_model_ids_info()
+            assert refreshed == expected
+        await wrapper.load_model("next")
+        wrapper._push_model_ids_info()
+        assert [
+            set(call.args[0].multiplexed_model_ids)
+            for call in client.record_request_routing_info.call_args_list
+        ] == [{"warm", "번역"}, {"warm", "번역", "next"}]
+
+    async def test_cached_model_available_during_gauge_write(self, monkeypatch):
+        async def load(model_id):
+            return object()
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+        model = await wrapper.load_model("warm")
+        # Exercise the idle metrics tick after the model ID has been reported.
+        wrapper._push_multiplexed_replica_info = False
+        recording = threading.Event()
+        hit_returned = threading.Event()
+        progress = []
+
+        async def hit():
+            assert recording.wait(timeout=5)
+            result = await wrapper.load_model("warm")
+            hit_returned.set()
+            return result
+
+        def record(value, tags):
+            recording.set()
+            progress.append(hit_returned.wait(timeout=2))
+
+        monkeypatch.setattr(wrapper.registered_model_gauge, "set", record)
+        worker = asyncio.get_running_loop().run_in_executor(None, asyncio.run, hit())
+        wrapper._push_model_ids_info()
+        assert await worker is model
+        assert progress == [True]
+
+    @pytest.mark.parametrize("reload_a", [False, True], ids=["evicted", "reloaded"])
+    async def test_replace_model_during_gauge_refresh(self, monkeypatch, reload_a):
+        async def load(model_id):
+            return model_id
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+        await wrapper.load_model("A")
+        wrapper._push_multiplexed_replica_info = False
+        refreshing, caller_advanced = threading.Event(), threading.Event()
+        progress, a_writes = [], []
+
+        def record(value, tags):
+            if tags["model_id"] == "A":
+                if value == 1:
+                    refreshing.set()
+                    progress.append(caller_advanced.wait(timeout=2))
+                a_writes.append(value)
+
+        async def replace():
+            assert refreshing.wait(timeout=5)
+            assert await wrapper.load_model("B") == "B"
+            if reload_a:
+                assert await wrapper.load_model("A") == "A"
+            asyncio.get_running_loop().call_soon(caller_advanced.set)
+
+        monkeypatch.setattr(wrapper.registered_model_gauge, "set", record)
+        worker = asyncio.get_running_loop().run_in_executor(
+            None, asyncio.run, replace()
+        )
+        wrapper._push_model_ids_info()
+        await worker
+
+        assert progress == [True], "Caller loop did not advance during gauge refresh"
+        assert list(wrapper.models) == (["A"] if reload_a else ["B"])
+        assert a_writes == ([1] if reload_a else [1, 0])
+
+    @pytest.mark.parametrize(
+        "during_refresh", [False, True], ids=["direct", "deferred"]
+    )
+    @pytest.mark.parametrize(
+        "reload_a, failures, expected_a_gauge",
+        [(False, 1, 0), (True, 1, 1), (False, 2, 1)],
+        ids=["retry-succeeds", "reloaded", "retry-fails"],
+    )
+    async def test_retry_failed_eviction_gauge_on_next_refresh(
+        self, monkeypatch, during_refresh, reload_a, failures, expected_a_gauge
+    ):
+        async def load(model_id):
+            return model_id
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+        values = {}
+        clear_attempts = 0
+
+        def record(value, tags):
+            nonlocal clear_attempts
+            model_id = tags["model_id"]
+            if model_id == "A" and value == 0:
+                clear_attempts += 1
+                if clear_attempts <= failures:
+                    raise RuntimeError("injected gauge write failure")
+            values[model_id] = value
+
+        monkeypatch.setattr("ray.serve.multiplex._get_global_client", Mock())
+        monkeypatch.setattr(wrapper.registered_model_gauge, "set", record)
+        await wrapper.load_model("A")
+        wrapper._push_model_ids_info()
+
+        if during_refresh:
+            # Evict A after the reporter takes its snapshot of the cache.
+            with concurrent.futures.ThreadPoolExecutor(1) as executor:
+
+                def evict(_):
+                    future = executor.submit(asyncio.run, wrapper.load_model("B"))
+                    future.result(timeout=5)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(wrapper.num_models_gauge, "set", evict)
+                    wrapper._push_model_ids_info()
+        else:
+            await wrapper.load_model("B")
+
+        assert list(wrapper.models) == ["B"]
+        assert clear_attempts == 1
+        assert values["A"] == 1
+        if reload_a:
+            await wrapper.load_model("A")
+
+        wrapper._push_model_ids_info()
+        expected_attempts = 1 if reload_a else 2
+        assert clear_attempts == expected_attempts
+        assert values["A"] == expected_a_gauge
+        wrapper._push_model_ids_info()
+        assert clear_attempts == expected_attempts
+
+    async def test_reporting_progresses_during_eviction_gauge_write(self, monkeypatch):
+        async def load(model_id):
+            return model_id
+
+        wrapper = _ModelMultiplexWrapper(load, None, 2)
+        await wrapper.load_model("old")
+        await wrapper.load_model("retained")
+        clearing, reported = threading.Event(), threading.Event()
+        progress, reports, gauges = [], [], []
+
+        def record(value, tags):
+            if value == 0:
+                clearing.set()
+                progress.append(reported.wait(timeout=2))
+            gauges.append((tags["model_id"], value))
+
+        class Client:
+            def record_request_routing_info(self, info):
+                reports.append(set(info.multiplexed_model_ids))
+
+        monkeypatch.setattr(wrapper.registered_model_gauge, "set", record)
+        monkeypatch.setattr("ray.serve.multiplex._get_global_client", Client)
+        worker = asyncio.create_task(
+            asyncio.to_thread(asyncio.run, wrapper.load_model("new"))
+        )
+        try:
+            assert await asyncio.to_thread(clearing.wait, 5)
+            wrapper._push_model_ids_info()
+            assert ("retained", 1) in gauges
+            assert reports == [{"retained", "new"}]
+        finally:
+            reported.set()
+            await worker
+        assert progress == [True]
+
+    async def test_pending_metrics_start_releases_unused_model(self):
+        class Model:
+            pass
+
+        class Catalog:
+            @serve.multiplexed(max_num_models_per_replica=1)
+            async def load(self, model_id):
+                return Model()
+
+        async def prewarm():
+            catalog = Catalog()
+            model = await catalog.load("temporary")
+            return weakref.ref(catalog), weakref.ref(model)
+
+        # A synchronous constructor can wait for a worker before the replica
+        # loop gets a turn to start metrics for the worker's temporary cache.
+        with concurrent.futures.ThreadPoolExecutor(1) as executor:
+            catalog, model = executor.submit(asyncio.run, prewarm()).result(timeout=5)
+        gc.collect()
+        assert catalog() is None
+        assert model() is None
+
+    async def test_cache_hit_is_usable_before_next_eviction(self):
+        class Model:
+            def __init__(self):
+                self.closed = False
+                self.__del__ = self.close
+
+            async def close(self):
+                self.closed = True
+
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def load(model_id):
+            return Model()
+
+        async def use(model_id):
+            return not (await load(model_id)).closed
+
+        async def requests():
+            return await asyncio.gather(use("old"), use("new"))
+
+        await load("old")
+        assert await asyncio.to_thread(asyncio.run, requests()) == [True, True]
+
+    async def test_background_load_cannot_return_model_removed_by_shutdown(
+        self, monkeypatch
+    ):
+        loop = asyncio.get_running_loop()
+        closed = []
+
+        class Model:
+            async def close(self):
+                closed.append(self)
+
+        model = Model()
+        model.__del__ = model.close
+
+        async def load(model_id):
+            return model
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+
+        def finish_shutdown_before_return(_):
+            # The worker has published the model. Drain it on the replica loop.
+            asyncio.run_coroutine_threadsafe(wrapper.shutdown(), loop).result(timeout=5)
+
+        monkeypatch.setattr(
+            wrapper.model_load_latency_ms, "observe", finish_shutdown_before_return
+        )
+        with pytest.raises(KeyError, match="shared"):
+            await asyncio.to_thread(asyncio.run, wrapper.load_model("shared"))
+        assert closed == [model]
+
+    async def test_eviction_preserves_caller_task(self):
+        caller = asyncio.current_task()
+        closed = []
+
+        class Model:
+            async def close(self):
+                closed.append(asyncio.current_task())
+
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def load(model_id):
+            model = Model()
+            model.__del__ = model.close
+            return model
+
+        await load("old")
+        await load("new")
+        assert closed == [caller]
+
+    @pytest.mark.parametrize(
+        "fail_on", [{1}, {2}, {1, 2}], ids=["replacement", "shutdown", "both"]
+    )
+    async def test_unload_counter_failure_preserves_cleanup(self, monkeypatch, fail_on):
+        closed = []
+
+        class Model:
+            def __init__(self, model_id):
+                self.model_id = model_id
+                self.__del__ = self.close
+
+            async def close(self):
+                closed.append(self.model_id)
+
+        async def load(model_id):
+            return Model(model_id)
+
+        wrapper = _ModelMultiplexWrapper(load, None, 1)
+        attempts = 0
+
+        def record():
+            nonlocal attempts
+            attempts += 1
+            if attempts in fail_on:
+                raise RuntimeError("unload counter unavailable")
+
+        monkeypatch.setattr(wrapper.models_unload_counter, "inc", record)
+        await wrapper.load_model("first")
+        await wrapper.load_model("second")
+        assert closed == ["first"]
+        await wrapper.shutdown()
+        assert closed == ["first", "second"]
+        assert attempts == 2
+
+    async def test_preload_while_constructor_waits(self):
+        started = threading.Event()
+
+        @serve.multiplexed
+        async def load(model_id):
+            return model_id
+
+        async def prewarm():
+            started.set()
+            return await load("cold")
+
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        work = pool.submit(asyncio.run, prewarm())
+        try:
+            assert started.wait(5)
+            # A synchronous deployment constructor runs on the replica loop.
+            assert work.result(timeout=2) == "cold"
+        finally:
+            await asyncio.wrap_future(work)
+            pool.shutdown()
+
+    async def test_loader_preserves_caller_exception(self):
+        dependency = concurrent.futures.Future()
+        dependency.cancel()
+
+        @serve.multiplexed
+        async def load(model_id):
+            return dependency.result()
+
+        async def request():
+            with pytest.raises(concurrent.futures.CancelledError):
+                await load("cold")
+
+        await asyncio.to_thread(asyncio.run, request())
+
+    async def test_closed_waiter_loop_yields_to_next_request(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        loads = []
+
+        async def load(model_id):
+            loads.append(model_id)
+            started.set()
+            await release.wait()
+            return object()
+
+        wrapper = _ModelMultiplexWrapper(load, None, 2)
+        first = asyncio.create_task(wrapper.load_model("shared"))
+        await started.wait()
+        abandoned = wrapper.load_model("abandoned")
+
+        def close_loop_with_waiter():
+            async def enqueue():
+                # Suspend the real request at its first await. Keep its coroutine
+                # so the test can finalize it explicitly after closing the loop.
+                waiter = abandoned.send(None)
+                assert waiter.get_loop() is asyncio.get_running_loop()
+                assert not waiter.done()
+
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(enqueue())
+            finally:
+                loop.close()
+
+        await asyncio.to_thread(close_loop_with_waiter)
+        following = asyncio.create_task(wrapper.load_model("shared"))
+        try:
+            await asyncio.sleep(0)  # Queue C behind B before A finishes.
+            assert wrapper._model_load_tasks == {"shared": 2, "abandoned": 1}
+            release.set()
+            a, c = await asyncio.wait_for(asyncio.gather(first, following), timeout=5)
+            assert a is c
+            assert loads == ["shared"]
+            assert not wrapper._cache_turns
+            assert not wrapper._model_load_tasks
+            assert wrapper._get_loading_and_loaded_model_ids() == ["shared"]
+        finally:
+            release.set()
+            abandoned.close()
+            following.cancel()
+            await asyncio.gather(first, following, return_exceptions=True)
+
+    async def test_cancelled_waiter_yields_to_next_loop(self):
+        owner = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        loaded = []
+
+        @serve.multiplexed
+        async def load(model_id):
+            if model_id == "first":
+                started.set()
+                await release.wait()
+            loaded.append(model_id)
+            return model_id
+
+        async def wait_for_first():
+            cancelled = asyncio.create_task(load("cancelled"))
+            following = asyncio.create_task(load("following"))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+            finally:
+                owner.call_soon_threadsafe(release.set)
+            return await following
+
+        first = asyncio.create_task(load("first"))
+        await started.wait()
+        assert await asyncio.to_thread(asyncio.run, wait_for_first()) == "following"
+        assert await first == "first"
+        assert loaded == ["first", "following"]
 
 
 def test_request_routing_info(serve_instance):

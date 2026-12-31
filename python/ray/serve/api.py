@@ -1147,7 +1147,9 @@ def multiplexed(
     IO tasks in the function to avoid blocking the event loop.
 
     The multiplexed function is called to load a model with the given model ID when
-    necessary.
+    necessary. Concurrent calls from different event loops in the same replica
+    share the cache. The loader runs on the event loop of the call that loads
+    the model.
 
     When the number of models in one replica is larger than max_num_models_per_replica,
     the models will be unloaded using an LRU policy.
@@ -1260,17 +1262,10 @@ def multiplexed(
                     )
                 multiplex_object = self
                 model_id = args[1]
-            multiplex_attr = "__serve_multiplex_wrapper"
-            # If the multiplexed function is called for the first time,
-            # create a model multiplex wrapper and cache it in the multiplex object.
-            if not hasattr(multiplex_object, multiplex_attr):
-                model_multiplex_wrapper = _ModelMultiplexWrapper(
-                    func, self, max_num_models_per_replica
-                )
-                setattr(multiplex_object, multiplex_attr, model_multiplex_wrapper)
-            else:
-                model_multiplex_wrapper = getattr(multiplex_object, multiplex_attr)
-            return await model_multiplex_wrapper.load_model(model_id)
+            wrapper = await _ModelMultiplexWrapper.get_or_create(
+                multiplex_object, func, self, max_num_models_per_replica
+            )
+            return await wrapper.load_model(model_id)
 
         # Mark the wrapper so that multiplexing can be detected statically (e.g. at
         # replica startup) without invoking user code, since the
