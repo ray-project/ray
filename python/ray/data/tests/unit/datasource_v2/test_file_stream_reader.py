@@ -34,8 +34,6 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
 )
-from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
-from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
@@ -315,19 +313,6 @@ def test_reader_passes_open_stream_args_to_the_stream(tmp_path):
     rows = _rows(LineReader(open_stream_args={"compression": "snappy"}), path)
 
     assert rows == [{"line": "hello"}]
-
-
-def test_reader_rejects_pickled_object_columns(tmp_path):
-    path = _write(tmp_path / "a.txt", "a\n")
-
-    class PickledReader(LineReader):
-        def _read_stream(self, stream, path):
-            yield pa.table({"obj": ArrowPythonObjectArray.from_objects([object()])})
-
-    # Read tasks run under this guard, which is what makes the check raise.
-    with forbid_untrusted_unpickling():
-        with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(PickledReader().read(manifest_of(path)))
 
 
 def test_scanner_metadata_row_count_is_exact_until_a_pushdown_drops_rows():

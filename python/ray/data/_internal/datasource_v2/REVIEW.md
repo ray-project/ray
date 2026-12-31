@@ -110,11 +110,14 @@ reader has to keep it.
 
 - A read never unpickles untrusted bytes. Arrow data from external input can
   carry `ray.data.arrow_pickled_object` columns that execute code on access.
-  Check against whatever guard is in `master`: today that's a
-  `raise_on_pickle_object_columns(table)` call on each table before it is
-  yielded or materialized; this is being centralized, so once that lands the
-  per-call check is no longer the thing to look for. Either way, a read path
-  that lets such a column reach a block is a remote code execution bug.
+  Planning refuses such a column in the inferred schema, and `Reader.guarded_read`
+  runs a reader with unpickling forbidden and checks each block it yields, so
+  a reader doesn't check the tables it yields. It still calls
+  `raise_on_pickle_object_columns(table)` on a table it reads values from
+  without yielding. Ray Data code that calls `reader.read` directly instead of
+  through `guarded_read`, or a reader that mixes in `EmitsPythonObjects` without
+  building those columns from values it decoded itself, is a remote code
+  execution bug.
 - Credentials and connection details never appear in logs or exception
   messages; filesystems and connection factories pickled into tasks are
   serializable and carry no secret in their `repr`.

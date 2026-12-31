@@ -81,7 +81,7 @@ class SamplingInMemorySizeEstimator(InMemorySizeEstimator):
             sizes=[file_size],
             chunk_metadatas=[None],
         )
-        batches = self._reader.read(manifest)
+        batches = self._reader.guarded_read(manifest)
 
         try:
             first_batch = next(batches)

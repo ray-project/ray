@@ -27,10 +27,7 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
     MCAPSelection,
     TimeRange,
 )
-from ray.data._internal.untrusted_unpickling import (
-    forbid_untrusted_unpickling,
-    guard_iterator,
-)
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data.tests.unit.datasource_v2.mcap_testing import (
     BASE_TIME,
     STEP,
@@ -777,7 +774,7 @@ def test_mixed_json_types_in_one_task_are_refused(tmp_path):
     read_task = as_read_task(list_manifests(datasource)[0])
 
     with pytest.raises(ValueError, match="of one block have no common Arrow type"):
-        list(guard_iterator(lambda: reader.read(read_task)))
+        list(reader.guarded_read(read_task))
 
 
 if __name__ == "__main__":
