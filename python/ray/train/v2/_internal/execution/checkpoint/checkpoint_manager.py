@@ -319,8 +319,16 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
         self._write_state_to_storage()
 
         # Delete the old checkpoints.
+        kept_paths = {result.checkpoint.path for result in self._checkpoint_results}
         for checkpoint_result in results_to_delete:
             checkpoint = checkpoint_result.checkpoint
+            if checkpoint.path in kept_paths:
+                logger.warning(
+                    f"Not deleting old checkpoint {checkpoint}, because another report "
+                    "used the same directory. Pass a unique `checkpoint_dir_name` to "
+                    "each `ray.train.report` call."
+                )
+                continue
             logger.debug("Deleting checkpoint: %s", checkpoint)
             delete_fs_path(fs=checkpoint.filesystem, fs_path=checkpoint.path)
 
