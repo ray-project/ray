@@ -440,7 +440,7 @@ def lstm(
     units = weights.shape[1] // 4  # 4 internal layers (3x sigmoid, 1x tanh)
 
     if biases is None:
-        biases = np.zeros(shape=(units * 4,))
+        biases = np.zeros(shape=(units * 4,), dtype=weights.dtype)
 
     if initial_internal_states is None:
         c_states = np.zeros(shape=(batch_size, units))
@@ -588,6 +588,8 @@ def relu(x: np.ndarray, alpha: float = 0.0) -> np.ndarray:
     Returns:
         The leaky ReLU output for x.
     """
+    if alpha == 0.0:
+        return np.maximum(x, 0.0)
     return np.maximum(x, x * alpha)
 
 
