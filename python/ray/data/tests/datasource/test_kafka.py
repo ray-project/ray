@@ -6,7 +6,7 @@ import pytest
 
 import ray
 from ray.data._internal.datasource.kafka_datasink import KafkaDatasink
-from ray.data._internal.datasource.kafka_datasource import (
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
     KafkaAuthConfig,
     _build_consumer_config_for_read,
     _datetime_to_ms,
@@ -281,11 +281,53 @@ def test_read_kafka_datetime_validation():
         )
 
 
+def test_kafka_auth_config_repr_hides_credentials():
+    auth = KafkaAuthConfig(
+        sasl_plain_username="reader",
+        sasl_plain_password="sasl-secret",
+        sasl_oauth_token_provider="token-secret",
+        ssl_password="ssl-secret",
+    )
+    assert "secret" not in repr(auth)
+
+
+# The V1 reader connects to Kafka when the dataset is created.
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_exported_args_hide_credentials(
+    ray_start_regular_shared, datasource_v2
+):
+    from ray.data._internal.metadata_exporter import sanitize_for_struct
+
+    ds = ray.data.read_kafka(
+        topics="t",
+        bootstrap_servers="localhost:9092",
+        consumer_config={"sasl.password": "consumer-secret"},
+    )
+    read_op = ds._logical_plan.dag
+    exported = [
+        sanitize_for_struct(op._get_args(), 1000)
+        for op in (read_op, *read_op.input_dependencies)
+    ]
+    assert "consumer-secret" not in str(exported)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_v2_warns_that_override_num_blocks_is_ignored(
+    ray_start_regular_shared, datasource_v2, caplog, propagate_logs
+):
+    ray.data.read_kafka(
+        topics="t", bootstrap_servers="localhost:9092", override_num_blocks=4
+    )
+    assert "`override_num_blocks` argument is ignored" in caplog.text
+
+
 # Integration Tests (require Kafka container)
 
 
-def test_read_kafka_basic(bootstrap_server, kafka_producer, ray_start_regular_shared):
-    topic = "test-basic"
+def test_read_kafka_basic(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    topic = f"test-basic-{datasource_v2}"
 
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
@@ -338,13 +380,14 @@ def test_read_kafka_with_offsets(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     total_messages,
     start_offset,
     end_offset,
     expected_count,
     test_id,
 ):
-    topic = f"test-{test_id}"
+    topic = f"test-{test_id}-{datasource_v2}"
 
     for i in range(total_messages):
         message = {"id": i, "value": f"message-{i}"}
@@ -364,11 +407,11 @@ def test_read_kafka_with_offsets(
 
 
 def test_read_kafka_multiple_partitions(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-multi-partition"
+    topic = f"test-multi-partition-{datasource_v2}"
 
     # Create topic with 3 partitions
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
@@ -396,10 +439,10 @@ def test_read_kafka_multiple_partitions(
 
 
 def test_read_kafka_multiple_topics(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic1 = "test-multi-topic-1"
-    topic2 = "test-multi-topic-2"
+    topic1 = f"test-multi-topic-1-{datasource_v2}"
+    topic2 = f"test-multi-topic-2-{datasource_v2}"
 
     # Send messages to topic1
     for i in range(50):
@@ -426,9 +469,9 @@ def test_read_kafka_multiple_topics(
 
 
 def test_read_kafka_with_message_headers(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic = "test-headers"
+    topic = f"test-headers-{datasource_v2}"
 
     for i in range(10):
         message = {"id": i, "value": f"message-{i}"}
@@ -470,12 +513,13 @@ def test_read_kafka_offset_exceeds_available_messages(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     start_offset,
     end_offset,
     expected_count,
     test_id,
 ):
-    topic = f"test-offset-timeout-{test_id}"
+    topic = f"test-offset-timeout-{test_id}-{datasource_v2}"
 
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
@@ -499,9 +543,9 @@ def test_read_kafka_offset_exceeds_available_messages(
 
 
 def test_read_kafka_default_no_timeout(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic = "test-default-no-timeout"
+    topic = f"test-default-no-timeout-{datasource_v2}"
 
     for i in range(50):
         message = {"id": i, "value": f"message-{i}"}
@@ -523,7 +567,9 @@ def test_read_kafka_default_no_timeout(
     assert len(records) == 50
 
 
-def test_read_kafka_invalid_topic(bootstrap_server, ray_start_regular_shared):
+def test_read_kafka_invalid_topic(
+    bootstrap_server, ray_start_regular_shared, datasource_v2
+):
     with pytest.raises(ValueError, match="has no partitions or doesn't exist"):
         ds = ray.data.read_kafka(
             topics=["non-existent-topic"],
@@ -556,11 +602,13 @@ def test_read_kafka_invalid_offsets(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     start_offset,
     end_offset,
     expected_error,
     topic,
 ):
+    topic = f"{topic}-{datasource_v2}"
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
         kafka_producer.produce(topic, value=message)
@@ -578,10 +626,10 @@ def test_read_kafka_invalid_offsets(
 
 
 def test_read_kafka_with_datetime_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test reading Kafka messages using datetime-based start and end offsets."""
-    topic = "test-datetime-offsets"
+    topic = f"test-datetime-offsets-{datasource_v2}"
 
     now = datetime.now(timezone.utc)
     time_before = now - timedelta(hours=1)
@@ -604,10 +652,10 @@ def test_read_kafka_with_datetime_offsets(
 
 
 def test_read_kafka_datetime_partial_range(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test that only messages within the datetime range are returned."""
-    topic = "test-datetime-partial-range"
+    topic = f"test-datetime-partial-range-{datasource_v2}"
 
     # Kafka's default 7-day retention can delete older messages mid-test.
     now = datetime.now(timezone.utc)
@@ -660,10 +708,10 @@ def test_read_kafka_datetime_partial_range(
 
 
 def test_read_kafka_datetime_after_all_messages(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test datetime start_offset after all messages returns 0 rows."""
-    topic = "test-datetime-after-all"
+    topic = f"test-datetime-after-all-{datasource_v2}"
 
     kafka_producer.produce(topic, value={"id": 0})
     kafka_producer.flush()
@@ -682,10 +730,10 @@ def test_read_kafka_datetime_after_all_messages(
 
 
 def test_read_kafka_datetime_before_all_messages(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test datetime end_offset before all messages returns 0 rows."""
-    topic = "test-datetime-before-all"
+    topic = f"test-datetime-before-all-{datasource_v2}"
 
     kafka_producer.produce(topic, value={"id": 0})
     kafka_producer.flush()
@@ -1282,10 +1330,10 @@ def test_per_partition_end_offset_invalid_values(end_offset, expected_error):
 
 
 def test_per_partition_start_offset_non_existent_partition(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition dict referencing a non-existent partition raises ValueError."""
-    topic = "test-per-partition-bad-partition"
+    topic = f"test-per-partition-bad-partition-{datasource_v2}"
 
     for i in range(10):
         message = {"id": i, "value": f"message-{i}"}
@@ -1306,12 +1354,12 @@ def test_per_partition_start_offset_non_existent_partition(
 
 
 def test_per_partition_start_offset_specific_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition start_offset reads correct slice from each partition."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-start-offset"
+    topic = f"test-per-partition-start-offset-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
@@ -1339,12 +1387,12 @@ def test_per_partition_start_offset_specific_offsets(
 
 
 def test_per_partition_end_offset_specific_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition end_offset reads correct slice from each partition."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-end-offset"
+    topic = f"test-per-partition-end-offset-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
@@ -1372,12 +1420,12 @@ def test_per_partition_end_offset_specific_offsets(
 
 
 def test_per_partition_start_offset_fallback_to_earliest(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Partitions not listed in per-partition dict fall back to 'earliest'."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-fallback"
+    topic = f"test-per-partition-fallback-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
