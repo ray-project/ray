@@ -35,6 +35,9 @@ def pytest_runtest_setup(item):
     # A pull mustn't evict cached images because the runner's disk is full.
     os.environ["RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES"] = "0"
     os.environ["DOCKER_CONFIG"] = _EMPTY_DOCKER_CONFIG
+    # The tests pin runsc's exact arguments, and boot real sandboxes, so the
+    # extra runsc flags of the machine that runs them mustn't reach either.
+    os.environ.pop("RAY_SANDBOX_RUNSC_FLAGS", None)
 
 
 @pytest.fixture

@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -3502,6 +3503,244 @@ def test_exec_kill_and_reclaim_run_runsc_with_gomaxprocs(private_bundles, monkey
         f"GOMAXPROCS=2 --root /tmp/runsc kill {sandbox_id} SIGKILL",
         f"GOMAXPROCS=2 --root /tmp/runsc delete -force {sandbox_id}",
     ]
+
+
+def _fake_runsc_boots(private_bundles, monkeypatch):
+    """Have the fake runsc boot sandboxes: `run` and `restore` write the pid
+    file and stay up until a `kill`, and `state` says the sandbox is running."""
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    (private_bundles / "runsc").write_text(
+        "#!/bin/sh\n"
+        'dir=$(dirname "$0")\n'
+        'echo "$@" >> "$dir/runsc.log"\n'
+        'case " $* " in\n'
+        '*" run "* | *" restore "*)\n'
+        '    while [ "$1" != --pid-file ]; do shift; done\n'
+        '    echo $$ | tee "$dir/booted.pid" > "$2"\n'
+        "    exec sleep 60 ;;\n"
+        '*" state "*) echo \'{"status": "running"}\' ;;\n'
+        '*" kill "*) kill "$(cat "$dir/booted.pid")" ;;\n'
+        "esac\n"
+    )
+
+
+@pytest.mark.parametrize("rootless", [True, False])
+def test_node_runsc_flags_go_only_on_the_command_that_boots_a_sandbox(
+    private_bundles, monkeypatch, rootless
+):
+    """RAY_SANDBOX_RUNSC_FLAGS adds global flags (such as a platform) to
+    `runsc run`, after the ones Ray sets. The sandbox keeps them, so the calls
+    that ask for its state, run a command in it and delete it go without."""
+    _fake_runsc_boots(private_bundles, monkeypatch)
+    monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", "--platform=kvm  --debug-log=/tmp/x/")
+    backend = GVisorSandboxBackend(image_manager=_StubImageManager())
+    sandbox_id = backend.create_sandbox(
+        GVisorSandboxConfig(image="busybox:latest", rootless=rootless)
+    )
+    root = backend.sandbox_dir(sandbox_id)
+    backend.exec_command(sandbox_id, ["true"])
+    backend.delete_sandbox(sandbox_id)
+
+    runsc = "--rootless --root /tmp/runsc" if rootless else "--root /tmp/runsc"
+    log = (private_bundles / "runsc.log").read_text().splitlines()
+    run, state, exec_, kill, delete = log
+    assert run == (
+        f"{runsc} --network none --platform=kvm --debug-log=/tmp/x/ "
+        f"run --pid-file {root}/sandbox.pid --bundle {root} {sandbox_id}"
+    )
+    assert state == f"{runsc} state {sandbox_id}"
+    # Between the two is the command's own pid file, which has a random name.
+    assert exec_.startswith(f"{runsc} exec -cwd / -internal-pid-file {root}/.exec-")
+    assert exec_.endswith(f".pid {sandbox_id} true")
+    assert kill == f"{runsc} kill {sandbox_id} SIGKILL"
+    assert delete == f"{runsc} delete -force {sandbox_id}"
+
+
+def test_node_runsc_flags_go_on_the_command_that_restores_a_sandbox(
+    private_bundles, monkeypatch
+):
+    """`runsc restore` boots a sandbox as `runsc run` does, so it gets
+    RAY_SANDBOX_RUNSC_FLAGS too."""
+    _fake_runsc_boots(private_bundles, monkeypatch)
+    monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", "--platform=kvm")
+    checkpoint = private_bundles / "checkpoint"
+    (checkpoint / "state").mkdir(parents=True)
+    (checkpoint / "manifest.json").write_text(
+        json.dumps({"config": {"image": "busybox:latest", "rootless": False}})
+    )
+    backend = GVisorSandboxBackend(image_manager=_StubImageManager())
+    sandbox_id = backend.restore_sandbox(str(checkpoint))
+    root = backend.sandbox_dir(sandbox_id)
+    backend.delete_sandbox(sandbox_id)
+
+    assert (private_bundles / "runsc.log").read_text().splitlines()[0] == (
+        "--root /tmp/runsc --network none --platform=kvm "
+        f"restore --pid-file {root}/sandbox.pid --bundle {root} "
+        f"--image-path {checkpoint}/state --background {sandbox_id}"
+    )
+
+
+@pytest.mark.parametrize("network", ["none", "public"])
+@pytest.mark.parametrize("overlay", [None, "host", "userns"])
+@pytest.mark.parametrize("rootless", [True, False])
+def test_node_runsc_flags_end_the_global_flags_of_every_boot_command(
+    monkeypatch, network, overlay, rootless
+):
+    """RAY_SANDBOX_RUNSC_FLAGS reaches runsc word for word, after Ray's own
+    flags, whatever wraps runsc: a network="public" sandbox's launch script,
+    which quotes runsc's argv for bash, or an overlayfs sandbox's mount
+    namespace. A user namespace around runsc still drops --rootless."""
+    monkeypatch.setenv(
+        "RAY_SANDBOX_RUNSC_FLAGS", "--platform=kvm '--debug-log=/tmp/runsc logs/'"
+    )
+    _mark_overlay_wrap(monkeypatch)
+    cmd = GVisorSandboxBackend()._build_run_command(
+        GVisorSandboxConfig(image="busybox:latest", network=network, rootless=rootless),
+        "/tmp/rd",
+        "sb-1",
+        rootfs_overlay=overlay and _rootfs_overlay_for(in_userns=overlay == "userns"),
+    )
+    if network == "public":
+        # The launch script starts runsc last, in the background.
+        words = shlex.split(cmd[cmd.index("bash") + 2])
+        assert words[-3:] == ["&", "wait", "$!"]
+        runsc = words[words.index("runsc") : -3]
+    else:
+        runsc = cmd[cmd.index("runsc") :]
+    assert runsc[-8:] == [
+        "--platform=kvm",
+        "--debug-log=/tmp/runsc logs/",
+        "run",
+        "--pid-file",
+        "/tmp/rd/sandbox.pid",
+        "--bundle",
+        "/tmp/rd",
+        "sb-1",
+    ]
+    in_userns = overlay == "userns" or (network == "public" and overlay is None)
+    assert ("--rootless" in runsc) is (rootless and not in_userns)
+
+
+@pytest.mark.parametrize("value", ["--no-such-flag", "--platform='kvm"])
+def test_node_runsc_flags_dont_reach_a_delete_or_a_reclaim(
+    private_bundles, monkeypatch, value
+):
+    """Deleting a sandbox and reclaiming a dead owner's run runsc without
+    RAY_SANDBOX_RUNSC_FLAGS, so a value that runsc or Ray rejects can't keep
+    either from stopping a sandbox and deleting its state."""
+    monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", value)
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
+    owned, unowned = "ray-sandbox-00000000000a", "ray-sandbox-00000000000b"
+    for sandbox_id in (owned, unowned):
+        Path(gvisor._RAY_SANDBOX_DIR, sandbox_id).mkdir(parents=True)
+    backend._sandbox_metadata[owned] = {
+        "root_dir": os.path.join(gvisor._RAY_SANDBOX_DIR, owned),
+        "config": GVisorSandboxConfig(image="busybox:latest", rootless=False),
+    }
+    backend.delete_sandbox(owned)
+    # An owner file that no live owner holds: the bundle is unowned.
+    Path(gvisor._RAY_SANDBOX_DIR, unowned, ".owner").write_text(
+        json.dumps({"image": "busybox:latest"})
+    )
+    assert backend._reclaim_unowned_bundles() == [unowned]
+    assert (private_bundles / "runsc.log").read_text().splitlines() == [
+        f"--root /tmp/runsc kill {owned} SIGKILL",
+        f"--root /tmp/runsc delete -force {owned}",
+        f"--root /tmp/runsc kill {unowned} SIGKILL",
+        f"--root /tmp/runsc delete -force {unowned}",
+    ]
+
+
+def test_restore_in_place_rejects_bad_node_runsc_flags_before_it_runs_runsc(
+    private_bundles, monkeypatch
+):
+    """A checkpoint restores its sandbox in place without the checks that a
+    create or a restore from a checkpoint starts with, so building the launch
+    command rejects a bad RAY_SANDBOX_RUNSC_FLAGS too."""
+    monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", "--root=/elsewhere")
+    backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
+    meta = {
+        "root_dir": str(private_bundles),
+        "config": GVisorSandboxConfig(image="busybox:latest", rootless=False),
+    }
+    with pytest.raises(SandboxCreationError, match="Ray sets --root itself"):
+        backend._restore_in_place(
+            meta, "ray-sandbox-00000000000c", gvisor._RestoreImage("/checkpoint/state")
+        )
+    assert not (private_bundles / "runsc.log").exists()
+
+
+@pytest.mark.parametrize(
+    "value, reason",
+    [
+        ("--platform='kvm", " isn't a valid shell command line: No closing quotation"),
+        # runsc would read a word that isn't a flag as the subcommand.
+        (
+            "--debug-log /var/log/runsc/",
+            ": word 2 isn't a flag. Write a flag's value as --flag=value.",
+        ),
+        ("kvm", ": word 1 isn't a flag. Write a flag's value as --flag=value."),
+        ("--", ": word 1 isn't a flag. Write a flag's value as --flag=value."),
+        # Ray relies on the values that it gives these.
+        ("--ignore-cgroups=false", ": Ray sets --ignore-cgroups itself."),
+        ("-rootless", ": Ray sets --rootless itself."),
+        ("--platform=kvm --root=/elsewhere", ": Ray sets --root itself."),
+        ("--network=host", ": Ray sets --network itself."),
+        ("--overlay2=none", ": Ray sets --overlay2 itself."),
+    ],
+)
+def test_runsc_flags_that_ray_cant_pass_on_fail_creates(monkeypatch, value, reason):
+    """A bad RAY_SANDBOX_RUNSC_FLAGS fails creates, rather than running
+    sandboxes without the node's flags or with flags that undo Ray's. The
+    error names the variable and the word or flag that's wrong. It reaches
+    whoever asked for the sandbox, so it never quotes the node's value."""
+    monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", value)
+    monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
+    with pytest.raises(SandboxCreationError) as err:
+        backend.create_sandbox(GVisorSandboxConfig(image="busybox:latest"))
+    assert str(err.value) == f"RAY_SANDBOX_RUNSC_FLAGS{reason}"
+
+
+def test_runsc_flags_cant_set_any_flag_of_rays_own_boot_commands():
+    """RAY_SANDBOX_RUNSC_FLAGS can't set a flag that Ray gives the boot
+    command, where one of the two values would replace the other without
+    notice. So the flags it rejects are every global flag of Ray's own boot
+    commands, including one added to them later."""
+    backend = GVisorSandboxBackend()
+    with patch(
+        "ray.experimental.sandbox._internal.cdi.get_spec",
+        return_value=cdi_lib.CDISpec("nvidia.com/gpu", {"devices": []}),
+    ), patch.object(backend, "_check_runsc_runs_cdi_hooks"), patch.object(
+        backend, "_check_nvidia_driver_supported"
+    ):
+        gpu_run_args = backend._resolve_gpu_run_args(
+            {"NVIDIA_DRIVER_CAPABILITIES": "all"}
+        )
+    commands = [
+        # In the worker's own namespaces, which keeps --rootless.
+        _run_argv("none"),
+        # In a user namespace, with a GPU, a network and a kernel overlay.
+        backend._build_run_command(
+            _public_config(),
+            "/tmp/rd",
+            "sb-1",
+            gpu_run_args=gpu_run_args,
+            rootfs_overlay=_rootfs_overlay_for(in_userns=True),
+        ),
+    ]
+    flags = set()
+    for cmd in commands:
+        # With network="public", runsc's argv is inside a bash script.
+        words = " ".join(cmd).split()
+        start = words.index("runsc")
+        flags.update(
+            word.lstrip("-").partition("=")[0]
+            for word in words[start : words.index("run", start)]
+            if word.startswith("-")
+        )
+    assert flags == set(gvisor._RUNSC_RESERVED_FLAGS)
 
 
 @pytest.mark.parametrize("oom_score_adj", [None, 0])
