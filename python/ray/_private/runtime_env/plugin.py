@@ -250,16 +250,23 @@ async def create_for_plugin_if_needed(
         await plugin.create(None, runtime_env, context, logger=logger)
 
     for uri in uris:
-        if uri not in uri_cache:
-            logger.debug(f"Cache miss for URI {uri}.")
-            size_bytes = await plugin.create(uri, runtime_env, context, logger=logger)
-            uri_cache.add(uri, size_bytes, logger=logger)
-        else:
-            logger.info(
-                f"Runtime env {plugin.name} {uri} is already installed "
-                "and will be reused. Search "
-                "all runtime_env_setup-*.log to find the corresponding setup log."
-            )
-            uri_cache.mark_used(uri, logger=logger)
+        # Different runtime envs can share a URI (e.g. the same `working_dir`
+        # with different `env_vars`) and are set up concurrently. Hold the URI's
+        # lock across the cache check and the creation so that only the first
+        # one creates the URI and the others reuse it.
+        async with uri_cache.create_lock(uri):
+            if uri not in uri_cache:
+                logger.debug(f"Cache miss for URI {uri}.")
+                size_bytes = await plugin.create(
+                    uri, runtime_env, context, logger=logger
+                )
+                uri_cache.add(uri, size_bytes, logger=logger)
+            else:
+                logger.info(
+                    f"Runtime env {plugin.name} {uri} is already installed "
+                    "and will be reused. Search "
+                    "all runtime_env_setup-*.log to find the corresponding setup log."
+                )
+                uri_cache.mark_used(uri, logger=logger)
 
     plugin.modify_context(uris, runtime_env, context, logger)
