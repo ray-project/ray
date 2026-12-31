@@ -27,6 +27,7 @@ from ray.data._internal.execution.operators.map_operator import (
     get_safe_default_logical_memory,
 )
 from ray.data._internal.execution.operators.map_transformer import MapTransformer
+from ray.data._internal.execution.util import TaskLabelConstraint
 from ray.data._internal.remote_fn import (
     _add_system_error_to_retry_exceptions,
     cached_remote_fn,
@@ -150,6 +151,9 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             "num_returns": "streaming",
         }
 
+        self.task_label_constraint = TaskLabelConstraint(
+            self._ray_remote_args or {}, self.data_context
+        )
         self._map_task = cached_remote_fn(_map_task, **ray_remote_static_args)
 
     def _add_unique_runtime_env(
@@ -275,6 +279,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                 2 * self.data_context._max_num_blocks_in_streaming_gen_buffer
             )
 
+        self.task_label_constraint.observe(dynamic_ray_remote_args)
         gen = self._map_task.options(**dynamic_ray_remote_args).remote(
             self._map_transformer_ref,
             self._data_context_ref,

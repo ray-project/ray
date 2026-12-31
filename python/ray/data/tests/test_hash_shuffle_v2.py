@@ -76,6 +76,7 @@ from ray.data.tests.util import run_op_tasks_sync
 from ray.exceptions import GetTimeoutError
 from ray.tests.conftest import *  # noqa: F401, F403
 from ray.util.annotations import RayDeprecationWarning
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 def _keys_per_block(ds, columns):
@@ -1247,6 +1248,46 @@ def test_disk_shuffle_resource_eligibility_by_phase(ray_start_regular_shared_2_c
         regroup_op.teardown()
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"label_selector": {"pool": "b"}},
+        {"fallback_strategy": [{"label_selector": {"pool": "b"}}]},
+        {"label_selector": None},
+        {
+            "scheduling_strategy": NodeAffinitySchedulingStrategy(
+                node_id="a" * 56, soft=False
+            )
+        },
+    ],
+    ids=["changed-selector", "fallback-strategy", "removed-selector", "node-affinity"],
+)
+def test_disk_shuffle_retains_coverage_after_selector_change(
+    restore_data_context, override
+):
+    ctx = restore_data_context
+    ctx.execution_options.label_selector = {"pool": "a"}
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []), ctx, num_partitions=2, partition_fn=lambda t: {}
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer, ctx, num_partitions=2, reduce_fn=lambda *args: []
+    )
+    regroup = reduce_op.input_dependencies[0]
+    options = writer._get_dynamic_ray_remote_args()
+    nodes = [
+        {"NodeID": pool, "Alive": True, "Labels": {"pool": pool}}
+        for pool in ("a", "b", "c")
+    ]
+    selector = reduce_op.task_label_constraint.selector
+    with patch.object(ray, "nodes", return_value=nodes):
+        assert set(regroup._cleanup_node_ids(selector)) == {"a"}
+        writer.task_label_constraint.observe({**options, **override})
+        assert set(regroup._cleanup_node_ids(selector)) == {"a", "b", "c"}
+        writer.task_label_constraint.observe(options)
+        assert set(regroup._cleanup_node_ids(selector)) == {"a", "b", "c"}
+
+
 def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
     """Cleanup must not depend on successfully returned mapper handles."""
     ctx = DataContext.get_current()
@@ -1313,6 +1354,97 @@ def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
 
         get_nodes.assert_not_called()
         cleanup.assert_called_once_with(set(), completion_refs=())
+
+
+@pytest.mark.parametrize(
+    "map_selector,reduce_selector,expected",
+    [
+        ({"pool": "a"}, {"pool": "a"}, {"a", "unknown"}),
+        ({"pool": "a"}, {"pool": "b"}, {"a", "b", "unknown"}),
+        (None, {"pool": "b"}, {"a", "b", "c", "unknown"}),
+        ({"pool": "a"}, None, {"a", "b", "c", "unknown"}),
+    ],
+    ids=[
+        "same-selector",
+        "different-selectors",
+        "unconstrained-mapper",
+        "unconstrained-reducer",
+    ],
+)
+def test_disk_shuffle_teardown_respects_label_selectors(
+    restore_data_context, map_selector, reduce_selector, expected
+):
+    ctx = restore_data_context
+    ctx.execution_options.label_selector = None
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []),
+        ctx,
+        num_partitions=2,
+        partition_fn=lambda t: {},
+        ray_remote_args={"label_selector": map_selector},
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+        reduce_ray_remote_args={"label_selector": reduce_selector},
+    )
+    shuffle_id = writer._logical_operators[0].shuffle_id
+    nodes = [
+        {"NodeID": pool, "Alive": True, "Labels": {"pool": pool}}
+        for pool in ("a", "b", "c")
+    ]
+    nodes.append({"NodeID": "dead", "Alive": False, "Labels": {"pool": "a"}})
+    nodes.append({"NodeID": "unknown", "Alive": True})
+
+    # A cancelled writer may have created files without returning a handle.
+    refs = (MagicMock(),)
+    reduce_op._shutdown_completion_refs = refs
+    module = (
+        "ray.data._internal.execution.operators."
+        "shuffle_operators.disk_shuffle_reduce_operator"
+    )
+    with (
+        patch.object(ray, "nodes", return_value=nodes),
+        patch(f"{module}.teardown_disk_shuffle") as cleanup,
+    ):
+        reduce_op._do_shutdown(force=False)
+
+    cleanup.assert_called_once_with(
+        {(shuffle_id, node) for node in expected}, completion_refs=refs
+    )
+
+
+def test_disk_shuffle_cleanup_respects_fused_writer_selector(restore_data_context):
+    ctx = restore_data_context
+    ctx.execution_options.label_selector = {"pool": "a"}
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []), ctx, num_partitions=2, partition_fn=lambda t: {}
+    )
+    # The first reducer writes the second shuffle on pool b.
+    fused = plan_disk_hash_shuffle_reduce(
+        writer,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+        reduce_ray_remote_args={"label_selector": {"pool": "b"}},
+    )
+    downstream = plan_disk_hash_shuffle_reduce(
+        fused,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+        reduce_ray_remote_args={"label_selector": {"pool": "c"}},
+    )
+    regroup = downstream.input_dependencies[0]
+    nodes = [
+        {"NodeID": pool, "Alive": True, "Labels": {"pool": pool}}
+        for pool in ("a", "b", "c", "d")
+    ]
+    with patch.object(ray, "nodes", return_value=nodes):
+        selector = downstream.task_label_constraint.selector
+        assert set(regroup._cleanup_node_ids(selector)) == {"b", "c"}
 
 
 @pytest.mark.parametrize(
@@ -1469,12 +1601,16 @@ def test_disk_shuffle_shutdown_completion_refs_are_reusable():
     reason="Requires Linux SIGINT cancellation semantics",
 )
 @pytest.mark.parametrize(
-    "cancel_during_mkdir",
-    [False, True],
-    ids=["after-mkdir", "during-mkdir"],
+    "cancel_during_mkdir,use_label_selector",
+    [
+        pytest.param(False, False, id="after-mkdir"),
+        pytest.param(True, False, id="during-mkdir"),
+        pytest.param(True, True, id="during-mkdir-label-constrained"),
+    ],
 )
 def test_disk_shuffle_mid_map_cancel_cleans_directories(
     cancel_during_mkdir,
+    use_label_selector,
 ):
     """Cancelled mappers must not strand disk shuffle directories."""
     import os
@@ -1558,7 +1694,11 @@ def test_disk_shuffle_mid_map_cancel_cleans_directories(
                 tempfile.gettempdir(), "ray_shuffle_disk_*"
             )))
 
-        ray.init(num_cpus=2, include_dashboard=False)
+        ray.init(
+            num_cpus=2,
+            include_dashboard=False,
+            labels={"shuffle-role": "active"},
+        )
         baseline = dirs()
         gate_reached = threading.Event()
         stop_monitor = threading.Event()
@@ -1571,6 +1711,8 @@ def test_disk_shuffle_mid_map_cancel_cleans_directories(
             ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
             ctx.use_disk_based_hash_shuffle = True
             ctx.shuffle_input_batch_bytes = 0
+            if os.environ["TEST_USE_LABEL_SELECTOR"] == "1":
+                ctx.execution_options.label_selector = {"shuffle-role": "active"}
 
             with tempfile.TemporaryDirectory(prefix="disk_shuffle_gate_") as d:
                 marker = Path(d) / "entered"
@@ -1678,6 +1820,7 @@ def test_disk_shuffle_mid_map_cancel_cleans_directories(
         env["TMP"] = tmp_dir
         env["TEMP"] = tmp_dir
         env["TEST_CANCEL_DURING_MKDIR"] = "1" if cancel_during_mkdir else "0"
+        env["TEST_USE_LABEL_SELECTOR"] = "1" if use_label_selector else "0"
 
         completed = subprocess.run(
             [sys.executable, "-u", "-c", script],

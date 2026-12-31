@@ -50,6 +50,26 @@ def merge_label_selector(
     return out
 
 
+class TaskLabelConstraint:
+    """Keep a label constraint only while it covers every task submission."""
+
+    def __init__(self, args: Dict[str, Any], ctx: DataContext):
+        merged = merge_label_selector(args, ctx.execution_options.label_selector)
+        selector = merged.get("label_selector")
+        self.selector: Optional[Dict[str, str]] = (
+            dict(selector) if selector and not args.get("fallback_strategy") else None
+        )
+
+    def observe(self, options: Dict[str, Any]) -> None:
+        # Never narrow coverage again, even if a later task restores the selector.
+        if self.selector is not None and (
+            options.get("fallback_strategy")
+            or options.get("label_selector") != self.selector
+            or options.get("scheduling_strategy") not in (None, "DEFAULT", "SPREAD")
+        ):
+            self.selector = None
+
+
 def make_ref_bundles(simple_data: List[List[Any]]) -> List["RefBundle"]:
     """Create ref bundles from a list of block data.
 
