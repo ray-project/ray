@@ -1672,6 +1672,113 @@ def test_deploy_new_config_same_code_version(
     )
 
 
+PLACEMENT_GROUP_OPTIONS = {
+    "placement_group_bundles": [{"CPU": 1}, {"CPU": 1}],
+    "placement_group_strategy": "STRICT_PACK",
+    "placement_group_bundle_label_selector": [{"region": "a"}],
+}
+
+
+@pytest.mark.parametrize(
+    "options,change",
+    [
+        ({}, {"ray_actor_options": {"num_cpus": 2}}),
+        ({"max_replicas_per_node": 1}, {"max_replicas_per_node": 2}),
+        (
+            PLACEMENT_GROUP_OPTIONS,
+            {"placement_group_bundles": [{"CPU": 1}, {"CPU": 2}]},
+        ),
+        (PLACEMENT_GROUP_OPTIONS, {"placement_group_strategy": "STRICT_SPREAD"}),
+        (
+            PLACEMENT_GROUP_OPTIONS,
+            {"placement_group_bundle_label_selector": [{"region": "b"}]},
+        ),
+        (
+            PLACEMENT_GROUP_OPTIONS,
+            {"placement_group_fallback_strategy": [{"bundles": [{"CPU": 1}]}]},
+        ),
+    ],
+)
+@pytest.mark.parametrize("initial_replicas", [None, 1])
+def test_deploy_new_replica_config_same_code_version(
+    mock_deployment_state_manager, options, change, initial_replicas
+):
+    """Changing options that need an actor restart should replace the replicas."""
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm(
+        create_placement_group_fn_override=MockPlacementGroup
+    )
+
+    def make_info(replica_options):
+        return deployment_info(
+            version="1",
+            replica_config=ReplicaConfig.create(
+                lambda x: x, **deepcopy(replica_options)
+            ),
+            autoscaling_config={
+                "min_replicas": 1,
+                "max_replicas": 2,
+                "initial_replicas": initial_replicas,
+            },
+        )[0]
+
+    def settle():
+        for _ in range(6):
+            dsm.update()
+            for replica in ds._replicas.get([ReplicaState.STOPPING]):
+                replica._actor.set_done_stopping()
+            for replica in ds._replicas.get([ReplicaState.STARTING]):
+                replica._actor.set_ready()
+
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, make_info(options))
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    settle()
+    assert dsm.autoscale(TEST_DEPLOYMENT_ID, 2)
+    settle()
+    v1 = ds.target_version
+    check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v1)])
+
+    # Applying the same options again is a no-op and keeps the autoscaled replicas.
+    for _ in range(3):
+        assert not dsm.deploy(TEST_DEPLOYMENT_ID, make_info(options))
+        dsm.update()
+    check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v1)])
+
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, make_info({**options, **change}))
+    v2 = ds.target_version
+    assert v1.requires_actor_restart(v2)
+    assert ds.curr_status_info.status == DeploymentStatus.UPDATING
+    settle()
+    # Like any other config change, this resets the target to `initial_replicas`.
+    num_replicas = initial_replicas or 2
+    check_counts(
+        ds, total=num_replicas, by_state=[(ReplicaState.RUNNING, num_replicas, v2)]
+    )
+    assert not dsm.deploy(TEST_DEPLOYMENT_ID, make_info({**options, **change}))
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"max_replicas_per_node": 1}, PLACEMENT_GROUP_OPTIONS]
+)
+def test_redeploy_same_replica_config_after_recovery(
+    mock_deployment_state_manager, options
+):
+    """A restarted controller applying the same options should be a no-op."""
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    info, _ = deployment_info(
+        version="1", replica_config=ReplicaConfig.create("import.path", **options)
+    )
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, deepcopy(info))
+    dsm.save_checkpoint()
+
+    new_dsm: DeploymentStateManager = create_dsm()
+    assert not new_dsm.deploy(TEST_DEPLOYMENT_ID, deepcopy(info))
+    assert not new_dsm.deploy(
+        TEST_DEPLOYMENT_ID, DeploymentInfo.from_proto(info.to_proto())
+    )
+
+
 def test_details_report_replica_and_target_versions(mock_deployment_state_manager):
     """Replica versions tell a rolling update apart from autoscaling churn."""
     create_dsm, _, _, _ = mock_deployment_state_manager
