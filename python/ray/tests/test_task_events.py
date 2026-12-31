@@ -181,6 +181,29 @@ def test_failed_task_error(shutdown_only):
     )
 
 
+def test_failed_task_error_without_message(shutdown_only, monkeypatch):
+    # RAY_MAX_APPLICATION_ERROR_LENGTH=0 leaves out the error message, but the task
+    # still failed.
+    monkeypatch.setenv("RAY_MAX_APPLICATION_ERROR_LENGTH", "0")
+    ray.init(_system_config=_SYSTEM_CONFIG)
+
+    @ray.remote
+    def fail():
+        raise ValueError("fail is expected to fail")
+
+    with pytest.raises(ray.exceptions.RayTaskError):
+        ray.get(fail.options(name="fail").remote())
+
+    wait_for_condition(
+        verify_failed_task,
+        name="fail",
+        error_type="TASK_EXECUTION_EXCEPTION",
+        error_message="RAY_MAX_APPLICATION_ERROR_LENGTH=0",
+    )
+    (task,) = list_tasks(filters=[("name", "=", "fail")], detail=True)
+    assert "fail is expected to fail" not in task["error_message"]
+
+
 def test_failed_task_failed_due_to_node_failure(ray_start_cluster):
     cluster = ray_start_cluster
     head_node_id = cluster.add_node(num_cpus=1).node_id
