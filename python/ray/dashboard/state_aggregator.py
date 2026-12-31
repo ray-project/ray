@@ -1,15 +1,16 @@
 import asyncio
+import heapq
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
-from typing import List, Optional
+from typing import AbstractSet, List, Optional
 
 import ray.dashboard.memory_utils as memory_utils
 from ray import NodeID
 from ray._common.utils import get_or_create_event_loop
 from ray._private.profiling import chrome_tracing_dump
 from ray._private.ray_constants import env_integer
-from ray.dashboard.state_api_utils import do_filter
+from ray.dashboard.state_api_utils import do_filter, match_filters, normalize_filters
 from ray.dashboard.utils import compose_state_message
 from ray.runtime_env import RuntimeEnv
 from ray.util.state.common import (
@@ -30,6 +31,7 @@ from ray.util.state.common import (
     TaskState,
     TaskSummaries,
     WorkerState,
+    filter_fields,
     protobuf_message_to_dict,
     protobuf_to_task_state_dict,
 )
@@ -309,12 +311,21 @@ class StateAPIManager:
             self._thread_pool_executor, transform, reply
         )
 
-    async def list_tasks(self, *, option: ListApiOptions) -> ListApiResponse:
+    async def list_tasks(
+        self,
+        *,
+        option: ListApiOptions,
+        fields: Optional[AbstractSet[str]] = None,
+        sort: bool = True,
+    ) -> ListApiResponse:
         """List all task information from the cluster.
 
         Args:
             option: Query options (filters, limit, timeout, detail flag,
                 exclude_driver).
+            fields: Optional subset of TaskState fields to extract directly
+                from protobufs.
+            sort: Whether to sort results by task_id before truncating to limit.
 
         Returns:
             {task_id -> task_data_in_dict}
@@ -329,28 +340,54 @@ class StateAPIManager:
         except DataSourceUnavailable:
             raise DataSourceUnavailable(GCS_QUERY_FAILURE_WARNING)
 
+        norm_filters = normalize_filters(option.filters, TaskState)
+
         def transform(reply) -> ListApiResponse:
-            """Transforms from proto to dict, applies filters, sorts, and truncates.
-            This function is executed in a separate thread.
+            """Filter and truncate before full materialization: extract only
+            filter columns for matching, then project only surviving tasks into
+            Python dicts.
             """
-            result = [
-                protobuf_to_task_state_dict(message) for message in reply.events_by_task
-            ]
+            events = reply.events_by_task
+            num_after_truncation = len(events)
+            num_total = num_after_truncation + reply.num_status_task_events_dropped
 
-            # Num pre-truncation is the number of tasks returned from
-            # source + num filtered on source
-            num_after_truncation = len(result)
-            num_total = len(result) + reply.num_status_task_events_dropped
+            if norm_filters:
+                filter_cols = frozenset(col for col, _, _ in norm_filters)
+                matched = [
+                    m
+                    for m in events
+                    if match_filters(
+                        protobuf_to_task_state_dict(m, fields=filter_cols),
+                        norm_filters,
+                    )
+                ]
+            else:
+                matched = list(events)
+            num_filtered = len(matched)
 
-            # Only certain filters are done on GCS, so here the filter function is still
-            # needed to apply all the filters
-            result = do_filter(result, option.filters, TaskState, option.detail)
-            num_filtered = len(result)
+            limit = option.limit
+            if sort:
+                if limit is not None and limit < num_filtered:
+                    matched = heapq.nsmallest(
+                        limit, matched, key=lambda m: m.task_id or m.task_info.task_id
+                    )
+                else:
+                    matched.sort(key=lambda m: m.task_id or m.task_info.task_id)
+            elif limit is not None and limit < num_filtered:
+                matched = matched[:limit]
 
-            result.sort(key=lambda entry: entry["task_id"])
-            result = list(islice(result, option.limit))
+            if fields is not None:
+                result = [
+                    protobuf_to_task_state_dict(m, fields=fields) for m in matched
+                ]
+            else:
+                result = [
+                    filter_fields(
+                        protobuf_to_task_state_dict(m), TaskState, option.detail
+                    )
+                    for m in matched
+                ]
 
-            # TODO(rickyx): we could do better with the warning logic. It's messy now.
             return ListApiResponse(
                 result=result,
                 total=num_total,
@@ -603,11 +640,32 @@ class StateAPIManager:
                 timeout=option.timeout,
                 filters=option.filters,
                 detail=summary_by == "lineage",
-            )
+            ),
+            fields=(
+                frozenset(
+                    {
+                        "task_id",
+                        "parent_task_id",
+                        "actor_id",
+                        "name",
+                        "func_or_class_name",
+                        "type",
+                        "state",
+                        "creation_time_ms",
+                    }
+                )
+                if summary_by == "lineage"
+                else frozenset({"name", "func_or_class_name", "type", "state"})
+            ),
+            sort=False,
         )
 
+        loop = get_or_create_event_loop()
         if summary_by in ("func_name", "task_name"):
-            summary_results = TaskSummaries.to_summary_by_func_name(tasks=result.result)
+            summary_results = await loop.run_in_executor(
+                self._thread_pool_executor,
+                lambda: TaskSummaries.to_summary_by_func_name(tasks=result.result),
+            )
         else:
             # We will need the actors info for actor tasks.
             actors = await self.list_actors(
@@ -617,8 +675,11 @@ class StateAPIManager:
                     detail=True,
                 )
             )
-            summary_results = TaskSummaries.to_summary_by_lineage(
-                tasks=result.result, actors=actors.result
+            summary_results = await loop.run_in_executor(
+                self._thread_pool_executor,
+                lambda: TaskSummaries.to_summary_by_lineage(
+                    tasks=result.result, actors=actors.result
+                ),
             )
         summary = StateSummary(node_id_to_summary={"cluster": summary_results})
         warnings = result.warnings

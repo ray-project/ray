@@ -326,19 +326,25 @@ class StateHead(SubprocessModule, RateLimitedModule):
     @RateLimitedModule.enforce_max_concurrent_calls
     async def summarize_tasks(self, req: aiohttp.web.Request) -> aiohttp.web.Response:
         record_extra_usage_tag(TagKey.CORE_STATE_API_SUMMARIZE_TASKS, "1")
-        return await handle_summary_api(self._state_api.summarize_tasks, req)
+        return await handle_summary_api(
+            self._state_api.summarize_tasks, req, executor=self._executor
+        )
 
     @routes.get("/api/v0/actors/summarize")
     @RateLimitedModule.enforce_max_concurrent_calls
     async def summarize_actors(self, req: aiohttp.web.Request) -> aiohttp.web.Response:
         record_extra_usage_tag(TagKey.CORE_STATE_API_SUMMARIZE_ACTORS, "1")
-        return await handle_summary_api(self._state_api.summarize_actors, req)
+        return await handle_summary_api(
+            self._state_api.summarize_actors, req, executor=self._executor
+        )
 
     @routes.get("/api/v0/objects/summarize")
     @RateLimitedModule.enforce_max_concurrent_calls
     async def summarize_objects(self, req: aiohttp.web.Request) -> aiohttp.web.Response:
         record_extra_usage_tag(TagKey.CORE_STATE_API_SUMMARIZE_OBJECTS, "1")
-        return await handle_summary_api(self._state_api.summarize_objects, req)
+        return await handle_summary_api(
+            self._state_api.summarize_objects, req, executor=self._executor
+        )
 
     @routes.get("/api/v0/tasks/timeline")
     @RateLimitedModule.enforce_max_concurrent_calls
