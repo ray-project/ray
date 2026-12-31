@@ -40,20 +40,21 @@ def _read_header_for_first_chunk(
         return file.readline()
 
     probe_size = _INITIAL_HEADER_PROBE_BYTES
-    bom_prefix_size = len(BOM_UTF8) + 1
-    block = file.read(min(probe_size, max(chunk_size, bom_prefix_size)))
+    block = file.read(probe_size)
     offset = 0
     # Skip a file BOM when it belongs to an empty first record.
     if block.startswith((BOM_UTF8 + b"\r", BOM_UTF8 + b"\n")):
-        offset = bom_prefix_size
+        offset = len(BOM_UTF8)
         block = block[offset:]
 
     while block:
         # Spaces and tabs can be column names and must reach Arrow.
         skipped = len(block) - len(block.lstrip(b"\r\n"))
-        header_start = offset + skipped
-        if header_start >= chunk_size:
-            break
+        # Arrow skips both CR and LF, but read_line_aligned extends the first
+        # chunk through the first LF at or beyond its last byte.
+        last_lf = block.rfind(b"\n", 0, skipped)
+        if last_lf != -1 and offset + last_lf + 1 >= chunk_size:
+            return None
         if skipped < len(block):
             newline = block.find(b"\n", skipped)
             if newline == -1:
@@ -61,14 +62,15 @@ def _read_header_for_first_chunk(
             else:
                 header = block[skipped : newline + 1]
             # Keep a BOM in a later column name when Arrow inspects it in isolation.
-            if header_start and header.startswith(BOM_UTF8):
+            if (offset or skipped) and header.startswith(BOM_UTF8):
                 return b"\n" + header
             return header
 
         # Long runs of blank lines would otherwise need many small remote reads.
-        offset = header_start
+        offset += len(block)
         probe_size = min(probe_size * 2, _MAX_HEADER_PROBE_BYTES)
-        block = file.read(min(probe_size, chunk_size - offset))
+        remaining = chunk_size - offset
+        block = file.read(min(probe_size, remaining) if remaining > 0 else probe_size)
     return None
 
 
@@ -96,8 +98,7 @@ class HeaderReader:
                 ``RetryingPyFileSystem`` wrapping the resolved one.
             file_format: Format built with default convert options, so
                 ``include_columns`` can't drop names from a header.
-            chunk_size: First chunk's exclusive end offset. Only that chunk
-                can consume the file's header.
+            chunk_size: First chunk's size in bytes before line alignment.
             io_concurrency: Header reads to run at once per batch.
         """
         self._filesystem = filesystem

@@ -413,6 +413,23 @@ def test_read_csv_v2_leading_empty_lines(
     assert sorted(rows, key=lambda row: row["id"]) == expected.to_dict("records")
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_csv_v2_header_after_bare_carriage_returns(
+    ray_start_regular_shared, tmp_path, monkeypatch, datasource_v2
+):
+    # The first chunk extends through the header's LF. Streaming the file
+    # instead would infer integers from the first block and reject 1.5.
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", "64")
+    path = tmp_path / "data.csv"
+    expected = pd.DataFrame({"value": [1] * 100 + [1.5] * 100})
+    with path.open("w", newline="") as file:
+        file.write("\r" * 64)
+        expected.to_csv(file, index=False, float_format="%g")
+
+    ds = ray.data.read_csv(str(path), read_options=pcsv.ReadOptions(block_size=128))
+    assert sorted(row["value"] for row in ds.take_all()) == expected["value"].tolist()
+
+
 def test_read_csv_v2_preserve_order_keeps_chunks_in_order(
     ray_start_regular_shared, tmp_path, csv_v2_small_chunks, restore_data_context
 ):

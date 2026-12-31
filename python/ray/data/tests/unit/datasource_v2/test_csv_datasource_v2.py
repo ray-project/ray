@@ -282,6 +282,21 @@ def test_header_after_empty_lines(prefix, first_name):
 
 
 @pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        pytest.param(b"\n" * 15 + b"\r", b"id,x\n", id="cr_at_boundary"),
+        pytest.param(b"\r" * 15 + b"\n", None, id="lf_at_boundary"),
+        pytest.param(b"\r" * 16 + b"\n", None, id="crlf_across_boundary"),
+        pytest.param(b"\r" * (64 * KiB + 1), b"id,x\n", id="cr_across_probes"),
+    ],
+)
+def test_header_in_line_aligned_first_chunk(prefix, expected):
+    with io.BufferedReader(io.BytesIO(prefix + b"id,x\n1,2\n")) as file:
+        header = _read_header_for_first_chunk(file, 16, ignore_empty_lines=True)
+    assert header == expected
+
+
+@pytest.mark.parametrize(
     "prefix_size,chunk_size,expected,max_reads",
     [
         pytest.param(1, 8 * MiB, b"id,x\n", 1, id="short_prefix"),

@@ -82,8 +82,8 @@ class CsvFileIndexer(LineChunkFileIndexer):
 
     A chunk after the first has no header, so the indexer reads the split
     file's header line once and puts its column names in every chunk's
-    metadata. If skipped empty lines fill the first chunk, the indexer lists
-    the file whole so a later chunk can't treat the header as data.
+    metadata. If skipped empty lines fill the first line-aligned chunk, the
+    indexer lists the file whole so a later chunk can't treat the header as data.
     The first ``RAY_DATA_CSV_HEADER_BATCH_SIZE`` split files read
     their headers inline in the listing task, so a few large files pay no
     actor startup. Further headers read in a spread actor pool, as Parquet
@@ -273,7 +273,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
     options let a row span lines (``newlines_in_values`` or
     ``escape_char``), skip rows at the start of each file, or use a non-UTF-8
     encoding. After schema inference, the indexer also lists a file whole
-    if skipped empty lines fill its first chunk.
+    if skipped empty lines fill its first line-aligned chunk.
     For split reads, ``validate_chunk_boundaries`` (default True) checks that
     boundaries between chunks fall outside quoted fields.
     """
