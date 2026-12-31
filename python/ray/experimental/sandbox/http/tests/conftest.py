@@ -535,7 +535,9 @@ class FakeNodeCluster:
             self.actors[name] = FakeActor(host, self._loop)
             return self.actors[name]
 
-    def _start_host(self, options: Dict[str, Any], host_class: Any) -> FakeActor:
+    def _start_host(
+        self, options: Dict[str, Any], host_class: Any, *config: Any
+    ) -> FakeActor:
         """Start a node host, or get the one alive under its name."""
         node_id = options["scheduling_strategy"].node_id
         if node_id not in self.nodes:
@@ -546,7 +548,7 @@ class FakeNodeCluster:
             return unschedulable
         with self._lock:
             if node_id not in self.hosts:
-                host = SandboxNodeHost(host_class)
+                host = SandboxNodeHost(host_class, *config)
                 host._node_id = node_id
                 # Keep the test loop's default executor.
                 host._executor_set = True

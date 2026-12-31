@@ -435,14 +435,26 @@ class SandboxAPISettings(BaseModel):
             "always uses 'actor'. 'actor': one detached SandboxHost actor "
             "(one Ray worker process) per sandbox. 'node': one "
             "SandboxNodeHost actor per node hosts every sandbox placed there, "
-            "and each sandbox's resources are reserved by a one-bundle "
-            "placement group; creates skip a worker process start. Named "
+            "and each sandbox's resources are reserved by a placement group "
+            "(its own, or with reservation_slab_cpus a share of one its host "
+            "holds); creates skip a worker process start. Named "
             "sandboxes always use 'actor'. A 'node' create answers only once "
             "a node has room: it waits up to scheduling_grace_seconds, then "
             "fails with UNAVAILABLE, which the Modal client SDK retries three "
             "times. A cluster that takes longer than those four waits to add "
             "a node (about four minutes by default) therefore fails creates "
             "that 'actor' would have held until their actor was scheduled."
+        ),
+    )
+    reservation_slab_cpus: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "With host_mode='node': CPUs each node host reserves at a time "
+            "(one placement group) and shares among the sandboxes it hosts, "
+            "so a burst costs Ray one reservation per slab rather than per "
+            "sandbox. 0 reserves each sandbox on its own. Only sandboxes that "
+            "request nothing but CPUs use slabs."
         ),
     )
     default_actor_num_cpus: float = Field(
