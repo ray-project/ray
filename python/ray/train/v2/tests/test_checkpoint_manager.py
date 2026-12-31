@@ -1,7 +1,7 @@
 import logging
 import uuid
 from typing import Optional
-from unittest.mock import create_autospec
+from unittest.mock import DEFAULT, Mock, create_autospec
 
 import pytest
 
@@ -191,6 +191,53 @@ async def test_before_init_train_context(tmp_path):
         "checkpoint": [latest_checkpoint_report.checkpoint] * 4,
         "current_report_index": [1] * 4,
     }
+
+
+@pytest.mark.asyncio
+async def test_old_checkpoint_already_deleted(tmp_path):
+    """A checkpoint that is already gone when it's time to delete it isn't an error."""
+    storage_context = StorageContext(
+        storage_path=tmp_path, experiment_dir_name="old_checkpoint_already_deleted"
+    )
+    checkpoint_config = CheckpointConfig(num_to_keep=1)
+    checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    )
+    old_report, new_report = create_dummy_training_reports(2, storage_context)
+
+    checkpoint_manager.register_checkpoint(old_report)
+    storage_context.storage_filesystem.delete_dir(old_report.checkpoint.path)
+    checkpoint_manager.register_checkpoint(new_report)
+
+    loaded_checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    )
+    assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
+
+
+@pytest.mark.asyncio
+async def test_retry_transient_error_when_writing_state(tmp_path):
+    storage_context = StorageContext(
+        storage_path=tmp_path, experiment_dir_name="retry_writing_state"
+    )
+    checkpoint_manager = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=CheckpointConfig()
+    )
+    (report,) = create_dummy_training_reports(1, storage_context)
+
+    # Fail the first write, then write to the real filesystem.
+    fs = Mock(wraps=storage_context.storage_filesystem)
+    fs.open_output_stream.side_effect = [OSError("AWS Error SLOW_DOWN"), DEFAULT]
+    storage_context.storage_filesystem = fs
+    checkpoint_manager.register_checkpoint(report)
+
+    loaded_checkpoint_manager = CheckpointManager(
+        storage_context=StorageContext(
+            storage_path=tmp_path, experiment_dir_name="retry_writing_state"
+        ),
+        checkpoint_config=CheckpointConfig(),
+    )
+    assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
 
 
 @pytest.mark.asyncio
