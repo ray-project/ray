@@ -67,6 +67,29 @@ async def test_reporting_resumes_after_a_promotion(make_usage_head):
     report.assert_called_once()
 
 
+@pytest.mark.parametrize("usage_stats_enabled", [True, False])
+async def test_cluster_config_is_collected_only_when_usage_stats_enabled(
+    make_usage_head, usage_stats_enabled
+):
+    head = make_usage_head(leader=True, usage_stats_enabled=usage_stats_enabled)
+
+    with patch.object(
+        ray_usage_lib, "get_cluster_config_to_report"
+    ) as get_cluster_config, patch.object(
+        head, "_report_disabled_usage_async", new_callable=AsyncMock
+    ), patch.object(
+        head, "_report_usage_async", new_callable=AsyncMock
+    ), patch.object(
+        head, "periodically_report_usage", new_callable=AsyncMock
+    ), patch(
+        "ray.dashboard.modules.usage_stats.usage_stats_head.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        await head.run()
+
+    assert get_cluster_config.called is usage_stats_enabled
+
+
 # ==============================================================================
 # Cluster metadata reads
 # ==============================================================================
