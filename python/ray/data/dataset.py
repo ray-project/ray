@@ -6907,7 +6907,10 @@ class Dataset:
             bootstrap_servers: Comma-separated Kafka broker addresses
             key_field: Optional field name to use as message key
             key_serializer: Key serialization format ('json', 'string', or 'bytes')
-            value_serializer: Value serialization format ('json', 'string', or 'bytes')
+            value_serializer: Value serialization format ('json', 'string', or 'bytes').
+                In JSON, datetimes and dates become milliseconds since the Unix
+                epoch, with naive values taken as UTC. Decimals become strings,
+                and bytes are decoded as UTF-8. The same applies to JSON keys.
             producer_config: Additional Kafka producer configuration (confluent-kafka/librdkafka format)
             ray_remote_args: Kwargs passed to :func:`ray.remote` in the write tasks.
             concurrency: The maximum number of Ray tasks to run concurrently. Set this

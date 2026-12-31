@@ -1,7 +1,9 @@
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
+import pandas as pd
 import pytest
 
 import ray
@@ -1225,6 +1227,43 @@ def test_write_kafka_dataset_with_nulls(
         value = json.loads(msg.value().decode("utf-8"))
         assert "id" in value
         # value["value"] should be either a string or null
+
+
+@pytest.mark.parametrize(
+    "topic,make_dataset",
+    [
+        pytest.param("test-write-json-types-arrow", ray.data.from_items, id="arrow"),
+        pytest.param(
+            "test-write-json-types-pandas",
+            lambda rows: ray.data.from_pandas(pd.DataFrame(rows)),
+            id="pandas",
+        ),
+    ],
+)
+def test_write_kafka_json_types(
+    bootstrap_server, kafka_consumer, ray_start_regular_shared, topic, make_dataset
+):
+    """Datetimes, dates, decimals and bytes are encoded rather than raising."""
+    ds = make_dataset(
+        [
+            {
+                "timestamp": datetime(2024, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),
+                "date": date(2024, 1, 2),
+                "decimal": Decimal("12.345"),
+                "bytes": b"abc",
+            }
+        ]
+    )
+
+    ds.write_kafka(topic=topic, bootstrap_servers=bootstrap_server)
+
+    (message,) = consume_messages(kafka_consumer, topic, expected_count=1)
+    assert json.loads(message.value()) == {
+        "timestamp": 1704164645678,
+        "date": 1704153600000,
+        "decimal": "12.345",
+        "bytes": "abc",
+    }
 
 
 @pytest.mark.parametrize(
