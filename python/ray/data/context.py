@@ -236,6 +236,8 @@ DEFAULT_ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_RATIO_THRESHOLD = env_float(
     "RAY_DATA_ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_RATIO_THRESHOLD", 0.8
 )
 
+DEFAULT_ENABLE_EAGER_AGGREGATION = env_bool("RAY_DATA_ENABLE_EAGER_AGGREGATION", True)
+
 DEFAULT_ENABLE_TOP_N_REWRITE = env_bool("RAY_DATA_ENABLE_TOP_N_REWRITE", True)
 
 DEFAULT_TOP_N_REWRITE_MAX_LIMIT = env_integer(
@@ -1089,14 +1091,21 @@ class DataContext:
             ``SHUFFLE_V2`` strategy, e.g. right after a join on those keys.
             Defaults to the ``RAY_DATA_ENABLE_AGGREGATE_SHUFFLE_ELIMINATION``
             environment variable (``True`` when unset).
+        enable_eager_aggregation: Whether a group-by on the output of an inner join
+            pre-aggregates one input before the join under the ``SHUFFLE_V2``
+            strategy, so the join shuffles fewer rows. It can be slower when the
+            join keys are nearly unique, since no rows are merged and the
+            partial results take more space. Defaults to the
+            ``RAY_DATA_ENABLE_EAGER_AGGREGATION`` environment variable (``True``
+            when unset).
         partial_aggregation_mode: Whether the map tasks of a ``SHUFFLE_V2``
             group-by pre-aggregate their input. ``"estimate"`` (default) makes
             each map task skip partial aggregation when its group keys are
             nearly unique, shipping column-pruned rows to the reducers
             instead. ``"always"`` pre-aggregates in every map task, which
             turns adaptive skipping off, and ``"never"`` skips it in every map
-            task. Defaults to the ``RAY_DATA_PARTIAL_AGGREGATION_MODE``
-            environment variable.
+            task and also turns ``enable_eager_aggregation`` off. Defaults to
+            the ``RAY_DATA_PARTIAL_AGGREGATION_MODE`` environment variable.
         adaptive_partial_aggregation_sample_rows: Number of rows a map task
             samples, spread across its whole input, to estimate how many
             distinct keys the input has. Tasks with fewer input rows always
@@ -1298,6 +1307,9 @@ class DataContext:
     enable_aggregate_shuffle_elimination: bool = (
         DEFAULT_ENABLE_AGGREGATE_SHUFFLE_ELIMINATION
     )
+    # Whether EagerAggregation may aggregate a join input before the join
+    # (SHUFFLE_V2 only).
+    enable_eager_aggregation: bool = DEFAULT_ENABLE_EAGER_AGGREGATION
     # Whether TopNRewriteRule turns sort().limit(k) into a Top-N (SHUFFLE_V2
     # only), and the largest k it applies to.
     enable_top_n_rewrite: bool = DEFAULT_ENABLE_TOP_N_REWRITE

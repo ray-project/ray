@@ -139,7 +139,12 @@ def _physical_dag(ds: Dataset) -> PhysicalOperator:
 
 
 def _skips_aggregate_shuffle(ds: Dataset) -> bool:
-    return any("mode=complete" in op.name for op in _physical_dag(ds).post_order_iter())
+    # A one-phase aggregation of raw rows (complete), or of the partial state
+    # EagerAggregation leaves below a join (final).
+    return any(
+        "mode=complete" in op.name or "mode=final" in op.name
+        for op in _physical_dag(ds).post_order_iter()
+    )
 
 
 def _sum_every_column(
@@ -385,6 +390,8 @@ def test_project_preserves_columns_without_schema(
             True,
             id="with_column",
         ),
+        # Sums only lval, a left column: EagerAggregation moves the select
+        # below the join, and the group-by skips its shuffle in mode=final.
         pytest.param(
             lambda: _join().select_columns(["id", "lval"]),
             lambda: _join_pd()[["id", "lval"]],
@@ -631,6 +638,8 @@ def test_restored_shuffle_is_planned_as_without_elimination(
     # Keep sort().limit() as Sort + Limit so the downstream Limit still blocks
     # fusion into the reduce.
     restore_data_context.enable_top_n_rewrite = False
+    # Keep the map between the join and the group-by.
+    restore_data_context.enable_eager_aggregation = False
     ds = build()
     names = [op.name for op in _physical_dag(ds).post_order_iter()]
     assert not any("mode=complete" in name for name in names)

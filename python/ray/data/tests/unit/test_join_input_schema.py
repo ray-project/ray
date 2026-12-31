@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -259,6 +261,22 @@ def test_v2_restores_declared_keys_before_typing_unknown_empty_side():
     left = schema.empty_table().select(["score"])
     result = list(reduce(0, [[left], [pa.table({})]]))
     assert result == [schema.empty_table()]
+
+
+def test_v2_joins_decimals_that_combine_into_decimal256():
+    def block(key, value, scale):
+        price = pa.array([Decimal(value)], pa.decimal128(38, scale))
+        return pa.table({"k": [key], "price": price})
+
+    reduce = _make_join_reduce_fn(
+        join_type=JoinType.INNER,
+        left_key_col_names=("k",),
+        right_key_col_names=("k",),
+    )
+    right = [block(1, "1.5", scale=1), block(2, "2.25", scale=2)]
+    result = pa.concat_tables(reduce(0, [[pa.table({"k": [1, 2]})], right]))
+    assert result.schema.field("price").type == pa.decimal128(38, 2)
+    assert result.sort_by("k")["price"].to_pylist() == [Decimal("1.5"), Decimal("2.25")]
 
 
 def _conform(table, schema):
