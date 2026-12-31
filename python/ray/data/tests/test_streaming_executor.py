@@ -2098,8 +2098,8 @@ class TestDataOpTask:
             # ``completed()`` can resolve before Ray core marks the end of the
             # stream, so wait for the flag instead of asserting it right away.
             wait_for_condition(streaming_gen._stream_exhausted)
-            assert not task.pending_block_ref.is_nil()
-            assert not task.pending_meta_ref.is_nil()
+            assert task.pending_block_ref is not None
+            assert task.pending_meta_ref is not None
 
         clock = [100.0]
         monkeypatch.setattr(
@@ -2456,12 +2456,12 @@ class TestDataOpTask:
         # (refs stay set), nothing is deferred, nothing is charged.
         deadline = time.time() + 30
         bytes_read = 0
-        while task.pending_meta_ref.is_nil() and time.time() < deadline:
+        while task.pending_meta_ref is None and time.time() < deadline:
             bytes_read += task.on_data_ready(
                 max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
             ).bytes_read
             time.sleep(0.01)
-        assert not task.pending_block_ref.is_nil()
+        assert task.pending_block_ref is not None
         assert bytes_read == 0
         assert fetcher._pending_deferred == []
 
@@ -2571,7 +2571,7 @@ class TestDataOpTask:
             == 0
         )
         assert emits == [] and done == [] and not task.has_finished
-        assert not task._pending_block_ref.is_nil()
+        assert task._pending_block_ref is not None
 
         # 2nd call: same pair now ready (4096) -> charged + emitted, then the
         # generator drains and the inline done-callback fires.

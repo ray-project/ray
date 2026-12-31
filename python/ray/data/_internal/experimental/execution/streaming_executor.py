@@ -82,15 +82,17 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # step. ``_launch_tasks`` can run long on a large backlog, so it also
     # refreshes from inside at this cadence to keep the display moving.
     PROGRESS_REFRESH_INTERVAL_S: float = 1.0
-    # How long shutdown waits for the queued kills of drained actors.
-    ACTOR_KILLER_SHUTDOWN_TIMEOUT_S: float = 5.0
+    # How long shutdown waits for the background runner's queued calls.
+    BACKGROUND_RUNNER_SHUTDOWN_TIMEOUT_S: float = 5.0
 
     # Handles actor pool sizing and placement
     _sizer: Optional[OperatorSizer] = None
     _resource_reporter: Optional[ActorOnlyResourceReporter] = None
     _actor_only_metrics: Optional[ActorOnlyMetrics] = None
-    # Kills drained actors off the scheduling loop, since ``ray.kill`` can block.
-    _actor_killer: Optional[FireAndForgetRunner] = None
+    # Kills drained actors and sends output grants off the scheduling loop, since
+    # both can block. The runner makes one call at a time, so a slow kill delays the
+    # grants queued behind it.
+    _background_runner: Optional[FireAndForgetRunner] = None
     # Used to ensure shutting down the executor is thread-safe
     _finalized: bool = False
     # Whether this step's escape hatch raised an output limit.
@@ -138,9 +140,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._sizer = OperatorSizer(dataset_id=self._dataset_id)
         self._sizer.bootstrap(topology=self._topology)
 
-        # 3. Metrics and the actor killer
-        self._actor_killer = FireAndForgetRunner(
-            name=f"ray-data-actor-killer-{self._dataset_id}"
+        # 3. Metrics and the background runner
+        self._background_runner = FireAndForgetRunner(
+            name=f"ray-data-background-runner-{self._dataset_id}"
         )
         self._actor_only_metrics = ActorOnlyMetrics(
             dataset_id=self._dataset_id,
@@ -149,7 +151,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         for op, op_state in self._topology.items():
             if isinstance(op, ExperimentalActorPoolMapOperator):
                 op.set_actor_only_metrics(self._actor_only_metrics, op_state.op_tag())
-                op.actor_pool.set_actor_killer(self._actor_killer)
+                op.set_background_runner(self._background_runner)
 
     @override
     def _scheduling_loop_step(self, topology: Topology) -> bool:
@@ -218,14 +220,18 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # 6. Launch tasks
         num_launched = self._launch_tasks()
 
-        # 7. Update metrics and logs
+        # 7. Grant output room. The steps above can consume outputs, raise limits
+        # and submit tasks, so grants come after those steps.
+        self._send_output_grants(topology)
+
+        # 8. Update metrics and logs
         self._sizer.observe_after_launch()
         self._sample_output_backpressure(topology)
         self._actor_only_metrics.maybe_update(
             topology=topology, resource_bank=self._resource_bank
         )
 
-        # 8. Node-level cluster autoscaling.
+        # 9. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
@@ -375,6 +381,17 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
         return num_launched
 
+    @staticmethod
+    def _send_output_grants(topology: Topology) -> None:
+        """Send output grants to the actors of every actor-pool operator.
+
+        Args:
+            topology: The operators of the running dataset.
+        """
+        for op in topology:
+            if isinstance(op, ExperimentalActorPoolMapOperator):
+                op.send_output_grants()
+
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
         compatibility: an op is backpressured when all its serving actors are
@@ -424,10 +441,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 finally:
                     self._resource_bank.finalize_dataset(ops=set(self._topology.keys()))
                     # Runs after the base shutdown has stopped the scheduling
-                    # loop, which submits the kills.
-                    if self._actor_killer is not None:
-                        self._actor_killer.shutdown(
-                            timeout=self.ACTOR_KILLER_SHUTDOWN_TIMEOUT_S
+                    # loop, which submits the calls.
+                    if self._background_runner is not None:
+                        self._background_runner.shutdown(
+                            timeout=self.BACKGROUND_RUNNER_SHUTDOWN_TIMEOUT_S
                         )
             # The base shutdown cancels the coordinator allocation through the
             # cluster autoscaler; the sizer holds no coordinator lifecycle.

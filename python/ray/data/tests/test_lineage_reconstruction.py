@@ -457,31 +457,34 @@ def _run_to_completion(
     return task
 
 
-def test_shared_child_is_batched_until_it_is_submitted(
-    ray_start_regular_shared, monkeypatch  # noqa: F405
+@pytest.mark.parametrize(
+    "child_submitted_first", [False, True], ids=["queued", "submitted"]
+)
+def test_shared_child_is_released_once_for_every_waiting_plan(
+    ray_start_regular_shared, monkeypatch, child_submitted_first  # noqa: F405
 ):
     """A child reads from two seeds, and two leaves under it are lost.
 
     The second plan joins the first plan's queued reconstruction task of one seed,
     but the other seed re-runs once per plan. So the child's input is complete for
-    the first plan before the second, and the child is released for the first plan
-    alone.
+    the first plan before the second.
 
-    That reconstruction task of the child is still queued when the second plan's
-    input completes, so the second plan is batched into it and the child runs once
-    for both plans.
+    Every plan needs the same rows from the child, so the release for the first
+    plan serves the second plan too: the child runs once for both, whether it is
+    still queued or already submitted when the second plan's own re-run of the
+    other seed finishes. That re-run's output is no longer owed, so it is dropped
+    rather than releasing the child a second time on the shared block, which a
+    moved block couldn't survive.
 
-    The first seed's re-run output is shared by both plans and is in the child's
-    queued input, so it is never reported dropped: an operator that tracks block
-    memory (the actor-only backend) must keep charging it until the child consumes
-    it.
+    The shared seed re-run's block is in the child's input, so it is never
+    reported dropped: an operator that tracks block memory (the actor-only
+    backend) must keep charging it until the child consumes it.
     """
     from ray.data._internal.execution.util import make_ref_bundles
 
     producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
-    dropped, released = [], []
+    dropped = []
     monkeypatch.setattr(producer, "_on_withheld_outputs_dropped", dropped.extend)
-    monkeypatch.setattr(producer, "_on_withheld_outputs_released", released.extend)
 
     # First run: two seeds feed one child, which fans two blocks out to two leaves.
     seed_task_ids = [producer._lineage_task_id_for(index) for index in range(2)]
@@ -520,40 +523,38 @@ def test_shared_child_is_batched_until_it_is_submitted(
     assert not producer.has_next()
 
     # Both plans share the first seed's re-run. Its completion completes the child's
-    # input for the first plan only.
+    # input for the first plan, and the release serves the second plan too.
     stamped = producer.stamp_seed_reconstruction_task(
         seed_task_ids[0], {plan_a}, seed_input
     )
     assert producer.join_queued_reconstruction_task(seed_task_ids[0], {plan_b})
     (first_seed,) = _produced_bundles([[1]])
     _run_to_completion(producer, stamped, [first_seed])
-    (released_a,) = _drain(producer)
-    assert released_a.block_refs == first_seed.block_refs + second_seed_a.block_refs
-    assert released_a.reconstruction_stamp == ReconstructionStamp(
-        child_task_id, frozenset({plan_a})
+    (released,) = _drain(producer)
+    assert released.block_refs == first_seed.block_refs + second_seed_a.block_refs
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan_a, plan_b})
     )
+    assert producer._reconstruction_outputs == {}
+    if child_submitted_first:
+        consumer._submit_data_task(MagicMock(), released)
 
-    # The second seed's re-run for the second plan completes the child's input for
-    # that plan.
+    # The second seed's re-run for the second plan owes the child nothing now, so
+    # its output is dropped and the child isn't released again.
     (second_seed_b,) = _produced_bundles([[2]])
     _run_to_completion(
         producer,
         producer.stamp_seed_reconstruction_task(seed_task_ids[1], {plan_b}, seed_input),
         [second_seed_b],
     )
-    assert producer._reconstruction_outputs == {}
-    # The child is still queued, so the second plan is batched into it.
     assert not producer.has_next()
-    assert consumer._batched_plans == {child_task_id: {plan_b}}
-    consumer._submit_data_task(MagicMock(), released_a)
-    # The shared block is in the queued input: released, not dropped. The second
-    # plan's own re-run of the second seed is unused.
-    assert released == first_seed.block_refs
-    assert dropped == second_seed_b.block_refs
-    assert not set(first_seed.block_refs) & set(dropped)
-    # Submission clears the queued task's bookkeeping.
-    assert consumer._batched_plans == {}
-    assert consumer._queued_input_block_ids == {}
+    assert producer._reconstruction_outputs == {}
+    assert consumer._batched_plans == (
+        {} if child_submitted_first else {child_task_id: set()}
+    )
+    if not child_submitted_first:
+        consumer._submit_data_task(MagicMock(), released)
+    assert dropped == []
     (child_task,) = consumer._data_tasks.values()
     assert child_task.reconstruction_plan_ids == frozenset({plan_a, plan_b})
 

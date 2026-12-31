@@ -340,8 +340,8 @@ class DataOpTask(OpTask):
         # object isn't available after we get a reference, we need store the pending
         # references and wait until Ray (re)constructs the block metadata. Either case
         # can happen if a node dies after producing a block.
-        self._pending_block_ref: ray.ObjectRef[Block] = ray.ObjectRef.nil()
-        self._pending_meta_ref: ray.ObjectRef[BlockMetadata] = ray.ObjectRef.nil()
+        self._pending_block_ref: Optional[ray.ObjectRef[Block]] = None
+        self._pending_meta_ref: Optional[ray.ObjectRef[BlockMetadata]] = None
 
         self._last_block_meta: Optional[BlockMetadata] = None
 
@@ -428,46 +428,29 @@ class DataOpTask(OpTask):
 
         while response.all_fields_lt(max_to_read):
 
-            if self._pending_block_ref.is_nil():
-                assert self._pending_meta_ref.is_nil(), (
+            if self._pending_block_ref is None:
+                assert self._pending_meta_ref is None, (
                     "This method expects streaming generators to yield blocks then "
                     "metadata. So, if we have a reference to metadata but not the "
                     "block, it means there's an error in the implementation."
                 )
 
-                # Poll for the next block non-blockingly (timeout_s=0) while the
-                # task is still producing. Once the stream is exhausted, the same
-                # `_next_sync` call must `ray.get` the generator's return object
-                # to surface StopIteration / task errors. A 0 timeout there
-                # issues and then immediately cancels the pull of a
-                # plasma-resident return object on every poll, so it would never
-                # arrive and the task would never be observed as finished. In
-                # that end-of-stream case only, use a bounded blocking timeout so
-                # the return object can be pulled; on timeout (e.g. lost to a
-                # dead node) we still fall through and retry on a later call.
-                next_timeout_s = (
-                    METADATA_GET_TIMEOUT_S
-                    if self._streaming_gen._stream_exhausted()
-                    else 0
-                )
                 try:
-                    self._pending_block_ref = self._streaming_gen._next_sync(
-                        timeout_s=next_timeout_s
-                    )
+                    self._pending_block_ref = self._next_ref(timeout_s=0)
                 except StopIteration:
                     self._state = TaskGeneratorState.DRAINED
                     break
 
-                if self._pending_block_ref.is_nil():
+                if self._pending_block_ref is None:
                     # The generator currently doesn't have new output.
                     # And it's not stopped yet.
                     break
 
                 self._block_ready_callback(self._pending_block_ref)
 
-            if self._pending_meta_ref.is_nil():
+            if self._pending_meta_ref is None:
                 try:
-                    self._pending_meta_ref = self._streaming_gen._next_sync(
+                    self._pending_meta_ref = self._next_ref(
                         timeout_s=METADATA_WAIT_TIMEOUT_S
                     )
                 except StopIteration:
@@ -495,7 +478,7 @@ class DataOpTask(OpTask):
                         self._state = TaskGeneratorState.DRAINED
                         break
 
-                if self._pending_meta_ref.is_nil():
+                if self._pending_meta_ref is None:
                     # We have a reference to the block but the metadata isn't ready
                     # yet.
                     break
@@ -512,8 +495,8 @@ class DataOpTask(OpTask):
             except Exception:
                 # Consume the failed pair so a later poll can't count it again
                 # if the executor tolerates the error.
-                self._pending_block_ref = ray.ObjectRef.nil()
-                self._pending_meta_ref = ray.ObjectRef.nil()
+                self._pending_block_ref = None
+                self._pending_meta_ref = None
                 raise
             if object_size is None:
                 break
@@ -525,8 +508,8 @@ class DataOpTask(OpTask):
             # restore.
             response.bytes_read += object_size
             response.blocks_read += 1
-            self._pending_block_ref = ray.ObjectRef.nil()
-            self._pending_meta_ref = ray.ObjectRef.nil()
+            self._pending_block_ref = None
+            self._pending_meta_ref = None
 
         # Once drained, let the fetcher decide how completion is signalled:
         # inline fires the done-callback now (re-raising a task failure);
@@ -536,10 +519,36 @@ class DataOpTask(OpTask):
 
         return response
 
+    def _next_ref(self, *, timeout_s: float) -> Optional[ray.ObjectRef]:
+        """Read the next item of the task's output stream.
+
+        Args:
+            timeout_s: How long to wait for the item, in seconds.
+
+        Returns:
+            The ref of the item, or None if the item is not ready yet.
+
+        Raises:
+            StopIteration: If the stream has ended.
+
+        NOTE: Ray 3.0 has no ``_next_sync`` and no nil refs. Keep both inside this
+        method.
+
+        NOTE: At the end of the stream, a ``timeout_s`` of 0 becomes
+        ``METADATA_GET_TIMEOUT_S``. ``_next_sync`` then fetches the generator's
+        return object to learn whether the task failed. A timeout of 0 would cancel
+        the fetch on every call, and the task would never finish. If a dead node
+        held the return object, this method returns None and the caller can retry.
+        """
+        if timeout_s == 0 and self._streaming_gen._stream_exhausted():
+            timeout_s = METADATA_GET_TIMEOUT_S
+        ref = self._streaming_gen._next_sync(timeout_s=timeout_s)
+        return None if ref.is_nil() else ref
+
     def _track_task_output_backpressure(self, max_to_read: TaskPullRequest):
         has_unread_output = (
-            not self._pending_block_ref.is_nil()
-            or not self._pending_meta_ref.is_nil()
+            self._pending_block_ref is not None
+            or self._pending_meta_ref is not None
             or not self._streaming_gen._stream_exhausted()
         )
 
@@ -601,15 +610,15 @@ class DataOpTask(OpTask):
         return self._task_error
 
     @property
-    def pending_block_ref(self) -> "ray.ObjectRef[Block]":
+    def pending_block_ref(self) -> Optional["ray.ObjectRef[Block]"]:
         """The block ref of the pair currently being handled by the fetcher
-        (nil when no pair is in flight)."""
+        (None when no pair is in flight)."""
         return self._pending_block_ref
 
     @property
-    def pending_meta_ref(self) -> "ray.ObjectRef[BlockMetadata]":
+    def pending_meta_ref(self) -> Optional["ray.ObjectRef[BlockMetadata]"]:
         """The metadata ref of the pair currently being handled by the fetcher
-        (nil when no pair is in flight)."""
+        (None when no pair is in flight)."""
         return self._pending_meta_ref
 
     def is_drained(self) -> bool:

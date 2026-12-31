@@ -1454,6 +1454,11 @@ class DataContext:
     # the env var. Scoped to one dataset so concurrent executors are unaffected.
     _actor_only_backend_override: Optional[bool] = None
 
+    # Whether the actor-only backend moves blocks between operators
+    # (``_consume_once=True``). Overrides ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE`` for
+    # one dataset. ``None`` uses the env var. Experimental.
+    _actor_backend_enable_move: Optional[bool] = None
+
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list
     )
@@ -1502,12 +1507,6 @@ class DataContext:
         self._max_num_blocks_in_streaming_gen_buffer = (
             DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER
         )
-
-        # When True, map actor tasks yield block + metadata as one grouped
-        # streaming-generator tuple (``_num_objects_per_yield=2``). Set by the
-        # actor pool operator on the driver and propagated to workers via the
-        # serialized DataContext ref.
-        self._use_grouped_streaming_generator_yields = False
 
         # Unique id of the current execution of the data pipeline.
         # This value increments only upon re-execution of the exact same pipeline.

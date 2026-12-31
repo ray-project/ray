@@ -12,10 +12,6 @@ from ray.data._internal.util import GiB, MiB
 if TYPE_CHECKING:
     from ray.data.context import DataContext
 
-# Grouped streaming-generator yields (block + metadata) for map actors when
-# core actor backpressure is enabled. Must match ``yield_block_with_stats``.
-CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD: int = 2
-
 # The number of output bytes an actor can produce before its generator pulls
 # are backpressured. When unset, a default is derived per node from
 # ``OBJECT_STORE_OUTPUT_FRACTION`` and clamped to
@@ -166,3 +162,25 @@ def actor_only_backend_enabled(data_context: "DataContext") -> bool:
     if data_context._actor_only_backend_override is not None:
         return data_context._actor_only_backend_override
     return env_bool("RAY_DATA_ACTOR_ONLY_BACKEND", False)
+
+
+def actor_backend_move_enabled(data_context: "DataContext") -> bool:
+    """Return whether the actor-only backend moves blocks between operators.
+
+    With moves on, Ray Core frees the producer's copy of a block once the block
+    reaches the consumer's node. With moves off, the producer's copy stays until the
+    consumer's task finishes. ``ConfigureConsumeOnceOutputs`` decides which
+    operators move their outputs.
+
+    Args:
+        data_context: The ``DataContext`` of the dataset.
+
+    Returns:
+        ``data_context._actor_backend_enable_move`` if set. Otherwise, the value of
+        the ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE`` environment variable.
+
+    NOTE: The flag affects only the actor-only backend.
+    """
+    if data_context._actor_backend_enable_move is not None:
+        return data_context._actor_backend_enable_move
+    return env_bool("RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE", False)

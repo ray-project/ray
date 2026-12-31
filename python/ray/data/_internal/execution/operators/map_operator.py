@@ -100,6 +100,7 @@ from ray.data.block import (
     Block,
     BlockAccessor,
     BlockExecStats,
+    BlockMetadata,
     BlockMetadataWithSchema,
     BlockStats,
     TaskExecWorkerStats,
@@ -694,6 +695,17 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
 
+    def _on_output_read(self, task_index: int, output: RefBundle) -> None:
+        """Hook: runs when the executor reads an output of a task.
+
+        Args:
+            task_index: The index of the task that produced the output.
+            output: The output, which holds one block.
+
+        NOTE: The hook runs for every output, even an output that lineage
+        reconstruction withholds or drops.
+        """
+
     def _on_output_withheld(
         self, task_index: int, output: RefBundle, displaced: Optional[RefBundle]
     ) -> None:
@@ -780,6 +792,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             output_index = next_output_index
             next_output_index += 1
             self._metrics.on_task_output_generated(task_index, output)
+            self._on_output_read(task_index, output)
 
             if lineage_tracker is not None:
                 if sorted_reconstruction_plan_ids:
@@ -1084,6 +1097,7 @@ def _map_task(
     *blocks: Block,
     actor_id: Optional[LogicalActorId] = None,
     slices: Optional[List[BlockSlice]] = None,
+    wait_for_output_room: Optional[Callable[[BlockMetadata], None]] = None,
     **kwargs: Dict[str, Any],
 ) -> Iterator[Union[Block, "BlockMetadataWithSchema"]]:
     """Remote function for a single operator task.
@@ -1097,6 +1111,8 @@ def _map_task(
         *blocks: The concrete block values from the task ref bundle.
         actor_id: The globally unique logical actor id created by Ray Data.
         slices: List of block slices for this task to process.
+        wait_for_output_room: Takes a block's metadata and returns once the task
+            may yield the block. None means the task never waits.
         **kwargs: Additional keyword arguments stored on ``ctx.kwargs`` and
             forwarded to the map transformer.
 
@@ -1197,6 +1213,9 @@ def _map_task(
 
                 # Finish processing before yielding the block!
                 blk_exec_stats_builder.finish()
+
+                if wait_for_output_room is not None:
+                    wait_for_output_room(block_meta)
 
                 def build_metadata(block_ser_time_s):
                     phase_times = clock.drain()
