@@ -359,6 +359,14 @@ class FileSystemStorage(ExternalStorage):
             offset = parsed_result.offset
             # Read a part of the file and recover the object.
             with open(base_url, "rb") as f:
+                # put_file_like_object never returns if the file ends too early.
+                bytes_left = os.fstat(f.fileno()).st_size - offset
+                if bytes_left < parsed_result.size:
+                    raise ValueError(
+                        f"Spill file {base_url} is truncated: object "
+                        f"{object_ref.hex()} has {parsed_result.size} bytes at offset "
+                        f"{offset}, but the file has {max(bytes_left, 0)} bytes there."
+                    )
                 f.seek(offset)
                 address_len = int.from_bytes(f.read(8), byteorder="little")
                 metadata_len = int.from_bytes(f.read(8), byteorder="little")
