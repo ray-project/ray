@@ -344,14 +344,12 @@ def _core_replica_queue_length_policy(
 def replica_queue_length_autoscaling_policy(
     ctx: AutoscalingContext,
 ) -> Tuple[Union[int, float], Dict[str, Any]]:
-    """The default autoscaling policy based on basic thresholds for scaling.
-    There is a minimum threshold for the average queue length in the cluster
-    to scale up and a maximum threshold to scale down. Each period, a 'scale
-    up' or 'scale down' decision is made. This decision must be made for a
-    specified number of periods in a row before the number of replicas is
-    actually scaled. See config options for more details.  Assumes
-    `get_decision_num_replicas` is called once every CONTROL_LOOP_PERIOD_S
-    seconds.
+    """Compute the replica target from the ongoing request count.
+
+    With running replicas, the raw target is the total number of requests
+    divided by the configured target per replica. The default policy
+    wrapper applies scaling factors and checks elapsed time while the
+    requested scaling direction persists.
 
     Args:
         ctx: The deployment's autoscaling context.
