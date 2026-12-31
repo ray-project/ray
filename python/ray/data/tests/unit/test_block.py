@@ -1,6 +1,7 @@
 from datetime import datetime
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -221,6 +222,39 @@ def test_get_boundaries_from_numeric_samples_with_mixed_directions():
         False,
         False,
     ]
+
+
+@pytest.mark.parametrize(
+    "samples,sort_key,expected",
+    [
+        pytest.param(
+            [pa.table({"score": [1.5, -2.5, 0.5, 4.5, 3.5, -1.5]})],
+            SortKey("score", descending=True),
+            [(3.5,), (1.5,), (0.5,)],
+            id="arrow_descending_float",
+        ),
+        pytest.param(
+            [pa.table({"flag": [False, True, False, True, False, True]})],
+            SortKey("flag", descending=True),
+            [(True,), (True,), (False,)],
+            id="arrow_descending_bool",
+        ),
+        pytest.param(
+            [
+                pd.DataFrame({"score": [1.5, -2.5, 0.5]}),
+                pd.DataFrame({"score": [4.5, 3.5, -1.5]}),
+            ],
+            SortKey("score", descending=True),
+            [(3.5,), (1.5,), (0.5,)],
+            id="pandas_descending_float",
+        ),
+    ],
+)
+def test_get_boundaries_from_numeric_samples(samples, sort_key, expected):
+    assert (
+        SortTaskSpec.get_boundaries_from_samples(samples, sort_key, num_reducers=4)
+        == expected
+    )
 
 
 def test_get_boundaries_from_numeric_samples_with_null():
