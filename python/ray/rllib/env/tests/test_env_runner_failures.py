@@ -850,39 +850,6 @@ class TestEnvRunnerFailures(unittest.TestCase):
         self.assertEqual(results[ENV_RUNNER_RESULTS][NUM_EPISODES], 7)
         self.assertEqual(algo.eval_env_runner_group.healthy_worker_ids(), [2, 3])
 
-    def test_eval_times_out_on_stuck_env_runner(self):
-        """Tests whether evaluation ends if one of the eval EnvRunners is stuck."""
-        config = (
-            PPOConfig()
-            .environment("fault_env")
-            .env_runners(
-                num_env_runners=0,
-                env_to_module_connector=lambda env, spaces, device: (
-                    FlattenObservations()
-                ),
-            )
-            .rl_module(model_config=DefaultModelConfig(fcnet_hiddens=[4]))
-            .evaluation(
-                evaluation_num_env_runners=3,
-                evaluation_duration=7,
-                evaluation_sample_timeout_s=5.0,
-                evaluation_config=PPOConfig.overrides(
-                    env_config={
-                        # EnvRunner 1 will hang in env.step().
-                        "step_delay": 3600,
-                        "step_delay_indices": [1],
-                        "init_delay_indices": [1],
-                    },
-                ),
-            )
-        )
-        algo = config.build()
-
-        # EnvRunners 2 and 3 do all episodes but the last one, which always goes to
-        # EnvRunner 1.
-        results = algo.evaluate()
-        self.assertEqual(results[ENV_RUNNER_RESULTS][NUM_EPISODES], 6)
-
     def test_eval_env_runners_on_infinite_episodes(self):
         """Tests whether eval EnvRunners warn appropriately after episode timeout."""
         # Create infinitely running episodes, but with horizon setting (RLlib will

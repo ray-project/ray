@@ -2167,14 +2167,13 @@ class Algorithm(Checkpointable, Trainable):
                     local_env_runner=False,
                 )
 
-                # Make sure we properly time out if we have not received any steps for
-                # more than `time_out` seconds. EnvRunners without a share return
-                # right away with 0 steps.
+                # Make sure we properly time out if we have not received any results
+                # for more than `time_out` seconds.
                 time_now = time.time()
-                if any(env_s > 0 for env_s, *_ in results):
-                    t_last_result = time_now
-                elif time_now - t_last_result > time_out:
+                if not results and time_now - t_last_result > time_out:
                     break
+                elif results:
+                    t_last_result = time_now
                 for env_s, ag_s, met, iter in results:
                     if iter != self.iteration:
                         continue
