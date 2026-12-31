@@ -991,6 +991,38 @@ def test_pb2_perturbation(monkeypatch):
     assert pb2._quantiles() == ([trials[0]], [trials[1]])
 
 
+def test_pb2_noisy_reward_changes():
+    """PB2 should still suggest a config near the optimum when rewards are noisy.
+
+    Without a noise term the GP interpolates the noise with a tiny lengthscale,
+    and UCB then picks configs at the edges or between the trials.
+    """
+    picks = []
+    for seed in range(5):
+        rng = np.random.default_rng(seed)
+        pb2 = _create_pb2_scheduler()
+        trials = [
+            Trial("pb2_test", stub=True, config={"a": float(a)})
+            for a in np.linspace(0, 1, 8)
+        ]
+        for trial in trials:
+            pb2.on_trial_add(MagicMock(), trial)
+
+        # Each step, the score grows by 1 - 4 * (a - 0.7) ** 2 plus noise
+        scores = np.zeros(len(trials))
+        for t in range(1, 11):
+            for i, trial in enumerate(trials):
+                a = trial.config["a"]
+                scores[i] += 1 - 4 * (a - 0.7) ** 2 + 0.1 * rng.standard_normal()
+                _save_trial_result(pb2, trial, t, _result(time=t, val=scores[i]))
+
+        np.random.seed(seed)
+        new_config, _ = pb2._get_new_config(trials[0], trials[np.argmax(scores)])
+        picks.append(new_config["a"])
+
+    assert all(abs(a - 0.7) < 0.15 for a in picks), picks
+
+
 def test_pb2_nested_hyperparams():
     """Test that PB2 with nested hyperparams behaves the same as without nesting."""
     hyperparam_bounds = {"a": [1.0, 2.0], "b": {"c": [2.0, 4.0], "d": [4.0, 10.0]}}
