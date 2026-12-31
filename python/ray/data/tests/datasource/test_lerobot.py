@@ -13,6 +13,7 @@ from ray.data._internal.datasource.lerobot_datasource import (
     LeRobotPerDatasetDatasource,
 )
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data.checkpoint import CheckpointConfig
 from ray.data.tests.conftest import *  # noqa
 from ray.tests.conftest import *  # noqa
 
@@ -580,6 +581,44 @@ def test_read_lerobot_multi_root(ray_start_regular_shared, tmp_path):
 
     dataset_indices = {row["dataset_index"] for row in rows}
     assert dataset_indices == {0, 1}
+
+
+@pytest.mark.parametrize("read_granularity", ["file", "dataset"])
+@pytest.mark.parametrize(
+    "num_datasets, id_column, warns",
+    [
+        (2, "index", True),
+        (1, "index", False),
+        (2, "episode_index", False),
+        (2, None, False),
+    ],
+)
+def test_read_lerobot_warns_once_if_checkpoint_ids_repeat(
+    ray_start_regular_shared,
+    restore_data_context,
+    propagate_logs,
+    caplog,
+    tmp_path,
+    read_granularity,
+    num_datasets,
+    id_column,
+    warns,
+):
+    """``index`` starts at 0 in each dataset, so a resumed run would skip rows."""
+    if id_column:
+        restore_data_context.checkpoint_config = CheckpointConfig(
+            id_column=id_column, checkpoint_path=str(tmp_path / "checkpoint")
+        )
+    roots = [
+        create_lerobot_dataset(str(tmp_path / f"ds_{i}"), has_video=False)
+        for i in range(num_datasets)
+    ]
+
+    ds = ray.data.read_lerobot(roots, read_granularity=read_granularity)
+    for i in range(2):
+        ds.write_parquet(str(tmp_path / f"out_{i}"))
+
+    assert caplog.text.count("`index` starts at 0 in each LeRobot dataset") == warns
 
 
 def test_read_lerobot_multi_root_single_string(
