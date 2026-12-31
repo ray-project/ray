@@ -6,8 +6,10 @@ from ray._private.accelerators.accelerator import (
 )
 from ray._private.accelerators.amd_gpu import AMDGPUAcceleratorManager
 from ray._private.accelerators.apple_gpu import AppleGPUAcceleratorManager
+from ray._private.accelerators.enflame import EnflameGCUAcceleratorManager
 from ray._private.accelerators.furiosa import FuriosaAcceleratorManager
 from ray._private.accelerators.hpu import HPUAcceleratorManager
+from ray._private.accelerators.hygon import HygonDCUAcceleratorManager
 from ray._private.accelerators.intel_gpu import IntelGPUAcceleratorManager
 from ray._private.accelerators.mblt import MBLTAcceleratorManager
 from ray._private.accelerators.metax_gpu import MetaxGPUAcceleratorManager
@@ -37,6 +39,8 @@ def get_all_accelerator_managers() -> Set[AcceleratorManager]:
         FuriosaAcceleratorManager,
         MBLTAcceleratorManager,
         TTNPUAcceleratorManager,
+        EnflameGCUAcceleratorManager,
+        HygonDCUAcceleratorManager,
     }
 
 
@@ -98,6 +102,8 @@ __all__ = [
     "MetaxGPUAcceleratorManager",
     "FuriosaAcceleratorManager",
     "TTNPUAcceleratorManager",
+    "EnflameGCUAcceleratorManager",
+    "HygonDCUAcceleratorManager",
     "get_all_accelerator_managers",
     "get_all_accelerator_resource_names",
     "get_accelerator_manager_for_resource",
