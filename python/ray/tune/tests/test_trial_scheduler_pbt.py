@@ -16,6 +16,7 @@ import pytest
 import ray
 from ray import cloudpickle, tune
 from ray._private.test_utils import object_memory_usage
+from ray.train._internal.session import _TrainingResult
 from ray.tune import (
     Callback,
     Checkpoint,
@@ -306,6 +307,52 @@ class PopulationBasedTrainingSynchTest(unittest.TestCase):
         )
 
         self.assertEqual(all_results, {33})
+
+    def testConfigAtNaturalCompletion(self):
+        def train(config):
+            step = 0
+            checkpoint = tune.get_checkpoint()
+            if checkpoint:
+                with checkpoint.as_directory() as directory:
+                    with open(os.path.join(directory, "state.json")) as f:
+                        step, _ = json.load(f)
+
+            while step < config["steps"]:
+                step += 1
+                with tempfile.TemporaryDirectory() as directory:
+                    with open(os.path.join(directory, "state.json"), "w") as f:
+                        json.dump((step, config["lr"]), f)
+                    tune.report(
+                        {"score": config["lr"]},
+                        checkpoint=Checkpoint.from_directory(directory),
+                    )
+
+        def checkpoint_lr(result):
+            assert result.checkpoint is not None
+            with result.checkpoint.as_directory() as directory:
+                with open(os.path.join(directory, "state.json")) as f:
+                    step, lr = json.load(f)
+            assert result.config == {"lr": lr, "steps": step}
+            assert result.metrics is not None
+            assert result.metrics["score"] == lr
+            return lr
+
+        for steps, expected_lrs in [(2, [0.8, 0.8]), (3, [0.8, 0.9])]:
+            scheduler = PopulationBasedTraining(
+                time_attr="training_iteration",
+                perturbation_interval=2,
+                hyperparam_mutations={"lr": [0.9]},
+                synch=True,
+            )
+            # Run the donor alone first so its checkpoint has finished saving
+            # when the recipient exploits it using the flattened scheduler metrics.
+            results = tune.Tuner(
+                tune.with_resources(train, {"cpu": 2}),
+                param_space={"lr": tune.grid_search([0.8, 0.1]), "steps": steps},
+                tune_config=TuneConfig(metric="score", mode="max", scheduler=scheduler),
+            ).fit()
+            assert sorted(checkpoint_lr(r) for r in results) == expected_lrs
+            assert checkpoint_lr(results.get_best_result()) == expected_lrs[-1]
 
     def testExploitWhileSavingTrial(self):
         """Tests a synch PBT failure mode where a trial misses its `SAVING_RESULT` event
@@ -904,6 +951,62 @@ class PopulationBasedTrainingNanScoreTest(unittest.TestCase):
                 self.assertIn(t2, min_other_trials)
                 self.assertIn(t3, min_top)
                 self.assertEqual(abs(min_ordered_results[-1]), 10)
+
+
+@pytest.mark.parametrize("recorded_lr, expected_lr", [(None, 0.8), (0.6, 0.6)])
+def test_pbt_restores_donor_config(tmp_path, recorded_lr, expected_lr):
+    scheduler = PopulationBasedTraining(
+        time_attr="training_iteration",
+        metric="score",
+        mode="max",
+        perturbation_interval=1,
+        hyperparam_mutations={"optimizer": {"lr": [0.3]}},
+        synch=True,
+    )
+    runner, *_ = create_execution_test_objects(scheduler=scheduler)
+    register_mock_trainable()
+    donor, first, second = [
+        Trial(
+            MOCK_TRAINABLE_NAME,
+            config={"optimizer": {"lr": lr}},
+            storage=runner._storage,
+        )
+        for lr in (0.8, 0.1, 0.2)
+    ]
+    for trial in (donor, first, second):
+        trial.init_local_path()
+        trial.set_status(Trial.PAUSED)
+        runner.add_trial(trial)
+
+    metrics = {"training_iteration": 1, "score": 8, "config/optimizer/lr": 0.8}
+    if recorded_lr is not None:
+        metrics["config"] = {"optimizer": {"lr": recorded_lr}}
+    checkpoint = Checkpoint.from_directory(tmp_path)
+    donor.on_checkpoint(_TrainingResult(checkpoint, metrics))
+    donor_metrics = metrics.copy()
+    scheduler.on_trial_result(runner, donor, donor_metrics)
+    scheduler.on_trial_result(runner, first, {"training_iteration": 1, "score": 1})
+    scheduler.on_trial_result(runner, second, {"training_iteration": 1, "score": 2})
+    # Only the first trial is in the lower quantile. Clone the same donor again.
+    scheduler._exploit(runner, second, donor)
+
+    recipients = [first, second]
+    for trial in recipients:
+        trial.temporary_state.restoring_from = trial.latest_checkpoint_result
+        trial.on_restore()
+
+    results = tune.ResultGrid(MagicMock(trials=recipients))
+    for index, trial in enumerate(recipients):
+        restored = results[index]
+        assert restored.config == {"optimizer": {"lr": expected_lr}}
+        assert restored.checkpoint is not None
+        assert restored.checkpoint.path == checkpoint.path
+        assert restored.metrics is not None
+        assert restored.metrics["trial_id"] == trial.trial_id
+        assert restored.metrics["score"] == 8
+        assert restored.metrics["config/optimizer/lr"] == 0.8
+        assert trial.config == {"optimizer": {"lr": 0.3}}
+    assert donor_metrics == metrics
 
 
 def test_pbt_quantile_fraction_zero_selects_no_trials():
