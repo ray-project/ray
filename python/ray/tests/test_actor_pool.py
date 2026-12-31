@@ -203,6 +203,27 @@ def test_get_next_unordered_timeout(init):
         pool.get_next_unordered(timeout=0.1)
 
 
+@pytest.mark.parametrize("method", ["get_next", "get_next_unordered"])
+def test_get_next_timeout_ignore(init, method):
+    # https://github.com/ray-project/ray/issues/51979
+    @ray.remote
+    class MyActor:
+        def f(self, x):
+            time.sleep(60)
+            return x
+
+    pool = ActorPool([MyActor.remote() for _ in range(2)])
+    pool.submit(lambda a, v: a.f.remote(v), 0)
+    pool.submit(lambda a, v: a.f.remote(v), 1)
+
+    with pytest.raises(TimeoutError, match="has been ignored"):
+        getattr(pool, method)(timeout=0.1, ignore_if_timedout=True)
+
+    # The oldest task is dropped and the other one is still pending.
+    assert list(pool._index_to_future) == [1]
+    assert len(pool._future_to_actor) == 1
+
+
 def test_multiple_returns(init):
     @ray.remote
     class Foo(object):

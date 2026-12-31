@@ -332,6 +332,9 @@ class ActorPool:
             if not ignore_if_timedout:
                 raise TimeoutError(timeout_msg)
             else:
+                # No task finished, so drop the oldest pending one, the same
+                # task get_next() would drop.
+                future = next(iter(self._future_to_actor))
                 raise_timeout_after_ignore = True
         i, a = self._future_to_actor.pop(future)
         del self._index_to_future[i]
