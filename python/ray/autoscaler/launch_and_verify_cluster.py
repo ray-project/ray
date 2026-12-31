@@ -40,6 +40,14 @@ REMOTE_WHEEL_DIR = "release_test_ray_wheel"
 # shell profile.
 NODE_UV_VERSION = "0.13.4"
 NODE_UV_DIR = "$HOME/ray_release_test_uv"
+# How the name of every AWS cluster this script launches starts. The instance
+# role of the AWS tests can only stop, terminate and tag the instances and
+# security groups of a cluster whose name starts with it.
+AWS_CLUSTER_NAME_PREFIX = "ray-launcher-test-"
+# The instance profile of the AWS tests, which `aws/tests/aws_compute.yaml`
+# gives the node that runs this script. The head node of the cluster that the
+# script launches gets it too.
+AWS_INSTANCE_PROFILE = "ray-cluster-launcher-test"
 
 
 def check_arguments():
@@ -154,6 +162,48 @@ def check_file(file_path: Path):
     if not file_path.is_file() or not os.access(file_path, os.R_OK):
         print(f"Error: Cannot read cluster configuration file: {file_path}")
         sys.exit(1)
+
+
+def unique_cluster_name(config_yaml: dict) -> str:
+    """Return a name for the cluster that no other run of a test has.
+
+    Args:
+        config_yaml: The parsed cluster configuration.
+
+    Returns:
+        The configuration's cluster name with the time appended. On AWS it
+        also starts with `AWS_CLUSTER_NAME_PREFIX`.
+    """
+    name = f"{config_yaml['cluster_name']}-{int(time.time())}"
+    if config_yaml.get("provider", {}).get("type") == "aws":
+        name = AWS_CLUSTER_NAME_PREFIX + name
+    return name
+
+
+def set_aws_head_instance_profile(config_yaml: dict) -> None:
+    """Give the head node of an AWS cluster the instance profile of the tests.
+
+    Without an instance profile in the configuration, `ray up` gives the head
+    node the provider's default one, `ray-autoscaler-v1`, and creates it when
+    it's missing. The role of the node that runs this script can do neither.
+
+    Args:
+        config_yaml: The cluster config, changed in place.
+
+    Raises:
+        SystemExit: The configuration doesn't define its head node's type.
+    """
+    head_node_type = fillout_defaults(config_yaml)["head_node_type"]
+    node_types = config_yaml.get("available_node_types") or {}
+    if head_node_type not in node_types:
+        print(
+            f"Error: the cluster configuration has to define the head node type "
+            f"{head_node_type} under available_node_types, so that the head node "
+            f"can get the instance profile {AWS_INSTANCE_PROFILE}."
+        )
+        sys.exit(1)
+    node_config = node_types[head_node_type].setdefault("node_config", {})
+    node_config["IamInstanceProfile"] = {"Name": AWS_INSTANCE_PROFILE}
 
 
 def override_wheels_url(config_yaml, wheel_url):
@@ -626,9 +676,8 @@ if __name__ == "__main__":
 
     config_yaml = yaml.safe_load(cluster_config.read_text())
     # Make the cluster name unique
-    config_yaml["cluster_name"] = (
-        config_yaml["cluster_name"] + "-" + str(int(time.time()))
-    )
+    config_yaml["cluster_name"] = unique_cluster_name(config_yaml)
+    print(f"Cluster name: {config_yaml['cluster_name']}")
 
     print("======================================")
     print(f"Overriding docker image...: {docker_override}")
@@ -656,6 +705,7 @@ if __name__ == "__main__":
     elif provider_type == "aws":
         download_ssh_key_aws()
         config_yaml["provider"].pop("availability_zone", None)
+        set_aws_head_instance_profile(config_yaml)
     elif provider_type == "gcp":
         download_ssh_key_gcp()
         # Get the active account email

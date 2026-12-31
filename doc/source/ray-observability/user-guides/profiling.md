@@ -16,6 +16,8 @@ Profiling is one of the most important debugging tools to diagnose performance, 
     - Nsight System
 - TPU profiling
     - JAX Profiler
+- MLU profiling
+    - Cambricon CNPerf
 - Ray Task / Actor timeline
 
 If Ray doesn't work with certain profiling tools, try running them without Ray to debug the issues.
@@ -240,6 +242,52 @@ The best practice is to only specify the filename in output option.
 (profiling-tpu)=
 ## TPU profiling
 Profile TPU workloads with the JAX profiler. Trigger a JAX profile dynamically through the Ray dashboard, then view the trace in TensorBoard. For the full walkthrough on Kubernetes, see {ref}`jax-tpu-profiling`.
+
+(profiling-mlu)=
+## MLU profiling
+
+(profiling-cnperf-profiler)=
+### Cambricon CNPerf Profiler
+
+Cambricon CNPerf (`cnperf-cli`) is natively supported on Ray on Linux via `runtime_env`.
+
+#### Run CNPerf on Ray
+
+To enable MLU profiling with the default configuration, specify `"cnperf": "default"` in `runtime_env`:
+
+```python
+import ray
+
+ray.init()
+
+@ray.remote(runtime_env={"cnperf": "default"})
+class RayActor:
+    def run(self):
+        # Your MLU workload
+        return 0
+
+ray_actor = RayActor.remote()
+# The Actor or Task process runs under: cnperf-cli record [options] ...
+ray.get(ray_actor.run.remote())
+```
+
+You can also pass a dictionary of `cnperf-cli record` options (without leading dashes):
+
+```python
+@ray.remote(
+    runtime_env={
+        "cnperf": {
+            "o": "custom_report_%p",
+            "capture_range": "cnpx",
+            "force_overwrite": "true",
+        }
+    }
+)
+def my_task():
+    return 0
+```
+
+Profiling reports (`*.cnperf-rep`) are written under `/tmp/ray/session_*/logs/cnperf` by default (with `%p` expanded to the profiler PID). Relative `-o` paths are resolved under that directory; absolute `-o` paths are used as-is.
 
 (profiling-timeline)=
 ## Ray Task or Actor timeline

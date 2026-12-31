@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import os
 import shlex
+import shutil
 import tempfile
 from typing import List, Optional
 
@@ -10,8 +12,11 @@ from ray._private.authentication.authentication_token_setup import (
 )
 from ray._private.authentication.authentication_utils import is_token_auth_enabled
 from ray._private.runtime_env.context import (
+    WORKER_CONTAINER_SESSION_LABEL,
     RuntimeEnvContext,
+    check_run_options,
     expand_run_option,
+    worker_container_name,
 )
 from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 
@@ -71,6 +76,106 @@ with open('/shared/worker_path.txt', 'w') as f:
         return worker_path
 
 
+# Seconds to wait before each removal attempt, so the attempts run 0, 1, 10 and
+# 60 s after the timeout. The container can appear after the raylet kills its
+# podman client, because conmon outlives the client.
+_WORKER_CONTAINER_REMOVAL_DELAYS_S = (0, 1, 9, 50)
+
+
+async def _run_podman(args: List[str], logger: logging.Logger) -> Optional[bytes]:
+    """Returns podman's stdout, or None after logging a failure."""
+    cmd = ["podman", *args]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+    except OSError:
+        logger.exception("Failed to run %s", shlex.join(cmd))
+        return None
+    if process.returncode != 0:
+        logger.warning(
+            "%s failed with exit code %d: %s",
+            shlex.join(cmd),
+            process.returncode,
+            stderr.decode(errors="replace").strip(),
+        )
+        return None
+    return stdout
+
+
+async def _podman_rm(containers: List[str], logger: logging.Logger) -> None:
+    # Worker containers start with --stop-timeout 0, so -f kills them at once;
+    # `rm -t 0` needs Podman 4.0. --ignore makes a missing container exit 0.
+    await _run_podman(["rm", "-f", "--ignore", *containers], logger)
+
+
+async def remove_worker_container(worker_id: str, logger: logging.Logger) -> None:
+    """Removes the container of a worker that missed its registration timeout.
+
+    Args:
+        worker_id: The worker's hex ID.
+        logger: Logger for removal failures.
+    """
+    for delay_s in _WORKER_CONTAINER_REMOVAL_DELAYS_S:
+        await asyncio.sleep(delay_s)
+        await _podman_rm([worker_container_name(worker_id)], logger)
+
+
+async def remove_worker_containers_from_earlier_sessions(
+    session_name: str, logger: logging.Logger
+) -> None:
+    """Removes worker containers of other Ray sessions from Podman's store.
+
+    Podman keeps one container store per Unix user, and rootful Podman uses
+    root's store, so this also removes the worker containers of another Ray
+    cluster on this host that uses the same store.
+
+    Args:
+        session_name: The current session's name; its containers are kept.
+        logger: Logger for the removed containers and removal failures.
+    """
+    if shutil.which("podman") is None:
+        return
+    # Filtered here rather than with `rm --filter` (Podman 4.3) and `label!=`
+    # (Podman 4.8), which older Podman doesn't support.
+    listing = await _run_podman(
+        [
+            "ps",
+            "--all",
+            "--filter",
+            f"label={WORKER_CONTAINER_SESSION_LABEL}",
+            "--format",
+            "json",
+        ],
+        logger,
+    )
+    if listing is None:
+        return
+    try:
+        containers = json.loads(listing) or []
+    except ValueError:
+        logger.warning("Failed to parse the podman ps output: %r", listing[:200])
+        return
+    stale = [
+        container
+        for container in containers
+        if (container.get("Labels") or {}).get(WORKER_CONTAINER_SESSION_LABEL)
+        != session_name
+    ]
+    if not stale:
+        return
+    await _podman_rm([container["Id"] for container in stale], logger)
+    logger.info(
+        "Removed %d worker containers from other Ray sessions: %s",
+        len(stale),
+        ", ".join(
+            ",".join(container.get("Names") or []) or container["Id"]
+            for container in stale
+        ),
+    )
+
+
 def _modify_context_impl(
     image_uri: str,
     worker_path: str,
@@ -126,6 +231,7 @@ def _modify_context_impl(
             ray_container_env["RAY_AUTH_TOKEN_PATH"] = token_path
 
     run_options = list(run_options or [])
+    check_run_options(run_options, expanded=False)
     # Expanded at exec time, but checked here so a malformed item fails
     # runtime_env setup instead of every worker start.
     for run_option in run_options:

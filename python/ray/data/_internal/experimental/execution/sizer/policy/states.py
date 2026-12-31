@@ -54,7 +54,7 @@ class OpRule(enum.Enum):
     # From the bottleneck snapshot.
     UPSCALE_BOTTLENECK = "upscale a bottleneck"
     UPSCALE_BUSY = "upscale a busy op while no bottleneck is named"
-    DOWNSCALE_BLOCKED = "downscale an op blocked by its consumer"
+    DOWNSCALE_BLOCKED = "downscale an op blocked by a full consumer"
     DOWNSCALE_IDLE = "downscale an idle op"
     NONE = "no change"
 
