@@ -4,6 +4,7 @@ import random
 from abc import ABC, abstractmethod
 from typing import Dict, Optional
 
+from ray.core.generated import events_base_event_pb2
 from ray.dashboard.modules.aggregator.constants import (
     CONSUMER_TAG_KEY,
 )
@@ -48,6 +49,24 @@ class RayEventPublisherInterface(ABC):
     @abstractmethod
     async def wait_until_running(self, timeout: Optional[float] = None) -> bool:
         """Wait until the publisher has started."""
+        pass
+
+    @abstractmethod
+    async def register(self) -> None:
+        """Register with the event buffer so that events added from now on are kept
+        for this publisher."""
+        pass
+
+    @abstractmethod
+    def record_filtered_events(self) -> None:
+        """Record the events this publisher didn't take from the buffer since the
+        last call."""
+        pass
+
+    @abstractmethod
+    async def wake(self) -> None:
+        """Make the publisher send its pending task metadata, if it has any, without
+        waiting for events."""
         pass
 
 
@@ -98,13 +117,15 @@ class RayEventPublisher(RayEventPublisherInterface):
 
         # Event set once the publisher has registered as a consumer and is ready to publish events
         self._started_event: asyncio.Event = asyncio.Event()
+        self._registered = False
+        self._num_filtered_events = 0
 
     async def run_forever(self) -> None:
         """Run the publisher forever until cancellation or process death.
 
         Registers as a consumer, starts the worker loop, and handles cleanup on cancellation.
         """
-        await self._event_buffer.register_consumer(self._name)
+        await self.register()
 
         # Signal that the publisher is ready to publish events
         self._started_event.set()
@@ -122,7 +143,20 @@ class RayEventPublisher(RayEventPublisherInterface):
                     task_metadata_batch = self._task_metadata_buffer.get()
                     publish_batch.task_events_metadata = task_metadata_batch
 
-                await self._async_publish_with_retries(publish_batch)
+                # The batch is empty when the publisher was woken up for task metadata
+                # that an earlier batch already sent.
+                published = True
+                if events_batch or (
+                    publish_batch.task_events_metadata is not None
+                    and publish_batch.task_events_metadata.dropped_task_attempts
+                ):
+                    published = await self._async_publish_with_retries(publish_batch)
+
+                # A batch carries a limited number of dropped task attempts, so come
+                # back for the rest without waiting for new events. After a failed
+                # publish the rest waits for the next event or wake-up instead.
+                if published:
+                    await self.wake()
         except asyncio.CancelledError:
             logger.info(f"Publisher {self._name} cancelled, shutting down gracefully")
             raise
@@ -152,10 +186,41 @@ class RayEventPublisher(RayEventPublisherInterface):
         except asyncio.TimeoutError:
             return False
 
-    async def _async_publish_with_retries(self, batch) -> None:
+    async def register(self) -> None:
+        if self._registered:
+            return
+        await self._event_buffer.register_consumer(
+            self._name, accepts=self._accepts_event
+        )
+        self._registered = True
+
+    def _accepts_event(self, event: events_base_event_pb2.RayEvent) -> bool:
+        if self._publish_client.can_expose_event(event):
+            return True
+        self._num_filtered_events += 1
+        return False
+
+    def record_filtered_events(self) -> None:
+        if self._num_filtered_events > 0:
+            metric_recorder.set_metric_value(
+                filtered_counter_name,
+                self._common_metric_tags,
+                self._num_filtered_events,
+            )
+            self._num_filtered_events = 0
+
+    async def wake(self) -> None:
+        if (
+            self._task_metadata_buffer is not None
+            and self._task_metadata_buffer.has_pending()
+        ):
+            await self._event_buffer.wake_consumer(self._name)
+
+    async def _async_publish_with_retries(self, batch) -> bool:
         """Attempts to publish a batch with retries.
 
         Will retry failed publishes up to max_retries times with increasing delays.
+        Returns whether the batch was published.
         """
         num_events_in_batch = self._publish_client.count_num_events_in_batch(batch)
         failed_attempts_since_last_success = 0
@@ -171,7 +236,7 @@ class RayEventPublisher(RayEventPublisherInterface):
                     duration=float(duration),
                 )
                 failed_attempts_since_last_success = 0
-                return
+                return True
 
             # Failed attempt
             # case 1: if max retries are exhausted mark as failed and break out, retry indefinitely if max_retries is less than 0
@@ -183,7 +248,7 @@ class RayEventPublisher(RayEventPublisherInterface):
                     num_failed_events=int(num_events_in_batch),
                     duration=float(duration),
                 )
-                return
+                return False
 
             # case 2: max retries not exhausted, increment failed attempts counter and add latency to failure list, retry publishing batch with backoff
             failed_attempts_since_last_success += 1
@@ -287,3 +352,12 @@ class NoopPublisher(RayEventPublisherInterface):
 
     async def wait_until_running(self, timeout: Optional[float] = None) -> bool:
         return True
+
+    async def register(self) -> None:
+        pass
+
+    def record_filtered_events(self) -> None:
+        pass
+
+    async def wake(self) -> None:
+        pass
