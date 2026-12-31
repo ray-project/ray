@@ -7,6 +7,7 @@ import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import {
   authenticateWithToken,
   getAuthenticationMode,
+  getSafeNextPath,
 } from "./authentication/authentication";
 import { AUTHENTICATION_ERROR_EVENT } from "./authentication/constants";
 import TokenAuthenticationDialog from "./authentication/TokenAuthenticationDialog";
@@ -63,6 +64,7 @@ import {
   ServeSystemDetailPage,
 } from "./pages/serve/ServeSystemDetailPage";
 import { TaskPage } from "./pages/task/TaskPage";
+import { getUsageStatsEnabled } from "./service/global";
 import { getNodeList } from "./service/node";
 import { getPlatformEventsEnabled } from "./service/platform";
 import { darkTheme, lightTheme } from "./theme";
@@ -234,6 +236,10 @@ const App = () => {
     useState(false);
   const [authenticationError, setAuthenticationError] =
     useState<string | undefined>();
+  // Capture safe ?next= target before HashRouter mutates window.location.hash.
+  const [nextTarget] = useState<string | null>(() =>
+    getSafeNextPath(window.location.search, window.location.hash),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -391,6 +397,27 @@ const App = () => {
     };
   }, []);
 
+  // If redirected here with ?next=, verify auth and continue if already authenticated
+  // (e.g. cross-site navigation where SameSite=Strict withheld the cookie on first load).
+  useEffect(() => {
+    if (!nextTarget) {
+      return;
+    }
+    let cancelled = false;
+    getUsageStatsEnabled()
+      .then(() => {
+        if (!cancelled) {
+          window.location.replace(nextTarget);
+        }
+      })
+      .catch(() => {
+        // 401/403 is handled by the axios interceptor, which opens the auth dialog.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [nextTarget]);
+
   // Handle token submission from dialog
   const handleTokenSubmit = async (token: string) => {
     try {
@@ -404,8 +431,12 @@ const App = () => {
         setAuthenticationDialogOpen(false);
         setAuthenticationError(undefined);
 
-        // Reload the page to refetch all data with the new token
-        window.location.reload();
+        // Return to the originally requested path if present, otherwise reload.
+        if (nextTarget) {
+          window.location.replace(nextTarget);
+        } else {
+          window.location.reload();
+        }
       } else {
         // Token is invalid
         setHasAttemptedAuthentication(true);
