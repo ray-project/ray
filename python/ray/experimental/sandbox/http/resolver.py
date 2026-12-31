@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import itertools
 import logging
+import os
 import re
 import secrets
 import string
@@ -15,10 +16,15 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _at_least
+from ray.experimental.sandbox.http.host_channel import HostChannel, HostChannelError
+from ray.experimental.sandbox.http.node_host import (
+    CHANNEL_METHODS,
+    SandboxNodeHost,
+    _at_least,
+)
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.experimental.sandbox.placement import image_scheduling_strategy
 from ray.util.annotations import PublicAPI
@@ -58,6 +64,15 @@ _FULL_HOST_SECONDS = 1.0
 _LIST_HOSTS_SECONDS = 10.0
 # How long prestart waits for the hosts it started to answer.
 _PRESTART_SECONDS = 300.0
+# The least time between two attempts to connect a host's channel. Calls to
+# that host go through Ray until an attempt succeeds.
+_CHANNEL_RETRY_SECONDS = 30.0
+_CHANNEL_CONNECT_SECONDS = 10.0
+# A channel call still unanswered this long after its own wait_seconds closes
+# the channel, and calls to that host use Ray, which notices a dead node.
+# Longer than the facade waits for any call, so a call never fails over the
+# channel sooner than it would over Ray.
+_CHANNEL_REPLY_SECONDS = 15.0
 # A hosted sandbox's id names its node, so any resolver finds the sandbox
 # without a registry: "sb-", then the first _NODE_PREFIX_CHARS hex characters
 # of the node id, a marker that hex never contains, and 11 random base62
@@ -84,6 +99,57 @@ class _NoRoomError(Exception):
     """No node could take a hosted sandbox before its create's deadline."""
 
 
+def _check_host_channel(settings: SandboxAPISettings) -> None:
+    """Refuse ``host_channel`` on a TLS cluster; warn where it does nothing."""
+    if not settings.host_channel:
+        return
+    if os.environ.get("RAY_USE_TLS", "0").lower() in ("1", "true"):
+        raise ValueError(
+            "host_channel=True can't be combined with RAY_USE_TLS=1: the "
+            "channel would send in plaintext the command output and file "
+            "contents that Ray sends over TLS. Set host_channel=False."
+        )
+    if settings.host_mode != "node":
+        logger.warning(
+            "host_channel=True has no effect with host_mode=%r: only node "
+            "hosts serve the channel",
+            settings.host_mode,
+        )
+
+
+class _ChannelSlot:
+    """One event loop's channel to one node host (see host_channel)."""
+
+    __slots__ = ("channel", "name", "retry_at", "task", "warned")
+
+    def __init__(self, name: str) -> None:
+        # The host actor's name, which ends with its node's id.
+        self.name = name
+        self.channel: Optional[HostChannel] = None
+        self.retry_at = 0.0
+        # The connect task while one runs (the loop keeps only weak
+        # references to tasks).
+        self.task: Optional[asyncio.Task] = None
+        self.warned = False
+
+    def unusable(self, reason: Any) -> None:
+        """Log why the host's calls use Ray: one warning until a channel connects."""
+        logger.log(
+            logging.DEBUG if self.warned else logging.WARNING,
+            "No channel to sandbox node host %s (its calls use Ray): %r",
+            self.name,
+            reason,
+        )
+        self.warned = True
+
+    def close(self) -> None:
+        """Run on the slot's event loop, including when evicted by a worker."""
+        if self.task is not None:
+            self.task.cancel()
+        if self.channel is not None:
+            self.channel.close()
+
+
 class _HostedCall:
     """A call on a sandbox's host that follows the host across a restart.
 
@@ -102,7 +168,28 @@ class _HostedCall:
         self._method = method
         self._args = args
         self._kwargs = kwargs
-        self._ref = self._submit()
+        self._ref: Any = None
+        self._sent: Any = None
+        resolver = handle._resolver
+        # Only methods in the host's read-only allowlist can be replayed.
+        channel = (
+            resolver._channel_for(handle.host, handle.host_name)
+            if resolver is not None and method in CHANNEL_METHODS
+            else None
+        )
+        if channel is not None:
+            try:
+                self._sent = channel.call(
+                    method,
+                    (handle.sandbox_id, *args),
+                    kwargs,
+                    # Every caller passes its long-poll budget by keyword.
+                    float(kwargs.get("wait_seconds") or 0.0) + _CHANNEL_REPLY_SECONDS,
+                )
+            except HostChannelError:
+                self._sent = None
+        if self._sent is None:
+            self._ref = self._submit()
 
     def _submit(self) -> Any:
         return getattr(self._handle.host, self._method).remote(
@@ -113,6 +200,12 @@ class _HostedCall:
         return self._run().__await__()
 
     async def _run(self) -> Any:
+        if self._sent is not None:
+            try:
+                return await self._sent
+            except HostChannelError:
+                # Only calls eligible for retry were sent over the channel.
+                self._ref = self._submit()
         try:
             return await self._ref
         except Exception as exc:
@@ -254,6 +347,10 @@ class RayActorHandleResolver:
             keeps booted ahead of creates: the ``warm_pool`` argument of
             ``SandboxNodeHost``. The gRPC facade builds it from
             ``settings.warm_pool``.
+
+    Raises:
+        ValueError: If ``settings.host_channel`` is set while Ray uses TLS
+            (``RAY_USE_TLS=1``).
     """
 
     # Bounds the handle cache, far above the sandboxes one process serves.
@@ -267,6 +364,7 @@ class RayActorHandleResolver:
         settings: SandboxAPISettings,
         warm_templates: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
+        _check_host_channel(settings)
         self._settings = settings
         self._warm_templates = list(warm_templates or [])
         self._lock = threading.Lock()
@@ -292,6 +390,8 @@ class RayActorHandleResolver:
         # the demand the host refused: a smaller one is still worth asking.
         self._full_hosts: Dict[str, Tuple[float, Dict[str, float]]] = {}
         self._spread = itertools.count()
+        # Each connection belongs to the loop that opened it.
+        self._channels: Dict[Tuple[str, asyncio.AbstractEventLoop], _ChannelSlot] = {}
 
     def _actor_class(self) -> Any:
         # One ActorClass for the resolver's lifetime: a fresh
@@ -351,7 +451,7 @@ class RayActorHandleResolver:
         ).remote(self._sandbox_host_class, *config)
         # The name may find a host an earlier deployment started, with other
         # settings: this resolver's apply from now on.
-        handle.configure.remote(*config)
+        handle.configure.remote(*config, host_channel=self._settings.host_channel)
         with self._lock:
             entry = self._node_hosts.setdefault(node_id, (name, handle))
             # Ids on this node then resolve from memory (see cached), even
@@ -520,24 +620,100 @@ class RayActorHandleResolver:
             entry = self._node_hosts.get(node_id)
         if entry is not None and entry[1]._actor_id != handle.host._actor_id:
             # Another call already found the new host.
+            self._discard_channels(handle.host)
             handle.host = entry[1]
             return entry[1]
         try:
             host = ray.get_actor(handle.host_name, namespace=self._settings.namespace)
         except ValueError:
+            self._drop_node_host(node_id, handle.host)
             return None
         if host._actor_id == handle.host._actor_id:
             return None
         with self._lock:
             self._node_hosts[node_id] = (handle.host_name, host)
+        self._discard_channels(handle.host)
         handle.host = host
         return host
+
+    def _channel_for(self, host: Any, name: str) -> Optional[HostChannel]:
+        """A connected channel to ``host`` for calls on this event loop, or None.
+
+        With ``host_channel`` set in node mode, a call that finds no usable
+        channel to its host starts connecting one in the background, at most
+        once per _CHANNEL_RETRY_SECONDS. Calls go through Ray until it is up.
+        """
+        settings = self._settings
+        if not settings.host_channel or settings.host_mode != "node":
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        key = (host._actor_id.hex(), loop)
+        with self._lock:
+            slot = self._channels.get(key)
+            if slot is None:
+                slot = self._channels[key] = _ChannelSlot(name)
+        channel = slot.channel
+        if channel is not None:
+            if channel.ready:
+                return channel
+            slot.channel = None
+            slot.unusable(channel.error)
+        now = time.monotonic()
+        if slot.task is None and now >= slot.retry_at:
+            slot.retry_at = now + _CHANNEL_RETRY_SECONDS
+            slot.task = loop.create_task(self._open_channel(slot, host))
+        return None
+
+    async def _open_channel(self, slot: "_ChannelSlot", host: Any) -> None:
+        channel = None
+        try:
+            endpoint = await asyncio.wait_for(
+                host.channel_endpoint.remote(), _CHANNEL_CONNECT_SECONDS
+            )
+            if endpoint is None:
+                raise HostChannelError("the host's channel is turned off")
+            channel = HostChannel(endpoint)
+            await asyncio.wait_for(channel.connect(), _CHANNEL_CONNECT_SECONDS)
+            slot.channel = channel
+            slot.warned = False
+            logger.info("Connected a channel to sandbox node host %s", slot.name)
+        except Exception as exc:  # noqa: BLE001 - Ray carries the calls meanwhile
+            slot.unusable(exc)
+        finally:
+            if channel is not None and channel is not slot.channel:
+                channel.close()
+            slot.task = None
+
+    def _close_channels(self, retired: Callable[[str, "_ChannelSlot"], bool]) -> None:
+        """Forget and close the slots ``retired`` picks by actor id and slot."""
+        with self._lock:
+            slots = [
+                (key[1], self._channels.pop(key))
+                for key, slot in list(self._channels.items())
+                if retired(key[0], slot)
+            ]
+        for loop, slot in slots:
+            try:
+                loop.call_soon_threadsafe(slot.close)
+            except RuntimeError:
+                # A loop may already have shut down in another thread.
+                if not loop.is_closed():
+                    raise
+
+    def _discard_channels(self, host: Any) -> None:
+        """Forget all connections to a retired actor without touching its replacement."""
+        actor_id = host._actor_id.hex()
+        self._close_channels(lambda slot_actor_id, _: slot_actor_id == actor_id)
 
     def _drop_node_host(self, node_id: str, handle: Any) -> None:
         """Forget a cached host that has died, so the next use starts another."""
         with self._lock:
             if self._node_hosts.get(node_id, (None, None))[1] is handle:
                 del self._node_hosts[node_id]
+        self._discard_channels(handle)
 
     def _cpu_nodes(self, refresh: bool = False) -> Tuple[str, ...]:
         """Alive nodes with CPUs, from a listing at most _NODES_TTL_SECONDS old.
@@ -580,6 +756,11 @@ class RayActorHandleResolver:
             with self._lock:
                 self._nodes, self._node_prefixes = nodes, prefixes
             self._nodes_at = started
+            # No call may ever notice that the host on a node that left is gone.
+            alive = set(nodes)
+            self._close_channels(
+                lambda _, slot: slot.name[len(NODE_HOST_PREFIX) :] not in alive
+            )
             return nodes
 
     async def _nodes_for_admit(self) -> Tuple[str, ...]:

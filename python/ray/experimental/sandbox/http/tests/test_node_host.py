@@ -17,6 +17,7 @@ from ray.experimental.sandbox.http import (
     resolver as resolver_module,
 )
 from ray.experimental.sandbox.http.host import SandboxHost, SandboxSpec
+from ray.experimental.sandbox.http.host_channel import HostChannel, HostChannelError
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
 from ray.experimental.sandbox.http.resolver import (
     _HOSTED_ID,
@@ -153,6 +154,84 @@ def test_the_node_host_has_every_method_the_api_calls_on_a_sandbox():
         if not name.startswith("_")
     } - own
     assert sorted(n for n in called if not hasattr(SandboxNodeHost, n)) == []
+    assert node_host.CHANNEL_METHODS <= called
+
+
+def test_the_host_channel_listens_only_while_configured_on(monkeypatch):
+    """The listener follows the last configure: off by default, closed with
+    its connections when turned off, and on again under a new token."""
+    import ray
+
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "127.0.0.1")
+
+    class _Described(_Sandbox):
+        async def describe(self, wait_seconds=0.0):
+            return {"status": self._status, "waited": wait_seconds}
+
+    async def scenario():
+        host = SandboxNodeHost(_Described)
+        host._executor_set = True
+        host._sandboxes["sb-here"] = _Described()
+        assert await host.channel_endpoint() is None
+
+        await host.configure(None, [], {}, host_channel=True)
+        first = await host.channel_endpoint()
+        assert first["address"] == "127.0.0.1"
+        channel = HostChannel(first)
+        await channel.connect()
+        # The sandbox id comes first, as in the host's own methods.
+        here = channel.call("describe", ("sb-here",), {"wait_seconds": 0.5}, 60.0)
+        assert await here == {"status": "running", "waited": 0.5}
+        # A sandbox the host lacks reads as terminated, as it does over Ray.
+        gone = await channel.call("describe", ("sb-gone",), {}, 60.0)
+        assert gone["status"] == "terminated"
+        # The token opens the reads the facade makes, not a sandbox's files.
+        for method, args in (
+            ("read_file", ("sb-here", "/etc/passwd")),
+            ("get_exec", ("sb-here", "ex-1")),
+        ):
+            with pytest.raises(HostChannelError, match="not served"):
+                await channel.call(method, args, {}, 60.0)
+
+        await host.configure(None, [], {})
+        assert await host.channel_endpoint() is None
+        with pytest.raises(HostChannelError):
+            await asyncio.wait_for(channel.call("describe", ("sb-here",), {}, 60.0), 5)
+        with pytest.raises(OSError):
+            await asyncio.open_connection(first["address"], first["port"])
+
+        await host.configure(None, [], {}, host_channel=True)
+        second = await host.channel_endpoint()
+        assert second["token"] != first["token"]
+        channel = HostChannel(second)
+        await channel.connect()
+        assert (await channel.call("describe", ("sb-here",), {}, 60.0))["status"]
+        channel.close()
+        await host.configure(None, [], {})
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("host_channel", [False, True])
+def test_the_resolver_configures_each_host_with_its_channel_setting(host_channel):
+    configured = []
+
+    class _ActorClass:
+        def options(self, **options):
+            return self
+
+        def remote(self, *args):
+            configure = SimpleNamespace(
+                remote=lambda *args, **kwargs: configured.append(kwargs)
+            )
+            return SimpleNamespace(configure=configure)
+
+    resolver = RayActorHandleResolver(
+        SandboxAPISettings(host_mode="node", host_channel=host_channel)
+    )
+    resolver._node_host_actor_class = _ActorClass()
+    resolver._node_host("0" * 56)
+    assert configured == [{"host_channel": host_channel}]
 
 
 class _FailingSandbox(_Sandbox):
@@ -1353,7 +1432,9 @@ def test_a_host_this_replica_starts_resolves_its_ids_from_memory(monkeypatch):
 
     node = "a" * 56
     resolver = _node_resolver(monkeypatch, [])
-    host = SimpleNamespace(configure=SimpleNamespace(remote=lambda *config: None))
+    host = SimpleNamespace(
+        configure=SimpleNamespace(remote=lambda *config, **settings: None)
+    )
     resolver._node_host_actor_class = SimpleNamespace(
         options=lambda **options: SimpleNamespace(remote=lambda *ctor: host)
     )
@@ -1416,7 +1497,7 @@ def test_kill_removes_a_hosted_sandbox_from_the_hosts_live_actor(monkeypatch):
 
     def host(actor_id):
         return SimpleNamespace(
-            _actor_id=actor_id,
+            _actor_id=SimpleNamespace(hex=lambda: actor_id),
             remove=SimpleNamespace(
                 remote=lambda sandbox_id: removed.append((actor_id, sandbox_id))
             ),
@@ -1977,15 +2058,18 @@ def test_a_host_ray_cannot_schedule_is_dropped_and_another_node_probed(monkeypat
     async def ok(*args):
         return {"ok": True}
 
-    configure = SimpleNamespace(remote=lambda *config: None)
+    configure = SimpleNamespace(remote=lambda *config, **settings: None)
     hosts = {
         nodes[0]: SimpleNamespace(
-            reserve=SimpleNamespace(remote=unschedulable), configure=configure
+            reserve=SimpleNamespace(remote=unschedulable),
+            configure=configure,
+            _actor_id=SimpleNamespace(hex=lambda: "dead"),
         ),
         nodes[1]: SimpleNamespace(
             reserve=SimpleNamespace(remote=ok),
             add=SimpleNamespace(remote=ok),
             configure=configure,
+            _actor_id=SimpleNamespace(hex=lambda: "live"),
         ),
     }
     resolver._node_host_actor_class = SimpleNamespace(
@@ -2072,13 +2156,18 @@ def test_a_create_that_races_a_host_exit_goes_to_the_next_host(monkeypatch, how)
     async def ok(*args):
         return {"ok": True}
 
-    configure = SimpleNamespace(remote=lambda *config: None)
+    configure = SimpleNamespace(remote=lambda *config, **settings: None)
     hosts = [
-        SimpleNamespace(reserve=SimpleNamespace(remote=gone), configure=configure),
+        SimpleNamespace(
+            reserve=SimpleNamespace(remote=gone),
+            configure=configure,
+            _actor_id=SimpleNamespace(hex=lambda: "exiting"),
+        ),
         SimpleNamespace(
             reserve=SimpleNamespace(remote=ok),
             add=SimpleNamespace(remote=ok),
             configure=configure,
+            _actor_id=SimpleNamespace(hex=lambda: "next"),
         ),
     ]
     started = iter(hosts)

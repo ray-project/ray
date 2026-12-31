@@ -336,8 +336,9 @@ class FakeActor:
         self.dead = False
         self.error: Optional[Exception] = None
         self._loop = loop
-        # The resolver tells two actors under one name apart by their ids.
-        self._actor_id = object()
+        # The resolver tells two actors under one name apart by their ids,
+        # and keys its host channels by their hex().
+        self._actor_id = types.SimpleNamespace(hex=lambda: f"{id(self):x}")
         # Calls in flight: the loop keeps only weak references to tasks.
         self._calls: Set[asyncio.Task] = set()
 
