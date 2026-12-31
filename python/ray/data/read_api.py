@@ -4168,6 +4168,13 @@ def read_lerobot(
             task per episode. Use ``override_num_blocks`` to tune the final
             number of output blocks.
 
+            Use ``"episode"`` if the dataset has fewer video files than your
+            cluster has CPUs, because ``"file"`` then leaves CPUs idle. If the
+            episodes are short, also set ``override_num_blocks`` to the number of
+            CPUs, so that each task reads several episodes. Keep ``"file"`` if the
+            dataset has many files, especially on cloud storage, because
+            ``"episode"`` reopens a file for each of its episodes.
+
             ``"dataset"`` reads at the granularity of entire LeRobot datasets
             and is intended for reading a very large number of them. It defers
             all per-dataset metadata resolution to the read tasks -- only the

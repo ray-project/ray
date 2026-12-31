@@ -1911,9 +1911,17 @@ class LeRobotDatasource(Datasource):
         # anchor's episode. That requires whole-episode read segments, so never
         # split below the base (episode / file-group) ranges.
         if self._delta_timestamps and parallelism > len(row_ranges):
+            num_episodes = sum(len(episodes) for episodes in self._episodes)
+            hint = (
+                f' Set read_granularity="episode" to get {num_episodes} row ranges, '
+                "one per episode."
+                if num_episodes > len(row_ranges)
+                else ""
+            )
             raise ValueError(
                 f"Delta timestamps are enabled, but parallelism ({parallelism}) is greater than the number of row ranges ({len(row_ranges)}). "
                 f"Delta timestamps require whole-episode read segments, so parallelism must be less than or equal to the number of row ranges."
+                f"{hint}"
             )
 
         groups: List[list]
