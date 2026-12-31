@@ -1,9 +1,10 @@
 import asyncio
 import logging
 import time
+from collections import defaultdict
 from functools import wraps
 from typing import AsyncIterator, Dict, List
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -397,6 +398,49 @@ async def test_queue_length_gauge_reads_empty_queue_after_backlog_batch():
     assert gauge_cls.return_value.set.call_args_list[-1] == call(
         0, tags={"function_name": "func"}
     )
+
+
+@pytest.mark.asyncio
+async def test_queue_wait_time_includes_waiting_for_a_permit():
+    batch_sizes = []
+    release = asyncio.Event()
+    histograms = defaultdict(MagicMock)
+    with patch(
+        "ray.serve.batching.Histogram", side_effect=lambda name, **_: histograms[name]
+    ):
+
+        @serve.batch(
+            max_batch_size=4, batch_wait_timeout_s=0.01, max_concurrent_batches=1
+        )
+        async def func(requests):
+            batch_sizes.append(len(requests))
+            await release.wait()
+            return requests
+
+        first = get_or_create_event_loop().create_task(func(0))
+        while not batch_sizes:
+            await asyncio.sleep(0.01)
+
+        # The first batch holds the only permit, so these wait in the queue.
+        start_time = time.time()
+        rest = [get_or_create_event_loop().create_task(func(i)) for i in range(1, 4)]
+        await asyncio.sleep(0)
+        enqueued_time = time.time()
+        await asyncio.sleep(0.05)
+        rest[0].cancel()
+        release_time = time.time()
+        release.set()
+        assert await asyncio.gather(first, *rest[1:]) == [0, 2, 3]
+        end_time = time.time()
+
+    assert batch_sizes == [1, 2]
+    # One value per request that was dispatched, and none for the cancelled one.
+    observe = histograms["serve_batch_queue_wait_time_ms"].observe
+    assert observe.call_count == 3
+    for observed in observe.call_args_list[1:]:
+        [wait_time_ms] = observed.args
+        assert wait_time_ms >= (release_time - enqueued_time) * 1000
+        assert wait_time_ms <= (end_time - start_time) * 1000
 
 
 @pytest.mark.asyncio

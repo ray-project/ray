@@ -547,7 +547,7 @@ You can customize these buckets using environment variables:
   - `ray_serve_replica_shutdown_duration_ms`
   - `ray_serve_proxy_shutdown_duration_ms`
 
-Note: `ray_serve_batch_wait_time_ms` and `ray_serve_batch_execution_time_ms` use the same buckets as `RAY_SERVE_REQUEST_LATENCY_BUCKETS_MS`.
+Note: `ray_serve_batch_wait_time_ms`, `ray_serve_batch_queue_wait_time_ms`, and `ray_serve_batch_execution_time_ms` use the same buckets as `RAY_SERVE_REQUEST_LATENCY_BUCKETS_MS`.
 
 Set these as comma-separated values, for example: `RAY_SERVE_REQUEST_LATENCY_BUCKETS_MS="10,50,100,500,1000,5000"` or `RAY_SERVE_BATCH_SIZE_BUCKETS="1,4,8,16,32,64"`.
 
@@ -686,6 +686,7 @@ These metrics track request batching behavior for deployments using `@serve.batc
 | Metric | Type | Tags | Description |
 |--------|------|------|-------------|
 | `ray_serve_batch_wait_time_ms` | Histogram | `deployment`, `replica`, `application`, `function_name` | Time requests waited for the batch to fill in milliseconds. High values indicate batch timeout may be too long. |
+| `ray_serve_batch_queue_wait_time_ms` | Histogram | `deployment`, `replica`, `application`, `function_name` | Time each request waited in milliseconds, from its arrival until its batch was dispatched. Includes the wait while `max_concurrent_batches` batches are running, which `ray_serve_batch_wait_time_ms` leaves out. High values with a low `ray_serve_batch_wait_time_ms` indicate that the replica is saturated. |
 | `ray_serve_batch_execution_time_ms` | Histogram | `deployment`, `replica`, `application`, `function_name` | Time to execute the batch function in milliseconds. |
 | `ray_serve_batch_queue_length` | Gauge | `deployment`, `replica`, `application`, `function_name` | Current number of requests waiting in the batch queue. High values indicate a batching bottleneck. |
 | `ray_serve_batch_utilization_percent` | Histogram | `deployment`, `replica`, `application`, `function_name` | Batch utilization as percentage (`computed_batch_size / max_batch_size * 100`). Low utilization suggests `batch_wait_timeout_s` is too aggressive or traffic is too low. |

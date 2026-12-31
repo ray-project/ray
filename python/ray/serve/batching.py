@@ -200,6 +200,15 @@ class _BatchQueue:
             boundaries=BATCH_WAIT_TIME_BUCKETS_MS,
             tag_keys=("function_name",),
         )
+        self._batch_queue_wait_time_histogram = Histogram(
+            "serve_batch_queue_wait_time_ms",
+            description=(
+                "Time each request waited from its arrival until its batch was "
+                "dispatched (in milliseconds)."
+            ),
+            boundaries=BATCH_WAIT_TIME_BUCKETS_MS,
+            tag_keys=("function_name",),
+        )
         self._batch_execution_time_histogram = Histogram(
             "serve_batch_execution_time_ms",
             description="Time to execute the batch function (in milliseconds).",
@@ -589,6 +598,14 @@ class _BatchQueue:
         self._batch_size_histogram.observe(
             computed_batch_size, tags={"function_name": self._function_name}
         )
+
+        # Unlike the batch wait time, this includes the wait for a permit.
+        dispatch_time = time.time()
+        for request in batch:
+            self._batch_queue_wait_time_histogram.observe(
+                (dispatch_time - request.enqueue_time) * 1000,
+                tags={"function_name": self._function_name},
+            )
 
         # Increment batches processed counter.
         self._batches_processed_counter.inc(tags={"function_name": self._function_name})
