@@ -261,12 +261,22 @@ global_batch_size = worker_batch_size * ray.train.get_context().get_world_size()
 
 :::{note}
 If you already set up your `DataLoader` with a `DistributedSampler`, {meth}`~ray.train.torch.prepare_data_loader` doesn't add another one and respects the configuration of the existing sampler.
+
+If the number of samples isn't a multiple of the number of workers, `DistributedSampler` repeats a few samples so that every worker gets the same number. Metrics that you aggregate across workers during evaluation count those samples twice.
 :::
 
-:::{note}
-{class}`~torch.utils.data.distributed.DistributedSampler` doesn't work with a `DataLoader` that wraps {class}`~torch.utils.data.IterableDataset`. To work with a dataset iterator, consider using {ref}`Ray Data <data>` instead of a PyTorch `DataLoader`. Ray Data provides performant streaming data ingestion for large-scale datasets.
+:::{warning}
+{class}`~torch.utils.data.distributed.DistributedSampler` doesn't work with a `DataLoader` that wraps {class}`~torch.utils.data.IterableDataset`, so {meth}`~ray.train.torch.prepare_data_loader` doesn't split such a dataset. Every worker reads all of it. To split a dataset iterator between workers, consider using {ref}`Ray Data <data>` instead of a PyTorch `DataLoader`. Ray Data provides performant streaming data ingestion for large-scale datasets. For details, see {ref}`data-ingest-torch`.
 
-For details, see {ref}`data-ingest-torch`.
+To keep the PyTorch `DataLoader`, split the data in the dataset, both between training workers and between the processes that each `DataLoader` starts:
+
+```{literalinclude} ./doc_code/iterable_dataset.py
+:language: python
+:start-after: __iterable_dataset_start__
+:end-before: __iterable_dataset_end__
+```
+
+Give every worker the same number of batches. Otherwise, the workers with more batches hang at the end of the epoch, because they wait for the gradients of the others.
 :::
 
 ### Save checkpoints for fault tolerance
