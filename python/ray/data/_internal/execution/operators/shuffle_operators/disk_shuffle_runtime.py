@@ -312,13 +312,34 @@ _RECORD_HEADER = struct.Struct(">8sQQQ")
 _SCAN_CHUNK = MiB
 
 
+# Fetch threads and the decoder share a file descriptor. On Windows a seek
+# and its I/O must be one critical section, including across reads and writes.
+_POSITION_LOCK = threading.Lock()
+
+
+def _pread(fd: int, size: int, offset: int) -> bytes:
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, offset)
+    with _POSITION_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
+
+
+def _pwrite(fd: int, data: memoryview, offset: int) -> int:
+    if hasattr(os, "pwrite"):
+        return os.pwrite(fd, data, offset)
+    with _POSITION_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.write(fd, data)
+
+
 def _append_record(
     path: str, map_id: int, attempt_token: int, buf: "pa.Buffer"
 ) -> Tuple[int, int]:
     """Append one ``[header][frame]`` record to ``path`` and return its
     ``(offset, length)``, header included.
 
-    - No coordination between writers: ``O_APPEND`` makes the kernel place
+    - On POSIX, ``O_APPEND`` makes the kernel place
       each ``writev`` at end-of-file under the inode lock, and the offset is
       the descriptor's position after the write minus the record length.
       This holds on a local filesystem (Ray's temp dir), not NFS.
@@ -327,13 +348,24 @@ def _append_record(
       Records over ``_MAX_RECORD_BYTES`` are rejected before the write.
     """
     size = _RECORD_HEADER.size + buf.size
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        header = _RECORD_HEADER.pack(_RECORD_MAGIC, buf.size, map_id, attempt_token)
-        written = os.writev(fd, [header, memoryview(buf)])
-        end = os.lseek(fd, 0, os.SEEK_CUR)
-    finally:
-        os.close(fd)
+    header = _RECORD_HEADER.pack(_RECORD_MAGIC, buf.size, map_id, attempt_token)
+    if hasattr(os, "writev"):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            written = os.writev(fd, [header, memoryview(buf)])
+            end = os.lseek(fd, 0, os.SEEK_CUR)
+        finally:
+            os.close(fd)
+    else:
+        # Windows append is not atomic across map processes. Lock only this
+        # partition, including the offset lookup, without copying the frame.
+        from filelock import FileLock
+
+        with FileLock(f"{path}.lock"), open(path, "ab", buffering=0) as f:
+            written = f.write(header)
+            if written == len(header):
+                written += f.write(buf)
+            end = f.tell()
     if written != size:
         raise RuntimeError(
             f"short write to {path}: {written} of {size} bytes (disk full?)"
@@ -352,7 +384,7 @@ def _decode_records(
     ``[base, base + size)`` of the file behind ``fd``, in file order.
 
     - A record is kept iff ``committed_token_by_map_id[map_id]`` equals its
-      attempt token. A committed record is whole: its writer's ``writev``
+      attempt token. A committed record is whole: its writer's append
       returned in full before the handle reached the driver.
     - Everything else is a dead attempt's record, whole or cut at any byte
       by a kill, header included. Its header is never trusted (a cut
@@ -373,7 +405,7 @@ def _decode_records(
         if pos + header_size > end:
             raise RuntimeError(f"torn record header at {pos} (region ends at {end})")
         magic, length, map_id, attempt_token = _RECORD_HEADER.unpack(
-            os.pread(fd, header_size, pos)
+            _pread(fd, header_size, pos)
         )
         if (
             magic == _RECORD_MAGIC
@@ -384,7 +416,7 @@ def _decode_records(
                 raise RuntimeError(
                     f"torn record at {pos}: {length} bytes run past region end {end}"
                 )
-            ipc_buf = os.pread(fd, length, pos + header_size)
+            ipc_buf = _pread(fd, length, pos + header_size)
             out.append((map_id, _read_ipc(ipc_buf, compression)))
             pos = record_end
             continue
@@ -408,7 +440,7 @@ def _scan_for_header(fd: int, start: int, end: int) -> Optional[int]:
     header_size = _RECORD_HEADER.size
     pos = start
     while pos + header_size <= end:
-        chunk = os.pread(fd, min(_SCAN_CHUNK, end - pos), pos)
+        chunk = _pread(fd, min(_SCAN_CHUNK, end - pos), pos)
         hit = chunk.find(_RECORD_MAGIC)
         if hit >= 0:
             candidate = pos + hit
@@ -428,7 +460,7 @@ class _PartitionWriter:
     shards, encodes one IPC frame per row slice of at most
     ``max_record_decoded_bytes``, appends each to ``{node_prefix}_p{p}.shf``
     (``_append_record``) and stores the records' ``(offset, length)`` in
-    ``index``. A record is one ``writev``, so other writers may land between
+    ``index``. Each append is atomic, so other writers may land between
     two slices of one partition; the reducer's stable sort by map id puts
     them back together in write order. Frames are written as soon as
     encoded, so at most one is held in memory.
@@ -566,12 +598,12 @@ def _grpc_location(host: str, port) -> str:
 def _iter_range_chunks(path: str, ranges: Iterable[Tuple[int, int]]) -> Iterator[bytes]:
     """Yield the bytes of ``ranges`` of the file at ``path``, in order, in
     pieces of at most ``_FLIGHT_CHUNK``."""
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         for off, length in ranges:
             pos, end = off, off + length
             while pos < end:
-                buf = os.pread(fd, min(end - pos, _FLIGHT_CHUNK), pos)
+                buf = _pread(fd, min(end - pos, _FLIGHT_CHUNK), pos)
                 if not buf:
                     # Never read short: the reader would desync on every
                     # later record.
@@ -850,12 +882,11 @@ class _NodeGroup:
 
 
 class _PwriteSink:
-    """A write-only file-like that ``os.pwrite``s sequentially from a
-    fixed base offset on a shared fd. Multiple sinks (one per fetch thread) at
-    DISJOINT base regions write the same fd concurrently without lock.
+    """Write sequentially from a fixed base offset on a shared fd.
+    Each fetch thread owns a disjoint region. Writes are lock-free on POSIX.
 
     ``reset()`` rewinds ``_pos`` to the base offset so a fetch attempt that
-    partially wrote can be retried in-place and subsequent ``os.pwrite``s
+    partially wrote can be retried in-place and subsequent writes
     overwrite the partial data (same offsets, idempotent write)."""
 
     __slots__ = ("_fd", "_base_offset", "_pos")
@@ -873,7 +904,7 @@ class _PwriteSink:
         bytes_written = 0
         nbytes = len(mv)
         while bytes_written < nbytes:
-            n = os.pwrite(self._fd, mv[bytes_written:], self._pos + bytes_written)
+            n = _pwrite(self._fd, mv[bytes_written:], self._pos + bytes_written)
             if n <= 0:
                 # POSIX pwrite of a nonzero buffer should return >0 or raise;
                 # 0 can happen on some FUSE / network filesystems and would
@@ -1436,7 +1467,7 @@ def _compute_prefetch_layout(
 
     Returns ``(total_size, base_offsets, per_group_sizes)``: a group's size
     is the byte total of its ranges, and base offsets are the running sum,
-    so fetch threads pwrite at disjoint offsets without locking.
+    so fetch threads write at disjoint offsets.
     """
     sizes = [
         sum(length for m in g.members for (_off, length) in m.ranges) for g in groups

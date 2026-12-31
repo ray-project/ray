@@ -95,9 +95,17 @@ def _running_flight_server(base_dir):
         srv.shutdown()
 
 
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _read_at(fd, size, offset):
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
+
+
 def _open_sink(tmp_path, size=64):
     """Open a fresh pwrite sink over a ``size``-byte file at offset 0."""
-    fd = os.open(str(tmp_path / "sink.bin"), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(str(tmp_path / "sink.bin"), os.O_RDWR | os.O_CREAT | _BINARY, 0o644)
     os.ftruncate(fd, size)
     return fd, _PwriteSink(fd, base_offset=0)
 
@@ -105,28 +113,28 @@ def _open_sink(tmp_path, size=64):
 # --------------------------------------------------------- _PwriteSink testers
 def test_pwrite_sink_write(tmp_path):
     path = tmp_path / "sink.bin"
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _BINARY, 0o644)
     try:
         os.ftruncate(fd, 32)
         sink = _PwriteSink(fd, base_offset=8)
         n = sink.write(b"hello")
         assert n == 5
-        assert os.pread(fd, 5, 8) == b"hello"
-        assert os.pread(fd, 5, 0) == b"\x00" * 5
+        assert _read_at(fd, 5, 8) == b"hello"
+        assert _read_at(fd, 5, 0) == b"\x00" * 5
     finally:
         os.close(fd)
 
 
 def test_pwrite_sink_reset(tmp_path):
     path = tmp_path / "sink.bin"
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _BINARY, 0o644)
     try:
         os.ftruncate(fd, 32)
         sink = _PwriteSink(fd, base_offset=4)
         sink.write(b"first")
         sink.reset()
         sink.write(b"AGAIN")
-        assert os.pread(fd, 5, 4) == b"AGAIN"
+        assert _read_at(fd, 5, 4) == b"AGAIN"
     finally:
         os.close(fd)
 
@@ -198,14 +206,14 @@ def test_fetch_killed_actor_is_anomaly(ray_start_regular_shared_2_cpus, tmp_path
 
 
 def test_fetch_restart_retry(ray_start_regular_shared_2_cpus, tmp_path):
-    # Seed cache with the live endpoint, SIGKILL the actor process (max_restarts=-1
+    # Seed cache with the live endpoint, kill the actor process (max_restarts=-1
     # restarts it), then fetch: first stream hits the dead port, _resolve sees a
     # new incarnation and retries.
-    import signal
-
     from ray._common.test_utils import wait_for_condition
     from ray._private.test_utils import wait_for_pid_to_exit
     from ray.util.state import list_actors
+
+    import psutil
 
     shuffle_id, node_id = "restart", "node-1"
     payload = b"SHARD_" * 8
@@ -220,7 +228,7 @@ def test_fetch_restart_retry(ray_start_regular_shared_2_cpus, tmp_path):
     wait_for_condition(lambda: _pid() is not None)
     pid = _pid()
     assert pid is not None
-    os.kill(pid, signal.SIGKILL)
+    psutil.Process(pid).kill()
     wait_for_pid_to_exit(pid)
     with _ENDPOINT_CACHE_LOCK:
         _ENDPOINT_CACHE[key] = endpoint
@@ -233,7 +241,7 @@ def test_fetch_restart_retry(ray_start_regular_shared_2_cpus, tmp_path):
             node_id,
             [_FileRanges(path="s.bin", ranges=[(0, 24), (24, 24)])],
         )
-        assert os.pread(fd, 48, 0) == payload
+        assert _read_at(fd, 48, 0) == payload
     finally:
         _clear_endpoint_cache(shuffle_id, node_id)
         os.close(fd)
@@ -319,7 +327,7 @@ def test_layout_vs_wire(tmp_path, members_spec):
             )
         written = sink._pos - sink._base_offset
         assert written == sizes[0] == len(expected)
-        assert os.pread(fd, written, sink._base_offset) == expected
+        assert _read_at(fd, written, sink._base_offset) == expected
     finally:
         os.close(fd)
 
@@ -396,7 +404,7 @@ def test_fetch_from_file_server(tmp_path):
                 with _ENDPOINT_CACHE_LOCK:
                     _ENDPOINT_CACHE.pop(key, None)
         # The two ranges land back to back, verbatim.
-        assert os.pread(fd, 48, 0) == payload
+        assert _read_at(fd, 48, 0) == payload
     finally:
         os.close(fd)
 
@@ -436,7 +444,7 @@ def test_fetch_members(tmp_path, mapper_node_id, local_files, expected):
             _fetch_members(
                 sink, "shuffle-0", mapper_node_id, members, local_node_id="node-1"
             )
-        assert os.pread(fd, len(expected), 0) == expected
+        assert _read_at(fd, len(expected), 0) == expected
     finally:
         _clear_endpoint_cache("shuffle-0", mapper_node_id)
         os.close(fd)
@@ -516,7 +524,7 @@ def test_flight_token_auth_accepts_cluster_token(shard_dir, token_auth):
             _stream_members_flight(
                 ep, [_FileRanges(path="s.bin", ranges=[(0, 48)])], sink=sink
             )
-            assert os.pread(fd, 48, 0) == b"SHARD_" * 8
+            assert _read_at(fd, 48, 0) == b"SHARD_" * 8
     finally:
         os.close(fd)
 
@@ -765,7 +773,7 @@ def test_partition_writer_splits_oversized_partition(tmp_path):
     assert sum(length for _, length in ranges) == size
     assert _record_ends(w.index, 2).tolist() == [size, 0]
 
-    fd = os.open(f"{prefix}_p0.shf", os.O_RDONLY)
+    fd = os.open(f"{prefix}_p0.shf", os.O_RDONLY | _BINARY)
     try:
         records = _decode_records(fd, 0, size, {3: 7}, "lz4")
     finally:
@@ -774,7 +782,12 @@ def test_partition_writer_splits_oversized_partition(tmp_path):
     assert pa.concat_tables(_order_by_map_id([records])).equals(tbl)
 
 
-def test_append_record_concurrent_writers_stay_contiguous(tmp_path):
+@pytest.mark.parametrize(
+    "portable", [pytest.param(False, id="native"), pytest.param(True, id="portable")]
+)
+def test_append_record_concurrent_writers_stay_contiguous(
+    tmp_path, monkeypatch, portable
+):
     """Map tasks on one node append to the same partition file concurrently.
     Every (offset, length) a writer gets back must cover exactly its own
     record: no interleaving, no two writers sharing bytes, and the records
@@ -782,6 +795,9 @@ def test_append_record_concurrent_writers_stay_contiguous(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     import pyarrow as pa
+
+    if portable:
+        monkeypatch.delattr(os, "writev", raising=False)
 
     prefix = str(tmp_path / "node")
     n_writers, n_records = 8, 40
@@ -838,6 +854,38 @@ def test_node_files_are_named_by_node_id(ray_start_regular_shared_2_cpus, tmp_pa
     assert os.path.getsize(f"{handle['path']}_p0.shf") == handle["record_ends"][0]
 
 
+def test_shuffle_without_positional_io(tmp_path, monkeypatch):
+    """Fetch two records out of order into one file, then decode in map order."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pyarrow as pa
+
+    for name in ("writev", "pread", "pwrite"):
+        monkeypatch.delattr(os, name, raising=False)
+
+    path = str(tmp_path / "map.shf")
+    tables = [pa.table({"v": [b"\r\n\x1a"] * n}) for n in (1, 37)]
+    ranges = [
+        _append_record(path, i, 7, _encode_shard(table, "none"))
+        for i, table in enumerate(tables)
+    ]
+    size = sum(length for _, length in ranges)
+    fd, _ = _open_sink(tmp_path, size)
+    try:
+
+        def fetch(span):
+            sink = _PwriteSink(fd, span[0])
+            for chunk in _runtime._iter_range_chunks(path, [span]):
+                sink.write(chunk)
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(fetch, reversed(ranges)))
+        records = _decode_records(fd, 0, size, {0: 7, 1: 7}, "none")
+        assert records == list(enumerate(tables))
+    finally:
+        os.close(fd)
+
+
 def test_append_record_offsets_are_record_relative(tmp_path):
     path = str(tmp_path / "node_p3.shf")
     import pyarrow as pa
@@ -870,7 +918,7 @@ def test_decode_records_keeps_committed_tokens_in_file_order(tmp_path):
         _append_record(path, map_id, attempt_token, _encode_shard(tbl, "lz4"))
     size = os.path.getsize(path)
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | _BINARY)
     try:
         records = _decode_records(fd, 0, size, {0: 21, 1: 10}, "lz4")
         assert [(m, t.column("v").to_pylist()) for m, t in records] == [
@@ -902,7 +950,7 @@ def test_decode_records_never_reads_partial_record_past_committed_end(tmp_path):
         f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, frame.size, 1, 11))
         f.write(frame.to_pybytes()[: frame.size // 2])
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | _BINARY)
     try:
         records = _decode_records(fd, 0, committed_end, {0: 10}, "lz4")
         assert [(m, t.column("v").to_pylist()) for m, t in records] == [(0, [1])]
@@ -946,7 +994,7 @@ def test_decode_records_skips_torn_record_in_the_middle(tmp_path, header_cut):
     _, last = record(1, 21, "b")  # map 1's retry
     size = os.path.getsize(path)
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | _BINARY)
     try:
         records = _decode_records(fd, 0, size, {0: 10, 1: 21, 2: 30}, "none")
     finally:
@@ -977,7 +1025,7 @@ def test_decode_records_does_not_trust_dead_record_length(tmp_path):
     _append_record(path, 1, 20, frame_b)
     _append_record(path, 0, 11, _encode_shard(pa.table({"v": ["a"]}), "none"))
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | _BINARY)
     try:
         records = _decode_records(fd, 0, os.path.getsize(path), {0: 11, 1: 20}, "none")
     finally:
