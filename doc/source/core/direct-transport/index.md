@@ -288,6 +288,7 @@ RDT is currently in alpha and has the following limitations, which future releas
 * Support for CPUs and NVIDIA GPUs only.
 * RDT objects are *mutable*. Ray only holds a reference to the tensor and doesn't copy it until a transfer is requested. If the application code also keeps a reference to a tensor before returning it and modifies the tensor in place, the receiving actor might see some or all of the changes.
 * `await` on an RDT object ref is temporarily unsupported.
+* No support for passing an RDT object ref as an argument to an actor's constructor. Pass it to one of the actor's methods instead.
 
 The collective-based, two-sided tensor transports, Gloo and NCCL, have the following limitations:
 
