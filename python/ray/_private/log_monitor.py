@@ -10,7 +10,8 @@ import shutil
 import sys
 import time
 import traceback
-from typing import Callable, List, Optional, Set
+from collections import deque
+from typing import Callable, Deque, Dict, List, Optional, Set
 
 import ray._private.ray_constants as ray_constants
 import ray._private.utils
@@ -36,6 +37,11 @@ LOG_NAME_UPDATE_INTERVAL_S = float(os.getenv("LOG_NAME_UPDATE_INTERVAL_S", 0.5))
 # log monitor start giving backpressure to lower cpu usages.
 RAY_LOG_MONITOR_MANY_FILES_THRESHOLD = int(
     os.getenv("RAY_LOG_MONITOR_MANY_FILES_THRESHOLD", 1000)
+)
+# How often to check whether the worker that wrote a closed log file is still alive.
+# Every closed file is visited on each loop, so checking each time is too expensive.
+WORKER_LIVENESS_CHECK_INTERVAL_S = float(
+    os.getenv("WORKER_LIVENESS_CHECK_INTERVAL_S", 60)
 )
 RAY_RUNTIME_ENV_LOG_TO_DRIVER_ENABLED = int(
     os.getenv("RAY_RUNTIME_ENV_LOG_TO_DRIVER_ENABLED", 0)
@@ -70,6 +76,7 @@ class LogFileInfo:
         self.worker_pid = worker_pid
         self.actor_name = None
         self.task_name = None
+        self.last_liveness_check_time = 0.0
 
     def reopen_if_necessary(self):
         """Check if the file's inode has changed and reopen it if necessary.
@@ -145,7 +152,8 @@ class LogMonitor:
        files.
     3. Then, we will open as many closed files as we can that may have new
        lines (judged by an increase in file size since the last time the file
-       was opened).
+       was opened). Closed files of dead workers that have no new lines are
+       moved to the old directory instead.
     4. Then we will loop through the open files and see if there are any new
        lines in the file. If so, we will publish them to Ray pubsub.
 
@@ -155,7 +163,7 @@ class LogMonitor:
         log_filenames: This is the set of filenames of all files in
             open_file_infos and closed_file_infos.
         open_file_infos (list[LogFileInfo]): Info for all of the open files.
-        closed_file_infos (list[LogFileInfo]): Info for all of the closed
+        closed_file_infos (deque[LogFileInfo]): Info for all of the closed
             files.
         can_open_more_files: True if we can still open more files and
             false otherwise.
@@ -177,7 +185,7 @@ class LogMonitor:
         self.gcs_client = gcs_client
         self.log_filenames: Set[str] = set()
         self.open_file_infos: List[LogFileInfo] = []
-        self.closed_file_infos: List[LogFileInfo] = []
+        self.closed_file_infos: Deque[LogFileInfo] = deque()
         self.can_open_more_files: bool = True
         self.max_files_open: int = max_files_open
         self.is_proc_alive_fn: Callable[[int], bool] = is_proc_alive_fn
@@ -205,6 +213,22 @@ class LogMonitor:
 
         return is_autoscaler_v2()
 
+    def _move_to_old_dir(self, file_info: LogFileInfo) -> None:
+        """Move a dead worker's log file out of the log directory.
+
+        Otherwise, glob.glob will be slowed by it.
+        """
+        old_dir = os.path.join(self.logs_dir, "old")
+        os.makedirs(old_dir, exist_ok=True)
+        target = os.path.join(old_dir, os.path.basename(file_info.filename))
+        try:
+            shutil.move(file_info.filename, target)
+        except (IOError, OSError) as e:
+            if e.errno == errno.ENOENT:
+                logger.warning(f"Warning: The file {file_info.filename} was not found.")
+            else:
+                raise e
+
     def _close_all_files(self):
         """Close all open files (so that we can open more)."""
         while len(self.open_file_infos) > 0:
@@ -228,21 +252,7 @@ class LogMonitor:
                 )
                 proc_alive = self.is_proc_alive_fn(file_info.worker_pid)
                 if not proc_alive:
-                    # The process is not alive any more, so move the log file
-                    # out of the log directory so glob.glob will not be slowed
-                    # by it.
-                    target = os.path.join(
-                        self.logs_dir, "old", os.path.basename(file_info.filename)
-                    )
-                    try:
-                        shutil.move(file_info.filename, target)
-                    except (IOError, OSError) as e:
-                        if e.errno == errno.ENOENT:
-                            logger.warning(
-                                f"Warning: The file {file_info.filename} was not found."
-                            )
-                        else:
-                            raise e
+                    self._move_to_old_dir(file_info)
 
             if proc_alive:
                 self.closed_file_infos.append(file_info)
@@ -282,7 +292,9 @@ class LogMonitor:
             monitor_log_paths += glob.glob(f"{self.logs_dir}/runtime_env*.log")
         for file_path in monitor_log_paths:
             if os.path.isfile(file_path) and file_path not in self.log_filenames:
-                worker_match = WORKER_LOG_PATTERN.match(file_path)
+                # Match only the file name. A log directory such as
+                # /worker/session_2026-01-01 would give system logs a PID too.
+                worker_match = WORKER_LOG_PATTERN.match(os.path.basename(file_path))
                 if worker_match:
                     worker_pid = int(worker_match.group(2))
                 else:
@@ -324,13 +336,31 @@ class LogMonitor:
             self._close_all_files()
 
         files_with_no_updates = []
+        # Workers have several log files, so check each PID once per call.
+        proc_alive_by_pid: Dict[int, bool] = {}
         while len(self.closed_file_infos) > 0:
             if len(self.open_file_infos) >= self.max_files_open:
                 self.can_open_more_files = False
                 break
 
-            file_info = self.closed_file_infos.pop(0)
+            file_info = self.closed_file_infos.popleft()
             assert file_info.file_handle is None
+
+            # Check this before the file size. A worker that is already dead can't
+            # write more lines after we read the size.
+            worker_dead = False
+            now = time.time()
+            if (
+                isinstance(file_info.worker_pid, int)
+                and now - file_info.last_liveness_check_time
+                >= WORKER_LIVENESS_CHECK_INTERVAL_S
+            ):
+                file_info.last_liveness_check_time = now
+                pid = file_info.worker_pid
+                if pid not in proc_alive_by_pid:
+                    proc_alive_by_pid[pid] = self.is_proc_alive_fn(pid)
+                worker_dead = not proc_alive_by_pid[pid]
+
             # Get the file size to see if it has gotten bigger since we last
             # opened it.
             try:
@@ -364,13 +394,16 @@ class LogMonitor:
                 file_info.size_when_last_opened = file_size
                 file_info.file_handle = f
                 self.open_file_infos.append(file_info)
+            elif worker_dead and file_info.file_position >= file_size:
+                self._move_to_old_dir(file_info)
+                self.log_filenames.remove(file_info.filename)
             else:
                 files_with_no_updates.append(file_info)
 
         if len(self.open_file_infos) >= self.max_files_open:
             self.can_open_more_files = False
         # Add the files with no changes back to the list of closed files.
-        self.closed_file_infos += files_with_no_updates
+        self.closed_file_infos.extend(files_with_no_updates)
 
     def _publish_logs(self, data: dict) -> None:
         """Publish one batch of log lines to the GCS.

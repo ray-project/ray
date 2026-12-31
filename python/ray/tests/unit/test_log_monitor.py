@@ -314,5 +314,111 @@ def test_the_feature_flag_makes_the_passive_handling_unreachable(
     assert slept == [0.1]
 
 
+WORKER_LOG_NAME = "worker-01000000-1234.out"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = MagicMock(return_value=1000.0)
+    monkeypatch.setattr(log_monitor_module.time, "time", clock)
+    return clock
+
+
+def _track_closed_log(monitor, name, content=""):
+    """Track a log file whose lines, if any, are all published."""
+    path = os.path.join(monitor.logs_dir, name)
+    with open(path, "w") as f:
+        f.write(content)
+    monitor.update_log_filenames()
+    monitor.open_closed_files()
+    monitor.check_log_files_and_publish_updates()
+    monitor._close_all_files()
+    [file_info] = monitor.closed_file_infos
+    assert file_info.file_position == len(content)
+    return path
+
+
+def _expire_liveness_check(clock):
+    clock.return_value += log_monitor_module.WORKER_LIVENESS_CHECK_INTERVAL_S
+
+
+@pytest.mark.parametrize("content", ["", "hello\n"], ids=["zero-byte", "drained"])
+def test_closed_log_of_dead_worker_is_moved_to_old(log_monitor, clock, content):
+    path = _track_closed_log(log_monitor, WORKER_LOG_NAME, content)
+
+    log_monitor.is_proc_alive_fn = lambda pid: False
+    _expire_liveness_check(clock)
+    log_monitor.open_closed_files()
+
+    assert not os.path.exists(path)
+    with open(os.path.join(log_monitor.logs_dir, "old", WORKER_LOG_NAME)) as f:
+        assert f.read() == content
+    assert log_monitor.log_filenames == set()
+    assert len(log_monitor.closed_file_infos) == 0
+
+
+@pytest.mark.parametrize("content", ["", "hello\n"], ids=["zero-byte", "drained"])
+def test_closed_log_of_live_worker_is_kept(log_monitor, clock, content):
+    path = _track_closed_log(log_monitor, WORKER_LOG_NAME, content)
+
+    _expire_liveness_check(clock)
+    log_monitor.open_closed_files()
+
+    assert os.path.exists(path)
+    assert log_monitor.log_filenames == {path}
+    assert len(log_monitor.closed_file_infos) == 1
+
+
+def test_last_line_of_dying_worker_is_published(log_monitor, clock):
+    path = _track_closed_log(log_monitor, WORKER_LOG_NAME)
+
+    def write_last_line_and_die(pid):
+        _write_worker_log(log_monitor, "last line")
+        return False
+
+    log_monitor.is_proc_alive_fn = write_last_line_and_die
+    _expire_liveness_check(clock)
+    log_monitor.open_closed_files()
+
+    assert os.path.exists(path)
+    assert [info.filename for info in log_monitor.open_file_infos] == [path]
+    log_monitor.check_log_files_and_publish_updates()
+    assert _published_lines(log_monitor) == ["last line"]
+
+
+def test_closed_system_log_is_never_moved(log_monitor, clock, tmp_path):
+    # The path of the log directory looks like a worker log with PID 1.
+    logs_dir = tmp_path / "worker" / "session_2026-01-01" / "logs"
+    logs_dir.mkdir(parents=True)
+    log_monitor.logs_dir = str(logs_dir)
+    path = _track_closed_log(log_monitor, "raylet.err")
+
+    log_monitor.is_proc_alive_fn = lambda pid: False
+    _expire_liveness_check(clock)
+    log_monitor.open_closed_files()
+
+    assert os.path.exists(path)
+    assert log_monitor.log_filenames == {path}
+
+
+def test_worker_liveness_checks_are_throttled(log_monitor, clock):
+    log_monitor.is_proc_alive_fn = MagicMock(return_value=True)
+    for suffix in ("out", "err"):
+        open(
+            os.path.join(log_monitor.logs_dir, f"worker-01-1234.{suffix}"), "w"
+        ).close()
+    log_monitor.update_log_filenames()
+
+    # Both files share one check, and later passes reuse it until it expires.
+    for _ in range(10):
+        log_monitor.open_closed_files()
+    log_monitor.is_proc_alive_fn.assert_called_once_with(1234)
+
+    _expire_liveness_check(clock)
+    for _ in range(10):
+        log_monitor.open_closed_files()
+    assert log_monitor.is_proc_alive_fn.call_count == 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-vv", __file__]))
