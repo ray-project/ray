@@ -747,6 +747,155 @@ class TestDeploymentBroadcastResponseLocalTesting:
         assert replica_results_2 is replica_results
 
 
+class FakeBroadcastReplicaResult(FakeReplicaResult):
+    """Replica result whose value is ready as soon as it is requested."""
+
+    def __init__(self, value: str):
+        super().__init__(
+            replica_id=ReplicaID(unique_id=value, deployment_id=DeploymentID("test")),
+            is_generator_object=False,
+        )
+        self._value = value
+
+    def get(self, timeout_s: Optional[float]):
+        return self._value
+
+    async def get_async(self):
+        return self._value
+
+
+async def broadcast_when_released(release: asyncio.Event) -> List[ReplicaResult]:
+    """Stand-in for `Router.broadcast` that finishes once `release` is set."""
+    await release.wait()
+    return [FakeBroadcastReplicaResult("r1"), FakeBroadcastReplicaResult("r2")]
+
+
+async def create_event() -> asyncio.Event:
+    return asyncio.Event()
+
+
+@pytest.fixture
+def router_loop_in_thread():
+    """An event loop running on its own thread, like `SingletonThreadRouter`'s."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join()
+    loop.close()
+
+
+class TestDeploymentBroadcastResponseTimeout:
+    """A timeout must not stop the same response from being awaited again."""
+
+    @pytest.mark.parametrize("router_on_caller_loop", [True, False])
+    async def test_results_async_after_timeout(self, router_on_caller_loop: bool):
+        """Router on the caller's loop (`CurrentLoopRouter`), or no router loop
+        at all (local testing mode)."""
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        release = asyncio.Event()
+        response = DeploymentBroadcastResponse(
+            broadcast_when_released(release),
+            loop=asyncio.get_running_loop() if router_on_caller_loop else None,
+        )
+
+        with pytest.raises(TimeoutError):
+            await response.results_async(timeout_s=0.01)
+
+        release.set()
+        assert sorted(await response.results_async(timeout_s=10)) == ["r1", "r2"]
+
+    async def test_results_async_after_timeout_router_in_thread(
+        self, router_loop_in_thread
+    ):
+        """Router on its own thread (`SingletonThreadRouter`)."""
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        release = asyncio.run_coroutine_threadsafe(
+            create_event(), router_loop_in_thread
+        ).result()
+        response = DeploymentBroadcastResponse(
+            broadcast_when_released(release), loop=router_loop_in_thread
+        )
+
+        with pytest.raises(TimeoutError):
+            await response.results_async(timeout_s=0.01)
+
+        router_loop_in_thread.call_soon_threadsafe(release.set)
+        assert sorted(await response.results_async(timeout_s=10)) == ["r1", "r2"]
+
+    @pytest.mark.parametrize("timeout_s", [0, 0.01])
+    @pytest.mark.parametrize("router_on_caller_loop", [False, True])
+    def test_results_after_results_async_timeout(
+        self, router_loop_in_thread, router_on_caller_loop: bool, timeout_s: float
+    ):
+        """A timed out `results_async()` leaves the broadcast for `results()`.
+
+        With `router_on_caller_loop`, `results_async()` runs on the router's
+        loop (`CurrentLoopRouter`), otherwise on a loop of its own.
+        """
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        release = asyncio.run_coroutine_threadsafe(
+            create_event(), router_loop_in_thread
+        ).result()
+        response = DeploymentBroadcastResponse(
+            broadcast_when_released(release), loop=router_loop_in_thread
+        )
+
+        async def time_out():
+            with pytest.raises(TimeoutError):
+                await response.results_async(timeout_s=timeout_s)
+
+        if router_on_caller_loop:
+            asyncio.run_coroutine_threadsafe(time_out(), router_loop_in_thread).result()
+        else:
+            asyncio.run(time_out())
+
+        router_loop_in_thread.call_soon_threadsafe(release.set)
+        assert sorted(response.results(timeout_s=10)) == ["r1", "r2"]
+
+    def test_results_after_zero_timeout_local_testing(self):
+        """`results_async(timeout_s=0)` times out before the broadcast starts."""
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        async def broadcast() -> List[ReplicaResult]:
+            return [FakeBroadcastReplicaResult("r1")]
+
+        response = DeploymentBroadcastResponse(broadcast(), loop=None)
+        with pytest.raises(TimeoutError):
+            asyncio.run(response.results_async(timeout_s=0))
+        assert response.results(timeout_s=10) == ["r1"]
+
+    async def test_cancelling_caller_cancels_broadcast(self):
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def broadcast_forever() -> List[ReplicaResult]:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return []
+
+        response = DeploymentBroadcastResponse(
+            broadcast_forever(), loop=asyncio.get_running_loop()
+        )
+        caller = asyncio.create_task(response.results_async(timeout_s=10))
+        await started.wait()
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(cancelled.wait(), timeout=10)
+
+
 class FakeGrpcCallForRejection:
     """Minimal stand-in for a grpc.aio.Call whose connection attempt fails."""
 

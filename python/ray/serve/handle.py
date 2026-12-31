@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import inspect
 import logging
 import time
 import warnings
@@ -820,6 +821,13 @@ class DeploymentResponseGenerator(_DeploymentResponseBase[R]):
         return replica_result.to_object_ref_gen()
 
 
+def _mark_exception_retrieved(future: asyncio.Future) -> None:
+    # A wait that timed out leaves its future behind. Callers get the
+    # broadcast's error from a retry, so don't log it as never retrieved.
+    if not future.cancelled():
+        future.exception()
+
+
 @PublicAPI(stability="alpha")
 class DeploymentBroadcastResponse:
     """Wraps the results of a broadcast call to all replicas of a deployment.
@@ -856,6 +864,9 @@ class DeploymentBroadcastResponse:
         # Cached future so the single-use coroutine is only scheduled once.
         # A retry after timeout reuses this future instead of re-scheduling.
         self._scheduled_future: Optional[concurrent.futures.Future] = None
+        # Task running the coroutine on the caller's loop in local testing mode,
+        # where there's no router loop to schedule it on.
+        self._scheduled_task: Optional[asyncio.Future] = None
 
     def _ensure_scheduled(self) -> concurrent.futures.Future:
         """Schedule the coroutine on the router's loop exactly once."""
@@ -865,6 +876,36 @@ class DeploymentBroadcastResponse:
                 self._coro, self._loop
             )
         return self._scheduled_future
+
+    def _ensure_scheduled_async(self) -> asyncio.Future:
+        """Start the coroutine at most once and return a future for its result.
+
+        Must be called from a running event loop.
+        """
+        if self._loop is not None:
+            # Schedule on the router's loop even when it's this loop, so that
+            # `results()` waits on the same future.
+            future = asyncio.wrap_future(self._ensure_scheduled())
+            future.add_done_callback(_mark_exception_retrieved)
+            return future
+        # Local testing mode: run the coroutine as a task on this loop.
+        task = self._scheduled_task
+        if (
+            task is not None
+            and task.cancelled()
+            and inspect.getcoroutinestate(self._coro) == inspect.CORO_CREATED
+        ):
+            # Cancelled before it ran, e.g. because its loop shut down.
+            task = None
+        if task is None:
+            task = self._scheduled_task = asyncio.ensure_future(self._await_coro())
+            task.add_done_callback(_mark_exception_retrieved)
+        return task
+
+    async def _await_coro(self) -> List[ReplicaResult]:
+        # Cancelling a task before it runs closes its coroutine. Wrapping
+        # `self._coro` leaves it unstarted, so it can still be run later.
+        return await self._coro
 
     def _fetch_replica_results_sync(
         self, timeout_s: Optional[float] = None
@@ -878,15 +919,23 @@ class DeploymentBroadcastResponse:
                     cached_future: concurrent.futures.Future = (
                         concurrent.futures.Future()
                     )
-                    tmp_loop = asyncio.new_event_loop()
-                    try:
-                        cached_future.set_result(
-                            tmp_loop.run_until_complete(self._coro)
-                        )
-                    except Exception as e:
-                        cached_future.set_exception(e)
-                    finally:
-                        tmp_loop.close()
+                    task = self._scheduled_task
+                    if task is not None and task.done() and not task.cancelled():
+                        # `results_async()` already ran the broadcast.
+                        if task.exception() is not None:
+                            cached_future.set_exception(task.exception())
+                        else:
+                            cached_future.set_result(task.result())
+                    else:
+                        tmp_loop = asyncio.new_event_loop()
+                        try:
+                            cached_future.set_result(
+                                tmp_loop.run_until_complete(self._coro)
+                            )
+                        except Exception as e:
+                            cached_future.set_exception(e)
+                        finally:
+                            tmp_loop.close()
                     self._scheduled_future = cached_future
                 self._replica_results = self._scheduled_future.result(timeout=timeout_s)
             else:
@@ -897,25 +946,39 @@ class DeploymentBroadcastResponse:
         assert self._replica_results is not None
         return self._replica_results
 
-    async def _fetch_replica_results_async(self) -> List[ReplicaResult]:
-        if self._replica_results is None:
-            running_loop = None
-            try:
-                running_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass
+    async def _fetch_replica_results_async(
+        self, timeout_s: Optional[float] = None
+    ) -> List[ReplicaResult]:
+        """Wait for the broadcast to be sent and return its replica results.
 
-            if self._loop is not None and running_loop is self._loop:
-                # Already running inside the router's event loop — just await.
-                self._replica_results = await self._coro
-            elif self._loop is not None:
-                # Different loop (router runs in a separate thread).
-                self._replica_results = await asyncio.wrap_future(
-                    self._ensure_scheduled()
-                )
+        A timeout stops the wait but not the broadcast, as in
+        `_fetch_replica_results_sync`, so a later call waits for the same
+        broadcast. Cancelling the caller cancels the broadcast.
+
+        Args:
+            timeout_s: Seconds to wait. Waits indefinitely if None.
+
+        Returns:
+            The replica results of the broadcast.
+
+        Raises:
+            asyncio.TimeoutError: If the timeout is exceeded.
+        """
+        if self._replica_results is None:
+            future = self._ensure_scheduled_async()
+            if timeout_s is None:
+                self._replica_results = await future
             else:
-                # No event loop (local testing mode).
-                self._replica_results = await self._coro
+                try:
+                    # `shield` keeps the timeout from cancelling the broadcast.
+                    self._replica_results = await asyncio.wait_for(
+                        asyncio.shield(future), timeout=timeout_s
+                    )
+                except asyncio.CancelledError:
+                    # The caller was cancelled. Cancel the broadcast, as an
+                    # unshielded await would.
+                    future.cancel()
+                    raise
         assert self._replica_results is not None
         return self._replica_results
 
@@ -1017,10 +1080,7 @@ class DeploymentBroadcastResponse:
         start_time_s = time.time()
         if timeout_s is not None:
             try:
-                replica_results = await asyncio.wait_for(
-                    self._fetch_replica_results_async(),
-                    timeout=timeout_s,
-                )
+                replica_results = await self._fetch_replica_results_async(timeout_s)
             except asyncio.TimeoutError:
                 raise TimeoutError("Timed out waiting for broadcast results.") from None
         else:
