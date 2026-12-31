@@ -154,6 +154,25 @@ def _forward_prompt_token_ids(request: RequestType, ids: Optional[list]) -> None
     kv_transfer_params["prompt_token_ids"] = ids
 
 
+def _num_prompts(request: RequestType) -> int:
+    """The number of prompts vLLM runs for ``request``, counted as its renderer
+    does: a string or a flat token ID list is one prompt, any other list is one
+    per element, and ``prompt_embeds`` entries add to ``prompt``."""
+    if not isinstance(request, CompletionRequest):
+        return 1
+
+    def count(prompts: Any) -> int:
+        if prompts is None:
+            return 0
+        if isinstance(prompts, (str, bytes)) or (
+            len(prompts) > 0 and isinstance(prompts[0], int)
+        ):
+            return 1
+        return len(prompts)
+
+    return count(request.prompt_embeds) + count(request.prompt)
+
+
 class PDOrchestratorMixin:
     """Mixin that adds prefill-decode orchestration to an LLMServer subclass.
 
@@ -161,6 +180,9 @@ class PDOrchestratorMixin:
       1. Sends a modified prefill request (max_tokens=1, kv_transfer_params).
       2. Receives kv_transfer_params back from the first prefill chunk.
       3. Runs decode locally on its own engine with those params.
+
+    A completions request with several prompts runs on the local engine alone,
+    since one ``kv_transfer_params`` describes the KV of one prompt.
     """
 
     # Set by __init__ of the concrete class that mixes this in.
@@ -335,6 +357,17 @@ class PDOrchestratorMixin:
                 if transfer_params
                 else None
             )
+            async for chunk in await getattr(super(), method)(
+                request, raw_request_info
+            ):
+                yield chunk
+            return
+
+        if _num_prompts(request) > 1:
+            # vLLM runs each prompt as its own request with its own KV, but a
+            # response carries the kv_transfer_params of its first prompt only,
+            # and decode applies them to every prompt. Serve the batch here.
+            request.kv_transfer_params = None
             async for chunk in await getattr(super(), method)(
                 request, raw_request_info
             ):
