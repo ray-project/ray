@@ -94,7 +94,7 @@ class ArrowFileScanner(
             idx = self.schema.get_field_index(name)
             assert idx >= 0, f"Column {name} not found in schema"
             fields.append(self.schema.field(idx))
-        return pa.schema(fields)
+        return pa.schema(fields, metadata=self.schema.metadata)
 
     @override
     def push_filters(

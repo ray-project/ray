@@ -85,6 +85,11 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     reader_filters_partition_columns: ClassVar[bool] = True
 
     @override
+    def without_min_max(self) -> "ParquetScanner":
+        """Keep the current scan options but read the underlying rows."""
+        return replace(self, min_max_columns=()) if self.min_max_columns else self
+
+    @override
     def push_min_max(self, columns: List[str]) -> Optional["ParquetScanner"]:
         if self.min_max_columns == tuple(columns):
             return self

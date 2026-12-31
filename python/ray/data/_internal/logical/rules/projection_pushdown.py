@@ -1,6 +1,7 @@
 from dataclasses import replace
 from typing import Dict, List, Optional, Set, Tuple
 
+from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsProjectionPassThrough,
@@ -543,15 +544,18 @@ class ProjectionPushdown(Rule):
                 _is_col_expr(e) for e in _filter_out_star(current_project.exprs)
             )
             is_pure_prune = not has_renames and all_col_refs
-            if is_pure_prune:
+            # Pruning at the source saves I/O, but cannot carry scheduling
+            # constraints the user attached to the projection itself.
+            if (
+                is_pure_prune
+                and current_project.compute == TaskPoolStrategy()
+                and not current_project.ray_remote_args
+                and current_project.ray_remote_args_fn is None
+                and current_project.per_block_limit is None
+            ):
                 return projected_input_op
 
-            return Project(
-                exprs=current_project.exprs,
-                input_dependencies=[projected_input_op],
-                compute=current_project.compute,
-                ray_remote_args=current_project.ray_remote_args,
-            )
+            return replace(current_project, input_dependencies=[projected_input_op])
 
         return current_project
 

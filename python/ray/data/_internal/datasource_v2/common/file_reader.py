@@ -82,7 +82,7 @@ def file_dataset_schema(
         for f in schema
         if f.name not in partition_keys and f.name not in synthesized_columns
     ]
-    return pa.schema(fields) if fields else None
+    return pa.schema(fields, metadata=schema.metadata) if fields else None
 
 
 class FileFormat(str, Enum):

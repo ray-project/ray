@@ -1,7 +1,7 @@
 import functools
 import math
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ray.data._internal.compute import ComputeStrategy
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
@@ -271,6 +271,11 @@ class ReadFiles(
     scanner: "Scanner"
     schema: "pa.Schema"
     parallelism: int
+    # A source-level selection (e.g. read_parquet(columns=...)) can be
+    # narrower than the file schema even before optimizer pruning.
+    source_columns: Optional[Tuple[str, ...]] = field(default=None, kw_only=True)
+    # A scanner can support min/max without accepting this particular scan.
+    min_max_pushdown_applied: bool = field(default=False, kw_only=True)
     # Complete input count from schema planning, or None when unavailable.
     planned_num_rows: Optional[int] = field(default=None, kw_only=True)
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
@@ -444,6 +449,9 @@ class ReadFiles(
                 # ``self`` keeps the ``Filter`` above us.
                 return self
             new_scanner, residual_unpushed = self.scanner.push_filters(predicate_expr)
+            if new_scanner is self.scanner and residual_unpushed is predicate_expr:
+                # Keep the original filter, including its scheduling options.
+                return self
             new_op = replace(self, scanner=new_scanner)
             if residual_unpushed is None:
                 return new_op
