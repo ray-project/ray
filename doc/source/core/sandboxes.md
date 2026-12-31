@@ -917,7 +917,7 @@ If the sandbox can't reach any resolver, `network="host"` uses the node's own `/
 
 ## Sandbox backends
 
-`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
+`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, `boxd`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
 
 A backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
 
@@ -1021,6 +1021,80 @@ On NFS that several nodes share, mount with `lookupcache=positive`. Otherwise, a
 :::{caution}
 A `substrate://` handle has no lock file, so the backend tracks a used-up handle in one process only. Another process, such as another `Sandbox` actor, can still resume in place a handle that one process resumed or deleted. It then shares the environment, or finds the environment gone on its first call. Coordinate handles across processes yourself, or use a path checkpoint.
 :::
+
+### boxd backend
+
+The `boxd` backend runs each sandbox in its own [boxd](https://boxd.sh/?ref=ray) machine, a microVM with its own kernel, instead of on the Ray node. Each machine runs the sandbox's image as a Docker container whose main process is `sleep infinity`, as on gVisor, and commands run in that container. Processes that one command starts keep running for the next one, and a checkpoint captures them.
+
+#### Install and configure the boxd backend
+
+The backend needs the `boxd` Python package, which Ray doesn't install:
+
+```bash
+pip install boxd
+```
+
+Create an API key for the org that runs the sandboxes, and set it in the worker nodes' environment as `BOXD_API_KEY`. Then select the backend with `RAY_SANDBOX_BACKEND=boxd` or `SandboxRuntime(backend="boxd")`. The backend reads these optional variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `RAY_BOXD_API_KEY_FILE` | A file that holds the API key, instead of `BOXD_API_KEY`. |
+| `RAY_BOXD_ORG` | The org of the machines. The default is the API key's org. |
+| `RAY_BOXD_REGION` | The region of the machines, such as `fra` or `nyc`. |
+| `RAY_BOXD_SNAPSHOT` | A boxd snapshot to create machines from, such as one with your images already pulled. A machine from a snapshot keeps the snapshot's size. |
+| `RAY_BOXD_SIZE` | The smallest machine size to use: `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB). |
+| `RAY_BOXD_LABELS` | Extra labels for the machines, as `<key>=<value>,...`. Every machine also gets the label `ray-sandbox=true`. |
+| `RAY_BOXD_NAME_PREFIX` | The prefix of the machine and snapshot names. The default is `ray-sandbox-`. |
+| `RAY_BOXD_RPC_TIMEOUT_S` | The deadline, in seconds, of a file call or a container operation. The default is 120. `exec()` without `timeout` has no deadline, as on gVisor. |
+
+```python
+import os
+
+os.environ["RAY_SANDBOX_BACKEND"] = "boxd"  # or set it in the workers' environment
+
+from ray.experimental.sandbox.runtime import SandboxRuntime
+
+rt = SandboxRuntime()
+sid = rt.create(image="python:3.12-slim", cpu=1, memory="1Gi", timeout_seconds=120)
+print(rt.exec(sid, "python3 -c 'print(6 * 7)'").stdout)  # 42
+checkpoint = rt.checkpoint(sid)  # a boxd:// handle
+copy = rt.restore(checkpoint)
+rt.delete(copy)
+rt.delete(sid)
+rt.delete_checkpoint(checkpoint)
+```
+
+A sandbox's ID is its machine's ID. Every machine is isolated: it doesn't join the org's private network. The API key stays on the Ray node, and the container gets no boxd credentials.
+
+#### Sandbox options on boxd
+
+`create()` pulls the image on the machine and starts the container within `timeout_seconds`, so give a large image a larger timeout, or use `RAY_BOXD_SNAPSHOT`. The backend handles `SandboxConfig` options as follows:
+
+- `cpu` and `memory` are the container's limits, without swap. The backend creates the smallest machine size that holds them, and raises `SandboxCreationError` when none does. A `Sandbox` actor still reserves its CPU and memory on the Ray node, although the sandbox runs on a boxd machine.
+- `network="none"` gives the container no network, and once the container runs, the machine itself reaches nothing either. `network="public"` connects it to the internet through the machine, and installs the same egress ruleset as gVisor in the container's network namespace: `cidr_allowlist` and the denylist work as on gVisor, and `set_egress_allowlist()` replaces the ruleset. `network="host"` shares the machine's network, which isn't the Ray node's.
+- `env`, `workdir`, `shell`, `capabilities`, and `oom_score_adj` work as on gVisor. `exec(user=...)` takes the same forms.
+- `ttl_seconds` also sets the machine to delete itself at the same time, so it goes even if the process that created it exits first.
+- `create()` raises `SandboxCreationError` for `mounts`, `gpu_ids`, a non-zero `disk`, `network="sandbox"`, and `dns` with `network="host"`. With `network="public"`, it also refuses `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_PTRACE`, `CAP_SYS_RAWIO`, `CAP_DAC_READ_SEARCH`, and `CAP_BPF`, which would let a process get past the sandbox's egress ruleset.
+- The backend ignores `rootless` and `_oci_spec_transform_fn`.
+
+The backend pulls public images only. For a private image, pull it on a machine, save the machine as a snapshot, and set `RAY_BOXD_SNAPSHOT` to it. A machine from a snapshot keeps the snapshot's size, so `create()` raises `SandboxCreationError` when `cpu` or `memory` don't fit it.
+
+#### Commands, files, and checkpoints on boxd
+
+`exec()` raises `SandboxTimeoutError` at once when its `timeout` isn't positive. When the timeout expires, the backend kills the command and every process that still carries the `RAY_SANDBOX_EXEC_ID` variable it sets for the command. A process that clears its environment survives the timeout. `exec(combine_output=True)` runs the command through `/bin/sh` in the container, which sends its stderr to its stdout, so the output keeps the order of the writes. `read_file()` and `write_file()` run `cat`, `tee`, and `sh` in the container, as on gVisor.
+
+The following table describes how the backend maps the remaining operations onto boxd:
+
+| Operation | boxd backend |
+| --- | --- |
+| `pause()` / `resume()` | Suspends and resumes the machine, with the container's processes in memory. A command or file call on a paused sandbox resumes it. `resume()` raises `SandboxError` for a stopped machine. |
+| `checkpoint(sid)` | Saves a boxd snapshot of the machine's memory and disk, and returns a `boxd://` handle. Any node can restore it. `ray.experimental.sandbox.restore()` also accepts the handle as a string. The handle carries the sandbox's config, its `env` included, so treat it as you treat that config. |
+| `checkpoint(sid, checkpoint_path)` | Saves a snapshot, and writes a manifest that names it to `checkpoint_path`, in files that only the user can read. A new checkpoint at the same path deletes the snapshot of the checkpoint written there before. A copy of a checkpoint directory keeps the original's snapshot. |
+| `checkpoint(sid, leave_running=False)` | Deletes the sandbox's machine once the snapshot is saved. If that delete fails, the backend logs it and still returns the checkpoint. |
+| `restore(checkpoint)` | Creates a new machine from the snapshot, with the container's processes running. The checkpoint stays and can be restored any number of times. `cpu` and `memory` set new container limits, which must fit the machine's size, and `env`, `workdir`, and `shell` apply to later commands. `restore()` raises `SandboxError` for another image, or for another `network`, `dns`, `cidr_allowlist`, `capabilities`, or `oom_score_adj`. |
+| `SandboxRuntime.delete_checkpoint(checkpoint)` | Deletes the snapshot, and the checkpoint's directory if it has one. It refuses a snapshot that `checkpoint()` didn't save. |
+
+A sandbox's machine runs until `delete()`, its TTL, or `checkpoint(leave_running=False)` deletes it, and it doesn't sleep when idle. If the process that created it exits first and it has no TTL, the machine keeps running. Find such machines by the `ray-sandbox=true` label.
 
 ## Architecture
 
