@@ -1585,7 +1585,7 @@ def test_read_lerobot_delta_non_windowed_keys_unchanged(
 
 
 def test_read_lerobot_delta_forces_episode_alignment(
-    ray_start_regular_shared, lerobot_dataset
+    ray_start_regular_shared, lerobot_dataset, lerobot_dataset_no_video
 ):
     """delta_timestamps requires whole-episode read segments: a window can't be
     gathered across a mid-episode split, so requesting more blocks than there are
@@ -1600,8 +1600,15 @@ def test_read_lerobot_delta_forces_episode_alignment(
     # One task per episode (3) needs no split -> fine.
     assert len(src.get_read_tasks(3)) == 3
     # More blocks than the 3 base ranges would split an episode -> rejected.
-    with pytest.raises(ValueError, match="row ranges"):
+    with pytest.raises(ValueError, match=r"number of row ranges\.$"):
         src.get_read_tasks(1000)
+    # Without video, the 3 episodes share one file: only "episode" gives more tasks.
+    src_file = LeRobotDatasource(
+        lerobot_dataset_no_video, delta_timestamps={"action": [0.0, 0.1]}
+    )
+    assert src_file.default_num_blocks() == 1
+    with pytest.raises(ValueError, match='read_granularity="episode" to get 3 row'):
+        src_file.get_read_tasks(3)
 
     # Without delta the same over-request splits episodes into more tasks.
     src_no_delta = LeRobotDatasource(lerobot_dataset, read_granularity="episode")
