@@ -82,14 +82,14 @@ def main(args):
 
         # ── Join partsupp with lineitem aggregate and apply threshold ───
         ps_forest = ps_forest.with_column("ps_availqty_f", to_f64(col("ps_availqty")))
-        ps_li = ps_forest.join(
+        qualified_ps = ps_forest.join(
             li_agg,
             join_type="inner",
             num_partitions=200,
             on=("ps_partkey", "ps_suppkey"),
             right_on=("l_partkey", "l_suppkey"),
+            condition=col("ps_availqty_f") > 0.5 * col("sum_qty_f"),
         )
-        qualified_ps = ps_li.filter(expr=col("ps_availqty_f") > 0.5 * col("sum_qty_f"))
 
         # ── Main pipeline: Canadian suppliers with qualifying parts ─────
         nation_filtered = nation.filter(expr=col("n_name") == nation_name)
