@@ -342,7 +342,9 @@ def convert_to_pyarrow_array(
             raise
 
         # Otherwise, attempt to fall back to serialize as python objects
-        return ArrowPythonObjectArray.from_objects(column_values)
+        return ArrowPythonObjectArray._from_objects(
+            column_values, column_name=column_name
+        )
 
 
 def _convert_to_pyarrow_native_array(

@@ -2,6 +2,10 @@ from typing import Any, List
 
 import ray
 from ray import cloudpickle
+from ray.data._internal.serialization_diagnostics import (
+    SERIALIZATION_ERROR_TYPES,
+    raise_unserializable_data_error,
+)
 
 _ray_initialized = False
 
@@ -49,7 +53,10 @@ class SizeEstimator:
         # In client mode, fallback to using Ray cloudpickle instead of the
         # real serializer.
         if is_client:
-            return len(cloudpickle.dumps(item))
+            try:
+                return len(cloudpickle.dumps(item))
+            except SERIALIZATION_ERROR_TYPES as e:
+                raise_unserializable_data_error(item, e, infer_column_from_mapping=True)
 
         # We're using an internal Ray API, and have to ensure it's
         # initialized # by calling a public API.
@@ -57,11 +64,14 @@ class SizeEstimator:
         if not _ray_initialized:
             _ray_initialized = True
             ray.put(None)
-        return (
-            ray._private.worker.global_worker.get_serialization_context()
-            .serialize(item)
-            .total_bytes
-        )
+        try:
+            return (
+                ray._private.worker.global_worker.get_serialization_context()
+                .serialize(item)
+                .total_bytes
+            )
+        except SERIALIZATION_ERROR_TYPES as e:
+            raise_unserializable_data_error(item, e, infer_column_from_mapping=True)
 
 
 # Adapted from the RLlib MeanStdFilter.
