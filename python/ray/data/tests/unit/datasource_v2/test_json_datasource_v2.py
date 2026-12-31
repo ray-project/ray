@@ -373,7 +373,7 @@ def test_lines_true_reports_the_file_of_a_bad_line(tmp_path):
 def test_lines_true_respects_limit(tmp_path, restore_data_context, limit, expected):
     restore_data_context.target_max_block_size = 1
     path = tmp_path / "a.jsonl"
-    path.write_text('{"id": 0}\n{"id": 1}\n{"id": 2}\n')
+    path.write_text('{"id": 0}\n{"id": 1}\nnot json\n')
 
     datasource = JsonDatasourceV2([str(path)], lines=True)
     assert _read_all(datasource, [str(path)], limit=limit).to_pylist() == expected
