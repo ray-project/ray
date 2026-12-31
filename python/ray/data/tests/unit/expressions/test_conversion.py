@@ -182,6 +182,14 @@ class TestToPyArrow:
                 id="midnight_becomes_date",
             ),
             pytest.param(
+                col("d") + 1 == datetime(1995, 9, 1),
+                lambda: pc.equal(
+                    pc.add(pc.field("d"), pc.scalar(1).cast(pa.int64())),
+                    pc.scalar(datetime(1995, 9, 1)),
+                ),
+                id="midnight_against_date_arithmetic_unchanged",
+            ),
+            pytest.param(
                 col("d") >= datetime(1995, 9, 1, 12),
                 lambda: pc.greater_equal(
                     pc.field("d"), pc.scalar(datetime(1995, 9, 1, 12))
@@ -197,6 +205,38 @@ class TestToPyArrow:
                 col("price") == np.int64(100),
                 lambda: pc.equal(pc.field("price"), pc.scalar(Decimal(100))),
                 id="numpy_int_becomes_decimal",
+            ),
+            pytest.param(
+                col("price") + 1 > 2,
+                lambda: pc.greater(
+                    pc.add(pc.field("price"), pc.scalar(1).cast(pa.int64())),
+                    pc.scalar(Decimal(2)),
+                ),
+                id="int_compared_with_decimal_arithmetic_becomes_decimal",
+            ),
+            pytest.param(
+                lit(2) < col("price") + 1,
+                lambda: pc.less(
+                    pc.scalar(Decimal(2)),
+                    pc.add(pc.field("price"), pc.scalar(1).cast(pa.int64())),
+                ),
+                id="lhs_int_compared_with_decimal_arithmetic_becomes_decimal",
+            ),
+            pytest.param(
+                (col("price") + 1).alias("total") > 2,
+                lambda: pc.greater(
+                    pc.add(pc.field("price"), pc.scalar(1).cast(pa.int64())),
+                    pc.scalar(Decimal(2)),
+                ),
+                id="int_compared_with_aliased_decimal_arithmetic_becomes_decimal",
+            ),
+            pytest.param(
+                col("price") + 1 > True,
+                lambda: pc.greater(
+                    pc.add(pc.field("price"), pc.scalar(1).cast(pa.int64())),
+                    pc.scalar(True),
+                ),
+                id="bool_compared_with_decimal_arithmetic_unchanged",
             ),
             pytest.param(
                 col("f32").is_in([0.1]),
