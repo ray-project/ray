@@ -520,6 +520,10 @@ class OfflinePreLearner:
                 elif "done" in batch:
                     terminated = batch["done"][i][-1]
                     truncated = False
+                elif schema.get("dones") in batch:
+                    terminated = batch[schema["dones"]][i][-1]
+                    # If False, the batch ends before the episode does.
+                    truncated = not terminated
                 # Otherwise, if no `terminated`, nor `truncated` nor `done`
                 # is given, we consider the episode as terminated.
                 else:
