@@ -269,7 +269,8 @@ class Queue:
         if not isinstance(items, Iterable):
             raise TypeError("Argument 'items' must be an Iterable")
 
-        ray.get(self.actor.put_nowait_batch.remote(items))
+        # Materialize so one-shot iterables (e.g. generators) can be sent to the actor.
+        ray.get(self.actor.put_nowait_batch.remote(list(items)))
 
     def get_nowait(self) -> Any:
         """Equivalent to get(block=False).
