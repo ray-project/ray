@@ -11,7 +11,7 @@ from ray._private.accelerators import TPUAcceleratorManager
 from ray._private.ray_constants import env_float
 from ray._private.state import state as ray_state
 from ray.actor import ActorHandle
-from ray.exceptions import RayActorError
+from ray.exceptions import ActorUnavailableError, RayActorError
 from ray.runtime_env import RuntimeEnv
 from ray.train.health._internal.constants import ON_DEMAND_PROBE_GRACE_S
 from ray.train.health.probe import ProbeResult, WorkerProbe
@@ -181,6 +181,10 @@ class WorkerGroup(ExecutionGroup):
         self._worker_rank_to_replica_group_rank: Optional[Dict[int, int]] = None
         # Tracks ongoing poll tasks by world rank.
         self._world_rank_to_ongoing_poll: Dict[int, PollTask] = {}
+        # Tracks when consecutive ActorUnavailableError poll failures started by world rank.
+        self._world_rank_to_unavailable_start_time: Dict[int, float] = {}
+        # Tracks the latest training report sequence number acknowledged per world rank.
+        self._world_rank_to_acked_report_seq: Dict[int, int] = {}
         self._latest_poll_status: Optional[WorkerGroupPollStatus] = None
         # The on-demand probes that poll_probes_async() polls: their names, the
         # time their results are due, whether the workers were asked once more
@@ -711,6 +715,8 @@ class WorkerGroup(ExecutionGroup):
         self._replica_groups = None
         self._worker_rank_to_replica_group_rank = None
         self._world_rank_to_ongoing_poll.clear()
+        self._world_rank_to_unavailable_start_time.clear()
+        self._world_rank_to_acked_report_seq.clear()
         self._world_rank_to_on_demand_poll.clear()
 
     def abort(self):
@@ -790,8 +796,12 @@ class WorkerGroup(ExecutionGroup):
         and a WorkerHealthCheckTimeoutError is propagated as the error in the
         worker status for the controller to handle.
 
-        If a worker's poll task fails, a WorkerHealthCheckFailedError is similarly
-        propagated in the worker status.
+        If a worker's poll task raises ActorUnavailableError, it is retried on
+        subsequent polls until the health check timeout is exceeded, at which
+        point a WorkerHealthCheckFailedError is propagated in the worker status.
+
+        If a worker's poll task fails with any other error, a
+        WorkerHealthCheckFailedError is immediately propagated in the worker status.
 
         Args:
             timeout: The maximum time to wait for the poll tasks to complete.
@@ -821,8 +831,11 @@ class WorkerGroup(ExecutionGroup):
             # The hanging poll task should be saved and awaited in the next round.
             # Save the start time of the poll task to check for timeouts.
             # Don't overwrite the ongoing poll task if it already exists.
+            poll_start_time = self._world_rank_to_unavailable_start_time.get(
+                hanging_rank, start_time
+            )
             ongoing_poll = self._world_rank_to_ongoing_poll.setdefault(
-                hanging_rank, PollTask(start_time=start_time, task=hanging_poll)
+                hanging_rank, PollTask(start_time=poll_start_time, task=hanging_poll)
             )
 
             error = None
@@ -843,11 +856,53 @@ class WorkerGroup(ExecutionGroup):
             done_rank = poll_task_to_world_rank[done_poll]
 
             # Remove the ongoing poll task for the worker.
-            self._world_rank_to_ongoing_poll.pop(done_rank, None)
+            ongoing_poll = self._world_rank_to_ongoing_poll.pop(done_rank, None)
 
             try:
                 poll_result: WorkerStatus = ray.get(done_poll)
+                self._world_rank_to_unavailable_start_time.pop(done_rank, None)
+                if (
+                    poll_result.training_report is not None
+                    and poll_result.training_report_seq is not None
+                ):
+                    self._world_rank_to_acked_report_seq[done_rank] = (
+                        poll_result.training_report_seq
+                    )
+            except ActorUnavailableError as e:
+                unavailable_start_time = (
+                    self._world_rank_to_unavailable_start_time.setdefault(
+                        done_rank,
+                        ongoing_poll.start_time
+                        if ongoing_poll is not None
+                        else start_time,
+                    )
+                )
+                elapsed_time_s = time_monotonic() - unavailable_start_time
+                if elapsed_time_s > self._worker_health_check_timeout_s:
+                    error_msg = (
+                        "A worker health check has been unavailable for "
+                        f"{elapsed_time_s:.2f} seconds. Marking the worker as dead.\n"
+                        f"Worker info: {workers[done_rank]}"
+                    )
+                    poll_result = WorkerStatus(
+                        running=False,
+                        error=WorkerHealthCheckFailedError(error_msg, failure=e),
+                        training_report=None,
+                    )
+                else:
+                    logger.warning(
+                        "Worker rank %d health check is temporarily unavailable "
+                        "(elapsed %.2fs / %.2fs timeout); will retry on next poll: %s",
+                        done_rank,
+                        elapsed_time_s,
+                        self._worker_health_check_timeout_s,
+                        e,
+                    )
+                    poll_result = WorkerStatus(
+                        running=True, error=None, training_report=None
+                    )
             except Exception as e:
+                self._world_rank_to_unavailable_start_time.pop(done_rank, None)
                 error_msg = (
                     "A worker health check failed.\n"
                     f"Worker info: {workers[done_rank]}"
@@ -906,7 +961,11 @@ class WorkerGroup(ExecutionGroup):
             if ongoing_poll is not None:
                 poll_tasks.append(ongoing_poll.task)
             else:
-                poll_tasks.append(worker.actor.poll_status.remote())
+                poll_tasks.append(
+                    worker.actor.poll_status.remote(
+                        ack_report_seq=self._world_rank_to_acked_report_seq.get(i, 0)
+                    )
+                )
         return poll_tasks
 
     def poll_probes_async(
@@ -1052,9 +1111,10 @@ class WorkerGroup(ExecutionGroup):
         # Remove old workers from ongoing poll tracking.
         for w in old_workers:
             if w.distributed_context is not None:
-                self._world_rank_to_ongoing_poll.pop(
-                    w.distributed_context.world_rank, None
-                )
+                world_rank = w.distributed_context.world_rank
+                self._world_rank_to_ongoing_poll.pop(world_rank, None)
+                self._world_rank_to_unavailable_start_time.pop(world_rank, None)
+                self._world_rank_to_acked_report_seq.pop(world_rank, None)
 
         # Clear result queues on surviving workers to avoid mixed-generation
         # results (some workers with old report, others with new report).

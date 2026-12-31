@@ -53,6 +53,7 @@ from ray.train.v2._internal.execution.train_fn_utils import (
     DistributedTrainFnUtils,
     set_train_fn_utils,
 )
+from ray.train.v2._internal.execution.training_report import _TrainingReport
 from ray.train.v2._internal.execution.worker_group.poll import WorkerStatus
 from ray.train.v2._internal.logging.logging import LoggingManager
 from ray.train.v2._internal.logging.patch_print import patch_print_function
@@ -148,6 +149,8 @@ class Worker:
 class RayTrainWorker(PushSplitReceiverMixin):
     def __init__(self):
         self._callbacks: List[WorkerCallback] = []
+        self._pending_report: Optional[_TrainingReport] = None
+        self._pending_report_seq: int = 0
 
     def execute(self, fn: Callable[..., T], *fn_args, **fn_kwargs) -> T:
         return fn(*fn_args, **fn_kwargs)
@@ -219,17 +222,45 @@ class RayTrainWorker(PushSplitReceiverMixin):
             info.deadline_ms,
         )
 
-    def poll_status(self) -> WorkerStatus:
+    def poll_status(self, ack_report_seq: Optional[int] = None) -> WorkerStatus:
         train_context = get_train_context()
         execution_context = train_context.execution_context
 
-        # TODO: We can implement two phase commit here.
-        # Only mark the task done when the result has been processed by the controller.
-        try:
-            training_report = execution_context.result_queue.get_nowait()
-            execution_context.result_queue.task_done()
-        except queue.Empty:
-            training_report = None
+        if ack_report_seq is None:
+            if self._pending_report is not None:
+                training_report = self._pending_report
+                self._pending_report = None
+                training_report_seq = self._pending_report_seq
+            else:
+                try:
+                    training_report = execution_context.result_queue.get_nowait()
+                    execution_context.result_queue.task_done()
+                    self._pending_report_seq += 1
+                    training_report_seq = self._pending_report_seq
+                except queue.Empty:
+                    training_report = None
+                    training_report_seq = None
+        else:
+            # Keep the last popped report until the controller acknowledges its
+            # sequence number so a lost poll reply does not drop it.
+            if (
+                self._pending_report is not None
+                and ack_report_seq >= self._pending_report_seq
+            ):
+                self._pending_report = None
+
+            if self._pending_report is None:
+                try:
+                    self._pending_report = execution_context.result_queue.get_nowait()
+                    execution_context.result_queue.task_done()
+                    self._pending_report_seq += 1
+                except queue.Empty:
+                    pass
+
+            training_report = self._pending_report
+            training_report_seq = (
+                self._pending_report_seq if training_report is not None else None
+            )
 
         error = execution_context.training_thread_runner.get_error()
 
@@ -237,8 +268,8 @@ class RayTrainWorker(PushSplitReceiverMixin):
         # Running should only be true if the user code is still running.
         # This relies on `worker_group_status.finished` returning False
         # until all training results have been flushed.
-        running = execution_context.training_thread_runner.is_running() or bool(
-            training_report
+        running = execution_context.training_thread_runner.is_running() or (
+            training_report is not None
         )
 
         return_value = (
@@ -259,6 +290,7 @@ class RayTrainWorker(PushSplitReceiverMixin):
             preemption_info=train_context.preemption_context.preemption_info,
             probe_results=probe_results,
             health_report=health_report,
+            training_report_seq=training_report_seq,
         )
 
     def _sample_probe(self, scheduled_probe: ScheduledProbe) -> None:
@@ -286,7 +318,8 @@ class RayTrainWorker(PushSplitReceiverMixin):
             True if the queue had at least one result, False if it was empty.
         """
         execution_context = get_train_context().execution_context
-        had_result = False
+        had_result = self._pending_report is not None
+        self._pending_report = None
         while True:
             try:
                 execution_context.result_queue.get_nowait()
@@ -323,6 +356,8 @@ class RayTrainWorker(PushSplitReceiverMixin):
         worker_probes: Sequence[ScheduledProbe] = (),
     ):
         self._callbacks = [c for c in worker_callbacks if isinstance(c, WorkerCallback)]
+        self._pending_report = None
+        self._pending_report_seq = 0
         context_callbacks_to_propagate = [
             c for c in worker_callbacks if isinstance(c, TrainContextCallback)
         ]
