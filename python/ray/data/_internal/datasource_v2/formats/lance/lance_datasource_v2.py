@@ -53,12 +53,13 @@ class LanceDatasourceV2(DataSourceWithMetadata[FileManifest]):
         _check_import(self, module="lance", package="pylance")
         import lance
 
-        # The worker may have a different cwd or home directory containing a
-        # different table at the same path (even at the same version and
-        # fragment IDs). Expand "~" here, as Lance would, before abspath.
+        # Resolve local paths on the driver. Lance expands a leading "~"
+        # component but treats "~user" as a literal directory name.
         uri = os.fspath(uri)
         if os.path.splitdrive(uri)[0] or not urlsplit(uri).scheme:
-            uri = os.path.abspath(os.path.expanduser(uri))
+            if uri == "~" or uri.startswith(("~/", "~" + os.sep)):
+                uri = os.path.expanduser(uri)
+            uri = os.path.abspath(uri)
         if batch_size is not None and batch_size <= 0:
             raise ValueError("Lance batch_size must be positive")
         if filter is not None and not isinstance(filter, str):
@@ -92,11 +93,10 @@ class LanceDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 raise ValueError("Lance requires top-level column names")
             if schema.get_field_index(name) == -1:
                 raise ValueError(f"Unknown Lance column {name!r}")
-        # Pin what a scan returns rather than the stored types. By default,
-        # Lance reads blob columns, including blob fields nested in structs,
-        # as position and size descriptors. The filter doesn't change the
-        # output fields.
-        self._schema = dataset.scanner(columns=names).projected_schema
+        # Lance returns descriptors for blobs, including those nested in
+        # structs. Ask for the output schema without planning any fragments.
+        with forbid_untrusted_unpickling():
+            self._schema = dataset.scanner(columns=names, fragments=[]).projected_schema
         if self._schema.names != names:
             raise ValueError(
                 f"Expected Lance columns {names}, got {self._schema.names}"

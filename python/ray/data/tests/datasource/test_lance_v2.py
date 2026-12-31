@@ -3,6 +3,7 @@
 import sys
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import lance
 import pyarrow as pa
@@ -16,6 +17,10 @@ from ray.data._internal.datasource_v2.formats.lance.lance_datasource_v2 import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
+from ray.data._internal.untrusted_unpickling import (
+    AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
+    is_unpickling_forbidden,
+)
 from ray.data.read_api import _read_datasource_v2
 
 
@@ -213,6 +218,28 @@ def test_reader_rejects_inconsistent_schema(vectors, monkeypatch, columns, error
         next(_reader(source).read(next(_list(source))))
 
 
+def test_schema_probe_is_guarded_and_excludes_fragments(vectors, monkeypatch):
+    monkeypatch.delenv(AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR, raising=False)
+    scan = lance.LanceDataset.scanner
+    calls = []
+
+    def observe(dataset, **kwargs):
+        scanner = scan(dataset, **kwargs)
+
+        class Probe:
+            @property
+            def projected_schema(self):
+                calls.append((is_unpickling_forbidden(), kwargs.get("fragments")))
+                return scanner.projected_schema
+
+        return Probe()
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", observe)
+    source = LanceDatasourceV2(vectors.uri, columns=["id"])
+    assert source.infer_schema(None).names == ["id"]
+    assert calls == [(True, [])]
+
+
 def test_version_and_read_schema(vectors):
     version = vectors.version
     expected = vectors.to_table()
@@ -381,6 +408,30 @@ def test_home_path_pinned_on_driver(tmp_path, monkeypatch, uri):
     monkeypatch.chdir(cwd)
     source = LanceDatasourceV2(uri)
     monkeypatch.setenv("HOME", str(tmp_path / "worker"))
+    actual = next(_reader(source).read(next(_list(source))))
+    assert actual.to_pydict() == {"id": [10]}
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        pytest.param("~alice/t.lance", id="named-user"),
+        pytest.param("./~/t.lance", id="literal-tilde"),
+    ],
+)
+def test_literal_tilde_paths(tmp_path, monkeypatch, uri):
+    # Give the named user a home without depending on the machine's accounts.
+    pwd = pytest.importorskip("pwd")
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    for path, value in [(home / "t.lance", 99), (cwd / uri, 10)]:
+        path.parent.mkdir(parents=True)
+        lance.write_dataset(pa.table({"id": [value]}), str(path))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=str(home)))
+    monkeypatch.chdir(cwd)
+    source = LanceDatasourceV2(uri)
+    monkeypatch.chdir(home)
     actual = next(_reader(source).read(next(_list(source))))
     assert actual.to_pydict() == {"id": [10]}
 
