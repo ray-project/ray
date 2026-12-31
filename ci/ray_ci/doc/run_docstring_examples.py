@@ -42,7 +42,7 @@ there's no doctest runner, pytest collection, or Bazel doctest target.
 
 Usage:
   python ci/ray_ci/doc/run_docstring_examples.py --source-dir python/ray
-  python ci/ray_ci/doc/run_docstring_examples.py python/ray/data/aggregate.py
+  python ci/ray_ci/doc/run_docstring_examples.py python/ray/data/aggregate/summary.py
   python ci/ray_ci/doc/run_docstring_examples.py --source-dir python/ray \
       --list-changed --doctest-labels labels.txt
 

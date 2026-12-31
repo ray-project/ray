@@ -480,7 +480,7 @@ class TableBlockAccessor(BlockAccessor):
 
     @staticmethod
     def _combine_column(agg: "AggregateFn", accumulator_col: BlockColumn) -> AggType:
-        from ray.data.aggregate import (
+        from ray.data.aggregate.base import (
             VectorizedAggregateFnV2,
             _fold_accumulator_column,
         )
