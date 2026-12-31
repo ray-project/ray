@@ -171,7 +171,7 @@ class TaskReceiver {
   /// The language-specific callback function that initializes threads.
   std::function<std::function<void()>()> initialize_thread_callback_;
 
-  /// Measures the resources that normal tasks use. Null if that's disabled.
+  /// Measures the resources that tasks and actor methods use. Null if that's disabled.
   TaskResourceUsageTracker *resource_usage_tracker_;
 
   /// Queue-level callbacks passed to each execution queue at construction time. They

@@ -52,6 +52,15 @@ constexpr absl::Duration kMaxCpuWindowGap = absl::Milliseconds(250);
 /// the CPU. Ray's own work to finish the last task takes up a small part of it.
 constexpr absl::Duration kMinPause = absl::Milliseconds(50);
 
+/// Whether the threads other than the one that took both readings used more than
+/// kMaxCoresBetweenTasks cores between them.
+bool OtherThreadsWereBusy(const ProcessUsage &start, const ProcessUsage &end) {
+  const absl::Duration other_cpu =
+      end.cpu - start.cpu - (end.thread_cpu - start.thread_cpu);
+  return absl::FDivDuration(other_cpu, end.time - start.time) >
+         TaskResourceUsageTracker::kMaxCoresBetweenTasks;
+}
+
 }  // namespace
 
 #ifdef __linux__
@@ -102,19 +111,21 @@ std::optional<int64_t> ReadMemoryBytes() {
 std::optional<ProcessUsage> ReadProcessUsage() {
   struct timespec now;
   struct rusage self;
+  struct rusage thread;
   struct rusage exited_children;
   // Before reading the children's usage. Otherwise another thread could wait for a child
   // in between, and its usage would be in neither.
   const bool has_unaccounted_children = HasUnaccountedChildren();
   const auto memory_bytes = ReadMemoryBytes();
   if (!memory_bytes.has_value() || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
-      getrusage(RUSAGE_SELF, &self) != 0 ||
+      getrusage(RUSAGE_SELF, &self) != 0 || getrusage(RUSAGE_THREAD, &thread) != 0 ||
       getrusage(RUSAGE_CHILDREN, &exited_children) != 0) {
     return std::nullopt;
   }
   ProcessUsage usage;
   usage.time = absl::DurationFromTimespec(now);
   usage.cpu = CpuTime(self);
+  usage.thread_cpu = CpuTime(thread);
   usage.exited_children_cpu = CpuTime(exited_children);
   usage.exited_children_page_faults = exited_children.ru_minflt;
   // Linux counts in units of 512 bytes, whatever the block size of the disk.
@@ -207,7 +218,8 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   }
   const auto end = read_usage_();
   pause_start_ = end;
-  if (busy_between_tasks_) {
+  if (busy_between_tasks_ && (!end.has_value() || OtherThreadsWereBusy(*start, *end))) {
+    // The thread that used the CPU in the last pause may still be using it.
     return std::nullopt;
   }
   if (!end.has_value() || start->has_unaccounted_children ||

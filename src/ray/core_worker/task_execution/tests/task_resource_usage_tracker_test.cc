@@ -34,15 +34,23 @@ namespace core {
 
 class TaskResourceUsageTrackerTest : public ::testing::Test {
  public:
-  /// Let time pass while the worker uses `cores` CPU cores, then sample.
-  void RunFor(absl::Duration duration, double cores, int64_t memory_bytes) {
-    Advance(duration, cores, memory_bytes);
+  /// Let time pass while the worker uses `cores` CPU cores, of which the thread that runs
+  /// the task uses `task_thread_cores`, then sample.
+  void RunFor(absl::Duration duration,
+              double cores,
+              int64_t memory_bytes,
+              double task_thread_cores = 0) {
+    Advance(duration, cores, memory_bytes, task_thread_cores);
     tracker_.Sample();
   }
 
-  void Advance(absl::Duration duration, double cores, int64_t memory_bytes) {
+  void Advance(absl::Duration duration,
+               double cores,
+               int64_t memory_bytes,
+               double task_thread_cores = 0) {
     usage_->time += duration;
     usage_->cpu += duration * cores;
+    usage_->thread_cpu += duration * task_thread_cores;
     usage_->memory_bytes = memory_bytes;
   }
 
@@ -61,6 +69,7 @@ class TaskResourceUsageTrackerTest : public ::testing::Test {
       /*disk_write_bytes=*/20'000,
       /*has_unaccounted_children=*/false,
       /*memory_bytes=*/100,
+      /*thread_cpu=*/absl::Seconds(20),
   };
   int64_t num_reads_ = 0;
   TaskResourceUsageTracker tracker_{[this] {
@@ -276,6 +285,33 @@ TEST_F(TaskResourceUsageTrackerTest, ReportsNothingWhileTheProcessIsBusyBetweenT
   const auto usage = run_task();
   ASSERT_TRUE(usage.has_value());
   EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1);
+}
+
+TEST_F(TaskResourceUsageTrackerTest,
+       ReportsTasksWhoseOtherThreadsStayIdleAfterABusyPause) {
+  auto run_task = [this](double other_thread_cores) {
+    tracker_.StartTask();
+    RunFor(absl::Milliseconds(200),
+           /*cores=*/1 + other_thread_cores,
+           /*memory_bytes=*/100,
+           /*task_thread_cores=*/1);
+    return tracker_.FinishTask();
+  };
+  ASSERT_TRUE(run_task(/*other_thread_cores=*/0).has_value());
+  // A background thread uses the CPU between tasks, and then while they run.
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_FALSE(run_task(/*other_thread_cores=*/1).has_value());
+  EXPECT_FALSE(run_task(/*other_thread_cores=*/0.2).has_value());
+  // It stops. The tasks come back to back, so no pause shows that.
+  const auto usage = run_task(/*other_thread_cores=*/0.05);
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_NEAR(usage->avg_cpu_cores(), 1.05, 1e-9);
+  EXPECT_TRUE(run_task(/*other_thread_cores=*/0).has_value());
+  // A task that uses threads of its own looks the same as a busy background thread.
+  EXPECT_FALSE(run_task(/*other_thread_cores=*/1).has_value());
+  // Until a pause shows the process idle.
+  RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  EXPECT_TRUE(run_task(/*other_thread_cores=*/1).has_value());
 }
 
 TEST_F(TaskResourceUsageTrackerTest, ChecksThePauseAfterATaskTooShortToMeasure) {
@@ -546,6 +582,32 @@ TEST(ReadProcessUsageTest, SeesMemoryAndCpu) {
   EXPECT_GT(growth, kSize * 0.9);
   // The thread sanitizer uses several bytes of its own for each byte of the program.
   EXPECT_LT(growth, kSize * 10.0);
+}
+
+TEST(ReadProcessUsageTest, SeesTheCpuOfTheReadingThread) {
+  auto use_cpu = [] {
+    volatile uint64_t sum = 0;
+    for (int i = 0; i < 100'000'000; i++) {
+      sum = sum + i;
+    }
+  };
+  const auto before = ReadProcessUsage();
+  ASSERT_TRUE(before.has_value());
+  use_cpu();
+  const auto middle = ReadProcessUsage();
+  ASSERT_TRUE(middle.has_value());
+  std::thread other(use_cpu);
+  other.join();
+  const auto after = ReadProcessUsage();
+  ASSERT_TRUE(after.has_value());
+
+  const absl::Duration own_cpu = middle->cpu - before->cpu;
+  ASSERT_GT(own_cpu, absl::Milliseconds(10));
+  EXPECT_GT(middle->thread_cpu - before->thread_cpu, own_cpu * 0.9);
+  EXPECT_LT(middle->thread_cpu - before->thread_cpu, own_cpu * 1.1);
+  // The other thread's CPU is in the process's alone.
+  EXPECT_GT(after->cpu - middle->cpu, own_cpu * 0.5);
+  EXPECT_LT(after->thread_cpu - middle->thread_cpu, own_cpu * 0.1);
 }
 
 TEST(ReadProcessUsageTest, SeesChildrenWithoutWaitingForThem) {
