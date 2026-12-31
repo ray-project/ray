@@ -91,11 +91,11 @@ ctx.checkpoint_config = CheckpointConfig(
 )
 ```
 
-Job-level checkpointing suits pipelines where each input row produces one output row, such as `map`-style batch inference that ends in a file write. Ray Data processes each input row at least once. It doesn't checkpoint join or aggregation state.
-
 :::{warning}
-If you combine datasets, for example with `union` or `mix`, the values of `id_column` must be unique across all of them, because a resumed job skips every row whose ID it already processed, without an error.
+If you combine datasets, for example with {meth}`~ray.data.Dataset.union` or {meth}`~ray.data.Dataset.mix`, the values of `id_column` must be unique across all of them. A resumed job skips every row whose ID it already processed, without an error.
 :::
+
+Job-level checkpointing suits pipelines where each input row produces one output row, such as `map`-style batch inference that ends in a file write. Ray Data processes each input row at least once. It doesn't checkpoint join or aggregation state.
 
 #### Checkpoint without an ID column
 
