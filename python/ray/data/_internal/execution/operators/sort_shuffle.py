@@ -12,7 +12,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     ReduceFn,
 )
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
-from ray.data._internal.table_block import TableBlockAccessor
+from ray.data._internal.table_block import TableBlockAccessor, _to_search_column
 from ray.data.block import BlockAccessor, BlockType
 from ray.data.context import DataContext
 
@@ -110,12 +110,17 @@ def plan_range_partitions(
         indices = np.minimum(
             np.searchsorted(rows_through, targets, side="left"), pooled.num_rows - 1
         )
-        keys = cast(
-            Dict[str, np.ndarray],
-            BlockAccessor.for_block(pooled).to_numpy(columns=sort_key.get_columns()),
-        )
+        search_columns = [
+            _to_search_column(pooled.column(col)) for col in sort_key.get_columns()
+        ]
         boundaries = [
-            tuple(None if _is_na(column[i]) else column[i] for column in keys.values())
+            tuple(
+                None
+                if (mask is not None and mask[i])
+                or (mask is None and _is_na(values[i]))
+                else values[i]
+                for values, mask in search_columns
+            )
             for i in indices.tolist()
         ]
     if boundaries:
