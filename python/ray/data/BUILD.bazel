@@ -678,6 +678,20 @@ py_test(
 )
 
 py_test(
+    name = "test_distinct",
+    size = "medium",
+    srcs = ["tests/test_distinct.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_join",
     size = "enormous",
     srcs = ["tests/test_join.py"],

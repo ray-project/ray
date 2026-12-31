@@ -4027,6 +4027,89 @@ class Dataset:
         return self._aggregate_result(ret) or []
 
     @AllToAllAPI
+    @PublicAPI(api_group=GGA_API_GROUP, stability="alpha")
+    def distinct(self, keys: Optional[Union[str, List[str]]] = None) -> "Dataset":
+        """Remove duplicate rows.
+
+        By default, rows are duplicates when all their columns match. With
+        ``keys``, rows are duplicates when those columns match, and the result
+        keeps every column of one arbitrary row from each set of duplicates.
+        Nulls match nulls, NaN matches NaN, and -0.0 matches 0.0. The output
+        row order isn't defined.
+
+        This method drops duplicates within each block, hash-shuffles the
+        remaining rows on ``keys`` (without ``keys``, on a hash of each row),
+        and then drops duplicates within each partition, so each partition
+        must fit in one task's memory. Like :meth:`~Dataset.repartition` with
+        ``keys``, it needs the ``SHUFFLE_V2`` (default), ``HASH_SHUFFLE`` or
+        ``GPU_SHUFFLE`` shuffle strategy. Building the plan doesn't run the
+        dataset.
+
+        Key columns must have types that Arrow can group by: list, struct and
+        tensor columns aren't supported. Without ``keys``, every column is a key.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"a": 1, "b": "x"},
+            ...     {"a": 1, "b": "x"},
+            ...     {"a": 2, "b": "x"},
+            ...     {"a": 2, "b": "y"},
+            ... ])
+            >>> ds.distinct().sort(["a", "b"]).take_all()
+            [{'a': 1, 'b': 'x'}, {'a': 2, 'b': 'x'}, {'a': 2, 'b': 'y'}]
+
+            Keep one row for each value of ``a``. Which row is kept is arbitrary:
+
+            >>> sorted(row["a"] for row in ds.distinct(keys="a").take_all())
+            [1, 2]
+
+        Args:
+            keys: The column or columns that identify duplicates. If ``None``,
+                compare all columns.
+
+        Returns:
+            A :class:`Dataset` with duplicate rows removed.
+        """
+        from ray.data._internal.arrow_ops import transform_pyarrow
+
+        if keys is None:
+            # Naming every column here would mean fetching the schema, which
+            # can run the dataset. So each block hashes its rows over all its
+            # columns, and the shuffle partitions on that hash.
+            first_pass = transform_pyarrow.drop_duplicates_and_hash_rows
+            second_pass = transform_pyarrow.drop_row_hashes_and_duplicates
+            fn_kwargs = None
+            shuffle_keys = [transform_pyarrow.ROW_HASH_COLUMN]
+        else:
+            sort_key = SortKey(keys)
+            keys = sort_key.get_columns()
+            if not keys:
+                raise ValueError(
+                    "`keys` must name at least one column. Pass None to compare "
+                    "all columns."
+                )
+            if len(set(keys)) != len(keys):
+                raise ValueError(f"`keys` names a column more than once: {keys}")
+            # Fetching a missing schema runs the dataset, so only check the
+            # keys against a schema that's already known.
+            sort_key.validate_schema(self.schema(fetch_if_missing=False))
+            first_pass = second_pass = transform_pyarrow.drop_duplicates
+            fn_kwargs = {"keys": keys}
+            shuffle_keys = keys
+
+        # Dropping duplicates within each block first sends at most one row per
+        # key from each block through the shuffle. The hash shuffle then puts
+        # all rows with the same keys in one block, and the second pass drops
+        # the duplicates left there.
+        map_args = dict(batch_size=None, batch_format="pyarrow", fn_kwargs=fn_kwargs)
+        deduplicated_blocks = self.map_batches(first_pass, **map_args)
+        partitions = deduplicated_blocks.repartition(
+            self.context.default_hash_shuffle_parallelism, keys=shuffle_keys
+        )
+        return partitions.map_batches(second_pass, **map_args)
+
+    @AllToAllAPI
     @ConsumptionAPI
     @PublicAPI(api_group=GGA_API_GROUP)
     def aggregate(self, *aggs: AggregateFn) -> Union[Any, Dict[str, Any]]:

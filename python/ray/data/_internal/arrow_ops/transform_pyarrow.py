@@ -464,6 +464,78 @@ def take_table(
     return table
 
 
+def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
+    """Keep the first row of each distinct combination of ``keys`` values.
+
+    Arrow's group-by decides which values are equal: nulls match nulls. In
+    floating-point key columns, every NaN is rewritten to one NaN and -0.0 to
+    0.0, so NaNs match each other and -0.0 matches 0.0. Rows keep their input
+    order.
+
+    Args:
+        table: The rows to deduplicate.
+        keys: The columns to compare. They must be types Arrow can group by.
+
+    Returns:
+        The rows of ``table`` that are the first with their ``keys`` values.
+    """
+    import pyarrow.compute as pac
+
+    if not keys:
+        # With nothing to compare, every row matches the first.
+        return table.slice(0, 1)
+    # Arrow's group-by and the shuffle's hash compare floats bit by bit, but
+    # NaNs can differ in sign and payload bits, and -0.0 equals 0.0.
+    for i, field in enumerate(table.schema):
+        if field.name in keys and pyarrow.types.is_floating(field.type):
+            # -0.0 + 0.0 is 0.0. Float16 has no add kernel, hence the casts.
+            column = pac.add(pac.cast(table.column(i), pyarrow.float64()), 0.0)
+            column = pac.if_else(pac.is_nan(column), float("nan"), column)
+            table = table.set_column(i, field, pac.cast(column, field.type))
+    # Positional names keep the row index from colliding with a key column.
+    names = [f"key_{i}" for i in range(len(keys))]
+    indexed = pyarrow.Table.from_arrays(
+        [table[key] for key in keys] + [pyarrow.array(np.arange(table.num_rows))],
+        names=names + ["row"],
+    )
+    first_rows = indexed.group_by(names, use_threads=False).aggregate([("row", "min")])
+    return take_table(table, first_rows["row_min"])
+
+
+# The column that `Dataset.distinct()` without keys shuffles on.
+ROW_HASH_COLUMN = "__ray_distinct_row_hash"
+
+
+def drop_duplicates_and_hash_rows(table: "pyarrow.Table") -> "pyarrow.Table":
+    """Drop duplicate rows, comparing all columns, and add each row's hash.
+
+    The hash goes in ``ROW_HASH_COLUMN``. Equal rows get equal hashes in every
+    block with the same schema, so a hash shuffle on that column brings every
+    copy of a row together without the plan naming the other columns.
+    """
+    if ROW_HASH_COLUMN in table.column_names:
+        raise ValueError(
+            f"distinct() without keys can't compare a column named "
+            f"{ROW_HASH_COLUMN!r}. Pass keys, or rename the column."
+        )
+    table = drop_duplicates(table, table.column_names)
+    if table.num_columns:
+        # The row hash the shuffle partitions by, cut to 32 bits. The shuffle
+        # hashes this column again, so 32 bits spread rows evenly.
+        hashes = _hash_partition_vectorized(table, 2**32)
+    else:
+        hashes = np.zeros(table.num_rows)
+    return table.append_column(
+        ROW_HASH_COLUMN, pyarrow.array(np.asarray(hashes, dtype=np.int64))
+    )
+
+
+def drop_row_hashes_and_duplicates(table: "pyarrow.Table") -> "pyarrow.Table":
+    """Remove ``ROW_HASH_COLUMN``, then drop duplicate rows over all columns."""
+    table = table.drop_columns([ROW_HASH_COLUMN])
+    return drop_duplicates(table, table.column_names)
+
+
 def _reconcile_diverging_fields(
     unique_schemas: List["pyarrow.Schema"],
     promote_types: bool,
