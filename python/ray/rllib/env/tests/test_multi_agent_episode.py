@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -3338,6 +3339,41 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check(a1.actions, [2])
         check(a1.rewards, [0.2])
         check(a1.is_done, False)
+
+    def test_slice_keeps_done_flags(self):
+        """Tests that slices keep the terminated/truncated flags of their agents."""
+
+        for terminated, cut in itertools.product([True, False], [0, 5]):
+            episode = MultiAgentEpisode()
+            episode.add_env_reset(observations={"a0": 0, "a1": 0})
+            for t in range(1, 13):
+                # a0 is done at t=10, a1 is done at t=12.
+                agents = ["a0", "a1"] if t <= 10 else ["a1"]
+                dones = {"a0": True} if t == 10 else {"a1": True} if t == 12 else {}
+                episode.add_env_step(
+                    observations=dict.fromkeys(agents, t),
+                    actions=dict.fromkeys(agents, t),
+                    rewards=dict.fromkeys(agents, t),
+                    terminateds=dones if terminated else {},
+                    truncateds={} if terminated else dones,
+                )
+                if t == cut:
+                    episode = episode.cut(len_lookback_buffer=1)
+
+            # Env steps at which the slice starts and stops.
+            for start, stop, done in [
+                (cut, 9, []),
+                (cut, 10, ["a0"]),
+                (cut, 11, ["a0"]),
+                (cut, 12, ["a0", "a1"]),
+                (8, 12, ["a0", "a1"]),
+            ]:
+                slice_ = episode[start - cut : stop - cut]
+                for agent_id in ["a0", "a1"]:
+                    sa_episode = slice_.agent_episodes[agent_id]
+                    is_done = agent_id in done
+                    check(sa_episode.is_terminated, is_done and terminated)
+                    check(sa_episode.is_truncated, is_done and not terminated)
 
     def test_slice_with_lookback(self):
         # Test what happens if we have lookback buffers.
