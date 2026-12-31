@@ -7,6 +7,7 @@ from ray.train.v2._internal.constants import is_v2_enabled
 from ray.train.v2._internal.execution.checkpoint.sync_actor import SynchronizationActor
 from ray.train.v2.api.config import FailureConfig
 from ray.train.v2.api.data_parallel_trainer import DataParallelTrainer
+from ray.train.v2.api.report_config import CheckpointUploadMode
 from ray.train.v2.tests.util import Counter, MockReplicaGroupBackendConfig
 
 assert is_v2_enabled()
@@ -127,6 +128,50 @@ def test_report_with_worker_failure_before_put_on_worker_queue(tmp_path):
     assert result.error is None
     assert result.metrics["iter"] == 2
     assert len(result.best_checkpoints) == 1
+
+
+@pytest.mark.parametrize(
+    "upload_mode, error",
+    [
+        # The checkpoint_upload_fn raises.
+        (CheckpointUploadMode.SYNC, OSError),
+        # The checkpoint isn't in the experiment directory.
+        (CheckpointUploadMode.NO_UPLOAD, ValueError),
+    ],
+)
+def test_report_after_caught_upload_failure(tmp_path, upload_mode, error):
+    """Test that a worker can catch an error from ray.train.report and report again.
+
+    Worker 1 uploads its part of the first checkpoint, but worker 0 doesn't, so only
+    the second checkpoint is complete.
+    """
+
+    def failing_upload_fn(checkpoint, checkpoint_dir_name):
+        raise OSError("simulated upload failure")
+
+    def train_fn():
+        with create_dict_checkpoint({}) as checkpoint:
+            if ray.train.get_context().get_world_rank() == 0:
+                with pytest.raises(error):
+                    ray.train.report(
+                        metrics={"iter": 1},
+                        checkpoint=checkpoint,
+                        checkpoint_upload_mode=upload_mode,
+                        checkpoint_upload_fn=failing_upload_fn,
+                    )
+            else:
+                ray.train.report(metrics={"iter": 1}, checkpoint=checkpoint)
+            ray.train.report(metrics={"iter": 2}, checkpoint=checkpoint)
+            assert len(ray.train.get_all_reported_checkpoints()) == 1
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        scaling_config=ScalingConfig(num_workers=2),
+        run_config=RunConfig(storage_path=str(tmp_path)),
+    )
+    result = trainer.fit()
+    assert result.error is None
+    assert [metrics for _, metrics in result.best_checkpoints] == [{"iter": 2}]
 
 
 if __name__ == "__main__":

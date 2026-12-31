@@ -13,10 +13,13 @@ class _TrainingReport:
         checkpoint: Optional["Checkpoint"],
         metrics: Dict[str, Any],
         validation: Union[bool, "ValidationTaskConfig"],
+        failed: bool = False,
     ):
         self.checkpoint = checkpoint
         self.metrics = metrics
         self.validation = validation
+        # Whether this worker failed to save its part of the checkpoint.
+        self.failed = failed
 
     def __repr__(self) -> str:
         return f"TrainingReport(checkpoint={self.checkpoint}, metrics={self.metrics}, validation={self.validation})"
