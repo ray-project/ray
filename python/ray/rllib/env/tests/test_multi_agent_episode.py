@@ -1782,7 +1782,7 @@ class TestMultiAgentEpisode(unittest.TestCase):
                 observations=dict.fromkeys(agents, t),
                 actions=dict.fromkeys(agents, t),
                 rewards=dict.fromkeys(agents, t),
-                terminateds={"a0": t == 21, "__all__": False},
+                terminateds={"a0": True} if t == 21 else {},
                 extra_model_outputs=dict.fromkeys(agents, {"x": t}),
             )
 
