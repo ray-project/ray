@@ -1,6 +1,8 @@
 import os
 import re
+import socket
 import sys
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +15,8 @@ from ray.util.spark.cluster_init import (
 from ray.util.spark.utils import (
     _calc_mem_per_ray_worker_node,
     _get_avail_mem_per_ray_worker_node,
+    _is_port_bindable,
+    get_random_unused_port,
     get_spark_task_assigned_physical_gpus,
 )
 
@@ -188,6 +192,90 @@ def test_append_default_spilling_dir_config():
             "object_spilling_config": '{"type": "filesystem", "params": {"directory_path": "/aa/bb"}}',  # noqa: E501
         }
     }
+
+
+def test_is_port_bindable_rejects_loopback_only_listener():
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        occupied_port = listener.getsockname()[1]
+
+        # Even when queried with a non-loopback host IP, a loopback-only
+        # listener blocks binding on 0.0.0.0.
+        assert not _is_port_bindable("192.0.2.1", occupied_port)
+        assert not _is_port_bindable("127.0.0.1", occupied_port)
+
+    assert _is_port_bindable("192.0.2.1", occupied_port)
+
+
+def test_get_random_unused_port_skips_loopback_only_listener():
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        occupied_port = listener.getsockname()[1]
+
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
+            probe.bind(("0.0.0.0", 0))
+            free_port = probe.getsockname()[1]
+
+        # Simulate a non-loopback head IP where TCP connect to the loopback-only
+        # listener fails (is_port_in_use returns False).
+        with patch("ray.util.spark.utils.is_port_in_use", return_value=False):
+            with pytest.raises(RuntimeError, match="Get available port between range"):
+                get_random_unused_port(
+                    "192.0.2.1",
+                    min_port=occupied_port,
+                    max_port=occupied_port,
+                    max_retries=5,
+                )
+
+            with patch(
+                "random.SystemRandom.randint",
+                side_effect=[occupied_port, free_port],
+            ):
+                selected = get_random_unused_port(
+                    "192.0.2.1",
+                    min_port=min(occupied_port, free_port),
+                    max_port=max(occupied_port, free_port),
+                    max_retries=5,
+                )
+                assert selected == free_port
+
+        # Also verify the unmocked path against local loopback.
+        with patch(
+            "random.SystemRandom.randint",
+            side_effect=[occupied_port, free_port],
+        ):
+            selected = get_random_unused_port(
+                "127.0.0.1",
+                min_port=min(occupied_port, free_port),
+                max_port=max(occupied_port, free_port),
+                max_retries=5,
+            )
+            assert selected == free_port
+
+
+def test_is_port_bindable_rejects_ipv6_loopback_only_listener():
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 is not supported in this environment.")
+
+    with closing(socket.socket(socket.AF_INET6, socket.SOCK_STREAM)) as listener:
+        try:
+            listener.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback binding is not available in this environment.")
+        listener.listen(1)
+        occupied_port = listener.getsockname()[1]
+
+        assert not _is_port_bindable("2001:db8::1", occupied_port)
+        assert not _is_port_bindable("::1", occupied_port)
+
+    assert _is_port_bindable("2001:db8::1", occupied_port)
+
+
+def test_is_port_bindable_returns_false_on_socket_creation_error():
+    with patch("socket.socket", side_effect=OSError("Address family not supported")):
+        assert not _is_port_bindable("2001:db8::1", 9478)
 
 
 if __name__ == "__main__":

@@ -108,6 +108,30 @@ def is_port_in_use(host, port):
         return sock.connect_ex((host, port)) == 0
 
 
+def _is_port_bindable(host: str, port: int) -> bool:
+    """Check whether a TCP server can bind ``port`` on all interfaces.
+
+    Args:
+        host: Host address used to determine the IP family (IPv4 or IPv6).
+        port: Candidate TCP port number to probe.
+
+    Returns:
+        True if ``port`` can be bound on all interfaces without conflict,
+        False otherwise.
+    """
+    import socket
+    from contextlib import closing
+
+    family = socket.AF_INET6 if is_ipv6(host) else socket.AF_INET
+    bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
+    try:
+        with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
+            sock.bind((bind_host, port))
+    except OSError:
+        return False
+    return True
+
+
 def _wait_service_up(host, port, timeout):
     beg_time = time.time()
 
@@ -131,7 +155,7 @@ def get_random_unused_port(
         port = rng.randint(min_port, max_port)
         if port in exclude_list:
             continue
-        if not is_port_in_use(host, port):
+        if _is_port_bindable(host, port) and not is_port_in_use(host, port):
             return port
     raise RuntimeError(
         f"Get available port between range {min_port} and {max_port} failed."
