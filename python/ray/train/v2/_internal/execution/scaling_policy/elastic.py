@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import Dict, Optional
 
 import ray
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
@@ -30,6 +30,44 @@ def _to_resource_units(amount: float) -> int:
     return round(amount * ray._raylet.RESOURCE_UNIT_SCALING)
 
 
+def _get_free_resources_per_node() -> Optional[Dict[str, Dict[str, float]]]:
+    """Return the resources that are currently unused on each live node, or None if
+    they can't be read."""
+    from ray._private.state import available_resources_per_node
+
+    try:
+        return available_resources_per_node()
+    except Exception:
+        logger.warning(
+            "Failed to get the free resources of the cluster's nodes. "
+            "Deciding on the reserved resources only.",
+            exc_info=True,
+        )
+        return None
+
+
+def _limit_to_free_resources(
+    reserved_resources: ReservedResources,
+    free_resources: Dict[str, Dict[str, float]],
+) -> ReservedResources:
+    """Limit each node's reserved resources to what is unused on that node.
+
+    Ray can report a negative amount of unused resources, for example when tasks
+    that were blocked resume and use more than the node has. Count it as zero, so
+    it doesn't take workers away from other nodes.
+    """
+    return {
+        node_id: {
+            resource: min(
+                amount,
+                max(0.0, free_resources.get(node_id, {}).get(resource, 0.0)),
+            )
+            for resource, amount in resources.items()
+        }
+        for node_id, resources in reserved_resources.items()
+    }
+
+
 class ElasticScalingPolicy(ScalingPolicy):
 
     # Minimum interval in seconds between querying the AutoscalingCoordinator for reserved resources.
@@ -44,6 +82,8 @@ class ElasticScalingPolicy(ScalingPolicy):
         self._latest_insufficient_workers_warning_time = float("-inf")
         self._latest_reserved_resources_query_time = float("-inf")
         self._latest_reserved_resources: Optional[ReservedResources] = None
+        self._latest_free_resources_query_time = float("-inf")
+        self._latest_free_resources: Optional[Dict[str, Dict[str, float]]] = None
 
     def _get_num_workers_for_resource_request(self) -> int:
         return self.scaling_config.max_workers
@@ -176,6 +216,16 @@ class ElasticScalingPolicy(ScalingPolicy):
         if reserved_resources is None:
             return NoopDecision()
 
+        # The AutoscalingCoordinator reserves from the nodes' total resources, so
+        # it counts resources that other actors, tasks or placement groups use.
+        # No worker group of this run is alive here, so what is unused on the
+        # nodes is what the workers can get.
+        free_resources = self._get_free_resources()
+        if free_resources is not None:
+            reserved_resources = _limit_to_free_resources(
+                reserved_resources, free_resources
+            )
+
         num_workers = self._count_possible_workers(reserved_resources)
         min_workers = self._effective_min_workers()
 
@@ -265,6 +315,18 @@ class ElasticScalingPolicy(ScalingPolicy):
     # ---------------------------------------------------
     # Methods for interacting with AutoscalingCoordinator
     # ---------------------------------------------------
+
+    def _get_free_resources(self) -> Optional[Dict[str, Dict[str, float]]]:
+        """Get the unused resources of each node. Return None if they can't be read.
+        Queried at most every GET_RESERVED_RESOURCES_INTERVAL_S."""
+        now = time_monotonic()
+        if (
+            now - self._latest_free_resources_query_time
+            >= self.GET_RESERVED_RESOURCES_INTERVAL_S
+        ):
+            self._latest_free_resources = _get_free_resources_per_node()
+            self._latest_free_resources_query_time = time_monotonic()
+        return self._latest_free_resources
 
     def _get_reserved_resources(self) -> Optional[ReservedResources]:
         """Get reserved resources from AutoscalingCoordinator.
