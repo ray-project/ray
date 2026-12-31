@@ -2,6 +2,7 @@ import os
 import sys
 
 import fsspec
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -87,6 +88,15 @@ def test_read_lerobot_segment_allows_plain_columns(tmp_path):
     assert tables[0].column("task").to_pylist() == ["test_task"] * N_ROWS
 
 
+@pytest.mark.parametrize("n_rows", [0, N_ROWS - 1])
+def test_read_lerobot_segment_rejects_missing_rows(tmp_path, n_rows):
+    shard = tmp_path / "shard.parquet"
+    pq.write_table(pa.table(_shard_columns(n_rows)), shard)
+
+    with pytest.raises(ValueError, match=f"Expected {N_ROWS} rows.* have {n_rows}"):
+        _read_segment(_make_root(tmp_path), shard)
+
+
 @pytest.mark.parametrize("evil_col", ["evil", "task_index"])
 def test_read_lerobot_segment_rejects_pickle_object_columns(tmp_path, evil_col):
     """A tampered data shard must be rejected before anything is unpickled, even
@@ -141,6 +151,26 @@ def test_read_lerobot_segment_allows_pickle_object_columns_with_env_var(
             ValueError,
             "duplicate episode_index",
         ),
+        # The last frame of the first episode is tagged with the second one.
+        (
+            [0, 1, 2, 3],
+            [0, 1, 1, 1],
+            [0, 1],
+            [0, 2],
+            [2, 4],
+            ValueError,
+            r"Frame 1 has episode_index 1, but that episode covers frames \[2, 4\)",
+        ),
+        # The first frame of the second episode is tagged with the first one.
+        (
+            [0, 1, 2, 3],
+            [0, 0, 0, 1],
+            [0, 1],
+            [0, 2],
+            [2, 4],
+            ValueError,
+            r"Frame 2 has episode_index 0, but that episode covers frames \[0, 2\)",
+        ),
     ],
 )
 def test_prepare_delta_segment_rejects_invalid_inputs(
@@ -163,6 +193,37 @@ def test_prepare_delta_segment_rejects_invalid_inputs(
     )
     with pytest.raises(exc_type, match=match):
         _prepare_delta_segment(root, full, ep_slice)
+
+
+@pytest.mark.parametrize(
+    "values,is_valid",
+    [
+        (pa.array([1, 2], pa.int64()), True),
+        (pa.array([1, None], pa.int64()), False),
+        (pa.array([[1, 2], [3, 4]], pa.list_(pa.float32())), True),
+        (pa.array([[1, 2], [3, None]], pa.list_(pa.float32())), False),
+        (pa.array([[1, 2], [3, None]], pa.list_(pa.float32(), 2)), False),
+        (pa.array([[[1]], [[None]]], pa.list_(pa.list_(pa.float32()))), False),
+        # NaN is a value, not a null.
+        (pa.array([[1.0], [float("nan")]], pa.list_(pa.float32())), True),
+        # A null outside of the slice doesn't matter.
+        (pa.array([[None], [1], [2]], pa.list_(pa.float32())).slice(1), True),
+    ],
+)
+def test_prepare_delta_segment_rejects_null_values(tmp_path, values, is_valid):
+    root = _make_root(tmp_path)._replace(delta_steps={"action": [0]})
+    full = pa.table({"index": [0, 1], "episode_index": [0, 0], "action": values})
+    ep_slice = pa.table(
+        {"episode_index": [0], "_global_from_index": [0], "_global_to_index": [2]}
+    )
+    if is_valid:
+        segment = _prepare_delta_segment(root, full, ep_slice)
+        np.testing.assert_array_equal(
+            segment.tabular_base["action"], np.array(values.to_pylist())
+        )
+    else:
+        with pytest.raises(ValueError, match="'action' cannot contain null values"):
+            _prepare_delta_segment(root, full, ep_slice)
 
 
 @pytest.mark.parametrize(

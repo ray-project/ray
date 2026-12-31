@@ -180,7 +180,11 @@ def _nested_list_column_to_numpy(column: pa.Array, name: str) -> np.ndarray:
     to float64), so the produced block matches the schema
     ``_delta_tensor_type`` declares from the same nesting.
 
-    Raises a ValueError if the column is null or ragged.
+    A scalar column is the case with no nesting, and gives ``(n_rows,)``.
+
+    Raises a ValueError if the column is ragged or has a null at any level. NumPy
+    has no null, so a null number would otherwise turn into NaN, and an integer
+    column into floats.
     """
     shape = [len(column)]
     values = column
@@ -205,6 +209,10 @@ def _nested_list_column_to_numpy(column: pa.Array, name: str) -> np.ndarray:
         shape.append(length)
         values = values.flatten()
 
+    if values.null_count:
+        raise ValueError(
+            f"Windowed LeRobot feature {name!r} cannot contain null values."
+        )
     return values.to_numpy(zero_copy_only=False).reshape(shape)
 
 
@@ -900,9 +908,16 @@ def _read_lerobot_segment(
             table = pq.read_table(f, filters=filters)
         pq_tables.append(table)
     full = pa.concat_tables(pq_tables) if pq_tables else None
-    if full is None or full.num_rows == 0:
+    n_rows = full.num_rows if full is not None else 0
+    if n_rows != end - start:
+        raise ValueError(
+            f"Expected {end - start} rows for frames [{start}, {end}) of the "
+            f"LeRobot dataset at {root.root!r}, but its data files have {n_rows}. "
+            f"The data files and the episodes metadata (meta/episodes) are "
+            f"inconsistent."
+        )
+    if n_rows == 0:
         return
-    n_rows = full.num_rows
     camera_keys = root.video_keys + root.image_keys
 
     task_idx_col = full.column("task_index")
@@ -1022,6 +1037,16 @@ def _prepare_delta_segment(
             "violation (get_read_tasks caps parallelism when delta_timestamps "
             "is set)."
         )
+    # A row tagged with the wrong episode would have its window clamped to that
+    # episode's frames.
+    outside = (global_idx < row_from) | (global_idx >= row_to)
+    if outside.any():
+        i = int(outside.argmax())
+        raise ValueError(
+            f"Frame {global_idx[i]} has episode_index {episode_index_col[i]}, but "
+            f"that episode covers frames [{row_from[i]}, {row_to[i]}). The data "
+            f"files and the episodes metadata (meta/episodes) are inconsistent."
+        )
 
     delta_steps = root.delta_steps
     image_set = set(root.image_keys)
@@ -1049,10 +1074,7 @@ def _prepare_delta_segment(
             # Unwrap it so the one validated path below
             # materializes every encoding
             col = col.storage
-        if _is_list_type(col.type):
-            tabular_base[name] = _nested_list_column_to_numpy(col, name)
-        else:
-            tabular_base[name] = col.to_numpy(zero_copy_only=False)
+        tabular_base[name] = _nested_list_column_to_numpy(col, name)
     return _DeltaSegment(
         segment_start=segment_start,
         global_idx=global_idx,
