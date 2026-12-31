@@ -9,7 +9,7 @@ import ray.util.collective as col
 from ray.util.collective.collective_group.torch_gloo_collective_group import (
     TorchGLOOGroup as GLOOGroup,
 )
-from ray.util.collective.types import Backend
+from ray.util.collective.types import Backend, ReduceOp
 
 
 @ray.remote
@@ -43,6 +43,37 @@ class Worker:
 
     def destroy(self, group_name: str):
         col.destroy_collective_group(group_name)
+
+    def send(self, group_name: str, dst_rank: int, value: int):
+        col.send(torch.tensor([value]), dst_rank, group_name)
+
+    def recv(self, group_name: str, src_rank: int) -> int:
+        tensor = torch.tensor([0])
+        col.recv(tensor, src_rank, group_name)
+        return tensor.item()
+
+    def run_complex_ops(self, group_name: str) -> list:
+        rank = col.get_rank(group_name)
+        value = torch.tensor([complex(rank + 1, rank + 2)])
+
+        broadcast = value.clone()
+        col.broadcast(broadcast, 0, group_name)
+        allreduce = value.clone()
+        col.allreduce(allreduce, group_name)
+        reduce = value.clone()
+        col.reduce(reduce, 0, group_name)
+        allgather = [torch.zeros_like(value) for _ in range(2)]
+        col.allgather(allgather, value, group_name)
+        received = value.clone()
+        if rank == 0:
+            col.send(value, 1, group_name)
+        else:
+            col.recv(received, 0, group_name)
+        with pytest.raises(ValueError, match="complex"):
+            col.allreduce(value.clone(), group_name, ReduceOp.MAX)
+
+        results = [broadcast, allreduce, reduce, *allgather, received]
+        return [t.item() for t in results]
 
 
 def test_two_groups_in_one_cluster(ray_start_single_node):
@@ -106,6 +137,31 @@ def test_group_next_to_torch_distributed(ray_start_single_node, tmp_path):
     )
     _init_group([c, a], "group")
     assert _broadcast([c, a], "group") == [10, 10]
+
+
+def test_groups_with_different_rank_order(ray_start_single_node):
+    a, b = Worker.remote(), Worker.remote()
+    _init_group([a, b], "first")
+    _init_group([b, a], "second")
+
+    for name, root, other in [("first", a, b), ("second", b, a)]:
+        assert _broadcast([root, other], name) == [10, 10], name
+
+        refs = [root.send.remote(name, 1, 3), other.recv.remote(name, 0)]
+        assert ray.get(refs, timeout=30) == [None, 3], name
+
+
+def test_complex_tensors(ray_start_single_node):
+    workers = [Worker.remote() for _ in range(2)]
+    _init_group(workers, "group")
+
+    results = ray.get([w.run_complex_ops.remote("group") for w in workers], timeout=30)
+
+    first, second, total = 1 + 2j, 2 + 3j, 3 + 5j
+    assert results == [
+        [first, total, total, first, second, first],
+        [first, total, second, first, second, first],
+    ]
 
 
 def test_failure_when_initializing(shutdown_only):
