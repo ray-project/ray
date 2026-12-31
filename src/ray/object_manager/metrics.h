@@ -174,4 +174,137 @@ inline ray::stats::Gauge GetPushManagerChunksGaugeMetric() {
       /*tag_keys=*/{"Type"});
 }
 
+// Plasma physical page reclamation metrics (low-cardinality labels only).
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimPrimaryBytesGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_primary_bytes",
+      /*description=*/
+      "Primary Plasma arena logical live bytes (L) and backing bytes (P).",
+      /*unit=*/"bytes",
+      /*tag_keys=*/{"Kind"});
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimRatioGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_ratio",
+      /*description=*/
+      "Primary Plasma arena logical-to-backing ratio L/P used by the trimmer.",
+      /*unit=*/"ratio");
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimLedgerPagesGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_ledger_pages",
+      /*description=*/
+      "Number of primary-arena pages in each persistent 2-bit ledger state "
+      "{COMMITTED, CANDIDATE, NEEDS_RECOMMIT, RETRY_PENDING}.",
+      /*unit=*/"pages",
+      /*tag_keys=*/{"State"});
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimLedgerBytesGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_ledger_bytes",
+      /*description=*/"Memory footprint of the fixed 2-bit page-state bitmaps.",
+      /*unit=*/"bytes");
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimInFlightClaimGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_in_flight_claim",
+      /*description=*/
+      "Whether a synchronous MADV_REMOVE range claim is currently active (0 or 1).",
+      /*unit=*/"claims");
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimScanProgressGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_scan_progress",
+      /*description=*/
+      "Trimmer scan and pass telemetry {ScannedPagesTotal, ScannedWordsTotal, "
+      "LastQuantumScannedPages, CursorPage, FullPassesTotal, NoProgressEntriesTotal, "
+      "QuantumsTotal}.",
+      /*unit=*/"count",
+      /*tag_keys=*/{"Metric"});
+}
+
+inline ray::stats::Sum GetPlasmaPhysicalTrimAdvisedBytesSumMetric() {
+  return ray::stats::Sum(
+      /*name=*/"plasma_physical_trim_advised_bytes",
+      /*description=*/
+      "Cumulative bytes successfully advised via MADV_REMOVE (separate from "
+      "observed st_blocks decrease).",
+      /*unit=*/"bytes");
+}
+
+inline ray::stats::Sum GetPlasmaPhysicalTrimObservedReclaimedBytesSumMetric() {
+  return ray::stats::Sum(
+      /*name=*/"plasma_physical_trim_observed_reclaimed_bytes",
+      /*description=*/
+      "Cumulative observed decrease in primary arena st_blocks * 512 across trim "
+      "quantums.",
+      /*unit=*/"bytes");
+}
+
+inline ray::stats::Count GetPlasmaPhysicalTrimRemoveCallsCountMetric() {
+  return ray::stats::Count(
+      /*name=*/"plasma_physical_trim_remove_calls",
+      /*description=*/
+      "Number of MADV_REMOVE syscalls broken down by Outcome and Errno.",
+      /*unit=*/"calls",
+      /*tag_keys=*/{"Outcome", "Errno"});
+}
+
+inline ray::stats::Histogram GetPlasmaPhysicalTrimRemoveDurationMsHistogramMetric() {
+  return ray::stats::Histogram(
+      /*name=*/"plasma_physical_trim_remove_duration_ms",
+      /*description=*/"Duration distribution of individual MADV_REMOVE syscalls.",
+      /*unit=*/"ms",
+      /*boundaries=*/{0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0});
+}
+
+inline ray::stats::Histogram GetPlasmaPhysicalTrimQuantumDurationMsHistogramMetric() {
+  return ray::stats::Histogram(
+      /*name=*/"plasma_physical_trim_quantum_duration_ms",
+      /*description=*/"Wall-clock duration distribution of synchronous trim quantums.",
+      /*unit=*/"ms",
+      /*boundaries=*/{0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 250.0});
+}
+
+inline ray::stats::Gauge GetPlasmaPhysicalTrimMaxDurationMsGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_physical_trim_max_duration_ms",
+      /*description=*/
+      "Maximum observed call/turn duration in milliseconds for {RemoveCall, "
+      "TrimQuantum, AdmissionFallocate}.",
+      /*unit=*/"ms",
+      /*tag_keys=*/{"Op"});
+}
+
+inline ray::stats::Count GetPlasmaPhysicalTrimAdmissionCallsCountMetric() {
+  return ray::stats::Count(
+      /*name=*/"plasma_physical_trim_admission_calls",
+      /*description=*/
+      "Whole-envelope backing admission fallocate calls by Outcome and Errno.",
+      /*unit=*/"calls",
+      /*tag_keys=*/{"Outcome", "Errno"});
+}
+
+inline ray::stats::Sum GetPlasmaPhysicalTrimAdmissionBytesSumMetric() {
+  return ray::stats::Sum(
+      /*name=*/"plasma_physical_trim_admission_bytes",
+      /*description=*/
+      "Cumulative bytes reserved by whole-envelope backing admission fallocate.",
+      /*unit=*/"bytes");
+}
+
+inline ray::stats::Histogram GetPlasmaPhysicalTrimAdmissionDurationMsHistogramMetric() {
+  return ray::stats::Histogram(
+      /*name=*/"plasma_physical_trim_admission_duration_ms",
+      /*description=*/"Duration distribution of backing admission fallocate calls.",
+      /*unit=*/"ms",
+      /*boundaries=*/{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 100.0});
+}
+
 }  // namespace ray
