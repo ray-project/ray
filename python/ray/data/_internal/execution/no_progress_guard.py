@@ -15,6 +15,31 @@ from ray.data._internal.execution.streaming_executor_state import (
 from ray.data.exceptions import ExecutionTimeoutError
 
 
+def check_timeout_setting(name: str, timeout_s: float) -> None:
+    """Reject a timeout of zero, which would fail every execution at once."""
+    if timeout_s == 0:
+        raise ValueError(
+            f"{name} must be positive, or -1 to disable the timeout. Zero would "
+            f"fail every execution as soon as it started. Got: {timeout_s}"
+        )
+
+
+def running_operators_lines(topology: Topology) -> List[str]:
+    """Lines that list the operators still running, for a timeout message."""
+    running = [op for op in topology if not op.has_completed()]
+    if not running:
+        return []
+    lines = ["Operators still running:"]
+    for op in running:
+        metrics = op.metrics
+        lines.append(
+            f"  - {op.name}: {op.num_active_tasks()} active task(s), "
+            f"{metrics.num_tasks_finished} finished, "
+            f"{metrics.num_outputs_taken} outputs taken"
+        )
+    return lines
+
+
 @dataclass(frozen=True)
 class OperatorState:
     """The state the guard checks against to identify hangs.
@@ -50,12 +75,7 @@ class NoProgressGuard:
         *,
         clock: Callable[[], float] = time.monotonic,
     ):
-        if timeout_s == 0:
-            raise ValueError(
-                "execution_no_progress_timeout_s must be positive, or -1 to "
-                "disable the timeout. Zero would fail every execution as "
-                f"soon as it started. Got: {timeout_s}"
-            )
+        check_timeout_setting("execution_no_progress_timeout_s", timeout_s)
 
         self._topology = topology
         self._timeout_s = timeout_s
@@ -114,16 +134,7 @@ class NoProgressGuard:
             f"through any operator's queues in that window."
         ]
 
-        stalled = [op for op in self._topology if not op.has_completed()]
-        if stalled:
-            lines.append("Operators still running:")
-            for op in stalled:
-                metrics = op.metrics
-                lines.append(
-                    f"  - {op.name}: {op.num_active_tasks()} active task(s), "
-                    f"{metrics.num_tasks_finished} finished, "
-                    f"{metrics.num_outputs_taken} outputs taken"
-                )
+        lines.extend(running_operators_lines(self._topology))
 
         lines.append(
             "If this is expected, for example a UDF that is legitimately this "

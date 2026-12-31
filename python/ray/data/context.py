@@ -295,6 +295,8 @@ DEFAULT_EXECUTION_NO_PROGRESS_TIMEOUT_S = env_float(
     "RAY_DATA_EXECUTION_NO_PROGRESS_TIMEOUT_S", 30 * 60
 )
 
+DEFAULT_EXECUTION_TIMEOUT_S = env_float("RAY_DATA_EXECUTION_TIMEOUT_S", -1)
+
 DEFAULT_USE_RAY_TQDM = bool(int(os.environ.get("RAY_TQDM", "1")))
 
 # Globally enable or disable all progress bars.
@@ -981,6 +983,13 @@ class DataContext:
             all-to-all operation.
             Raise this if your workload can wait a long time for cluster capacity.
             Set to -1 to disable.
+        execution_timeout_s: Maximum time in seconds that one execution of a
+            Dataset may run before it fails with `ExecutionTimeoutError`. The
+            clock starts when the execution starts and runs until every operator
+            finishes, including time spent waiting for cluster capacity or for a
+            slow consumer. Each execution of the Dataset starts a new clock. Set
+            to -1 to disable. Defaults to -1, or the
+            ``RAY_DATA_EXECUTION_TIMEOUT_S`` environment variable if set.
         output_backpressure_guard_release_interval_s: Per-operator minimum interval
             in seconds between successive ``OutputBackpressureGuard`` releases. The
             guard exists as a liveness escape hatch: when the resource allocator
@@ -1387,6 +1396,7 @@ class DataContext:
     ] = DEFAULT_OUTPUT_BACKPRESSURE_GUARD_RELEASE_INTERVAL_S
     max_errored_blocks: int = DEFAULT_MAX_ERRORED_BLOCKS
     execution_no_progress_timeout_s: float = DEFAULT_EXECUTION_NO_PROGRESS_TIMEOUT_S
+    execution_timeout_s: float = DEFAULT_EXECUTION_TIMEOUT_S
     log_internal_stack_trace: bool = DEFAULT_LOG_INTERNAL_STACK_TRACE
     raise_original_map_exception: bool = DEFAULT_RAY_DATA_RAISE_ORIGINAL_MAP_EXCEPTION
     print_on_execution_start: bool = True
