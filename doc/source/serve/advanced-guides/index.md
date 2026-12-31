@@ -25,6 +25,7 @@ managing-java-deployments
 deploy-vm
 multi-app-container
 custom-request-router
+decoupled-routing
 deployment-scoped-actors
 multi-node-gpu-troubleshooting
 ```
@@ -47,5 +48,6 @@ Use these advanced guides for more options and configurations:
 - [Experimental Java API](serve-java-api)
 - [Run Applications in Different Containers](serve-container-runtime-env-guide)
 - [Use Custom Algorithm for Request Routing](custom-request-router)
+- [Decoupled Routing Primitives](serve-decoupled-routing)
 - [Use deployment-scoped actors](serve-deployment-scoped-actors)
 - [Troubleshoot multi-node GPU setups for serving LLMs](multi-node-gpu-troubleshooting)
