@@ -243,9 +243,7 @@ ale-py==0.11.2 \
     --hash=sha256:eb70b789ad03a2fe221185a07365f0b740f81ec378de87189a759efeeb4a8f6b \
     --hash=sha256:f12a9ee789c3c851ea60afe91c6273e49b880dca510bae00496b0339c41cda81 \
     --hash=sha256:f7a2082e00fc81b6706daf945bd4c97b69c5542739707638c65ddf65ad74db38
-    # via
-    #   -r release/ray_release/byod/requirements_byod_gpu_3.11.in
-    #   gymnasium
+    # via -r release/ray_release/byod/requirements_byod_gpu_3.11.in
 amqp==5.3.1 \
     --hash=sha256:43b3319e1b4e7d1251833a93d672b4af1e40f3d632d479b98661a95f117880a2 \
     --hash=sha256:cddc00c725449522023bad949f70fff7b48f0b1ade74d170a6f10ab044739432
