@@ -58,3 +58,31 @@ ray_cc_test(
         "//src/ray/object_manager/plasma:plasma_object_store",
     ],
 )
+
+ray_cc_test(
+    name = "page_state_ledger_test",
+    size = "small",
+    srcs = ["page_state_ledger_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/object_manager/plasma:page_state_ledger",
+    ],
+)
+
+ray_cc_test(
+    name = "plasma_allocator_reclaim_test",
+    size = "small",
+    srcs = ["plasma_allocator_reclaim_test.cc"],
+    tags = [
+        "no_windows",
+        "team:core",
+    ],
+    deps = [
+        "//src/ray/common:id",
+        "//src/ray/common:ray_config",
+        "//src/ray/object_manager/plasma:page_state_ledger",
+        "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:plasma_allocator",
+        "//src/ray/object_manager/plasma:plasma_malloc",
+    ],
+)
