@@ -245,13 +245,18 @@ class CapacityQueue:
         try:
             # _fulfill_waiters() accounts for the token before waking this waiter.
             return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if future.done() and not future.cancelled():
+                # The grant was counted, but the caller never received it.
+                self.release(future.result())
+            else:
+                self._waiters = deque(
+                    (f, t) for f, t in self._waiters if f is not future
+                )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             self._total_timeouts += 1
-            self._waiters = deque((f, t) for f, t in self._waiters if f is not future)
             return None
-        except asyncio.CancelledError:
-            self._waiters = deque((f, t) for f, t in self._waiters if f is not future)
-            raise
 
     def release(self, replica_id: str) -> None:
         """Release a capacity token when a request completes.

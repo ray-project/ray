@@ -149,7 +149,7 @@ export RAY_SERVE_SESSION_ID_HEADER_KEY=x-correlation-id
 (capacity-queue-request-router)=
 ## Experimental: Define a centralized capacity queue request router
 
-In the previous examples, the routing decisions are based on the locally visible state of the target replicas from the perspective of the router replica. This view is **eventually consistent** not strongly because the serve controller frequently broadcasts the replica information to the router. Under high concurrency with multiple routers, this information can drift from reality and can cause several routers to simultaneously pick the same replica, causing transient load imbalance or triggering rejections and retries. For some applications this can result in lower throughput. A **centralized** approach avoids this: a single actor tracks per-replica in-flight counts, and every router acquires a *capacity token* before forwarding a request. This way, each token guarantees the target replica has room, eliminating the rejection protocol entirely.
+When routers use local replica information, several routers can pick the same replica before they receive the next update. A centralized queue tracks the number of requests in flight for each replica. Each router acquires a *capacity token* from the queue before forwarding a request. The replica still enforces its concurrency limit if the queue loses track of requests during a restart.
 
 This example demonstrates how we can implement such routing policy. The example has three pieces:
 
@@ -171,9 +171,9 @@ The deployment wires the pieces together: a `DeploymentActorConfig` for the capa
 When the app starts:
 
 1. The Serve controller creates the `CapacityQueue` deployment actor **before** any replicas start. `CapacityQueue` subscribes to replica updates via long poll.
-2. As the controller starts replicas, it sends deployment-target updates. The queue's long-poll callback automatically registers each replica with its `max_ongoing_requests` capacity and unregisters replicas that are removed during scale-down or crash recovery.
-3. The `CapacityQueueRouter` running in each proxy discovers the singleton `CapacityQueue` deployment actor, acquires a token for every incoming request, and routes to the replica identified by the token.
-4. When the request completes, `CapacityQueueRouter.on_request_completed` fires and the token is released back to the queue.
+1. As the controller starts replicas, it sends deployment-target updates. The queue's long-poll callback automatically registers each replica with its `max_ongoing_requests` capacity and unregisters replicas that are removed during scale-down or crash recovery.
+1. Each `CapacityQueueRouter` discovers the shared `CapacityQueue` actor, acquires a token for each routing attempt, and forwards the request to the replica that the token identifies.
+1. The router returns each token to the queue when its call completes or you cancel it. Concurrent calls to a child deployment each hold their own token, even when they share a parent request ID.
 
 Because the queue is a deployment actor, the controller handles its lifecycle automatically — health checks, cleanup on app deletion, and versioning during rolling updates.
 
@@ -183,7 +183,7 @@ The `CapacityQueueRouter` handles failures gracefully:
 
 - **Queue unavailable** — if the queue actor is dead, not yet discovered, or errors, the router retries with exponential backoff and falls back to power-of-two-choices after `MAX_FAULT_RETRIES` consecutive failures. Requests never raise exceptions due to queue issues.
 - **Capacity exhausted** — when all replicas are at capacity, the router backs off and retries until capacity frees up.
-- **Queue restart** — a restarted queue has no knowledge of pre-crash in-flight counts and may temporarily over-provision. This self-heals: replicas reject excess requests, and the router does not release rejected tokens intentionally, ratcheting up `in_flight` on the queue until it matches reality. `token_ttl_s` (if configured) auto-reclaims any remaining leaked tokens.
+- **Queue restart**. A restarted queue loses track of requests that are still running. If a replica rejects a request because it's full, the router holds the token during backoff and returns it before retrying. This works even when you disable token expiration with `token_ttl_s=None`.
 - **Replica death** — the controller sends a long-poll update, the queue unregisters the dead replica, and tokens are only issued for live replicas.
 
 ### Usage

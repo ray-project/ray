@@ -3,6 +3,7 @@ import logging
 import pickle
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Set, Tuple, Union
 
@@ -476,6 +477,8 @@ class ReplicaSelection:
     # Token to be used for replica reservation;
     # Can be None when created via the pick-only path
     _slot_token: Optional[str]
+    # Reserved dispatch constructs a new PendingRequest for the same attempt.
+    _attempt_cleanup: Optional[ExitStack] = field(default=None, repr=False)
     _dispatched: bool = field(
         default=False, init=False
     )  # Tracks if dispatch was called

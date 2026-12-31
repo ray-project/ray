@@ -474,6 +474,31 @@ class TestCapacityQueueEdgeCases:
         assert queue._replicas["replica1"].in_flight == 0
 
     @pytest.mark.asyncio
+    async def test_cancel_after_waiter_granted(self):
+        """The waiter owns the grant only once acquire returns to its caller."""
+        queue = _create_queue(token_ttl_s=None)
+        queue.register_replica("r1", 1)
+        token = await queue.acquire()
+        waiter = asyncio.create_task(queue.acquire())
+        await asyncio.sleep(0)
+        assert queue.get_num_waiters() == 1
+
+        # Hand off the token and cancel before the waiter gets another turn.
+        queue.release(token)
+        waiter.cancel()
+        try:
+            granted = await waiter
+        except asyncio.CancelledError:
+            pass
+        else:
+            # On Python 3.11, wait_for may return the result if it won the race.
+            queue.release(granted)
+
+        stats = queue.get_stats()
+        assert stats.num_waiters == stats.total_in_flight == 0
+        assert stats.total_acquires == stats.total_releases == 2
+
+    @pytest.mark.asyncio
     async def test_cancel_after_token_acquired(self):
         """Cancelling a request after a token was acquired should still allow
         the caller to release the token, preserving capacity."""
@@ -491,7 +516,7 @@ class TestCapacityQueueEdgeCases:
         # Verify capacity is reduced while the token is held.
         assert queue._replicas["replica1"].in_flight == 1
 
-        # Release the token (as the router's on_request_cancelled would do).
+        # Release the token as the router would on cancellation.
         queue.release(r1)
         assert queue._replicas["replica1"].in_flight == 0
         assert queue.get_queue_length() == 2

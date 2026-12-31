@@ -2,6 +2,7 @@ import asyncio
 import sys
 import uuid
 from collections import Counter
+from typing import Optional
 
 import pytest
 
@@ -12,6 +13,7 @@ from ray.serve._private.constants import SERVE_DEPLOYMENT_ACTOR_PREFIX, SERVE_NA
 from ray.serve._private.test_utils import check_running, skip_if_haproxy
 from ray.serve.config import DeploymentActorConfig, RequestRouterConfig
 from ray.serve.context import _get_internal_replica_context
+from ray.serve.exceptions import RequestCancelledError
 from ray.serve.experimental.capacity_queue import (
     CapacityQueue,
 )
@@ -72,12 +74,13 @@ def _deploy_capacity_queue_app(
     return handle
 
 
-def _deploy_blocking_capacity_queue_app(
-    signal_actor_name: str,
+def _blocking_capacity_queue_app(
+    signal,
     num_replicas: int = 2,
     max_ongoing_requests: int = 5,
+    token_ttl_s: Optional[float] = 5,
 ):
-    """Deploy an app whose requests block until a SignalActor is triggered."""
+    """Build an app whose requests block until a SignalActor is triggered."""
 
     @serve.deployment(
         deployment_actors=[
@@ -86,7 +89,7 @@ def _deploy_blocking_capacity_queue_app(
                 actor_class=CapacityQueue,
                 init_kwargs={
                     "acquire_timeout_s": 0.5,
-                    "token_ttl_s": 5,
+                    "token_ttl_s": token_ttl_s,
                 },
                 actor_options={"num_cpus": 0},
             ),
@@ -112,12 +115,10 @@ def _deploy_blocking_capacity_queue_app(
             self.unique_id = context.replica_id.unique_id
 
         async def __call__(self):
-            signal = ray.get_actor(signal_actor_name)
             await signal.wait.remote()
             return self.unique_id
 
-    handle = serve.run(BlockingApp.bind())
-    return handle
+    return BlockingApp.bind()
 
 
 def _find_capacity_queue_handle():
@@ -181,6 +182,72 @@ class TestCapacityQueueRouterBasic:
 
         unique_replicas = set(responses)
         assert len(unique_replicas) == num_replicas
+
+    @pytest.mark.parametrize(
+        "scenario", ["complete", "cancel_one", "cancel_parent", "mixed"]
+    )
+    def test_sibling_handle_calls_release_all_tokens(self, serve_instance, scenario):
+        """Child calls share their parent's internal ID but own separate tokens."""
+        unblock = SignalActor.remote()
+        cancel_one = SignalActor.remote() if scenario == "cancel_one" else None
+        num_calls = 3 if scenario == "mixed" else 2
+
+        @serve.deployment(ray_actor_options={"num_cpus": 0})
+        class Parent:
+            def __init__(self, child):
+                self.child = child
+
+            async def __call__(self, count):
+                children = [self.child.remote() for _ in range(count)]
+                if cancel_one is not None:
+                    await cancel_one.wait.remote()
+                    cancelled = children.pop()
+                    cancelled.cancel()
+                    with pytest.raises(RequestCancelledError):
+                        await cancelled
+                return await asyncio.gather(*children)
+
+        child = _blocking_capacity_queue_app(
+            unblock, num_replicas=1, max_ongoing_requests=num_calls, token_ttl_s=None
+        )
+        handle = serve.run(Parent.bind(child), route_prefix=None)
+        queue = _find_capacity_queue_handle()
+        wait_for_condition(lambda: ray.get(queue.get_stats.remote()).num_replicas == 1)
+
+        def check_tokens(in_flight):
+            stats = ray.get(queue.get_stats.remote())
+            assert stats.total_acquires == num_calls, stats
+            assert stats.total_in_flight == in_flight, stats
+            assert stats.total_releases == stats.total_acquires - in_flight, stats
+            return True
+
+        siblings = handle.remote(2)
+        if scenario == "mixed":
+            single = handle.remote(1)
+        try:
+            # No child may finish until all siblings have entered the same replica.
+            wait_for_condition(
+                lambda: ray.get(unblock.cur_num_waiters.remote()) == num_calls
+            )
+            check_tokens(num_calls)
+            if scenario == "cancel_one":
+                ray.get(cancel_one.send.remote())
+                wait_for_condition(lambda: check_tokens(1))
+            elif scenario == "cancel_parent":
+                siblings.cancel()
+                with pytest.raises(RequestCancelledError):
+                    siblings.result(timeout_s=10)
+                wait_for_condition(lambda: check_tokens(0))
+                return
+        finally:
+            ray.get(unblock.send.remote())
+
+        assert len(siblings.result(timeout_s=10)) == (
+            1 if scenario == "cancel_one" else 2
+        )
+        if scenario == "mixed":
+            assert len(single.result(timeout_s=10)) == 1
+        wait_for_condition(lambda: check_tokens(0))
 
     def test_capacity_queue_stats(self, serve_instance):
         """The capacity queue should track stats correctly.
@@ -517,13 +584,10 @@ class TestCapacityQueueRouterFailures:
         After a queue restart, it bootstraps with full capacity even though
         replicas may have in-flight requests from before the crash.
         """
-        signal_name = f"block_signal_{uuid.uuid4().hex[:8]}"
-        signal = SignalActor.options(name=signal_name).remote()
+        signal = SignalActor.remote()
 
-        handle = _deploy_blocking_capacity_queue_app(
-            signal_actor_name=signal_name,
-            num_replicas=1,
-            max_ongoing_requests=2,
+        handle = serve.run(
+            _blocking_capacity_queue_app(signal, num_replicas=1, max_ongoing_requests=2)
         )
         wait_for_condition(check_running, timeout=30)
 
@@ -579,12 +643,8 @@ class TestCapacityQueueRouterFailures:
            shows in_flight=3, available_tokens=2 for the replica.
         2. Kill the queue — it restarts with in_flight=0, thinking the
            replica has 5 available tokens (stale).
-        3. The router sends requests via the stale queue. Tokens for the
-           3 occupied slots get rejected. Unreleased rejection tokens
-           ratchet in_flight up, teaching the queue the correct state.
-        4. Release the blocking requests — replica frees all 5 slots.
-        5. TTL reaper clears phantom in_flight entries from rejections.
-        6. Assert per-replica convergence: available_tokens == max_capacity.
+        3. Release the blocking requests and send requests via the new queue.
+        4. Verify the new queue converges to full capacity.
         """
         token_ttl_s = 2.0
         max_ongoing = 5
@@ -672,7 +732,7 @@ class TestCapacityQueueRouterFailures:
             assert in_flight == 0
             assert max_cap == max_ongoing
 
-        # Step 3 & 4: Release the blocking requests so the replica frees up.
+        # Step 3: Release the blocking requests so the replica frees up.
         ray.get(signal.send.remote())
         for ref in blocking_refs:
             try:
@@ -685,7 +745,7 @@ class TestCapacityQueueRouterFailures:
         for _ in range(5):
             handle.remote().result(timeout_s=15)
 
-        # Step 5 & 6: Wait for TTL reaper, then verify per-replica convergence.
+        # Step 4: Wait for releases, then verify per-replica convergence.
         # available_tokens (max_capacity - in_flight) must equal max_capacity
         # because the replica has 0 real in-flight after the signal release.
         def _per_replica_converged():
@@ -791,10 +851,7 @@ class TestCapacityQueueRouterFailures:
         ray.kill(signal)
 
     def test_rejection_teaches_cq_after_restart(self, serve_instance):
-        """
-        After a CQ restart, rejected tokens are NOT released back to the
-        CQ, so in_flight stays elevated and the CQ learns the replica is busy.
-        """
+        """A busy replica keeps capacity occupied during rejection backoff."""
         signal_name = f"block_signal_{uuid.uuid4().hex[:8]}"
         signal = SignalActor.options(name=signal_name).remote()
 
@@ -866,12 +923,10 @@ class TestCapacityQueueRouterFailures:
         assert stale_stats.total_in_flight == 0  # Stale: thinks replica is idle
 
         # Step 3: Send a non-blocking request. The stale CQ issues a token,
-        # the replica rejects (full), the router retries. The rejected token
-        # is NOT released, so the CQ's in_flight ratchets up.
+        # the replica rejects (full), and the router retries.
         new_ref = handle.remote(block=False)
 
-        # Step 4: The CQ should have learned — in_flight > 0 because the
-        # rejected token was not released.
+        # Step 4: The queue still sees the busy replica during backoff.
         def _cq_learned():
             stats = ray.get(new_queue.get_stats.remote())
             return stats.total_in_flight > 0

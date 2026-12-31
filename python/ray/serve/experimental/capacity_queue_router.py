@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+from contextlib import ExitStack
+from functools import partial
 from typing import Dict, List, Optional
 
 import ray
@@ -18,7 +20,6 @@ from ray.serve.request_router import (
     LocalityMixin,
     MultiplexMixin,
     PendingRequest,
-    ReplicaResult,
     RequestRouter,
     RunningReplica,
 )
@@ -46,16 +47,6 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         self._capacity_queue = None
         self._capacity_queue_actor_name: Optional[str] = None
         self._capacity_queue_full_name: Optional[str] = None
-
-        # Tokens acquired but not yet accepted by the replica (pending the
-        # rejection protocol handshake). On rejection the token is
-        # intentionally leaked so the CQ's in_flight stays elevated, teaching
-        # it that the replica is busy.
-        self._pending_tokens: Dict[str, str] = {}
-
-        # Tokens whose replica accepted the request. Released when the
-        # request completes or is cancelled.
-        self._acquired_tokens: Dict[str, str] = {}
 
         # Reverse index: unique_id string -> ReplicaID for O(1) lookup.
         # Rebuilt by update_replicas whenever the replica set changes.
@@ -115,14 +106,20 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         super().update_replicas(replicas)
         self._uid_to_replica_id = {rid.unique_id: rid for rid in self._replicas}
 
-    def _safe_release(self, replica_id: str) -> None:
-        """Release a token, handling queue actor death."""
-        if self._capacity_queue is None:
-            return
+    def _safe_release(self, queue, replica_id: str) -> None:
+        """Return a token to the actor that granted it, even after rediscovery."""
         try:
-            self._capacity_queue.release.remote(replica_id)
+            queue.release.remote(replica_id)
         except RayActorError:
-            self._capacity_queue = None
+            if self._capacity_queue is queue:
+                self._capacity_queue = None
+
+    def _release_cancelled_acquire(self, queue, future: asyncio.Future) -> None:
+        """Cancellation can race with a successful grant from the queue."""
+        if not future.cancelled() and future.exception() is None:
+            replica_id = future.result()
+            if replica_id is not None:
+                self._safe_release(queue, replica_id)
 
     async def _choose_replica_for_request(
         self, pending_request: PendingRequest, *, is_retry: bool = False
@@ -138,14 +135,14 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         exponential backoff up to MAX_FAULT_RETRIES times, then falls back to
         power-of-two-choices for this request.
         """
-        internal_request_id = pending_request.metadata.internal_request_id
-
-        # On retry (replica rejected), drop the old pending token WITHOUT
-        # releasing it. The leaked token keeps in_flight elevated on the CQ,
-        # teaching it that the replica is busy. The TTL reaper eventually
-        # reclaims it.
-        if is_retry:
-            self._pending_tokens.pop(internal_request_id, None)
+        context = pending_request.routing_context
+        if is_retry and context.attempt_cleanup is not None:
+            # Keep the busy replica's token during backoff. Transfer ownership
+            # away from the old result callback, which may still be in flight.
+            # Release even on cancellation, without depending on a TTL reaper.
+            with context.attempt_cleanup.pop_all():
+                context.attempt_cleanup = None
+                await self._backoff(0)
 
         # Wait for at least one replica.
         while len(self._replicas) == 0:
@@ -154,8 +151,7 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
 
         fault_attempt = 0
         capacity_depleted_attempt = 0
-        acquired_replica_id = None
-        try:
+        with ExitStack() as token:
             while True:
                 # Too many consecutive faults — fall back to Pow2.
                 if fault_attempt >= self._max_fault_retries:
@@ -171,20 +167,27 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                         continue
 
                 # Acquire a token from the CQ.
+                queue = self._capacity_queue
                 acquire_ref = None
                 try:
-                    acquire_ref = self._capacity_queue.acquire.remote()
+                    acquire_ref = queue.acquire.remote()
                     acquired_replica_id = await acquire_ref
                 except asyncio.CancelledError:
                     if acquire_ref is not None:
-                        ray.cancel(acquire_ref)
+                        # Cancelling the actor task can discard its result after
+                        # the queue has counted the grant. Let acquire finish or
+                        # time out and return any grant on the router loop.
+                        asyncio.wrap_future(acquire_ref.future()).add_done_callback(
+                            partial(self._release_cancelled_acquire, queue)
+                        )
                     raise
                 except RayActorError:
                     logger.warning(
                         "Lost connection to CapacityQueue actor: "
                         f"{self._capacity_queue_full_name}."
                     )
-                    self._capacity_queue = None
+                    if self._capacity_queue is queue:
+                        self._capacity_queue = None
                     await self._backoff(fault_attempt)
                     fault_attempt += 1
                     continue
@@ -207,17 +210,14 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                     capacity_depleted_attempt += 1
                     continue
 
+                token.callback(self._safe_release, queue, acquired_replica_id)
                 # O(1) lookup via reverse index.
                 rid = self._uid_to_replica_id.get(acquired_replica_id)
                 replica = self._replicas.get(rid) if rid is not None else None
                 if replica is not None:
-                    # Store as pending until on_request_routed confirms
-                    # acceptance. If the replica rejects, the token is
-                    # intentionally NOT released.
-                    self._pending_tokens[internal_request_id] = acquired_replica_id
-                    acquired_replica_id = None
-                    fault_attempt = 0
-                    capacity_depleted_attempt = 0
+                    # Siblings share an internal request ID, and retries reuse
+                    # the PendingRequest. Bind cleanup to this acquisition.
+                    context.attempt_cleanup = token.pop_all()
                     return replica
 
                 # Replica not found — release token and wait for replica update.
@@ -229,19 +229,12 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                     f"CapacityQueue returned unknown replica {acquired_replica_id}; "
                     "releasing token and waiting for replica update."
                 )
-                self._safe_release(acquired_replica_id)
-                acquired_replica_id = None
+                token.close()
 
                 # Wait for the router's local replica state to be updated via long polling.
                 # This ensures we don't create a hot loop when the queue is ahead of us.
                 self._replicas_updated_event.clear()
                 await self._replicas_updated_event.wait()
-        except asyncio.CancelledError:
-            # If cancelled after acquiring a token but before storing it in
-            # _pending_tokens, release it to avoid leaking capacity.
-            if acquired_replica_id is not None:
-                self._safe_release(acquired_replica_id)
-            raise
 
     async def choose_replicas(
         self,
@@ -258,46 +251,3 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             candidate_replicas=candidate_replicas,
             pending_request=pending_request,
         )
-
-    def on_request_routed(
-        self,
-        pending_request: PendingRequest,
-        replica_id: ReplicaID,
-        result: Optional[ReplicaResult],
-    ):
-        """Promote a pending token to acquired once the replica accepts.
-
-        Called when the rejection protocol is active and the replica accepts,
-        and for pick-only selections (``result`` is ``None``). On rejection this
-        is NOT called, so the token stays in _pending_tokens and is
-        intentionally leaked on retry to teach the CQ that the replica is busy.
-        """
-        rid = pending_request.metadata.internal_request_id
-        token = self._pending_tokens.pop(rid, None)
-        if token is not None:
-            self._acquired_tokens[rid] = token
-
-    def on_request_completed(
-        self,
-        replica_id: ReplicaID,
-        internal_request_id: str,
-    ):
-        """
-        Release the capacity token when a request completes.
-        """
-        token = self._acquired_tokens.pop(internal_request_id, None)
-        if token is None:
-            token = self._pending_tokens.pop(internal_request_id, None)
-        if token is not None:
-            self._safe_release(token)
-
-    def on_request_cancelled(
-        self,
-        internal_request_id: str,
-    ):
-        """Release the capacity token when a request is cancelled."""
-        token = self._acquired_tokens.pop(internal_request_id, None)
-        if token is None:
-            token = self._pending_tokens.pop(internal_request_id, None)
-        if token is not None:
-            self._safe_release(token)
