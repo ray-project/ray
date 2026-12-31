@@ -342,6 +342,10 @@ class ConsistentHashRouter(RequestRouter):
                                 f"Request ID: {request_metadata.request_id}."
                             )
                             logger.warning(warning_log)
+                except Exception as e:
+                    # Fail the request instead of orphaning it: no other task
+                    # will route it, since it was already popped above.
+                    self._fail_pending_request(pending_request, e)
                 finally:
                     await gen_choose_replicas_with_backoff.aclose()
 

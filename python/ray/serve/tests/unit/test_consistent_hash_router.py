@@ -19,6 +19,7 @@ from ray.serve._private.test_utils import (
     MockTimer,
 )
 from ray.serve._private.utils import generate_request_id
+from ray.serve.exceptions import RayServeException
 from ray.serve.experimental.consistent_hash_router import (
     DEFAULT_NUM_FALLBACK_REPLICAS,
     DEFAULT_NUM_VIRTUAL_NODES,
@@ -579,6 +580,81 @@ async def test_concurrent_same_session_does_not_orphan(router):
     chosen_replicas = {t.result().replica_id for t in done}
     # Affinity preserved: every burst request lands on the same primary.
     assert len(chosen_replicas) == 1
+
+
+@pytest.mark.asyncio
+async def test_choose_replicas_error_fails_request(router, monkeypatch):
+    """An error from ``choose_replicas`` fails that request instead of
+    orphaning it; the next request is still routed."""
+    replicas = [FakeRunningReplica(f"r{i}") for i in range(3)]
+    for r in replicas:
+        r.set_queue_len_response(0)
+    router.update_replicas(replicas)
+
+    error = ValueError("ring lookup failed")
+    original_choose_replicas = router.choose_replicas
+    calls = 0
+
+    async def choose_replicas(candidate_replicas, pending_request=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error
+        return await original_choose_replicas(candidate_replicas, pending_request)
+
+    monkeypatch.setattr(router, "choose_replicas", choose_replicas)
+
+    with pytest.raises(RayServeException) as exc_info:
+        await asyncio.wait_for(
+            router._choose_replica_for_request(_make_request("user_1")), timeout=2
+        )
+    assert exc_info.value.__cause__ is error
+    assert calls == 1
+
+    chosen = await asyncio.wait_for(
+        router._choose_replica_for_request(_make_request("user_1")), timeout=2
+    )
+    assert chosen.replica_id in {r.replica_id for r in replicas}
+
+
+@pytest.mark.asyncio
+async def test_caller_cancel_while_choose_replicas_raises(router, monkeypatch, caplog):
+    """A request its caller cancelled is neither failed nor logged when
+    ``choose_replicas`` then raises. ``ConsistentHashRouter`` doesn't cancel
+    the routing task on caller cancellation, so the error arrives afterward."""
+    replicas = [FakeRunningReplica(f"r{i}") for i in range(3)]
+    for r in replicas:
+        r.set_queue_len_response(0)
+    router.update_replicas(replicas)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_choose_replicas = router.choose_replicas
+    cancelled_request = _make_request("user_1")
+
+    async def choose_replicas(candidate_replicas, pending_request=None):
+        if pending_request is cancelled_request:
+            started.set()
+            await release.wait()
+            raise ValueError("ring lookup failed")
+        return await original_choose_replicas(candidate_replicas, pending_request)
+
+    monkeypatch.setattr(router, "choose_replicas", choose_replicas)
+
+    loop = get_or_create_event_loop()
+    task = loop.create_task(router._choose_replica_for_request(cancelled_request))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+
+    chosen = await asyncio.wait_for(
+        router._choose_replica_for_request(_make_request("user_2")), timeout=2
+    )
+    assert chosen.replica_id in {r.replica_id for r in replicas}
+    assert cancelled_request.future.cancelled()
+    assert "Failing request" not in caplog.text
 
 
 @pytest.mark.asyncio
