@@ -414,20 +414,14 @@ async def test_serve_udf_unknown_errors_propagate(mock_serve_deployment_handle):
             pass
 
 
+@pytest.mark.parametrize("request_timeout_s", [None, 1.0])
 @pytest.mark.asyncio
 async def test_serve_udf_success_with_continue_on_error_includes_none_error(
-    mock_serve_deployment_handle,
+    mock_serve_deployment_handle, request_timeout_s
 ):
-    """Successful rows with should_continue_on_error=True have __inference_error__=None."""
-    mock_response = {"generated_text": "Hello!"}
-
-    def mock_remote_call(*args, **kwargs):
-        async def mock_async_iterator():
-            yield mock_response
-
-        return mock_async_iterator()
-
-    mock_serve_deployment_handle.completions.remote.side_effect = mock_remote_call
+    """A successful response is never cancelled, even when a timeout is set."""
+    response = mock_serve_deployment_handle.completions.remote.return_value
+    response.__anext__.return_value = {"generated_text": "Hello!"}
 
     udf = ServeDeploymentStageUDF(
         data_column="__data",
@@ -436,6 +430,7 @@ async def test_serve_udf_success_with_continue_on_error_includes_none_error(
         app_name="test_app",
         dtype_mapping={"CompletionRequest": CompletionRequest},
         should_continue_on_error=True,
+        request_timeout_s=request_timeout_s,
     )
 
     batch = {
@@ -455,20 +450,14 @@ async def test_serve_udf_success_with_continue_on_error_includes_none_error(
     assert len(results) == 1
     assert results[0]["__inference_error__"] == ""
     assert results[0]["generated_text"] == "Hello!"
+    response.cancel.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_serve_udf_timeout_raises_by_default(mock_serve_deployment_handle):
-    """With a request_timeout_s and default error handling, a slow request raises."""
-
-    def mock_remote_call(*args, **kwargs):
-        async def mock_async_iterator():
-            await asyncio.sleep(10)
-            yield {"generated_text": "too late"}
-
-        return mock_async_iterator()
-
-    mock_serve_deployment_handle.completions.remote.side_effect = mock_remote_call
+    """A timeout cancels the Serve request before propagating the error."""
+    response = mock_serve_deployment_handle.completions.remote.return_value
+    response.__anext__.side_effect = asyncio.Event().wait
 
     udf = ServeDeploymentStageUDF(
         data_column="__data",
@@ -492,22 +481,18 @@ async def test_serve_udf_timeout_raises_by_default(mock_serve_deployment_handle)
     with pytest.raises(TimeoutError, match="timed out after 0.05s"):
         async for _ in udf(batch):
             pass
+    response.cancel.assert_called_once_with()
 
 
+@pytest.mark.parametrize("cancel_error", [None, RuntimeError("cancel failed")])
 @pytest.mark.asyncio
 async def test_serve_udf_timeout_recovers_with_continue_on_error(
-    mock_serve_deployment_handle,
+    mock_serve_deployment_handle, cancel_error
 ):
-    """A timed-out request becomes an error row when should_continue_on_error=True."""
-
-    def mock_remote_call(*args, **kwargs):
-        async def mock_async_iterator():
-            await asyncio.sleep(10)
-            yield {"generated_text": "too late"}
-
-        return mock_async_iterator()
-
-    mock_serve_deployment_handle.completions.remote.side_effect = mock_remote_call
+    """A timeout still produces an error row if cancellation fails."""
+    response = mock_serve_deployment_handle.completions.remote.return_value
+    response.__anext__.side_effect = asyncio.Event().wait
+    response.cancel.side_effect = cancel_error
 
     udf = ServeDeploymentStageUDF(
         data_column="__data",
@@ -536,6 +521,7 @@ async def test_serve_udf_timeout_recovers_with_continue_on_error(
     assert len(results) == 1
     assert "TimeoutError" in results[0]["__inference_error__"]
     assert "request_kwargs" in results[0]
+    response.cancel.assert_called_once_with()
 
 
 if __name__ == "__main__":

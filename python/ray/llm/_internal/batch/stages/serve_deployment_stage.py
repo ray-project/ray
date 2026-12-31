@@ -54,11 +54,10 @@ class ServeDeploymentStageUDF(StatefulStageUDF):
             should_continue_on_error: If True, continue processing when inference
                 fails for a row instead of raising. Failed rows will have
                 '__inference_error__' set to the error message.
-            request_timeout_s: Optional per-request timeout in seconds. When set,
-                a request that does not return within this many seconds raises
-                TimeoutError instead of awaiting indefinitely. TimeoutError is
-                recoverable, so with should_continue_on_error=True the row is
-                emitted as an error row rather than crashing the batch.
+            request_timeout_s: Optional per-request timeout in seconds. On timeout,
+                the stage attempts to cancel the Serve request and raises
+                TimeoutError. With should_continue_on_error=True, the stage
+                emits an error row and continues processing the batch.
         """
         super().__init__(data_column, expected_input_keys)
         self._dtype_mapping = dtype_mapping
@@ -133,6 +132,16 @@ class ServeDeploymentStageUDF(StatefulStageUDF):
                     response_gen.__anext__(), timeout=self.request_timeout_s
                 )
             except asyncio.TimeoutError as e:
+                # wait_for cancels the local wait, but the replica may still be
+                # generating. A failed cancellation must not mask the timeout.
+                try:
+                    response_gen.cancel()
+                except Exception:
+                    logger.warning(
+                        "Failed to cancel timed-out Serve request for '%s'.",
+                        method,
+                        exc_info=True,
+                    )
                 raise TimeoutError(
                     f"Request timed out after {self.request_timeout_s}s waiting "
                     f"for deployment '{method}' to return a response."
