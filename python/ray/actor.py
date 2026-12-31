@@ -1171,7 +1171,9 @@ class ActorMethod:
                 )
 
             rdt_manager = ray._private.worker.global_worker.rdt_manager
-            rdt_manager.queue_or_trigger_out_of_band_tensor_transfer(dst_actor, args)
+            rdt_manager.queue_or_trigger_out_of_band_tensor_transfer(
+                dst_actor, [*args, *kwargs.values()]
+            )
 
             return dst_actor._actor_method_call(
                 self._method_name,

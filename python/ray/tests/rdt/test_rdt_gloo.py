@@ -84,6 +84,16 @@ class ErrorActor:
         time.sleep(100)
 
 
+def test_ref_as_keyword_argument(ray_start_regular):
+    sender, receiver = [GPUTestActor.remote() for _ in range(2)]
+    create_collective_group([sender, receiver], backend="gloo")
+
+    a = sender.echo.remote(torch.tensor([1, 2]))
+    b = sender.echo.remote(torch.tensor([10, 20]))
+    result = ray.get(receiver.add.remote(a, b=b), timeout=30)
+    assert torch.equal(result, torch.tensor([11, 22]))
+
+
 @pytest.mark.parametrize("data_size_bytes", [100])
 def test_gc_rdt_object(ray_start_regular, data_size_bytes):
     """
