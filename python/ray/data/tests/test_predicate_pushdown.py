@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any, List
 
 import lance
@@ -1569,12 +1570,19 @@ class TestPyArrowComputeUDFPushdown:
                 lambda r: r["info"]["age"] > 25,
                 id="struct_field",
             ),
+            pytest.param(
+                pa.table({"ts": [datetime(2024, 1, 1), datetime(2024, 1, 2)]}),
+                lambda: col("ts").dt.assume_timezone("UTC")
+                > datetime(2024, 1, 1, 12, tzinfo=timezone.utc),
+                lambda r: r["ts"] > datetime(2024, 1, 1, 12),
+                id="assume_timezone",
+            ),
         ],
     )
     def test_complex_type_udf_pushdown(
         self, ray_start_regular_shared, tmp_path, table, build_filter, equivalent_fn
     ):
-        """List/struct UDF predicates should be pushed into the Parquet reader."""
+        """List/struct/timestamp UDF predicates should be pushed into the Parquet reader."""
         path = str(tmp_path / "data.parquet")
         pq.write_table(table, path)
 
