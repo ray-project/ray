@@ -1948,9 +1948,12 @@ def read_parquet(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Target number of output blocks. For a small multi-file
-            read that fits in one buffered bin, V2 uses this as a hint for splitting
-            files across tasks. Setting it explicitly disables the minimum block
+        override_num_blocks: Target number of output blocks. V2 uses this hint to
+            split a multi-file read across tasks only if it fits in one buffered
+            bin (512 MiB of estimated decoded data by default). Larger reads may
+            produce fewer tasks than requested.
+
+            Setting this parameter explicitly disables the minimum block
             size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
             and respects the minimum block size. Reads that preserve order or
             shuffle row groups skip this split.
@@ -7145,9 +7148,12 @@ def read_delta(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Target number of output blocks. For a small multi-file
-            read that fits in one buffered bin, V2 uses this as a hint for splitting
-            files across tasks. Setting it explicitly disables the minimum block
+        override_num_blocks: Target number of output blocks. V2 uses this hint to
+            split a multi-file read across tasks only if it fits in one buffered
+            bin (512 MiB of estimated decoded data by default). Larger reads may
+            produce fewer tasks than requested.
+
+            Setting this parameter explicitly disables the minimum block
             size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
             and respects the minimum block size. Reads that preserve order or
             shuffle row groups skip this split.
