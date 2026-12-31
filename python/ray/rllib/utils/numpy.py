@@ -588,7 +588,7 @@ def relu(x: np.ndarray, alpha: float = 0.0) -> np.ndarray:
     Returns:
         The leaky ReLU output for x.
     """
-    return np.maximum(x, x * alpha, x)
+    return np.maximum(x, x * alpha)
 
 
 @PublicAPI
