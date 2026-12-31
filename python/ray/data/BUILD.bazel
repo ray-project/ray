@@ -2591,6 +2591,20 @@ py_test(
 )
 
 py_test(
+    name = "test_lance_v2",
+    size = "medium",
+    srcs = ["tests/datasource/test_lance_v2.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_lerobot",
     size = "medium",
     srcs = ["tests/datasource/test_lerobot.py"],
