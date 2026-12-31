@@ -835,6 +835,17 @@ class BlockAccessor:
         """Return the first ``limit`` rows ordered by ``sort_key``."""
         raise NotImplementedError
 
+    def drop_duplicates(self, subset: Optional[List[str]] = None) -> "Block":
+        """Keep one row per distinct key within this block.
+
+        Args:
+            subset: Column names to compare. If omitted, compare all columns.
+
+        Returns:
+            A block containing one original row per distinct key.
+        """
+        raise NotImplementedError
+
     def sort_and_partition(
         self, boundaries: List[T], sort_key: "SortKey"
     ) -> List["Block"]:

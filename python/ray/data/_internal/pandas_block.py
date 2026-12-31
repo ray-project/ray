@@ -910,6 +910,11 @@ class PandasBlockAccessor(TableBlockAccessor):
         ]
         return self._table.iloc[indices]
 
+    def drop_duplicates(self, subset: Optional[List[str]] = None) -> "pandas.DataFrame":
+        if subset is None and self._table.shape[1] == 0:
+            return self._table.iloc[:1]
+        return self._table.drop_duplicates(subset=subset, keep="first")
+
     def sort_and_partition(
         self, boundaries: List[T], sort_key: "SortKey"
     ) -> List[Block]:

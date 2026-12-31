@@ -52,6 +52,36 @@ def test_top_n_matches_sort_with_nulls_and_mixed_directions(sort_key, limit):
     pd.testing.assert_frame_equal(result, expected)
 
 
+@pytest.mark.parametrize(
+    "subset,expected_positions",
+    [
+        pytest.param(["year", "test"], [0, 2, 3], id="compound_key"),
+        pytest.param(None, [0, 1, 2, 3, 4], id="all_columns"),
+    ],
+)
+def test_drop_duplicates_keeps_first_and_preserves_index(subset, expected_positions):
+    frame = pd.DataFrame(
+        {
+            "year": pd.array([2024, 2024, 2024, None, None, 2024], dtype="Int64"),
+            "test": ["a", "a", "b", "a", "a", "a"],
+            "payload": pd.Categorical(["x", "y", "z", "w", "v", "x"]),
+        },
+        index=pd.Index([7, 7, 2, 9, 9, 3], name="original"),
+    )
+
+    result = BlockAccessor.for_block(frame).drop_duplicates(subset)
+
+    pd.testing.assert_frame_equal(result, frame.iloc[expected_positions])
+
+
+def test_drop_duplicates_zero_column_frame():
+    frame = pd.DataFrame(index=[7, 2])
+
+    result = BlockAccessor.for_block(frame).drop_duplicates()
+
+    pd.testing.assert_frame_equal(result, frame.iloc[:1])
+
+
 def test_top_n_uses_pandas_bounded_selection():
     frame = pd.DataFrame({"key": [4, 1, 3, 2], "value": [40, 10, 30, 20]})
     accessor = PandasBlockAccessor(frame)

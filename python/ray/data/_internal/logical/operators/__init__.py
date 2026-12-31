@@ -3,6 +3,7 @@
 from ray.data._internal.logical.operators.all_to_all_operator import (
     AbstractAllToAll,
     Aggregate,
+    DropDuplicates,
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
@@ -64,6 +65,7 @@ __all__ = [
     "Count",
     "Download",
     "DiskShuffleMap",
+    "DropDuplicates",
     "Filter",
     "FlatMap",
     "FromArrow",

@@ -55,6 +55,36 @@ def test_top_n_matches_sort_with_nulls_and_mixed_directions(sort_key, limit):
     assert accessor.top_n(sort_key, limit).equals(expected)
 
 
+def test_drop_duplicates_chunked_key_with_tensor_payload():
+    from ray.data.extensions import ArrowTensorArray
+
+    table = pa.table(
+        {
+            "key": pa.chunked_array([["b", None, "a"], ["b", None, "c"]]),
+            "row_id": range(6),
+            "tensor": ArrowTensorArray.from_numpy(np.arange(24).reshape(6, 2, 2)),
+        }
+    )
+
+    result = BlockAccessor.for_block(table).drop_duplicates(["key"])
+
+    assert result.equals(table.take([0, 1, 2, 5]))
+
+
+@pytest.mark.parametrize(
+    "table,expected_rows",
+    [
+        pytest.param(pa.schema([("key", pa.int64())]).empty_table(), 0, id="no_rows"),
+        pytest.param(pa.table({"key": [1, 2]}).select([]), 1, id="no_columns"),
+    ],
+)
+def test_drop_duplicates_empty_shapes(table, expected_rows):
+    result = BlockAccessor.for_block(table).drop_duplicates()
+
+    assert result.num_rows == expected_rows
+    assert result.schema == table.schema
+
+
 def test_top_n_uses_arrow_bounded_selection():
     table = pa.table({"key": [4, 1, 3, 2], "value": [40, 10, 30, 20]})
     accessor = ArrowBlockAccessor(table)
