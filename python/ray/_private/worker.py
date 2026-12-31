@@ -3799,7 +3799,7 @@ def remote(
     scheduling_strategy: Union[
         None, Literal["DEFAULT"], Literal["SPREAD"], PlacementGroupSchedulingStrategy
     ] = Undefined,
-    label_selector: Dict[str, str] = Undefined,
+    label_selector: Dict[str, Union[str, List[str]]] = Undefined,
     fallback_strategy: List[Dict[str, Any]] = Undefined,
 ) -> RemoteDecorator:
     ...
@@ -3947,7 +3947,8 @@ def remote(
             - ``resources``: Dict of :ref:`custom resources <custom-resources>`
               mapping resource names to float quantities.
             - ``label_selector``: [Experimental] Labels required for the node
-              this actor can be scheduled on (key-value expressions).
+              this actor can be scheduled on (key-value expressions). A value
+              can be a list of expressions that a node must all match.
             - ``fallback_strategy``: [Experimental] Soft scheduling constraints
               expressed as a list of decorator-option dicts. Currently only
               ``label_selector`` is supported.

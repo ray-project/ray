@@ -8,6 +8,7 @@ from typing import ContextManager, Dict, Optional, Union
 import pytest
 
 from ray._private.label_utils import (
+    join_label_selector_expressions,
     parse_node_labels_from_yaml_file,
     parse_node_labels_json,
     parse_node_labels_string,
@@ -19,6 +20,7 @@ from ray._private.label_utils import (
     validate_node_label_syntax,
     validate_node_labels,
 )
+from ray._raylet import node_labels_match_selector
 
 
 @pytest.mark.parametrize(
@@ -239,6 +241,12 @@ def test_validate_label_value(value, should_raise, expected_message):
         (None, None),  # Valid: No input provided
         ({"region": "us-west4"}, None),  # Valid label key and value
         ({"ray.io/accelerator-type": "A100"}, None),  # Valid label key and value
+        ({"zone": ["in(a,b)", "!b"]}, None),  # Valid list of expressions on one key
+        ({"zone": ["exists()", "!in(a,b)"]}, None),  # Valid exists with not in
+        ({"zone": "in(a,b),!b"}, "Invalid label selector value"),  # Needs a list
+        ({"zone": []}, "must hold one or more strings"),  # Invalid empty list
+        ({"zone": ["in(a,b)", 1]}, "must hold one or more strings"),  # Invalid item
+        ({"zone": ["in(a,b)", "in()"]}, "Invalid label selector value"),
         ({"": "valid-value"}, "Invalid label key name"),  # Invalid label key (empty)
         (
             {"!-invalidkey": "valid-value"},
@@ -273,6 +281,17 @@ def test_validate_label_selector(label_selector, expected_error):
         ("in(H100, TPU!GPU)", "Invalid label selector value"),
         ("!!!in(H100, TPU)", "Invalid label selector value"),
         ("a" * 64, "Invalid label selector value"),
+        ("in(a,b),!b", "Invalid label selector value"),
+        ("exists(),!in(a,b)", "Invalid label selector value"),
+        ("exists()", None),
+        ("!exists()", None),
+        ("exists", None),
+        ("exists(a)", "Invalid label selector value"),
+        ("!!exists()", "Invalid label selector value"),
+        ("in(exists())", "Invalid label selector value"),
+        ("(a,b)", "Invalid label selector value"),
+        ("!(a,b)", "Invalid label selector value"),
+        ("!!in(a,b)", "Invalid label selector value"),
     ],
     ids=[
         "spot",
@@ -287,6 +306,17 @@ def test_validate_label_selector(label_selector, expected_error):
         "invalid-noteq",
         "triple-noteq",
         "too-long",
+        "two-expressions",
+        "exists-and-not-in",
+        "exists",
+        "not-exists",
+        "plain-value-named-exists",
+        "exists-with-value",
+        "double-not-exists",
+        "exists-inside-in",
+        "list-without-operator",
+        "negated-list-without-operator",
+        "double-not-in",
     ],
 )
 def test_validate_label_selector_value(selector, expected_error):
@@ -295,6 +325,36 @@ def test_validate_label_selector_value(selector, expected_error):
         assert expected_error in error_msg
     else:
         assert error_msg is None
+
+
+def test_join_label_selector_expressions():
+    assert join_label_selector_expressions(
+        {"zone": ["in(a,b)", "!b"], "region": "us-west4"}
+    ) == {"zone": "in(a,b),!b", "region": "us-west4"}
+
+
+@pytest.mark.parametrize(
+    "node_labels, selector, expected",
+    [
+        ({"zone": "a"}, {"zone": ["in(a,b)", "!b"]}, True),
+        ({"zone": "b"}, {"zone": ["in(a,b)", "!b"]}, False),
+        ({"zone": "c"}, {"zone": ["in(a,b)", "!b"]}, False),
+        ({"zone": "b"}, {"zone": ["exists()", "!in(a)"]}, True),
+        ({"zone": "a"}, {"zone": ["exists()", "!in(a)"]}, False),
+        ({}, {"zone": ["exists()", "!in(a)"]}, False),
+        ({}, {"zone": "!exists()"}, True),
+        ({"zone": "a"}, {"zone": "!exists()"}, False),
+        ({"zone": "d"}, {"zone": "in(c, d)"}, True),
+        ({"zone": "d"}, {"zone": "!in(c, d)"}, False),
+    ],
+)
+def test_node_labels_match_selector(node_labels, selector, expected):
+    assert node_labels_match_selector(node_labels, selector) is expected
+
+
+def test_node_labels_match_selector_rejects_empty_in():
+    with pytest.raises(ValueError, match="No values provided"):
+        node_labels_match_selector({"zone": "a"}, {"zone": ["in(a,b)", "in()"]})
 
 
 def test_validate_node_labels():

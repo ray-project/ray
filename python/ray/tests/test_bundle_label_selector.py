@@ -32,6 +32,25 @@ def test_bundle_label_selector_with_repeated_labels(ray_start_cluster):
     placement_group_assert_no_leak([pg])
 
 
+def test_bundle_label_selector_list_of_expressions(ray_start_cluster):
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=4, labels={"zone": "a"})
+    node = cluster.add_node(num_cpus=4, labels={"zone": "b"})
+    cluster.add_node(num_cpus=4)
+    ray.init(address=cluster.address)
+
+    pg = placement_group(
+        bundles=[{"CPU": 1}],
+        bundle_label_selector=[{"zone": ["exists()", "!in(a)"]}],
+    )
+    ray.get(pg.ready(), timeout=10)
+
+    bundles_to_node_id = placement_group_table()[pg.id.hex()]["bundles_to_node_id"]
+    assert bundles_to_node_id[0] == node.node_id
+
+    placement_group_assert_no_leak([pg])
+
+
 def test_unschedulable_bundle_label_selector(ray_start_cluster):
     cluster = ray_start_cluster
     cluster.add_node(num_cpus=1, labels={"ray.io/accelerator-type": "A100"})
