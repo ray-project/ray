@@ -821,6 +821,13 @@ class DeploymentResponseGenerator(_DeploymentResponseBase[R]):
         return replica_result.to_object_ref_gen()
 
 
+def _mark_exception_retrieved(future: asyncio.Future) -> None:
+    # A wait that timed out leaves its future behind. Callers get the
+    # broadcast's error from a retry, so don't log it as never retrieved.
+    if not future.cancelled():
+        future.exception()
+
+
 @PublicAPI(stability="alpha")
 class DeploymentBroadcastResponse:
     """Wraps the results of a broadcast call to all replicas of a deployment.
@@ -878,7 +885,9 @@ class DeploymentBroadcastResponse:
         if self._loop is not None:
             # Schedule on the router's loop even when it's this loop, so that
             # `results()` waits on the same future.
-            return asyncio.wrap_future(self._ensure_scheduled())
+            future = asyncio.wrap_future(self._ensure_scheduled())
+            future.add_done_callback(_mark_exception_retrieved)
+            return future
         # Local testing mode: run the coroutine as a task on this loop.
         task = self._scheduled_task
         if (
@@ -890,6 +899,7 @@ class DeploymentBroadcastResponse:
             task = None
         if task is None:
             task = self._scheduled_task = asyncio.ensure_future(self._await_coro())
+            task.add_done_callback(_mark_exception_retrieved)
         return task
 
     async def _await_coro(self) -> List[ReplicaResult]:
