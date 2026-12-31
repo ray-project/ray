@@ -53,6 +53,9 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
     Returns lines in batches of up to 10 lines or 20000 characters,
     whichever comes first. If it's a chunk of 20000 characters, then
     the last line that is yielded could be an incomplete line.
+    A single line longer than that is yielded in pieces of at most
+    MAX_CHUNK_CHAR_LENGTH characters, so that one long line cannot
+    become one oversized message downstream.
     New line characters are kept in the line string.
 
     Returns None until the file exists or if no new line has been written.
@@ -90,7 +93,7 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
                 chunk_char_count = 0
 
             # Read next line
-            curr_line = f.readline()
+            curr_line = f.readline(MAX_CHUNK_CHAR_LENGTH)
 
             # `readline` will return
             #   - '' for EOF
