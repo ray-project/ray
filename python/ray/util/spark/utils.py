@@ -9,6 +9,8 @@ import threading
 import time
 
 from ray._common.network_utils import is_ipv6
+from ray._common.utils import get_system_memory
+from ray._private.utils import get_num_cpus
 
 _logger = logging.getLogger("ray.util.spark.utils")
 
@@ -177,11 +179,9 @@ def get_max_num_concurrent_tasks(spark_context, resource_profile):
 
 
 def _get_spark_worker_total_physical_memory():
-    import psutil
-
     if RAY_ON_SPARK_WORKER_PHYSICAL_MEMORY_BYTES in os.environ:
         return int(os.environ[RAY_ON_SPARK_WORKER_PHYSICAL_MEMORY_BYTES])
-    return psutil.virtual_memory().total
+    return get_system_memory()
 
 
 def _get_spark_worker_total_shared_memory():
@@ -203,14 +203,12 @@ _RAY_ON_SPARK_NODE_MEMORY_BUFFER_OFFSET = 0.8
 def calc_mem_ray_head_node(configured_heap_memory_bytes, configured_object_store_bytes):
     import shutil
 
-    import psutil
-
     if RAY_ON_SPARK_DRIVER_PHYSICAL_MEMORY_BYTES in os.environ:
         available_physical_mem = int(
             os.environ[RAY_ON_SPARK_DRIVER_PHYSICAL_MEMORY_BYTES]
         )
     else:
-        available_physical_mem = psutil.virtual_memory().total
+        available_physical_mem = get_system_memory()
 
     available_physical_mem = (
         available_physical_mem * _RAY_ON_SPARK_NODE_MEMORY_BUFFER_OFFSET
@@ -340,8 +338,6 @@ RAY_ON_SPARK_DRIVER_SHARED_MEMORY_BYTES = "RAY_ON_SPARK_DRIVER_SHARED_MEMORY_BYT
 
 
 def _get_cpu_cores():
-    import multiprocessing
-
     if RAY_ON_SPARK_WORKER_CPU_CORES in os.environ:
         # In some cases, spark standalone cluster might configure virtual cpu cores
         # for spark worker that different with number of physical cpu cores,
@@ -350,7 +346,9 @@ def _get_cpu_cores():
         # `RAY_ON_SPARK_WORKER_CPU_CORES` for user.
         return int(os.environ[RAY_ON_SPARK_WORKER_CPU_CORES])
 
-    return multiprocessing.cpu_count()
+    # `RAY_ON_SPARK_WORKER_CPU_CORES` is the override here, so skip the warning
+    # that suggests Ray's own override.
+    return get_num_cpus(override_docker_cpu_warning=True)
 
 
 def _get_num_physical_gpus():

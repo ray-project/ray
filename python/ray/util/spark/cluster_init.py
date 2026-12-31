@@ -851,20 +851,23 @@ def _setup_ray_cluster_internal(
         )
 
     spark = get_spark_session()
+    spark_conf = spark.sparkContext.getConf()
 
     spark_master = spark.sparkContext.master
 
     is_spark_local_mode = spark_master == "local" or spark_master.startswith("local[")
+    is_yarn_or_k8s = spark_master == "yarn" or spark_master.startswith("k8s://")
 
     if not (
         spark_master.startswith("spark://")
         or spark_master.startswith("local-cluster[")
-        or spark_master == "yarn"
+        or is_yarn_or_k8s
         or is_spark_local_mode
     ):
         raise RuntimeError(
             "Ray on Spark only supports spark cluster in standalone mode, "
-            "local-cluster mode, spark on yarn mode or spark local mode."
+            "local-cluster mode, spark on yarn mode, spark on kubernetes mode or "
+            f"spark local mode, but the spark master is '{spark_master}'."
         )
 
     if is_spark_local_mode:
@@ -877,10 +880,19 @@ def _setup_ray_cluster_internal(
     else:
         import pyspark
 
-        if Version(pyspark.__version__).release >= (3, 4, 0):
-            support_stage_scheduling = True
+        spark_version = Version(pyspark.__version__).release
+        if is_yarn_or_k8s:
+            # Spark runs a resource profile that has only task resources on YARN
+            # and Kubernetes from 4.0, and before that only with dynamic allocation.
+            dynamic_allocation = (
+                spark_conf.get("spark.dynamicAllocation.enabled", "false").lower()
+                == "true"
+            )
+            support_stage_scheduling = spark_version >= (4, 0, 0) or (
+                spark_version >= (3, 4, 0) and dynamic_allocation
+            )
         else:
-            support_stage_scheduling = False
+            support_stage_scheduling = spark_version >= (3, 4, 0)
 
     if "num_cpus_per_node" in kwargs:
         if num_cpus_worker_node is not None:
@@ -924,14 +936,14 @@ def _setup_ray_cluster_internal(
 
     # Environment configurations within the Spark Session that dictate how many cpus
     # and gpus to use for each submitted spark task.
-    num_spark_task_cpus = int(spark.sparkContext.getConf().get("spark.task.cpus", "1"))
+    num_spark_task_cpus = int(spark_conf.get("spark.task.cpus", "1"))
 
     if num_cpus_worker_node is not None and num_cpus_worker_node <= 0:
         raise ValueError("Argument `num_cpus_worker_node` value must be > 0.")
 
     # note: spark.task.resource.gpu.amount config might be fractional value like 0.5
     default_num_spark_task_gpus = float(
-        spark.sparkContext.getConf().get("spark.task.resource.gpu.amount", "0")
+        spark_conf.get("spark.task.resource.gpu.amount", "0")
     )
     rounded_num_spark_task_gpus = int(default_num_spark_task_gpus)
     if default_num_spark_task_gpus > 0:
@@ -994,17 +1006,29 @@ def _setup_ray_cluster_internal(
                 "per-Ray worker node will be assigned with number of "
                 f"'spark.task.cpus' (equals to {num_spark_task_cpus}) cpu cores "
                 "and rounded down number of 'spark.task.resource.gpu.amount' "
-                f"(equals to {rounded_num_spark_task_gpus}) GPUs. To enable spark "
-                f"stage scheduling, you need to upgrade spark to 3.4 version or use "
-                "Databricks Runtime 12.x, and you cannot use spark local mode."
+                f"(equals to {rounded_num_spark_task_gpus}) GPUs. Spark stage "
+                "scheduling needs spark >= 3.4 on a standalone cluster, spark >= 4.0 "
+                "(or spark >= 3.4 with dynamic allocation enabled) on yarn or "
+                "kubernetes, or Databricks Runtime 12.x, and spark local mode doesn't "
+                "support it."
             )
     elif num_cpus_worker_node is None and num_gpus_worker_node is None:
         if support_stage_scheduling:
-            # Make one Ray worker node using maximum CPU / GPU resources
-            # of the whole spark worker node, this is the optimal
-            # configuration.
-            num_cpus_worker_node = num_cpus_spark_worker
-            num_gpus_worker_node = num_gpus_spark_worker
+            # Make one Ray worker node use all CPUs and GPUs of one spark executor.
+            # A standalone executor takes the whole spark worker node unless
+            # these configs size it. On yarn and kubernetes they always size it,
+            # and spark's defaults are 1 CPU and no GPU.
+            # SparkConf.get takes only string defaults.
+            executor_cores = spark_conf.get(
+                "spark.executor.cores",
+                "1" if is_yarn_or_k8s else str(num_cpus_spark_worker),
+            )
+            executor_gpus = spark_conf.get(
+                "spark.executor.resource.gpu.amount",
+                "0" if is_yarn_or_k8s else str(num_gpus_spark_worker),
+            )
+            num_cpus_worker_node = min(num_cpus_spark_worker, int(executor_cores))
+            num_gpus_worker_node = min(num_gpus_spark_worker, int(executor_gpus))
             using_stage_scheduling = True
             res_profile = _create_resource_profile(
                 num_cpus_worker_node, num_gpus_worker_node
@@ -1112,11 +1136,12 @@ def _setup_ray_cluster_internal(
             "a ray cluster. Based on the total cpu resources available and the "
             "configured task sizing, each ray worker node would start with "
             f"{num_cpus_worker_node} CPU cores. This is less than the recommended "
-            "value of `4` CPUs per worker. On spark version >= 3.4 or Databricks "
-            "Runtime 12.x, you can set the argument `num_cpus_worker_node` to "
-            "a value >= 4 to address it, otherwise you need to increase the spark "
-            "application configuration 'spark.task.cpus' to a minimum of `4` to "
-            "address it."
+            "value of `4` CPUs per worker. If spark stage scheduling is supported "
+            "(see the `num_cpus_worker_node` argument), you can set "
+            "`num_cpus_worker_node` to a value >= 4 and give each spark executor "
+            "at least that many cores to address it, otherwise you need to "
+            "increase the spark application configuration 'spark.task.cpus' to a "
+            "minimum of `4` to address it."
         )
 
     if ray_worker_node_heap_mem_bytes < 10 * 1024 * 1024 * 1024:
@@ -1283,11 +1308,17 @@ def setup_ray_cluster(
             and Ray cluster is launched with fixed number "max_worker_nodes" of
             Ray worker nodes, otherwise autoscaling is enabled.
         num_cpus_worker_node: Number of cpus available to per-ray worker node, if not
-            provided, if spark stage scheduling is supported, 'num_cpus_head_node'
-            value equals to number of cpu cores per spark worker node, otherwise
+            provided, if spark stage scheduling is supported, 'num_cpus_worker_node'
+            value equals to number of cpu cores per spark executor, otherwise
             it uses spark application configuration 'spark.task.cpus' instead.
-            **Limitation** Only spark version >= 3.4 or Databricks Runtime 12.x
-            supports setting this argument.
+            A spark executor has the cpu cores of its spark worker node, or of
+            its container if the container limits them, unless
+            'spark.executor.cores' sets fewer. On spark on yarn or kubernetes,
+            'spark.executor.cores' defaults to 1.
+            **Limitation** Setting this argument needs spark stage scheduling:
+            spark version >= 3.4 on a standalone cluster, spark version >= 4.0
+            (or >= 3.4 with dynamic allocation enabled) on yarn or kubernetes, or
+            Databricks Runtime 12.x.
         num_cpus_head_node: Number of cpus available to Ray head node, if not provide,
             if it is global mode Ray cluster, use number of cpu cores in spark driver
             node, otherwise use 0 instead.
@@ -1295,13 +1326,16 @@ def setup_ray_cluster(
             scheduled to Ray head node.
         num_gpus_worker_node: Number of gpus available to per-ray worker node, if not
             provided, if spark stage scheduling is supported, 'num_gpus_worker_node'
-            value equals to number of GPUs per spark worker node, otherwise
+            value equals to number of GPUs per spark executor, otherwise
             it uses rounded down value of spark application configuration
             'spark.task.resource.gpu.amount' instead.
+            A spark executor has the GPUs of its spark worker node, unless
+            'spark.executor.resource.gpu.amount' sets fewer. On spark on yarn or
+            kubernetes, it defaults to 0.
             This argument is only available on spark cluster that is configured with
             'gpu' resources.
-            **Limitation** Only spark version >= 3.4 or Databricks Runtime 12.x
-            supports setting this argument.
+            **Limitation** Setting this argument needs spark stage scheduling,
+            see `num_cpus_worker_node`.
         num_gpus_head_node: Number of gpus available to Ray head node, if not provide,
             if it is global mode Ray cluster, use number of GPUs in spark driver node,
             otherwise use 0 instead.
@@ -1318,10 +1352,14 @@ def setup_ray_cluster(
             "dev_shm_available_size * 0.8 / num_tasks_per_spark_worker".
             The default value equals to
             "0.3 * spark_worker_physical_memory * 0.8 / num_tasks_per_spark_worker".
+            If the spark worker node runs in a container with a memory limit,
+            "spark_worker_physical_memory" is that limit.
         object_store_memory_head_node: Object store memory available to Ray head
             node, but it is capped by "dev_shm_available_size * 0.8".
             The default value equals to
             "0.3 * spark_driver_physical_memory * 0.8".
+            If the spark driver runs in a container with a memory limit,
+            "spark_driver_physical_memory" is that limit.
         head_node_options: A dict representing Ray head node extra options, these
             options will be passed to `ray start` script. Note you need to convert
             `ray start` options key from `--foo-bar` format to `foo_bar` format.
