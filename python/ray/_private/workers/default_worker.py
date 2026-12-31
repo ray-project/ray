@@ -214,6 +214,10 @@ def initialize_default_worker(argv=None):
     else:
         raise ValueError("Unknown worker type: " + args.worker_type)
 
+    # Workers are spawned by the raylet and do not run ray.init(), which
+    # raises the driver's limit.
+    ray._private.utils.raise_nofile_soft_limit()
+
     # Try installing uvloop as default event-loop implementation
     # for asyncio
     try_install_uvloop()

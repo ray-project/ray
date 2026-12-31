@@ -79,6 +79,34 @@ PLACEMENT_GROUP_INDEXED_BUNDLED_RESOURCE_PATTERN = re.compile(
 PLACEMENT_GROUP_WILDCARD_RESOURCE_PATTERN = re.compile(r"(.+)_group_([0-9a-zA-Z]+)")
 
 
+def raise_nofile_soft_limit() -> Optional[int]:
+    """Raise the soft RLIMIT_NOFILE toward the hard limit, capped at 65536.
+
+    The default soft limit is too low for Ray
+    (https://github.com/ray-project/ray/issues/11239).
+
+    Returns:
+        The soft limit after the attempt, or None where the resource module
+        is unavailable (Windows).
+    """
+    try:
+        import resource
+    except ImportError:
+        logger.debug("Could not import resource module (on Windows)")
+        return None
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < hard:
+        # https://github.com/ray-project/ray/issues/12059
+        soft = max(soft, min(hard, 65536))
+        logger.debug(f"Automatically increasing RLIMIT_NOFILE to {soft}")
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        except ValueError:
+            logger.debug("Failed to raise limit.")
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
 def write_ray_address(ray_address: str, temp_dir: Optional[str] = None):
     address_file = get_ray_address_file(temp_dir)
     if os.path.exists(address_file):

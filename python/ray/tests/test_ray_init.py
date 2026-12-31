@@ -201,6 +201,32 @@ def test_auto_init_non_client(call_ray_start):
         assert not isinstance(res, ClientObjectRef)
 
 
+@pytest.fixture
+def low_nofile_soft_limit():
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard <= 1024:
+        pytest.skip(f"hard RLIMIT_NOFILE {hard} leaves no room to raise")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+    yield hard
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_worker_raises_nofile_soft_limit(low_nofile_soft_limit, call_ray_start):
+    """Workers of a `ray start` cluster raise the soft limit they inherit."""
+    import resource
+
+    hard = low_nofile_soft_limit
+    ray.init(address=call_ray_start)
+
+    @ray.remote
+    def get_nofile_limits():
+        return resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    expected_soft = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+    assert ray.get(get_nofile_limits.remote()) == (expected_soft, hard)
+
+
 @pytest.mark.parametrize(
     "call_ray_start",
     ["ray start --head --ray-client-server-port 25036 --port 0"],
