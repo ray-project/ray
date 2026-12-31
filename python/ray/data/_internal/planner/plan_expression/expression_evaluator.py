@@ -211,7 +211,7 @@ def _pa_floor_divide(left: Any, right: Any, types: Optional[_Types] = None) -> A
     ``pc.divide`` truncates toward zero for integers, so ``pc.floor`` of that
     result rounds ``-7 // 2`` to ``-3`` instead of ``-4``. For two integer
     operands, subtract one whenever the division was inexact and the operands
-    have opposite signs. Division by zero still raises, as ``pc.divide`` does.
+    have opposite signs. Division by zero and overflow raise.
 
     ``pc.Expression`` operands have no type until they are bound to a schema.
     Without ``types`` the integer check can't be made, so they are divided in
@@ -223,8 +223,10 @@ def _pa_floor_divide(left: Any, right: Any, types: Optional[_Types] = None) -> A
         isinstance(left, pc.Expression) or isinstance(right, pc.Expression)
     ):
         return pc.floor(pc.divide(_as_float64(left), _as_float64(right)))
-    quotient = pc.divide(left, right)
     if _are_integers(left, right, types):
+        # Checked, so the smallest integer divided by -1 raises instead of
+        # wrapping to 0.
+        quotient = pc.divide_checked(left, right)
         left_arrow, right_arrow = _to_arrow(left), _to_arrow(right)
         remainder = pc.subtract(left_arrow, pc.multiply(quotient, right_arrow))
         # Both sides are null on the same rows, so this equals ``pc.and_``,
@@ -236,8 +238,10 @@ def _pa_floor_divide(left: Any, right: Any, types: Optional[_Types] = None) -> A
         # The quotient is at least as wide as the left side, so subtracting
         # in the left side's type doesn't change its type.
         adjust_type = quotient.type if types is None else types[0]
-        quotient = pc.subtract(quotient, needs_adjust.cast(adjust_type))
-    return pc.floor(quotient)
+        # Don't ``pc.floor`` the integer result: that casts it to float64, which
+        # raises for integers above 2**53.
+        return pc.subtract(quotient, needs_adjust.cast(adjust_type))
+    return pc.floor(pc.divide(left, right))
 
 
 def _pa_mod(left: Any, right: Any, types: Optional[_Types] = None) -> Any:

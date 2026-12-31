@@ -54,9 +54,8 @@ def test_cast_expression_basic(
 def test_cast_expression_usecase(
     ray_start_regular_shared, target_max_block_size_infinite_or_default
 ):
-    """Test the user use case: converting float result from modulo to int64."""
+    """Test the user use case: casting the result of modulo to int64."""
     ds = ray.data.range(10)
-    # The modulo operation returns float, cast it to int64
     ds = ds.with_column("part", (col("id") % 2).cast(DataType.int64()))
     actual = ds.take_all()
     expected_rows = [{"id": i, "part": i % 2} for i in range(10)]

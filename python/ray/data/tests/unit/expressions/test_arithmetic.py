@@ -453,6 +453,44 @@ class TestBasicArithmetic:
         assert floordiv == [n // m for n, m in pairs]
         assert mod == [n % m for n, m in pairs]
 
+    @pytest.mark.parametrize("symbol", ["//", "%"])
+    @pytest.mark.parametrize("divisor", [1, 10, -10])
+    def test_arrow_floordiv_mod_keep_integers_beyond_float64(self, symbol, divisor):
+        """Integers above 2**53 have no exact float64, so ``//`` and ``%`` on
+        integers must not go through one."""
+        import pyarrow.dataset as pa_ds
+
+        values = [2**63 - 1, -(2**63) + 1, 2**53 + 1, 7, None]
+        table = pa.table({"n": pa.array(values, pa.int64())})
+        operation = _ALL_OPERATORS[symbol]
+        expr = operation(col("n"), divisor)
+        expected = [None if n is None else operation(n, divisor) for n in values]
+
+        pushed = pa_ds.dataset(table).to_table(
+            columns={"result": expr.to_pyarrow(table.schema)}
+        )["result"]
+        for result in (eval_expr(expr, table), pushed):
+            assert result.type == pa.int64()
+            assert result.to_pylist() == expected
+
+    @pytest.mark.parametrize("symbol", ["//", "%"])
+    @pytest.mark.parametrize("type_", [pa.int8(), pa.int64()], ids=str)
+    def test_arrow_floordiv_mod_raise_on_overflow(self, symbol, type_):
+        """The smallest integer divided by -1 doesn't fit its type, so it raises
+        instead of returning a wrong value."""
+        import pyarrow.dataset as pa_ds
+
+        smallest = -(2 ** (type_.bit_width - 1))
+        table = pa.table({"n": pa.array([smallest], type_), "m": pa.array([-1], type_)})
+        expr = _ALL_OPERATORS[symbol](col("n"), col("m"))
+
+        with pytest.raises(pa.ArrowInvalid, match="overflow"):
+            eval_expr(expr, table)
+        with pytest.raises(pa.ArrowInvalid, match="overflow"):
+            pa_ds.dataset(table).to_table(
+                columns={"result": expr.to_pyarrow(table.schema)}
+            )
+
     def test_to_pyarrow_floordiv_mod_match_python_for_negative_ints(self):
         """Pushed-down (``to_pyarrow``) expressions agree with Python too."""
         import pyarrow.dataset as pa_ds
