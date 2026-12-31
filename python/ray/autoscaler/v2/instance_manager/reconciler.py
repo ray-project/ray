@@ -3,7 +3,7 @@ import math
 import time
 import uuid
 from collections import Counter, defaultdict
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ray._common.utils import binary_to_hex
 from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
@@ -115,6 +115,9 @@ class Reconciler:
         ray_install_errors: Optional[List[RayInstallError]] = None,
         ray_stop_errors: Optional[List[RayStopError]] = None,
         metrics_reporter: Optional[AutoscalerMetricsReporter] = None,
+        refresh_cluster_resource_state: Optional[
+            Callable[[], Optional[ClusterResourceState]]
+        ] = None,
         _logger: Optional[logging.Logger] = None,
     ) -> AutoscalingState:
         """The reconcile method computes InstanceUpdateEvents for the instance manager
@@ -147,6 +150,12 @@ class Reconciler:
             ray_stop_errors: The errors from RayStopper.
             metrics_reporter: The metric reporter to report the autoscaler
                 metrics.
+            refresh_cluster_resource_state: Optional callback returning a fresh
+                GCS `ClusterResourceState` snapshot. When one or more
+                `ALLOCATED` instances have exceeded `allocate_status_timeout_s`,
+                this callback is invoked once before transitioning them to
+                `ALLOCATION_TIMEOUT` so late-registering Ray nodes are rescued
+                and scheduled against a consistent node/demand snapshot.
             _logger: The logger (for testing).
 
         Returns:
@@ -184,6 +193,7 @@ class Reconciler:
             non_terminated_cloud_instances=non_terminated_cloud_instances,
             autoscaling_config=autoscaling_config,
             replica_sizes=replica_sizes,
+            refresh_cluster_resource_state=refresh_cluster_resource_state,
             _logger=_logger,
         )
 
@@ -307,6 +317,9 @@ class Reconciler:
         non_terminated_cloud_instances: Dict[CloudInstanceId, CloudInstance],
         autoscaling_config: AutoscalingConfig,
         replica_sizes: Optional[Dict[NodeType, int]] = None,
+        refresh_cluster_resource_state: Optional[
+            Callable[[], Optional[ClusterResourceState]]
+        ] = None,
         _logger: Optional[logging.Logger] = None,
     ):
         """Step the reconciler to the next state by computing instance status transitions
@@ -357,12 +370,21 @@ class Reconciler:
             ray_nodes=ray_cluster_resource_state.node_states,
         )
 
-        Reconciler._handle_stuck_instances(
+        refreshed_cluster_resource_state = Reconciler._handle_stuck_instances(
             instance_manager=instance_manager,
             reconcile_config=autoscaling_config.get_instance_reconcile_config(),
             _logger=_logger or logger,
             replica_sizes=replica_sizes,
+            refresh_cluster_resource_state=refresh_cluster_resource_state,
+            autoscaling_config=autoscaling_config,
+            non_terminated_cloud_instances=non_terminated_cloud_instances,
         )
+        if refreshed_cluster_resource_state is not None:
+            ray_cluster_resource_state = refreshed_cluster_resource_state
+            autoscaling_state.last_seen_cluster_resource_state_version = max(
+                autoscaling_state.last_seen_cluster_resource_state_version,
+                refreshed_cluster_resource_state.cluster_resource_state_version,
+            )
 
         view_cache = _ReplicaViewCache(non_terminated_cloud_instances, replica_sizes)
 
@@ -1487,7 +1509,14 @@ class Reconciler:
         reconcile_config: InstanceReconcileConfig,
         _logger: logging.Logger,
         replica_sizes: Optional[Dict[NodeType, int]] = None,
-    ):
+        refresh_cluster_resource_state: Optional[
+            Callable[[], Optional[ClusterResourceState]]
+        ] = None,
+        autoscaling_config: Optional[AutoscalingConfig] = None,
+        non_terminated_cloud_instances: Optional[
+            Dict[CloudInstanceId, CloudInstance]
+        ] = None,
+    ) -> Optional[ClusterResourceState]:
         """Handle stuck instances with timeouts.
 
         Instances could be stuck in the following status and needs to be updated:
@@ -1519,6 +1548,57 @@ class Reconciler:
 
         """
         instances, version = Reconciler._get_im_instances(instance_manager)
+
+        refreshed_state_used: Optional[ClusterResourceState] = None
+        if refresh_cluster_resource_state is not None and autoscaling_config is not None:
+            allocated_instances = [
+                instance
+                for instance in instances
+                if instance.status == IMInstance.ALLOCATED
+                and instance.cloud_instance_id
+            ]
+            has_timed_out_allocated = any(
+                InstanceUtil.has_timeout(
+                    instance, reconcile_config.allocate_status_timeout_s
+                )
+                for instance in allocated_instances
+            )
+            if has_timed_out_allocated:
+                refreshed_state = refresh_cluster_resource_state()
+                refreshed_ray_nodes = (
+                    list(refreshed_state.node_states)
+                    if refreshed_state is not None
+                    else []
+                )
+                # Match against all known ALLOCATED instances (not just those
+                # already overdue before the RPC) so a sibling worker whose
+                # deadline elapses during the refresh also gets its fresh
+                # liveness state applied before timeout checks run.
+                allocated_cloud_ids = {
+                    instance.cloud_instance_id for instance in allocated_instances
+                }
+                if autoscaling_config.provider == Provider.READ_ONLY:
+                    matching_ray_nodes = [
+                        ray_node
+                        for ray_node in refreshed_ray_nodes
+                        if binary_to_hex(ray_node.node_id) in allocated_cloud_ids
+                    ]
+                else:
+                    matching_ray_nodes = [
+                        ray_node
+                        for ray_node in refreshed_ray_nodes
+                        if ray_node.instance_id in allocated_cloud_ids
+                    ]
+                if matching_ray_nodes:
+                    Reconciler._handle_ray_status_transition(
+                        instance_manager=instance_manager,
+                        ray_nodes=matching_ray_nodes,
+                        autoscaling_config=autoscaling_config,
+                        non_terminated_cloud_instances=non_terminated_cloud_instances,
+                        replica_sizes=replica_sizes,
+                    )
+                    instances, version = Reconciler._get_im_instances(instance_manager)
+                    refreshed_state_used = refreshed_state
 
         instances_by_status = defaultdict(list)
         for instance in instances:
@@ -1646,6 +1726,7 @@ class Reconciler:
             )
 
         Reconciler._update_instance_manager(instance_manager, version, im_updates)
+        return refreshed_state_used
 
     @staticmethod
     def _warn_stuck_instances(

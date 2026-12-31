@@ -15,7 +15,7 @@ Test design principles:
 
 import time
 from typing import Any, Dict, List
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -270,7 +270,7 @@ class TestAllocationTimeoutRecovery:
         )
 
         # Create real cloud provider with mock k8s client
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, patch
 
         from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
             KubeRayProvider,
@@ -705,6 +705,451 @@ def test_late_allocations_preserve_initializing_pod(
     assert all(
         event.new_instance_status != Instance.REQUESTED for event in subscriber.events
     )
+
+
+def _make_late_registration_fixture(
+    allocate_timeout_s: int = 30,
+    elapsed_s: int = 60,
+):
+    now_ns = time.time_ns()
+    allocated_at_ns = now_ns - elapsed_s * s_to_ns
+    storage = InstanceStorage("test-cluster", InMemoryStorage())
+    cloud_provider = MagicMock()
+    cloud_provider.terminate.return_value = None
+    subscriber = EventCapturingSubscriber(cloud_provider)
+    manager = InstanceManager(
+        instance_storage=storage,
+        instance_status_update_subscribers=[subscriber],
+    )
+    instances = [
+        create_instance(
+            "head",
+            Instance.RAY_RUNNING,
+            instance_type="head",
+            node_kind=NodeKind.HEAD,
+            cloud_instance_id="head-001",
+            ray_node_id=b"head".hex(),
+        ),
+        create_instance(
+            "worker-late",
+            Instance.ALLOCATED,
+            instance_type="worker",
+            cloud_instance_id="worker-001",
+            status_times=[(Instance.ALLOCATED, allocated_at_ns)],
+        ),
+    ]
+    TestAllocationTimeoutRecovery._add_instances(storage, instances)
+    cloud_instances = {
+        "head-001": CloudInstance("head-001", "head", True, NodeKind.HEAD),
+        "worker-001": CloudInstance("worker-001", "worker", True, NodeKind.WORKER),
+    }
+    state = ClusterResourceState(
+        node_states=[
+            NodeState(
+                node_id=b"head",
+                instance_id="head-001",
+                status=NodeStatus.RUNNING,
+                ray_node_type_name="head",
+                total_resources={"CPU": 0},
+            ),
+        ],
+        pending_resource_requests=[
+            ResourceRequestByCount(
+                request=ResourceRequest(resources_bundle={"CPU": 1}), count=1
+            )
+        ],
+    )
+    config = MockAutoscalingConfig(
+        {
+            "node_type_configs": {
+                "head": NodeTypeConfig("head", 0, 1, resources={"CPU": 0}),
+                "worker": NodeTypeConfig("worker", 0, 2, resources={"CPU": 1}),
+            },
+            "max_num_worker_nodes": 2,
+            "max_concurrent_launches": 1,
+            "upscaling_speed": 1,
+            "disable_launch_config_check": True,
+            "instance_reconcile_config": InstanceReconcileConfig(
+                allocate_status_timeout_s=allocate_timeout_s,
+            ),
+        }
+    )
+    return storage, manager, cloud_provider, subscriber, cloud_instances, state, config
+
+
+def test_allocation_timeout_refreshes_gcs_for_late_registering_worker():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+    late_node = NodeState(
+        node_id=b"lateworker",
+        instance_id="worker-001",
+        status=NodeStatus.RUNNING,
+        ray_node_type_name="worker",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+    )
+    refresh_calls = 0
+
+    def refresh_cluster_resource_state():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return ClusterResourceState(
+            cluster_resource_state_version=2,
+            node_states=[*state.node_states, late_node],
+            pending_resource_requests=list(state.pending_resource_requests),
+        )
+
+    autoscaling_state = Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=refresh_cluster_resource_state,
+    )
+
+    rows, _ = storage.get_instances()
+    assert refresh_calls == 1
+    assert autoscaling_state.last_seen_cluster_resource_state_version == 2
+    assert rows["worker-late"].status == Instance.RAY_RUNNING
+    assert rows["worker-late"].node_id == b"lateworker".hex()
+    assert all(
+        e.new_instance_status != Instance.ALLOCATION_TIMEOUT
+        for e in subscriber.events_by_id("worker-late")
+    )
+    cloud_provider.terminate.assert_not_called()
+    assert set(rows) == {"head", "worker-late"}
+
+
+def test_allocation_timeout_terminates_truly_stuck_worker_after_refresh():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+    refresh_calls = 0
+
+    def refresh_cluster_resource_state():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return ClusterResourceState(node_states=list(state.node_states))
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=refresh_cluster_resource_state,
+    )
+
+    rows, _ = storage.get_instances()
+    assert refresh_calls == 1
+    assert rows["worker-late"].status == Instance.TERMINATING
+    statuses = [e.new_instance_status for e in subscriber.events_by_id("worker-late")]
+    assert statuses == [Instance.ALLOCATION_TIMEOUT, Instance.TERMINATING]
+
+
+def test_allocation_timeout_skips_refresh_when_no_timed_out_allocated():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=300, elapsed_s=10)
+    refresh_calls = 0
+
+    def refresh_cluster_resource_state():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return ClusterResourceState()
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=refresh_cluster_resource_state,
+    )
+
+    rows, _ = storage.get_instances()
+    assert refresh_calls == 0
+    assert rows["worker-late"].status == Instance.ALLOCATED
+    cloud_provider.terminate.assert_not_called()
+
+
+def test_allocation_timeout_refresh_ignores_unknown_extra_ray_nodes():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+    unknown_node = NodeState(
+        node_id=b"unknown",
+        instance_id="unknown-cloud-id",
+        status=NodeStatus.RUNNING,
+        ray_node_type_name="worker",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+    )
+    late_node = NodeState(
+        node_id=b"lateworker",
+        instance_id="worker-001",
+        status=NodeStatus.RUNNING,
+        ray_node_type_name="worker",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+    )
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=lambda: ClusterResourceState(
+            node_states=[*state.node_states, unknown_node, late_node]
+        ),
+    )
+
+    rows, _ = storage.get_instances()
+    assert rows["worker-late"].status == Instance.RAY_RUNNING
+    assert rows["worker-late"].node_id == b"lateworker".hex()
+    cloud_provider.terminate.assert_not_called()
+
+
+def test_allocation_timeout_refresh_returns_none_gracefully():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=lambda: None,
+    )
+
+    rows, _ = storage.get_instances()
+    assert rows["worker-late"].status == Instance.TERMINATING
+    statuses = [e.new_instance_status for e in subscriber.events_by_id("worker-late")]
+    assert statuses == [Instance.ALLOCATION_TIMEOUT, Instance.TERMINATING]
+
+
+def test_allocation_timeout_refresh_rescues_worker_expiring_during_rpc():
+    """If worker-1 is already overdue and worker-2 crosses allocate_status_timeout_s
+    while the GCS refresh RPC is in flight, worker-2 must also be rescued from the
+    returned snapshot rather than marked ALLOCATION_TIMEOUT."""
+    current_time_ns = [100 * s_to_ns]
+    storage = InstanceStorage("test-cluster", InMemoryStorage())
+    cloud_provider = MagicMock()
+    cloud_provider.terminate.return_value = None
+    subscriber = EventCapturingSubscriber(cloud_provider)
+    manager = InstanceManager(
+        instance_storage=storage,
+        instance_status_update_subscribers=[subscriber],
+    )
+    instances = [
+        create_instance(
+            "head",
+            Instance.RAY_RUNNING,
+            instance_type="head",
+            node_kind=NodeKind.HEAD,
+            cloud_instance_id="head-001",
+            ray_node_id=b"head".hex(),
+        ),
+        create_instance(
+            "worker-1",
+            Instance.ALLOCATED,
+            instance_type="worker",
+            cloud_instance_id="worker-001",
+            # Already overdue at t=100s (elapsed=40s > timeout=30s).
+            status_times=[(Instance.ALLOCATED, 60 * s_to_ns)],
+        ),
+        create_instance(
+            "worker-2",
+            Instance.ALLOCATED,
+            instance_type="worker",
+            cloud_instance_id="worker-002",
+            # Not overdue at t=100s (elapsed=28s < timeout=30s), but becomes
+            # overdue when the refresh RPC advances time to t=105s.
+            status_times=[(Instance.ALLOCATED, 72 * s_to_ns)],
+        ),
+    ]
+    TestAllocationTimeoutRecovery._add_instances(storage, instances)
+    cloud_instances = {
+        "head-001": CloudInstance("head-001", "head", True, NodeKind.HEAD),
+        "worker-001": CloudInstance("worker-001", "worker", True, NodeKind.WORKER),
+        "worker-002": CloudInstance("worker-002", "worker", True, NodeKind.WORKER),
+    }
+    head_node = NodeState(
+        node_id=b"head",
+        instance_id="head-001",
+        status=NodeStatus.RUNNING,
+        ray_node_type_name="head",
+        total_resources={"CPU": 0},
+    )
+    state = ClusterResourceState(node_states=[head_node])
+    config = MockAutoscalingConfig(
+        {
+            "node_type_configs": {
+                "head": NodeTypeConfig("head", 0, 1, resources={"CPU": 0}),
+                "worker": NodeTypeConfig("worker", 0, 2, resources={"CPU": 1}),
+            },
+            "max_num_worker_nodes": 2,
+            "disable_launch_config_check": True,
+            "instance_reconcile_config": InstanceReconcileConfig(
+                allocate_status_timeout_s=30,
+            ),
+        }
+    )
+
+    def refresh_cluster_resource_state():
+        # Simulate wall clock advancing past worker-2's timeout during RPC.
+        current_time_ns[0] = 105 * s_to_ns
+        return ClusterResourceState(
+            node_states=[
+                head_node,
+                NodeState(
+                    node_id=b"worker2",
+                    instance_id="worker-002",
+                    status=NodeStatus.RUNNING,
+                    ray_node_type_name="worker",
+                    total_resources={"CPU": 1},
+                    available_resources={"CPU": 1},
+                ),
+            ]
+        )
+
+    with patch("time.time_ns", side_effect=lambda: current_time_ns[0]):
+        Reconciler.reconcile(
+            instance_manager=manager,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=cloud_provider,
+            cloud_resource_monitor=CloudResourceMonitor(),
+            ray_cluster_resource_state=state,
+            non_terminated_cloud_instances=cloud_instances,
+            autoscaling_config=config,
+            refresh_cluster_resource_state=refresh_cluster_resource_state,
+        )
+
+    rows, _ = storage.get_instances()
+    assert rows["worker-1"].status == Instance.TERMINATING
+    assert rows["worker-2"].status == Instance.RAY_RUNNING
+    assert rows["worker-2"].node_id == b"worker2".hex()
+    assert all(
+        e.new_instance_status != Instance.ALLOCATION_TIMEOUT
+        for e in subscriber.events_by_id("worker-2")
+    )
+
+
+def test_allocation_timeout_refresh_uses_consistent_pending_demand_snapshot():
+    """When the rescued worker has already absorbed the pending demand before
+    the refresh RPC (available CPU=0 and pending_resource_requests=[]),
+    scheduling must use the refreshed demand snapshot so it does not launch an
+    unnecessary extra worker."""
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+    busy_rescued_node = NodeState(
+        node_id=b"lateworker",
+        instance_id="worker-001",
+        status=NodeStatus.RUNNING,
+        ray_node_type_name="worker",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 0},
+    )
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+        refresh_cluster_resource_state=lambda: ClusterResourceState(
+            cluster_resource_state_version=3,
+            node_states=[*state.node_states, busy_rescued_node],
+            pending_resource_requests=[],
+        ),
+    )
+
+    rows, _ = storage.get_instances()
+    assert rows["worker-late"].status == Instance.RAY_RUNNING
+    assert set(rows) == {"head", "worker-late"}
+    cloud_provider.terminate.assert_not_called()
+    cloud_provider.launch.assert_not_called()
+
+
+def test_allocation_timeout_without_refresh_callback_backward_compatible():
+    (
+        storage,
+        manager,
+        cloud_provider,
+        subscriber,
+        cloud_instances,
+        state,
+        config,
+    ) = _make_late_registration_fixture(allocate_timeout_s=30, elapsed_s=60)
+
+    Reconciler.reconcile(
+        instance_manager=manager,
+        scheduler=ResourceDemandScheduler(),
+        cloud_provider=cloud_provider,
+        cloud_resource_monitor=CloudResourceMonitor(),
+        ray_cluster_resource_state=state,
+        non_terminated_cloud_instances=cloud_instances,
+        autoscaling_config=config,
+    )
+
+    rows, _ = storage.get_instances()
+    assert rows["worker-late"].status == Instance.TERMINATING
+    statuses = [e.new_instance_status for e in subscriber.events_by_id("worker-late")]
+    assert statuses == [Instance.ALLOCATION_TIMEOUT, Instance.TERMINATING]
 
 
 if __name__ == "__main__":
