@@ -45,6 +45,14 @@ _REWRITE_STALL_TIMEOUT_S = 600
 # A Python scalar from a join column, as returned by ``pa.Scalar.as_py()``.
 ColumnValue = Any
 
+# The change types a change-feed write accepts, as Iceberg's changelog names them.
+_CHANGE_TYPES = ("INSERT", "UPDATE_BEFORE", "UPDATE_AFTER", "DELETE")
+# Helper columns: a row's position, and in a change-feed write's changes files,
+# whether the change is a delete and which file it came from.
+_ROW_INDEX = "__row_idx__"
+_IS_DELETE = "__is_delete__"
+_CHANGES_FILE = "__changes_file__"
+
 
 def _merge_key_bounds(
     bounds: Dict[str, Tuple[ColumnValue, ColumnValue]],
@@ -87,6 +95,109 @@ def _merge_key_bounds(
     return len(kept), dropped
 
 
+def _ensure_spec_id(
+    data_files: List["DataFile"], table_metadata: "TableMetadata"
+) -> None:
+    """Give data files this write produced the ``spec_id`` that ``ArrowScan`` needs.
+
+    ``DataFile.from_args`` keeps only the manifest struct fields, so the files
+    ``_dataframe_to_data_files`` returns have no ``spec_id`` on PyIceberg <= 0.12. They
+    were written against the default spec, so restore that, leaving any spec_id a newer
+    PyIceberg already carries untouched. Remove this once the minimum supported
+    PyIceberg includes https://github.com/apache/iceberg-python/pull/3954.
+    """
+    for data_file in data_files:
+        if not hasattr(data_file, "spec_id"):
+            data_file.spec_id = table_metadata.default_spec_id
+
+
+def _last_change_mask(
+    changes: "pa.Table", key_cols: List[str], sequence_col: str
+) -> "pa.Array":
+    """Mark each key's change with the greatest ``sequence_col`` value.
+
+    Args:
+        changes: Change rows, with non-null key and sequence columns.
+        key_cols: The join columns that identify a row.
+        sequence_col: The column that orders a key's changes.
+
+    Returns:
+        A boolean mask, aligned with ``changes``, that is true for each key's last
+        change.
+
+    Raises:
+        ValueError: If two changes to one key share its greatest sequence value, so
+            neither is the last.
+    """
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    indexed = changes.select(key_cols + [sequence_col]).append_column(
+        _ROW_INDEX, pa.array(np.arange(len(changes), dtype=np.int64))
+    )
+    last = indexed.group_by(key_cols).aggregate([(sequence_col, "max")])
+    joined = indexed.join(last, keys=key_cols)
+    is_last = pc.equal(joined[sequence_col], joined[f"{sequence_col}_max"])
+    last_rows = pc.filter(joined[_ROW_INDEX], is_last).to_numpy()
+    if len(last_rows) != len(last):
+        tied = changes.take(last_rows).select(key_cols)
+        counts = tied.group_by(key_cols).aggregate([(key_cols[0], "count")])
+        key = counts.filter(pc.greater(counts[f"{key_cols[0]}_count"], 1)).slice(0, 1)
+        raise ValueError(
+            f"Two changes to key {key.select(key_cols).to_pylist()[0]} have the same "
+            f"`{sequence_col}` value, so it isn't clear which one is last."
+        )
+    mask = np.zeros(len(changes), dtype=bool)
+    mask[last_rows] = True
+    return pa.array(mask)
+
+
+@ray.remote(num_returns=3)
+def _resolve_changes(
+    changes_files: List[str],
+    key_cols: List[str],
+    sequence_col: str,
+    io: "FileIO",
+) -> "Tuple[pa.Table, pa.Table, List[str]]":
+    """Find which changes a change-feed write applies, from its changes files.
+
+    Each write task already kept only its own last change per key, so this looks
+    across tasks. It runs as a task so the keys stay off the driver.
+
+    Args:
+        changes_files: The write tasks' changes files.
+        key_cols: The join columns.
+        sequence_col: The column that orders a key's changes.
+        io: The table's ``FileIO``, which reads the files.
+
+    Returns:
+        The keys the write changes, which the rewrite of existing files removes; the
+        key and sequence value of every row this write appended that a later change
+        replaced; and the changes files those rows came from, whose data files must
+        drop them.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    tables = []
+    for path in changes_files:
+        with io.new_input(path).open() as f:
+            table = pq.read_table(f)
+        tables.append(table.append_column(_CHANGES_FILE, pa.array([path] * len(table))))
+    changes = pa.concat_tables(tables)
+    is_last = _last_change_mask(changes, key_cols, sequence_col)
+    replaced = changes.filter(
+        pc.and_(pc.invert(is_last), pc.invert(changes[_IS_DELETE]))
+    )
+    return (
+        changes.filter(is_last).select(key_cols),
+        replaced.select(key_cols + [sequence_col]),
+        sorted(set(replaced[_CHANGES_FILE].to_pylist())),
+    )
+
+
 @ray.remote
 def _collect_upsert_keys(
     data_files: List["DataFile"],
@@ -110,15 +221,7 @@ def _collect_upsert_keys(
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.table import FileScanTask
 
-    # ``DataFile.from_args`` keeps only the manifest struct fields, so the files
-    # ``_dataframe_to_data_files`` returns have no ``spec_id`` on PyIceberg <= 0.12, and
-    # ``ArrowScan`` needs one. They were written against the default spec, so restore
-    # that, leaving any spec_id a newer PyIceberg already carries untouched.
-    # Remove this once the minimum supported PyIceberg includes
-    # https://github.com/apache/iceberg-python/pull/3954.
-    for data_file in data_files:
-        if not hasattr(data_file, "spec_id"):
-            data_file.spec_id = table_metadata.default_spec_id
+    _ensure_spec_id(data_files, table_metadata)
 
     # ``ArrowScan`` reads the files concurrently on PyIceberg's shared executor and
     # resolves columns by field ID, the same way the rewrite tasks read their files.
@@ -266,6 +369,8 @@ def _rewrite_iceberg_file(
     from pyiceberg.expressions import AlwaysTrue
     from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files
 
+    # A change-feed write also rewrites files it just wrote itself.
+    _ensure_spec_id([file_scan_task.file], table_metadata)
     file_path = file_scan_task.file.file_path
     file_name = file_path.split("/")[-1]
     file_size_mb = file_scan_task.file.file_size_in_bytes / MiB
@@ -297,12 +402,12 @@ def _rewrite_iceberg_file(
         batch_keys = batch_table.select(upsert_cols).cast(target_key_schema)
 
         idx_col = pa.array(np.arange(len(batch_table), dtype=np.int64))
-        preserved_keys = batch_keys.append_column("__row_idx__", idx_col).join(
+        preserved_keys = batch_keys.append_column(_ROW_INDEX, idx_col).join(
             keys_ref, keys=upsert_cols, join_type="left anti"
         )
 
         if len(preserved_keys) > 0:
-            preserved_batches.append(batch_table.take(preserved_keys["__row_idx__"]))
+            preserved_batches.append(batch_table.take(preserved_keys[_ROW_INDEX]))
             total_preserved_rows += len(preserved_keys)
 
     t_read = _time.perf_counter()
@@ -359,6 +464,53 @@ def _rewrite_iceberg_file(
     return (file_scan_task.file, preserved_files)
 
 
+def _wait_for_rewrites(refs: List["ray.ObjectRef"], what: str) -> List[Any]:
+    """Wait for rewrite tasks, logging progress, and return their results in order.
+
+    Args:
+        refs: The rewrite tasks' results.
+        what: The kind of write, for logs and the error.
+
+    Returns:
+        Each task's result, in the order of ``refs``.
+
+    Raises:
+        TimeoutError: If no task finishes within ``_REWRITE_STALL_TIMEOUT_S``. The
+            pending tasks are cancelled, since their results would be discarded.
+    """
+    import time
+
+    t0 = time.perf_counter()
+    pending = list(refs)
+    log_interval = max(1, len(refs) // 10)  # log ~10 times total
+    try:
+        while pending:
+            done, pending = ray.wait(
+                pending,
+                num_returns=min(log_interval, len(pending)),
+                timeout=_REWRITE_STALL_TIMEOUT_S,
+                fetch_local=True,
+            )
+            if not done:
+                raise TimeoutError(
+                    f"No Iceberg {what} rewrite task finished in "
+                    f"{_REWRITE_STALL_TIMEOUT_S}s; {len(pending)}/{len(refs)} "
+                    "still pending."
+                )
+            logger.debug(
+                "[%s] rewrite progress: %d/%d file(s) done (%.1fs elapsed)",
+                what,
+                len(refs) - len(pending),
+                len(refs),
+                time.perf_counter() - t0,
+            )
+    except BaseException:
+        for ref in pending:
+            ray.cancel(ref)
+        raise
+    return ray.get(refs)
+
+
 @dataclass
 class IcebergWriteResult:
     """Result from writing blocks to Iceberg storage.
@@ -372,6 +524,10 @@ class IcebergWriteResult:
         upsert_key_rows: Number of rows this task contributed to those bounds.
         upsert_null_key_rows: Number of rows dropped because a join column was NULL.
         schemas: List of PyArrow schemas from all non-empty blocks.
+        changes_file: For a change-feed write, the file that holds the key, sequence
+            value and delete flag of each change this task applied. Only its path
+            travels to the driver.
+        changes_bytes: The in-memory size of those changes.
     """
 
     data_files: List["DataFile"] = field(default_factory=list)
@@ -379,9 +535,13 @@ class IcebergWriteResult:
     upsert_key_rows: int = 0
     upsert_null_key_rows: int = 0
     schemas: List["pa.Schema"] = field(default_factory=list)
+    changes_file: Optional[str] = None
+    changes_bytes: int = 0
 
 
 _UPSERT_COLS_ID = "join_cols"
+_CHANGE_TYPE_COL_ID = "change_type_column"
+_SEQUENCE_COL_ID = "sequence_column"
 
 
 @DeveloperAPI
@@ -421,8 +581,10 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                 this filter are replaced. If None with OVERWRITE mode, replaces all table data.
             upsert_kwargs: Optional arguments for upsert operations.
                 Supported parameters: join_cols (List[str]), case_sensitive (bool),
-                branch (str). Note: This implementation uses a copy-on-write strategy
-                that always updates all columns for matched keys and inserts all new keys.
+                branch (str), and, to apply a change feed, change_type_column (str)
+                and sequence_column (str); see ``Dataset.write_iceberg``. Note: This
+                implementation uses a copy-on-write strategy that always updates all
+                columns for matched keys and inserts all new keys.
             overwrite_kwargs: Optional arguments to pass through to PyIceberg's table.overwrite()
                 method. Supported parameters include case_sensitive (bool) and branch (str).
                 See PyIceberg documentation for details.
@@ -453,6 +615,26 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             raise ValueError(
                 f"overwrite_filter can only be specified when mode is SaveMode.OVERWRITE, but mode is {self._mode}"
             )
+        self._change_type_col = self._upsert_kwargs.get(_CHANGE_TYPE_COL_ID)
+        self._sequence_col = self._upsert_kwargs.get(_SEQUENCE_COL_ID)
+        if (self._change_type_col is None) != (self._sequence_col is None):
+            raise ValueError(
+                f"upsert_kwargs needs both {_CHANGE_TYPE_COL_ID!r} and "
+                f"{_SEQUENCE_COL_ID!r} to apply a change feed: the sequence column "
+                "orders the changes to each key."
+            )
+        if self._change_type_col is not None:
+            cdc_cols = [self._change_type_col, self._sequence_col]
+            if not all(isinstance(c, str) for c in cdc_cols) or len(set(cdc_cols)) < 2:
+                raise ValueError(
+                    f"{_CHANGE_TYPE_COL_ID!r} and {_SEQUENCE_COL_ID!r} must name two "
+                    f"different columns, got {cdc_cols}."
+                )
+            if set(cdc_cols) & set(self._upsert_kwargs.get(_UPSERT_COLS_ID, [])):
+                raise ValueError(
+                    f"{_CHANGE_TYPE_COL_ID!r} and {_SEQUENCE_COL_ID!r} can't be join "
+                    "columns."
+                )
 
         # Remove invalid parameters from overwrite_kwargs if present
         for invalid_param, reason in [
@@ -621,14 +803,87 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             * 2  # Bump memory estimate to account for the deduplicated copy of the keys
         )
 
+    def _rewrite_without_keys(
+        self, task: "FileScanTask", keys_ref: "ray.ObjectRef", key_cols: List[str]
+    ) -> "ray.ObjectRef":
+        """Start a task that rewrites ``task``'s file without rows whose keys match."""
+        return _rewrite_iceberg_file.options(
+            memory=int(
+                task.file.file_size_in_bytes
+                * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+                * 3  # Bump memory estimate to account for the anti-join and the preserved rows (also since to_record_batches materializes the entire table in memory, see https://github.com/apache/iceberg-python/issues/3036)
+            ),
+            num_cpus=1,
+        ).remote(task, keys_ref, key_cols, self._table_metadata, self._io)
+
+    def _apply_change_order(
+        self,
+        data_files: List["DataFile"],
+        changes: Dict[str, List["DataFile"]],
+        changes_bytes: int,
+        upsert_cols: List[str],
+    ) -> Tuple["ray.ObjectRef", List["DataFile"]]:
+        """Keep only each key's last change across a change-feed write's tasks.
+
+        Each task kept its own last change per key; a key changed by several tasks
+        may still have rows that a later change replaced in this write's data files.
+        Only the files that hold such rows are rewritten without them, as files of
+        the table are. Only the list of those files reaches the driver; the keys
+        stay in the object store.
+
+        Args:
+            data_files: The data files the write tasks wrote.
+            changes: Each task's changes file, mapped to the data files it wrote.
+            changes_bytes: The in-memory size of the changes files.
+            upsert_cols: The join columns.
+
+        Returns:
+            A reference to the keys the write changes, which the rewrite of the
+            table's files removes, and the data files to append.
+        """
+        from pyiceberg.table import FileScanTask
+
+        keys_ref, replaced_ref, replaced_in_ref = _resolve_changes.options(
+            memory=changes_bytes * 3  # The changes, joined with each key's last one.
+        ).remote(list(changes), upsert_cols, self._sequence_col, self._io)
+        stale = [
+            data_file
+            for path in ray.get(replaced_in_ref)
+            for data_file in changes[path]
+        ]
+        if not stale:
+            return keys_ref, data_files
+        key_cols = upsert_cols + [self._sequence_col]
+        results = _wait_for_rewrites(
+            [
+                self._rewrite_without_keys(
+                    FileScanTask(data_file), replaced_ref, key_cols
+                )
+                for data_file in stale
+            ],
+            "change-feed",
+        )
+        stale_paths = {data_file.file_path for data_file in stale}
+        appended = [f for f in data_files if f.file_path not in stale_paths]
+        for data_file, (old_file, preserved_files) in zip(stale, results):
+            appended.extend([data_file] if old_file is None else preserved_files)
+        return keys_ref, appended
+
     def _commit_upsert_scan_merge(
         self,
         txn: "Table.transaction",
         data_files: List["DataFile"],
         key_bounds: Dict[str, Tuple[ColumnValue, ColumnValue]],
         upsert_cols: List[str],
+        changes: Optional[Dict[str, List["DataFile"]]] = None,
+        changes_bytes: int = 0,
     ) -> None:
         """Upsert commit using coarse range filter + per-file distributed anti-join.
+
+        A change-feed write passes ``changes``, each task's changes file mapped to the
+        data files that task wrote, and their in-memory size. Its keys then come from
+        those files, deletes included, and ``_apply_change_order`` first keeps only
+        each key's last change.
 
         ┌─────────────────────────────────────────────────────────────┐
         │  Stage 1: Build coarse filter (driver)                      │
@@ -675,12 +930,20 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         branch = self._upsert_kwargs.get("branch", "main")
         unknown = set(self._upsert_kwargs) - {
             _UPSERT_COLS_ID,
+            _CHANGE_TYPE_COL_ID,
+            _SEQUENCE_COL_ID,
             "case_sensitive",
             "branch",
         }
         if unknown:
             logger.warning(
                 "[scan-merge] ignoring unsupported upsert_kwargs: %s", sorted(unknown)
+            )
+
+        keys_ref = None
+        if changes:
+            keys_ref, data_files = self._apply_change_order(
+                data_files, changes, changes_bytes, upsert_cols
             )
 
         coarse_filter = self._coarse_filter_from_bounds(key_bounds, upsert_cols)
@@ -706,56 +969,23 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             self._append_and_commit(txn, data_files, branch=branch)
             return
 
-        # The keys are columns of the data files this write just produced, so a single
-        # task reads them and every rewrite task shares that one result. The reference is
-        # passed on without being resolved, so the keys stay off the driver.
-        keys_ref = _collect_upsert_keys.options(
-            memory=self._estimate_upsert_keys_memory(data_files, upsert_cols)
-        ).remote(data_files, upsert_cols, self._table_metadata, self._io)
+        if keys_ref is None:
+            # The keys are columns of the data files this write just produced, so a
+            # single task reads them and every rewrite task shares that one result. The
+            # reference is passed on without being resolved, so the keys stay off the
+            # driver.
+            keys_ref = _collect_upsert_keys.options(
+                memory=self._estimate_upsert_keys_memory(data_files, upsert_cols)
+            ).remote(data_files, upsert_cols, self._table_metadata, self._io)
 
         t0 = time.perf_counter()
         refs = [
-            _rewrite_iceberg_file.options(
-                memory=int(
-                    task.file.file_size_in_bytes
-                    * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
-                    * 3  # Bump memory estimate to account for the anti-join and the preserved rows (also since to_record_batches materializes the entire table in memory, see https://github.com/apache/iceberg-python/issues/3036)
-                ),
-                num_cpus=1,
-            ).remote(task, keys_ref, upsert_cols, self._table_metadata, self._io)
+            self._rewrite_without_keys(task, keys_ref, upsert_cols)
             for task in file_scan_tasks
         ]
         logger.info("[scan-merge] dispatched %d rewrite task(s)", len(refs))
 
-        # Collect results with periodic progress logs so long rewrites aren't silent.
-        results = []
-        pending = list(refs)
-        _LOG_INTERVAL = max(1, len(refs) // 10)  # log ~10 times total
-        try:
-            while pending:
-                done, pending = ray.wait(
-                    pending,
-                    num_returns=min(_LOG_INTERVAL, len(pending)),
-                    timeout=_REWRITE_STALL_TIMEOUT_S,
-                    fetch_local=True,
-                )
-                if not done:
-                    raise TimeoutError(
-                        f"No Iceberg upsert rewrite task finished in "
-                        f"{_REWRITE_STALL_TIMEOUT_S}s; {len(pending)}/{len(refs)} "
-                        "still pending."
-                    )
-                results.extend(ray.get(done))
-                logger.debug(
-                    "[scan-merge] rewrite progress: %d/%d file(s) done (%.1fs elapsed)",
-                    len(results),
-                    len(refs),
-                    time.perf_counter() - t0,
-                )
-        finally:
-            # Results are discarded if we exit early, so don't leave rewrites running.
-            for ref in pending:
-                ray.cancel(ref)
+        results = _wait_for_rewrites(refs, "upsert")
 
         logger.info(
             "[scan-merge] all %d file(s) rewritten in %.2fs",
@@ -829,6 +1059,8 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         txn: "Table.transaction",
         data_files: List["DataFile"],
         key_bounds: Optional[Dict[str, Tuple[ColumnValue, ColumnValue]]],
+        changes: Optional[Dict[str, List["DataFile"]]] = None,
+        changes_bytes: int = 0,
     ) -> None:
         """Commit upsert transaction with copy-on-write strategy.
 
@@ -837,15 +1069,33 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             data_files: List of DataFile objects to commit
             key_bounds: Per-join-column (min, max) over the rows written, as aggregated
                 from the write tasks. Empty when every row had a NULL join key.
+            changes: For a change-feed write, each task's changes file mapped to the
+                data files that task wrote. The files are deleted afterwards.
+            changes_bytes: The in-memory size of the changes files.
         """
         import time
 
         # Rows whose join column was NULL were excluded from the bounds by the write
         # tasks, so empty bounds mean nothing existing can match: this is a pure insert.
         if key_bounds:
-            self._commit_upsert_scan_merge(
-                txn, data_files, key_bounds, self._get_upsert_cols()
-            )
+            try:
+                self._commit_upsert_scan_merge(
+                    txn,
+                    data_files,
+                    key_bounds,
+                    self._get_upsert_cols(),
+                    changes,
+                    changes_bytes,
+                )
+            finally:
+                # The commit never references the changes files.
+                for path in changes or {}:
+                    try:
+                        self._io.delete(path)
+                    except Exception:
+                        logger.warning(
+                            "Couldn't delete the changes file %s", path, exc_info=True
+                        )
             return
 
         logger.info(
@@ -924,6 +1174,52 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         update.union_by_name(new_schema)
         self._preserve_identifier_field_requirements(update, table_schema)
 
+    def _change_feed_schema(self, schema: "pa.Schema") -> "pa.Schema":
+        """Check a change feed's columns and return the schema the table takes.
+
+        Args:
+            schema: The dataset's schema.
+
+        Returns:
+            ``schema`` without the change-type column or columns of Arrow's null
+            type.
+
+        Raises:
+            ValueError: If the change-type or sequence column is missing or has an
+                unsupported type.
+        """
+        import pyarrow as pa
+
+        for name, has_type, kind in [
+            (
+                self._change_type_col,
+                lambda t: pa.types.is_string(t) or pa.types.is_large_string(t),
+                "a string",
+            ),
+            (
+                self._sequence_col,
+                lambda t: pa.types.is_integer(t) or pa.types.is_timestamp(t),
+                "an integer or timestamp",
+            ),
+        ]:
+            if name not in schema.names:
+                raise ValueError(f"The dataset has no {name!r} column to apply.")
+            if not has_type(schema.field(name).type):
+                raise ValueError(
+                    f"The {name!r} column must be {kind}, not "
+                    f"{schema.field(name).type}."
+                )
+        # The change type isn't data, so the table doesn't get the column. Nor does
+        # a column with Arrow's null type, which is null in every row, as a delete's
+        # other columns often are: it can't define a column, and Iceberg format
+        # version 2 can't store the type.
+        return pa.schema(
+            column
+            for column in schema
+            if column.name != self._change_type_col
+            and not pa.types.is_null(column.type)
+        )
+
     def on_write_start(self, schema: Optional["pa.Schema"] = None) -> None:
         """Initialize table for writing and create a shared write UUID.
 
@@ -934,6 +1230,9 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                 to avoid PyIceberg name mapping errors.
         """
         self._reload_table()
+
+        if schema is not None and self._change_type_col is not None:
+            schema = self._change_feed_schema(schema)
 
         # Evolve schema BEFORE any files are written
         # This prevents PyIceberg name mapping errors when incoming data has new columns
@@ -979,17 +1278,28 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         Returns:
             IcebergWriteResult containing DataFile objects, upsert keys, and schemas.
         """
+        import pyarrow as pa
         from pyiceberg.io.pyarrow import _dataframe_to_data_files
 
         all_data_files = []
         block_schemas = []
-        use_copy_on_write_upsert = self._mode == SaveMode.UPSERT
+        # A change feed's keys include its deletes, which aren't written, so they
+        # come from the changes instead of the rows written.
+        use_copy_on_write_upsert = (
+            self._mode == SaveMode.UPSERT and self._change_type_col is None
+        )
         key_bounds: Dict[str, Tuple[ColumnValue, ColumnValue]] = {}
         key_rows = 0
         null_key_rows = 0
+        changes: List["pa.Table"] = []
 
         for block in blocks:
             pa_table = BlockAccessor.for_block(block).to_arrow()
+            if pa_table.num_rows > 0 and self._change_type_col is not None:
+                upsert_cols = self._get_upsert_cols()
+                pa_table, block_changes = self._split_change_feed(pa_table, upsert_cols)
+                changes.append(block_changes)
+                key_rows += _merge_key_bounds(key_bounds, block_changes, upsert_cols)[0]
             if pa_table.num_rows > 0:
                 block_schemas.append(pa_table.schema)
 
@@ -1014,23 +1324,119 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                         )
                     )
 
-                iceberg_config = self._data_context.iceberg_config
-                data_files = call_with_retry(
+                data_files = self._with_file_retry(
                     _write_data_files,
                     description=f"write data files to Iceberg table '{self.table_identifier}'",
-                    match=self._data_context.retried_io_errors,
-                    max_attempts=iceberg_config.write_file_max_attempts,
-                    max_backoff_s=iceberg_config.write_file_retry_max_backoff_s,
                 )
                 all_data_files.extend(data_files)
 
+        changes_table = pa.concat_tables(changes) if changes else None
+        has_changes = changes_table is not None and changes_table.num_rows > 0
         return IcebergWriteResult(
             data_files=all_data_files,
             upsert_key_bounds=key_bounds or None,
             upsert_key_rows=key_rows,
             upsert_null_key_rows=null_key_rows,
             schemas=block_schemas,
+            changes_file=self._write_changes_file(changes_table)
+            if has_changes
+            else None,
+            changes_bytes=changes_table.nbytes if has_changes else 0,
         )
+
+    def _with_file_retry(self, func: Callable, description: str) -> Any:
+        """Run a write to storage, retrying the IO errors ``DataContext`` lists."""
+        iceberg_config = self._data_context.iceberg_config
+        return call_with_retry(
+            func,
+            description=description,
+            match=self._data_context.retried_io_errors,
+            max_attempts=iceberg_config.write_file_max_attempts,
+            max_backoff_s=iceberg_config.write_file_retry_max_backoff_s,
+        )
+
+    def _split_change_feed(
+        self, block: "pa.Table", key_cols: List[str]
+    ) -> Tuple["pa.Table", "pa.Table"]:
+        """Check a block of a change feed and keep each key's last change in it.
+
+        As in Flink's upsert mode, ``INSERT`` and ``UPDATE_AFTER`` upsert their row,
+        ``DELETE`` deletes the key, and ``UPDATE_BEFORE`` changes nothing.
+
+        Args:
+            block: Rows of the change feed.
+            key_cols: The join columns.
+
+        Returns:
+            The rows to write, without the change-type column, and each kept
+            change's key, sequence value and whether it's a delete.
+
+        Raises:
+            ValueError: If a key, sequence value or change type is null, a change
+                type is unknown, or two changes to one key tie.
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        for name in key_cols + [self._sequence_col, self._change_type_col]:
+            if block[name].null_count:
+                raise ValueError(
+                    f"The change feed's {name!r} column has nulls. Every change "
+                    "needs a key, a sequence value and a change type."
+                )
+        change_type = block[self._change_type_col]
+        unknown = pc.filter(
+            change_type,
+            pc.invert(pc.is_in(change_type, value_set=pa.array(_CHANGE_TYPES))),
+        )
+        if len(unknown):
+            raise ValueError(
+                f"The {self._change_type_col!r} column must hold one of "
+                f"{', '.join(_CHANGE_TYPES)}, not {unknown[0].as_py()!r}."
+            )
+        block = block.filter(pc.not_equal(change_type, "UPDATE_BEFORE"))
+        block = block.filter(_last_change_mask(block, key_cols, self._sequence_col))
+        is_delete = pc.equal(block[self._change_type_col], "DELETE")
+        changes = block.select(key_cols + [self._sequence_col]).append_column(
+            _IS_DELETE, is_delete
+        )
+        rows = block.filter(pc.invert(is_delete)).drop_columns([self._change_type_col])
+        # A column that's null in every row has Arrow's null type, which Iceberg
+        # format version 2 can't store, so give it the table's type.
+        table_schema = schema_to_pyarrow(
+            self._table_metadata.schema(), include_field_ids=False
+        )
+        for i, column in enumerate(rows.schema):
+            if pa.types.is_null(column.type) and column.name in table_schema.names:
+                target = table_schema.field(column.name).type
+                rows = rows.set_column(i, column.name, rows[column.name].cast(target))
+        return rows, changes
+
+    def _write_changes_file(self, changes: "pa.Table") -> str:
+        """Write a task's changes to a scratch file beside the table's data files.
+
+        The commit reads it in a task and then deletes it; no snapshot references
+        it.
+        """
+        import uuid
+
+        import pyarrow.parquet as pq
+        from pyiceberg.table.locations import load_location_provider
+
+        path = load_location_provider(
+            self._table_metadata.location, self._table_metadata.properties
+        ).new_data_location(f"ray-changes-{uuid.uuid4()}.parquet")
+
+        def _write():
+            with self._io.new_output(path).create(overwrite=True) as f:
+                pq.write_table(changes, f)
+
+        self._with_file_retry(
+            _write,
+            description=f"write a changes file for Iceberg table '{self.table_identifier}'",
+        )
+        return path
 
     def _commit_overwrite(
         self, txn: "Table.transaction", data_files: List["DataFile"]
@@ -1126,36 +1532,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         ]
         logger.info("[overwrite] dispatched %d rewrite task(s)", len(refs))
 
-        # Collect results with periodic progress logs, and fail instead of blocking
-        # forever if no rewrite task finishes within the stall timeout.
-        results = []
-        pending = list(refs)
-        _LOG_INTERVAL = max(1, len(refs) // 10)  # log ~10 times total
-        try:
-            while pending:
-                done, pending = ray.wait(
-                    pending,
-                    num_returns=min(_LOG_INTERVAL, len(pending)),
-                    timeout=_REWRITE_STALL_TIMEOUT_S,
-                    fetch_local=True,
-                )
-                if not done:
-                    raise TimeoutError(
-                        f"No Iceberg overwrite rewrite task finished in "
-                        f"{_REWRITE_STALL_TIMEOUT_S}s; {len(pending)}/{len(refs)} "
-                        "still pending."
-                    )
-                results.extend(ray.get(done))
-                logger.debug(
-                    "[overwrite] rewrite progress: %d/%d file(s) done (%.1fs elapsed)",
-                    len(results),
-                    len(refs),
-                    time.perf_counter() - t0,
-                )
-        except BaseException:
-            for ref in pending:
-                ray.cancel(ref)
-            raise
+        results = _wait_for_rewrites(refs, "overwrite")
 
         n_whole_delete = n_partial = n_untouched = 0
         for old_file, preserved_files in results:
@@ -1208,12 +1585,19 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         key_bounds: Dict[str, Tuple[ColumnValue, ColumnValue]] = {}
         key_rows = 0
         null_key_rows = 0
+        # A change-feed write's changes files, each mapped to its task's data files.
+        changes: Dict[str, List["DataFile"]] = {}
+        changes_bytes = 0
 
         for write_return in write_result.write_returns:
             if not write_return:
                 continue
 
-            if write_return.data_files:  # Only add schema if we have data files
+            if write_return.changes_file is not None:
+                changes[write_return.changes_file] = write_return.data_files
+                changes_bytes += write_return.changes_bytes
+            # A change-feed task that only deleted rows wrote no data files.
+            if write_return.data_files or write_return.changes_file is not None:
                 all_data_files.extend(write_return.data_files)
                 all_schemas.extend(write_return.schemas)
                 key_rows += write_return.upsert_key_rows
@@ -1242,7 +1626,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
             time.perf_counter() - t_start,
         )
 
-        if not all_data_files:
+        if not all_data_files and not changes:
             logger.info("[on_write_complete] No data files written, nothing to commit")
             return
 
@@ -1296,7 +1680,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         elif self._mode == SaveMode.OVERWRITE:
             self._commit_overwrite(txn, all_data_files)
         elif self._mode == SaveMode.UPSERT:
-            self._commit_upsert(txn, all_data_files, key_bounds)
+            self._commit_upsert(txn, all_data_files, key_bounds, changes, changes_bytes)
         else:
             raise ValueError(f"Unsupported mode: {self._mode}")
         logger.info(

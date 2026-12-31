@@ -204,6 +204,74 @@ sales_partitioned/
             1_a2b8b82cd2904a368ec39f42ae3cf830_000001_000000-0.parquet
 ```
 
+## Apply a change feed to an Iceberg table
+
+To keep an Iceberg table in sync with a database, apply the database's change feed with {meth}`~ray.data.Dataset.write_iceberg`. Each row of the feed carries its change type and a sequence value, such as a log sequence number, that orders the changes. Pass `mode=SaveMode.UPSERT` and name the key, change-type, and sequence columns in `upsert_kwargs`:
+
+- `INSERT` and `UPDATE_AFTER` rows insert the row or replace the row with the same key.
+- `DELETE` rows delete the row with the same key.
+- Ray Data ignores `UPDATE_BEFORE` rows.
+
+When a key changes several times in one write, Ray Data applies only the change with the greatest sequence value. The write commits once, and the table doesn't get the change-type column.
+
+```{testcode}
+import tempfile
+
+import pyarrow as pa
+from pyiceberg.catalog import load_catalog
+
+import ray
+from ray.data import SaveMode
+
+warehouse = tempfile.mkdtemp()
+catalog_kwargs = {
+    "name": "default",
+    "type": "sql",
+    "uri": f"sqlite:///{warehouse}/catalog.db",
+    "warehouse": f"file://{warehouse}",
+}
+catalog = load_catalog(**catalog_kwargs)
+catalog.create_namespace("shop")
+catalog.create_table(
+    "shop.customers",
+    schema=pa.schema([("id", pa.int64()), ("email", pa.string()), ("lsn", pa.int64())]),
+)
+ray.data.from_items(
+    [
+        {"id": 1, "email": "ana@example.com", "lsn": 1},
+        {"id": 2, "email": "bo@example.com", "lsn": 2},
+    ]
+).write_iceberg("shop.customers", catalog_kwargs=catalog_kwargs)
+
+changes = ray.data.from_items(
+    [
+        {"id": 1, "email": "ana@example.org", "op": "UPDATE_AFTER", "lsn": 3},
+        {"id": 2, "email": None, "op": "DELETE", "lsn": 4},
+        {"id": 3, "email": "cy@example.com", "op": "INSERT", "lsn": 5},
+        {"id": 3, "email": "cy@example.org", "op": "UPDATE_AFTER", "lsn": 6},
+    ]
+)
+changes.write_iceberg(
+    "shop.customers",
+    catalog_kwargs=catalog_kwargs,
+    mode=SaveMode.UPSERT,
+    upsert_kwargs={
+        "join_cols": ["id"],
+        "change_type_column": "op",
+        "sequence_column": "lsn",
+    },
+)
+
+ds = ray.data.read_iceberg(table_identifier="shop.customers", catalog_kwargs=catalog_kwargs)
+print(ds.sort("id").take_all())
+```
+
+```{testoutput}
+[{'id': 1, 'email': 'ana@example.org', 'lsn': 3}, {'id': 3, 'email': 'cy@example.org', 'lsn': 6}]
+```
+
+Ray Data orders changes only within one write, so apply batches of the feed in order. If another write commits to the table while the change feed applies, the write fails without committing anything, and you can run it again. This holds at the table's default serializable isolation level.
+
 (converting-datasets-to-other-python-libraries)=
 
 ## Convert datasets to other Python libraries

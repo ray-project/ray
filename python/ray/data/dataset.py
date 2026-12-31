@@ -5426,6 +5426,22 @@ class Dataset:
             ...     mode=SaveMode.UPSERT,
             ...     upsert_kwargs={"join_cols": ["id"]},
             ... )
+            >>> # Apply a change feed: upsert or delete each key's last change
+            >>> changes = [
+            ...     {"id": 2, "title": "Doc 2 v2", "op": "UPDATE_AFTER", "seq": 1},
+            ...     {"id": 2, "title": "Doc 2 v3", "op": "UPDATE_AFTER", "seq": 2},
+            ...     {"id": 3, "title": None, "op": "DELETE", "seq": 1},
+            ... ]
+            >>> ray.data.from_pandas(pd.DataFrame(changes)).write_iceberg(
+            ...     table_identifier="db_name.table_name",
+            ...     catalog_kwargs={"name": "default", "type": "sql"},
+            ...     mode=SaveMode.UPSERT,
+            ...     upsert_kwargs={
+            ...         "join_cols": ["id"],
+            ...         "change_type_column": "op",
+            ...         "sequence_column": "seq",
+            ...     },
+            ... )
             >>> # Partial overwrite with Ray Data expressions
             >>> ds.write_iceberg(
             ...     table_identifier="events.user_activity",
@@ -5460,9 +5476,32 @@ class Dataset:
                 this filter are replaced. If None with OVERWRITE mode, replaces all table data.
                 Example: `col("date") >= "2024-01-01"` or `(col("region") == "US") & (col("status") == "active")`
             upsert_kwargs: Optional arguments for upsert operations.
-                Supported parameters: join_cols (List[str]), case_sensitive (bool), branch (str).
+                Supported parameters: join_cols (List[str]), case_sensitive (bool), branch (str),
+                change_type_column (str) and sequence_column (str).
                 Note: Ray Data uses a copy-on-write strategy that always updates all columns
                 for matched keys and inserts all new keys for optimal parallelism.
+
+                To apply a change feed, such as rows from a CDC source, set both
+                ``change_type_column`` and ``sequence_column``:
+
+                * ``change_type_column`` names a string column that holds each row's
+                  change type, as Iceberg's changelog names them. ``INSERT`` and
+                  ``UPDATE_AFTER`` upsert the row, ``DELETE`` deletes the row with its
+                  key, and ``UPDATE_BEFORE`` rows are ignored, as in Flink's upsert
+                  mode. Any other value, or a null, raises ``ValueError``. The column
+                  isn't written to the table.
+                * ``sequence_column`` names an integer or timestamp column that orders
+                  the changes, such as a log sequence number or a commit timestamp.
+                  Only the change with the greatest value for each key is applied, so
+                  a key can change several times in one write. Two changes to one key
+                  with the same greatest value raise ``ValueError``. The column is
+                  written to the table like any other.
+
+                Keys, sequence values and change types can't be null. The write
+                commits once. At the table's default serializable isolation level,
+                another commit to the branch while it runs makes it fail with
+                nothing committed; run it again. Changes are ordered only within one
+                write, so apply batches in order.
             overwrite_kwargs: Optional arguments to pass through to PyIceberg's table.overwrite() method.
                 Supported parameters: case_sensitive (bool), branch (str). See PyIceberg documentation
                 for details.
