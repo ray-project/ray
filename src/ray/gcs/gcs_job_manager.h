@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "ray/common/runtime_env_manager.h"
 #include "ray/core_worker_rpc_client/core_worker_client_pool.h"
 #include "ray/gcs/gcs_function_manager.h"
@@ -124,6 +125,8 @@ class GcsJobManager : public rpc::JobInfoGcsServiceHandler {
   void RecordMetrics();
 
  private:
+  void CacheJobConfig(const JobID &job_id, const rpc::JobConfig &config);
+
   void ClearJobInfos(const rpc::JobTableData &job_data);
 
   void MarkJobAsFinished(rpc::JobTableData job_table_data,
@@ -148,6 +151,10 @@ class GcsJobManager : public rpc::JobInfoGcsServiceHandler {
 
   /// A cached mapping from job id to job config.
   absl::flat_hash_map<JobID, std::shared_ptr<rpc::JobConfig>> cached_job_configs_;
+
+  // A filter can match both a hex job ID and one or more submission IDs.
+  // Keep finished drivers searchable for as long as their configs are retained.
+  absl::flat_hash_map<std::string, absl::flat_hash_set<JobID>> job_ids_by_filter_;
 
   ray::RuntimeEnvManager &runtime_env_manager_;
   GCSFunctionManager &function_manager_;
