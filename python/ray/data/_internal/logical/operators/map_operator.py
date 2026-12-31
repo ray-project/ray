@@ -18,6 +18,7 @@ from typing import (
 )
 
 from ray.data._internal.compute import ComputeStrategy, TaskPoolStrategy
+from ray.data._internal.logical.determinism import is_deterministic_expr
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorPreservesSchema,
@@ -443,6 +444,13 @@ class Filter(
     def is_expression_based(self) -> bool:
         return self.predicate_expr is not None
 
+    def is_deterministic(self) -> bool:
+        return (
+            self.fn is None
+            and self.ray_remote_args_fn is None
+            and is_deterministic_expr(self.predicate_expr)
+        )
+
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]
     ) -> Optional[List[Optional[Set[str]]]]:
@@ -573,6 +581,11 @@ class Project(
     def is_idempotent(self) -> bool:
         """Return whether every output expression of this projection is idempotent."""
         return all(expr.is_idempotent() for expr in self.exprs)
+
+    def is_deterministic(self) -> bool:
+        return self.ray_remote_args_fn is None and all(
+            is_deterministic_expr(expr) for expr in self.get_all_exprs()
+        )
 
     def get_star_expr(self) -> Optional[StarExpr]:
         """Check if this projection contains a star() expression."""

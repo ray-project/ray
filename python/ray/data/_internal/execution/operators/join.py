@@ -424,12 +424,23 @@ def _join_tables_iter(
             right_condition_key_col_names,
         )
 
+    # Internal names must not shadow user columns, before the join or after Polars
+    # suffixes the remaining overlaps.
+    used_names = set(left_table.schema.names) | set(right_table.schema.names)
+    for suffix in (left_columns_suffix or "_right", right_columns_suffix or "_right"):
+        used_names.update([f"{name}{suffix}" for name in used_names])
+
+    left_index_name = _unique_join_column_name(_index_name("left"), used_names)
+    right_index_name = _unique_join_column_name(_index_name("right"), used_names)
+
     preprocess_result_l, preprocess_result_r = _preprocess(
         left_table,
         right_table,
         left_on + list(left_condition_key_col_names),
         right_on + list(right_condition_key_col_names),
         join_type,
+        left_index_name,
+        right_index_name,
     )
 
     left_df = pl.from_arrow(
@@ -442,20 +453,10 @@ def _join_tables_iter(
     right_suffix = right_columns_suffix or "_right"
     condition_match_cols = []
     if left_condition_key_col_names:
-        # A temporary key must be free both before the join and after Polars
-        # applies its suffix to any remaining overlap.
-        left_names = set(left_table.column_names)
-        right_names = set(right_table.column_names)
-        occupied = (
-            left_names
-            | right_names
-            | {name + right_suffix for name in left_names & right_names}
-        )
-        for i in range(len(left_condition_key_col_names)):
-            name = f"__ray_join_condition_key_{i}__"
-            while name in occupied:
-                name += "_"
-            condition_match_cols.append(name)
+        condition_match_cols = [
+            _unique_join_column_name(f"__ray_join_condition_key_{i}__", used_names)
+            for i in range(len(left_condition_key_col_names))
+        ]
 
         left_df = left_df.with_columns(
             [
@@ -549,14 +550,22 @@ def _join_tables_iter(
     has_output = False
     for batch in joined.collect_batches(engine="streaming"):
         has_output = True
-        yield _postprocess(batch.to_arrow(), deferred_l, deferred_r)
+        yield _postprocess(
+            batch.to_arrow(),
+            deferred_l,
+            deferred_r,
+            left_index_name,
+            right_index_name,
+        )
 
     # Streaming collect can return no batches for a 0-row join. Yield a
     # schema-carrying empty table so downstream joins don't see a 0-column
     # sentinel.
     if not has_output:
         empty = pl.DataFrame(schema=joined.collect_schema()).to_arrow()
-        yield _postprocess(empty, deferred_l, deferred_r)
+        yield _postprocess(
+            empty, deferred_l, deferred_r, left_index_name, right_index_name
+        )
 
 
 def _resolve_deferred_column_collisions(
@@ -640,6 +649,8 @@ def _preprocess(
     left_on: List[str],
     right_on: List[str],
     join_type: JoinType,
+    left_index_name: str,
+    right_index_name: str,
 ) -> Tuple[_DatasetPreprocessingResult, _DatasetPreprocessingResult]:
     """Split inputs into supported/unsupported columns and add indices."""
     supported_l, unsupported_l = _split_unsupported_columns(left_table)
@@ -668,13 +679,9 @@ def _preprocess(
 
     # Add index columns for back-referencing if we have unsupported columns
     if should_index_l:
-        supported_l = _append_index_column(
-            table=supported_l, col_name=_index_name("left")
-        )
+        supported_l = _append_index_column(table=supported_l, col_name=left_index_name)
     if should_index_r:
-        supported_r = _append_index_column(
-            table=supported_r, col_name=_index_name("right")
-        )
+        supported_r = _append_index_column(table=supported_r, col_name=right_index_name)
 
     left = _DatasetPreprocessingResult(
         supported_projection=supported_l,
@@ -691,24 +698,26 @@ def _postprocess(
     supported: "pa.Table",
     unsupported_l: "pa.Table",
     unsupported_r: "pa.Table",
+    left_index_name: str,
+    right_index_name: str,
 ) -> "pa.Table":
     """Re-attach unsupported columns to the joined table via the index column."""
-    should_index_l = _index_name("left") in supported.schema.names
-    should_index_r = _index_name("right") in supported.schema.names
+    should_index_l = left_index_name in supported.schema.names
+    should_index_r = right_index_name in supported.schema.names
 
     # Add back unsupported columns (join type logic is in should_index_* variables)
     if should_index_l:
         supported = _add_back_unsupported_columns(
             joined_table=supported,
             unsupported_table=unsupported_l,
-            index_col_name=_index_name("left"),
+            index_col_name=left_index_name,
         )
 
     if should_index_r:
         supported = _add_back_unsupported_columns(
             joined_table=supported,
             unsupported_table=unsupported_r,
-            index_col_name=_index_name("right"),
+            index_col_name=right_index_name,
         )
 
     return supported
@@ -716,6 +725,18 @@ def _postprocess(
 
 def _index_name(suffix: str) -> str:
     return f"__rd_index_level_{suffix}__"
+
+
+def _unique_join_column_name(base: str, used_names: Set[str]) -> str:
+    """Return a name based on ``base`` that isn't in ``used_names``, and add it."""
+    name = base
+    i = 0
+    while name in used_names:
+        i += 1
+        name = f"{base}_{i}"
+
+    used_names.add(name)
+    return name
 
 
 def _should_index_side(

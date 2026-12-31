@@ -1,17 +1,21 @@
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from ray.data._internal.planner import create_planner
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.execution_callback import ExecutionCallback
+    from ray.data._internal.execution.interfaces import PhysicalOperator
+    from ray.data.context import DataContext
 
 from .ruleset import Ruleset
 from ray.data._internal.logical.interfaces import (
+    LogicalOperator,
     LogicalPlan,
     Optimizer,
     PhysicalPlan,
     Rule,
 )
+from ray.data._internal.logical.operators import SharedSubplanInput
 from ray.data._internal.logical.rules import (
     BindGeneratedIdColumn,
     CombineDownloads,
@@ -31,6 +35,10 @@ from ray.data._internal.logical.rules import (
     PushdownMinMaxFiles,
     SetReadParallelismRule,
     TopNRewriteRule,
+)
+from ray.data._internal.logical.shared_subplan import (
+    SplitPlan,
+    split_shared_subplans,
 )
 from ray.util.annotations import DeveloperAPI
 
@@ -140,6 +148,21 @@ def get_execution_plan(
     (2) planning: convert logical to physical operators.
     (3) physical optimization: optimize physical operators.
     """
+    context = logical_plan.context
+    if _can_share_subplans(context):
+        # Splits the plan as built, in which a subplan with several consumers is
+        # still one operator object. That plan stays on ``logical_plan``, so
+        # that every execution of it finds the same subplans.
+        split_plan = split_shared_subplans(
+            logical_plan.dag,
+            context,
+            optimize=lambda dag: LogicalOptimizer()
+            .optimize(LogicalPlan(dag, context))
+            .dag,
+        )
+        if split_plan is not None:
+            return _plan_split_plan(split_plan, context)
+
     # 1. Logical -> Logical (Optimized)
     optimized_logical_plan = LogicalOptimizer().optimize(logical_plan)
 
@@ -151,3 +174,57 @@ def get_execution_plan(
 
     # 4. Physical (Optimized) -> Physical
     return PhysicalOptimizer().optimize(physical_plan), callbacks
+
+
+def _can_share_subplans(context: "DataContext") -> bool:
+    """Whether this execution can run a subplan once for several consumers."""
+    from ray.data._internal.execution.execution_flags import (
+        actor_only_backend_enabled,
+    )
+
+    return (
+        context._enable_plan_dag_cse
+        # Checkpointing plans the reads and the write of one tree together.
+        and context.checkpoint_config is None
+        # These don't handle an operator with several consumers yet.
+        and not context.enable_ray_data_reconstruction
+        and context.max_errored_blocks == 0
+        and not actor_only_backend_enabled(context)
+    )
+
+
+def _plan_split_plan(
+    split_plan: SplitPlan, context: "DataContext"
+) -> Tuple[PhysicalPlan, List["ExecutionCallback"]]:
+    """Plan each tree of ``split_plan``, then connect the trees into one DAG.
+
+    Each shared subplan becomes one physical operator with several consumers.
+    """
+    op_map: Dict["PhysicalOperator", LogicalOperator] = {}
+
+    def plan(
+        dag: LogicalOperator,
+    ) -> Tuple["PhysicalOperator", List["ExecutionCallback"]]:
+        physical_plan, callbacks = create_planner().plan(LogicalPlan(dag, context))
+        physical_plan = PhysicalOptimizer().optimize(physical_plan)
+        op_map.update(physical_plan.op_map)
+        return physical_plan.dag, callbacks
+
+    subplan_ops = {
+        subplan: plan(tree)[0] for subplan, tree in split_plan.subplans.items()
+    }
+    dag, callbacks = plan(split_plan.root)
+
+    # Collected first: connecting the trees changes what a traversal sees.
+    consumers = [
+        op for tree in (dag, *subplan_ops.values()) for op in tree.post_order_iter()
+    ]
+    for consumer in consumers:
+        for input_index, input_op in enumerate(consumer.input_dependencies):
+            logical_input = op_map.get(input_op)
+            if isinstance(logical_input, SharedSubplanInput):
+                consumer.read_input_from(
+                    input_index, subplan_ops[logical_input.subplan]
+                )
+
+    return PhysicalPlan(dag, op_map, context), callbacks

@@ -1,7 +1,9 @@
+import functools
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from ray.data._internal.logical.determinism import is_deterministic_expr
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
@@ -514,12 +516,23 @@ class Join(
             {name: c for name, c in right.items() if name not in emitted_by_both},
         )
 
+    def is_deterministic(self) -> bool:
+        return self.join_type == JoinType.INNER and (
+            self.condition is None or is_deterministic_expr(self.condition)
+        )
+
     def infer_schema(self) -> Optional["Schema"]:
         """Infer the output schema by running the shared ``join_tables``
         utility on empty tables built from the input schemas. The same
         utility runs at execution time, so plan-time and runtime schemas
         agree by construction.
         """
+        return self._inferred_schema
+
+    @functools.cached_property
+    def _inferred_schema(self) -> Optional["Schema"]:
+        # Cached because the join is slow next to the rest of planning, and
+        # optimizer rules ask every join in a chain for its schema repeatedly.
         import pyarrow as pa
 
         from ray.data._internal.execution.operators.join import join_tables

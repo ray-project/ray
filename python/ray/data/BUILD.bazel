@@ -2199,6 +2199,20 @@ py_test(
 )
 
 py_test(
+    name = "test_shared_subplan",
+    size = "medium",
+    srcs = ["tests/test_shared_subplan.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_no_progress_guard",
     size = "medium",
     srcs = ["tests/test_no_progress_guard.py"],

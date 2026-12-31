@@ -28,6 +28,9 @@ from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator impor
 from ray.data._internal.cluster_autoscaler.fake_autoscaling_coordinator import (
     FakeAutoscalingCoordinator,
 )
+from ray.data._internal.cluster_autoscaler.rate_based_cluster_autoscaler import (
+    _get_normalization_factor,
+)
 from ray.data._internal.cluster_autoscaler.resource_utilization_gauge import (
     ClusterUtil,
     ResourceUtilizationGauge,
@@ -1504,6 +1507,31 @@ def test_keep_alive_snapshot_does_not_grow_with_churning_shapes():
     assert keep_alive.bundles(99.0) == [
         {"CPU": 1, "memory": float(i)} for i in range(95, 100)
     ]
+
+
+def _stub_op(
+    consumers: List[MagicMock],
+    outputs_per_task: Optional[float] = None,
+    inputs_per_task: Optional[float] = None,
+) -> MagicMock:
+    op = MagicMock()
+    op.output_dependencies = consumers
+    op.metrics.average_num_outputs_per_task = outputs_per_task
+    op.metrics.average_num_inputs_per_task = inputs_per_task
+    return op
+
+
+def test_normalization_factor_sums_over_an_operators_consumers():
+    sink = _stub_op([], outputs_per_task=3, inputs_per_task=1)
+    doubling = _stub_op([sink], outputs_per_task=2, inputs_per_task=1)
+    no_tasks_finished = _stub_op([sink])
+
+    assert _get_normalization_factor(sink) == 1
+    assert _get_normalization_factor(doubling) == 3
+    assert _get_normalization_factor(_stub_op([doubling])) == 2 * 3
+    # Every block reaches the sink through both consumers.
+    shared = _stub_op([doubling, no_tasks_finished])
+    assert _get_normalization_factor(shared) == 2 * 3 + 1 * 3
 
 
 if __name__ == "__main__":

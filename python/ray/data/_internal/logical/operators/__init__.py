@@ -18,7 +18,10 @@ from ray.data._internal.logical.operators.from_operators import (
     FromNumpy,
     FromPandas,
 )
-from ray.data._internal.logical.operators.input_data_operator import InputData
+from ray.data._internal.logical.operators.input_data_operator import (
+    InputData,
+    SharedSubplanInput,
+)
 from ray.data._internal.logical.operators.join_operator import Join, JoinSide, JoinType
 from ray.data._internal.logical.operators.map_operator import (
     CSE_TEMP_COLUMN_PREFIX,
@@ -93,6 +96,7 @@ __all__ = [
     "StreamingRepartition",
     "StreamingSplit",
     "Union",
+    "SharedSubplanInput",
     "ShuffleBatches",
     "Write",
     "Zip",
