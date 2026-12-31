@@ -63,8 +63,24 @@ async def test_http_request_udf_basic(mock_session):
     )
 
 
+@pytest.fixture
+def events(mock_session):
+    """Records each sleep's length and each time a request is sent."""
+    events = []
+    response = mock_session.__aenter__.return_value.post.return_value
+
+    def send(*args, **kwargs):
+        events.append("send")
+        return response
+
+    # AsyncMock runs the side effect when the call is awaited, not when it's made.
+    mock_session.__aenter__.return_value.post.side_effect = send
+    with patch("asyncio.sleep", side_effect=lambda s: events.append(round(s, 1))):
+        yield events
+
+
 @pytest.mark.asyncio
-async def test_http_request_udf_with_qps(mock_session):
+async def test_http_request_udf_with_qps(mock_session, events):
     udf = HttpRequestUDF(
         data_column="__data",
         expected_input_keys=["payload"],
@@ -73,22 +89,68 @@ async def test_http_request_udf_with_qps(mock_session):
         session_factory=lambda: mock_session,  # noqa: E731
     )
 
-    batch = {
-        "__data": [{"payload": {"text": "hello1"}}, {"payload": {"text": "hello2"}}]
-    }
-
-    with patch("time.time") as mock_time, patch("asyncio.sleep") as mock_sleep:
-        # Mock time to test QPS limiting. Req2 cannot be sent until 0.5s,
-        # so the asyncio.sleep should be called once.
-        # [start_time, req1_time, req2_time]
-        mock_time.side_effect = [0, 0.1, 0.2]
-
-        results = []
+    results = []
+    for _ in range(2):
+        batch = {
+            "__data": [{"payload": {"text": "hello1"}}, {"payload": {"text": "hello2"}}]
+        }
         async for result in udf(batch):
             results.extend(result["__data"])
 
-        assert len(results) == 2
-        assert mock_sleep.called  # Should have called sleep for QPS limiting
+    assert len(results) == 4
+    # Each request is sent on its own turn, and batches share the schedule. The mocked
+    # sleep takes no time, so the waits add up.
+    assert events == [0.0, "send", 0.5, "send", 1.0, "send", 1.5, "send"]
+
+
+@pytest.mark.asyncio
+async def test_http_request_udf_retry_counts_toward_qps(
+    mock_session, mock_response, events
+):
+    post = mock_session.__aenter__.return_value.post
+    post.return_value.__aenter__.side_effect = [asyncio.TimeoutError(), mock_response]
+    udf = HttpRequestUDF(
+        data_column="__data",
+        expected_input_keys=["payload"],
+        url="http://test.com/api",
+        qps=2,
+        max_retries=1,
+        base_retry_wait_time_in_s=0.1,
+        session_factory=lambda: mock_session,  # noqa: E731
+    )
+
+    async for _ in udf({"__data": [{"payload": {"text": "hello"}}]}):
+        pass
+
+    # The 0.1 is the backoff.
+    assert events == [0.0, "send", 0.1, 0.5, "send"]
+
+
+@pytest.mark.asyncio
+async def test_http_request_udf_qps_overlaps_slow_requests():
+    """A slow response doesn't hold back the requests after it."""
+    num_requests = 3
+    all_arrived = asyncio.Barrier(num_requests)
+
+    async def handler(request):
+        await all_arrived.wait()
+        return aiohttp.web.json_response(await request.json())
+
+    app = aiohttp.web.Application()
+    app.router.add_post("/", handler)
+    async with TestServer(app) as server:
+        udf = HttpRequestUDF(
+            data_column="__data",
+            expected_input_keys=["payload"],
+            url=str(server.make_url("/")),
+            qps=100,
+        )
+        batch = {"__data": [{"payload": {"i": i}} for i in range(num_requests)]}
+        # Without overlap, the server never answers.
+        async with asyncio.timeout(10):
+            [output] = [output async for output in udf(batch)]
+
+    assert [row["http_response"]["i"] for row in output["__data"]] == [0, 1, 2]
 
 
 @pytest.mark.asyncio

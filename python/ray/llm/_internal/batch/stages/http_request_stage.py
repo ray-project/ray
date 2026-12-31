@@ -49,7 +49,8 @@ class HttpRequestUDF(StatefulStageUDF):
             expected_input_keys: The expected input keys of the stage.
             url: The URL to send the HTTP request to.
             additional_header: The additional headers to send with the HTTP request.
-            qps: The maximum number of requests per second.
+            qps: The maximum number of requests per second that this actor sends,
+                retries included. If None, a batch sends its requests one at a time.
             max_retries: The maximum number of retries per request in the event of failures. We retry with exponential backoff upto this specific maximum retries.
             base_retry_wait_time_in_s: The base retry wait time during exponential backoff.
             session_factory: Optional session factory to be used for initializing a client session.
@@ -61,6 +62,9 @@ class HttpRequestUDF(StatefulStageUDF):
         self.max_retries = max_retries
         self.base_retry_wait_time_in_s = base_retry_wait_time_in_s
         self.session_factory = session_factory or aiohttp.ClientSession
+        # Batches overlap in an actor, so they share one schedule.
+        self._turn_lock = asyncio.Lock()
+        self._next_turn = 0.0
 
         self.json_headers = {
             "Content-Type": self.JSON_CONTENT_TYPE,
@@ -120,6 +124,64 @@ class HttpRequestUDF(StatefulStageUDF):
             return self._build_form_data(payload), self.multipart_headers
         return json.dumps(payload, cls=NumpyEncoder), self.json_headers
 
+    async def _wait_for_turn(self) -> None:
+        """If qps is set, wait until 1 / qps seconds after the last turn."""
+        if self.qps is None:
+            return
+        async with self._turn_lock:
+            now = time.monotonic()
+            self._next_turn = max(self._next_turn, now)
+            await asyncio.sleep(self._next_turn - now)
+            self._next_turn += 1 / self.qps
+
+    async def _send(self, session: aiohttp.ClientSession, payload: Any) -> Any:
+        """Send a payload, with retries, and return the JSON response."""
+        resp_json = None
+        last_exception = None
+        last_exception_traceback = None
+        for retry_count in range(self.max_retries + 1):
+            await self._wait_for_turn()
+            body, headers = self._build_request(payload)
+            request = session.post(
+                self.url,
+                headers=headers,
+                data=body,
+            )
+            try:
+                async with await request as response:
+                    status_code = response.status
+                    # check status and see if it's retry worthy
+                    if status_code in self.RETRYABLE_STATUS_CODES:
+                        last_exception = aiohttp.web_exceptions.HTTPException(
+                            reason=response.reason
+                        )
+                        last_exception.status_code = status_code
+                        wait_time = self.base_retry_wait_time_in_s * (2**retry_count)
+                        await asyncio.sleep(wait_time)
+                        continue
+                    resp_json = await response.json()
+                    if self.IDX_IN_BATCH_COLUMN in resp_json:
+                        raise ValueError(
+                            "The response of the HTTP request must not contain "
+                            f"the column {self.IDX_IN_BATCH_COLUMN}."
+                        )
+                break
+            except (
+                asyncio.TimeoutError,
+                aiohttp.ClientConnectionError,
+                ClientPayloadError,
+            ) as e:
+                last_exception_traceback = traceback.format_exc()
+                last_exception = type(e).__name__
+                wait_time = self.base_retry_wait_time_in_s * (2**retry_count)
+                await asyncio.sleep(wait_time)
+                continue
+        if not resp_json:
+            raise RuntimeError(
+                f"Reached maximum retries of {self.max_retries} for input row {payload}. Previous Exception: {last_exception}. Full Traceback: \n{last_exception_traceback}"
+            )
+        return resp_json
+
     async def udf(self, batch: List[Dict[str, Any]]) -> AsyncIterator[Dict[str, Any]]:
         """Send HTTP requests to the given URL.
 
@@ -129,92 +191,28 @@ class HttpRequestUDF(StatefulStageUDF):
         Yields:
             Dict[str, Any]: A generator of rows of the response of the HTTP request.
         """
-        # Use original batch indexes because error rows are excluded before this UDF.
-        payloads = {}
-        for row in batch:
-            payloads[row[self.IDX_IN_BATCH_COLUMN]] = row["payload"]
-
         async with self.session_factory() as session:
-            start_time = time.time()
-            request_count = 0
-            pending_requests = []
-
-            # First send all requests based on QPS
-            for row in batch:
-                # Rate limit based on qps if specified
-                if self.qps is not None:
-                    request_count += 1
-                    expected_time = request_count / self.qps
-                    elapsed = time.time() - start_time
-                    if elapsed < expected_time:
-                        await asyncio.sleep(expected_time - elapsed)
-
-                # self.IDX_IN_BATCH_COLUMN is the index of row in the batch
-                body, headers = self._build_request(
-                    payloads[row[self.IDX_IN_BATCH_COLUMN]]
-                )
-                # Create request but don't await it yet
-                request = session.post(
-                    self.url,
-                    headers=headers,
-                    data=body,
-                )
-                pending_requests.append((row[self.IDX_IN_BATCH_COLUMN], request))
-
-            # Now receive all responses
-            for idx_in_batch_column, request in pending_requests:
-                resp_json = None
-                last_exception = None
-                last_exception_traceback = None
-                for retry_count in range(self.max_retries + 1):
-                    if retry_count > 0:
-                        body, headers = self._build_request(
-                            payloads[idx_in_batch_column]
-                        )
-                        request = session.post(
-                            self.url,
-                            headers=headers,
-                            data=body,
-                        )
-                    try:
-                        async with await request as response:
-                            status_code = response.status
-                            # check status and see if it's retry worthy
-                            if status_code in self.RETRYABLE_STATUS_CODES:
-                                last_exception = aiohttp.web_exceptions.HTTPException(
-                                    reason=response.reason
-                                )
-                                last_exception.status_code = status_code
-                                wait_time = self.base_retry_wait_time_in_s * (
-                                    2**retry_count
-                                )
-                                await asyncio.sleep(wait_time)
-                                continue
-                            resp_json = await response.json()
-                            if self.IDX_IN_BATCH_COLUMN in resp_json:
-                                raise ValueError(
-                                    "The response of the HTTP request must not contain "
-                                    f"the column {self.IDX_IN_BATCH_COLUMN}."
-                                )
-                        break
-                    except (
-                        asyncio.TimeoutError,
-                        aiohttp.ClientConnectionError,
-                        ClientPayloadError,
-                    ) as e:
-                        last_exception_traceback = traceback.format_exc()
-                        last_exception = type(e).__name__
-                        wait_time = self.base_retry_wait_time_in_s * (2**retry_count)
-                        await asyncio.sleep(wait_time)
-                        continue
-                if not resp_json:
-                    raise RuntimeError(
-                        f"Reached maximum retries of {self.max_retries} for input row {payloads[idx_in_batch_column]}. Previous Exception: {last_exception}. Full Traceback: \n{last_exception_traceback}"
+            tasks = []
+            if self.qps is not None:
+                # Start every request now, so that a slow response doesn't hold back
+                # the ones after it. Each one waits for its turn before it's sent.
+                tasks = [
+                    asyncio.create_task(self._send(session, row["payload"]))
+                    for row in batch
+                ]
+            try:
+                for i, row in enumerate(batch):
+                    response = (
+                        tasks[i] if tasks else self._send(session, row["payload"])
                     )
-                yield {
-                    self.IDX_IN_BATCH_COLUMN: idx_in_batch_column,
-                    "http_response": resp_json,
-                }
+                    yield {
+                        self.IDX_IN_BATCH_COLUMN: row[self.IDX_IN_BATCH_COLUMN],
+                        "http_response": await response,
+                    }
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class HttpRequestStage(StatefulStage):
