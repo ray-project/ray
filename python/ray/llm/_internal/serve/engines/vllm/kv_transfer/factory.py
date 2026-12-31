@@ -122,6 +122,7 @@ BUILTIN_BACKENDS = {
     "NixlConnector": "ray.llm._internal.serve.engines.vllm.kv_transfer.nixl:NixlConnectorBackend",
     "MultiConnector": "ray.llm._internal.serve.engines.vllm.kv_transfer.multi_connector:MultiConnectorBackend",
     "MoRIIOConnector": "ray.llm._internal.serve.engines.vllm.kv_transfer.moriio:MoRIIOConnectorBackend",
+    "MooncakeStoreConnector": "ray.llm._internal.serve.engines.vllm.kv_transfer.mooncake_store:MooncakeStoreConnectorBackend",
 }
 
 
