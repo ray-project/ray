@@ -8,6 +8,7 @@ import pytest
 import ray
 from ray._private.internal_api import memory_summary
 from ray.data._internal.datasource.csv_datasource import CSVDatasource
+from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data.block import BlockMetadata
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
@@ -306,15 +307,20 @@ def test_require_preserve_order(ray_start_regular_shared):
         (ShuffleStrategy.SHUFFLE_V2, True),
     ],
 )
-def test_seeded_disk_shuffle_requires_preserve_order(
+def test_seeded_disk_shuffle_orders_operators_up_to_the_shuffle(
     ray_start_regular_shared, restore_data_context, shuffle_strategy, use_disk, seed
 ):
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = shuffle_strategy
     ctx.use_disk_based_hash_shuffle = use_disk
     ds = ray.data.range(100).random_shuffle(seed=seed)
-    expected = seed is not None and use_disk
-    assert ds._logical_plan.require_preserve_order() == expected
+    ds = ds.map_batches(lambda batch: batch, concurrency=1)
+    dag = get_execution_plan(ds._logical_plan)[0].dag
+    *up_to_shuffle, later = [
+        op.data_context.execution_options.preserve_order for op in dag.post_order_iter()
+    ]
+    assert set(up_to_shuffle) == {seed is not None and use_disk}
+    assert not later
 
 
 if __name__ == "__main__":
