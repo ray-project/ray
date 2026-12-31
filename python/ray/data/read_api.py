@@ -4112,6 +4112,12 @@ def read_lerobot(
     once per block rather than duplicated. It is ``"{}"`` when the dataset has
     no stats.
 
+    ``index`` starts at 0 in each dataset, so it repeats when you read multiple
+    datasets, and no other column identifies a row by itself. Checkpointing has no
+    ``id_column`` that works for such a read. With ``id_column="index"``, a resumed
+    run skips the rows whose ``index`` it already processed in another dataset,
+    without an error.
+
     Examples:
         Read a LeRobot v3 dataset from a public S3 bucket (anonymous access):
 

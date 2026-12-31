@@ -81,7 +81,12 @@ class CheckpointConfig:
     Args:
         id_column: Name of the ID column in the input dataset.
             ID values must be unique across all rows in the dataset and must persist
-            during all operators.
+            during all operators. If you combine datasets, for example with
+            :meth:`~ray.data.Dataset.union` or :meth:`~ray.data.Dataset.mix`, the IDs
+            must be unique across all of them. A resumed job skips every row whose
+            ID it already processed, without an error, even if the row comes from
+            another input. If Parquet inputs don't have such IDs, use
+            ``generated_id_column`` instead.
         checkpoint_path: Path to store the checkpoint data. It can be a path to a cloud
             object storage (e.g. `s3://bucket/path`) or a file system path.
             If the latter, the path must be a network-mounted file system (e.g.
@@ -283,7 +288,12 @@ class DatasetCheckpointConfig:
     Args:
         id_column: Name of the ID column in the input dataset.
             ID values must be unique across all rows in the dataset and must persist
-            during all operators.
+            during all operators. If you combine datasets, for example with
+            :meth:`~ray.data.Dataset.union` or :meth:`~ray.data.Dataset.mix`, the IDs
+            must be unique across all of them. A resumed run skips every row whose
+            ID it already processed, without an error, even if the row comes from
+            another input. If Parquet inputs don't have such IDs, use
+            ``generate_id_column`` instead.
         generate_id_column: Whether to generate the `id_column` for each row.
             Use this when you don't have a pre-existing `id_column` in the input
             dataset. The generated column is removed from the yielded batches.
