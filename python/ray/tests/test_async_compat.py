@@ -1,9 +1,16 @@
+import asyncio
+import contextlib
 import sys
 from collections.abc import AsyncIterator
 
 import pytest
 
-from ray._private.async_compat import has_async_methods, is_async_func, sync_to_async
+from ray._private.async_compat import (
+    EventLoopThread,
+    has_async_methods,
+    is_async_func,
+    sync_to_async,
+)
 
 
 def test_is_async_func():
@@ -63,6 +70,38 @@ def test_sync_to_async_is_cached() -> None:
     assert sync_to_async(async_fn) is sync_to_async(async_fn)
 
     assert sync_to_async(sync_fn) is not sync_to_async(async_fn)
+
+
+@pytest.mark.parametrize("use_uvloop", ["0", "1"])
+def test_event_loop_thread_with_main_task(monkeypatch, use_uvloop):
+    """Only `stop` ends the event loop, whatever an actor method does."""
+    monkeypatch.setenv("RAY_USE_UVLOOP", use_uvloop)
+    thread = EventLoopThread("test", has_main_task=True)
+    thread.start()
+
+    def run(coro):
+        future = asyncio.run_coroutine_threadsafe(coro, thread.event_loop)
+        return future.result(timeout=10)
+
+    async def cancel_other_tasks():
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+
+    async def stop_loop():
+        asyncio.get_running_loop().stop()
+
+    async def exit_process():
+        sys.exit()
+
+    run(cancel_other_tasks())
+    run(stop_loop())
+    with contextlib.suppress(SystemExit):
+        run(exit_process())
+    assert run(asyncio.sleep(0, "still running")) == "still running"
+
+    thread.stop()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
 
 
 if __name__ == "__main__":

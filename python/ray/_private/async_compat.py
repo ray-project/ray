@@ -2,7 +2,9 @@
 It will raise SyntaxError when importing from Python 2.
 """
 import asyncio
+import contextlib
 import inspect
+import threading
 from functools import lru_cache
 
 from ray._private.ray_constants import env_bool
@@ -19,6 +21,42 @@ def get_new_event_loop():
         return uvloop.new_event_loop()
     else:
         return asyncio.new_event_loop()
+
+
+class EventLoopThread(threading.Thread):
+    """Runs an async actor's event loop until `stop` is called.
+
+    anyio keeps its threads for reuse until the loop's main task ends. Without a main
+    task, they stop when the task that started them ends. Don't use a main task for all
+    actors: a method that waits for every other task on the loop would never return.
+    """
+
+    def __init__(self, name: str, has_main_task: bool):
+        super().__init__(name=name)
+        self.event_loop = get_new_event_loop()
+        self._has_main_task = has_main_task
+        self._stop_event = asyncio.Event()
+
+    def run(self) -> None:
+        if not self._has_main_task:
+            self.event_loop.run_forever()
+            return
+
+        while not self.event_loop.is_closed():
+            # An actor method can cancel every task on the loop, stop the loop, or call
+            # `sys.exit()`. Keep running until `stop` is called.
+            with contextlib.suppress(
+                asyncio.CancelledError, KeyboardInterrupt, RuntimeError, SystemExit
+            ):
+                self.event_loop.run_until_complete(self._stop_event.wait())
+                return
+
+    def stop(self) -> None:
+        """Stop the event loop. Can be called from any thread."""
+        # End the main task, so that anyio stops its threads. Otherwise, the process
+        # can't exit.
+        stop = self._stop_event.set if self._has_main_task else self.event_loop.stop
+        self.event_loop.call_soon_threadsafe(stop)
 
 
 def try_install_uvloop():

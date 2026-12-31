@@ -173,7 +173,8 @@ cdef class CoreWorker:
     cdef c_function_descriptors_to_python(
         self, const c_vector[CFunctionDescriptor] &c_function_descriptors)
     cdef initialize_eventloops_for_actor_concurrency_group(
-        self, const c_vector[CConcurrencyGroup] &c_defined_concurrency_groups)
+        self, const c_vector[CConcurrencyGroup] &c_defined_concurrency_groups,
+        c_bool has_main_task)
     cdef python_scheduling_strategy_to_c(
         self, python_scheduling_strategy,
         CSchedulingStrategy *c_scheduling_strategy)

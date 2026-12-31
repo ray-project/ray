@@ -237,6 +237,7 @@ import ray.cloudpickle as ray_pickle
 from ray.core.generated.common_pb2 import ActorDiedErrorContext
 from ray.core.generated.gcs_service_pb2 import GetAllResourceUsageReply
 from ray._private.async_compat import (
+    EventLoopThread,
     sync_to_async,
     get_new_event_loop,
     is_async_func,
@@ -2612,7 +2613,9 @@ cdef execute_task_with_cancellation_handler(
         # Initial eventloops for asyncio for this actor.
         if core_worker.current_actor_is_asyncio():
             core_worker.initialize_eventloops_for_actor_concurrency_group(
-                c_defined_concurrency_groups)
+                c_defined_concurrency_groups,
+                # Private, for Serve's replicas. See `EventLoopThread`.
+                getattr(actor_class, "__ray_event_loop_has_main_task__", False))
 
     execution_info = execution_infos.get(function_descriptor)
     if not execution_info:
@@ -5116,7 +5119,8 @@ cdef class CoreWorker:
 
     cdef initialize_eventloops_for_actor_concurrency_group(
             self,
-            const c_vector[CConcurrencyGroup] &c_defined_concurrency_groups):
+            const c_vector[CConcurrencyGroup] &c_defined_concurrency_groups,
+            c_bool has_main_task):
 
         cdef:
             CConcurrencyGroup c_concurrency_group
@@ -5124,11 +5128,9 @@ cdef class CoreWorker:
         self.cgname_to_eventloop_dict = {}
         self.fd_to_cgname_dict = {}
 
-        self.eventloop_for_default_cg = get_new_event_loop()
-        self.thread_for_default_cg = threading.Thread(
-            target=lambda: self.eventloop_for_default_cg.run_forever(),
-            name="AsyncIO Thread: default"
-            )
+        self.thread_for_default_cg = EventLoopThread(
+            "AsyncIO Thread: default", has_main_task)
+        self.eventloop_for_default_cg = self.thread_for_default_cg.event_loop
         self.thread_for_default_cg.start()
 
         for i in range(c_defined_concurrency_groups.size()):
@@ -5294,9 +5296,8 @@ cdef class CoreWorker:
         if self.event_loop_executor:
             self.event_loop_executor.shutdown(
                 wait=True, cancel_futures=True)
-        if self.eventloop_for_default_cg is not None:
-            event_loops.append(self.eventloop_for_default_cg)
         if self.thread_for_default_cg is not None:
+            self.thread_for_default_cg.stop()
             threads.append(self.thread_for_default_cg)
         if self.cgname_to_eventloop_dict:
             for event_loop_and_thread in self.cgname_to_eventloop_dict.values():
