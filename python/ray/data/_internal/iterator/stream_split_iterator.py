@@ -371,24 +371,30 @@ class SplitCoordinator:
             The next RefBundle for this split, or None if the epoch is done.
         """
         start_time = time.perf_counter()
-        if epoch_id != self._cur_epoch:
-            raise ValueError(
-                "Invalid iterator: the dataset has moved on to another epoch."
-            )
+        with self._lock:
+            if epoch_id != self._cur_epoch:
+                raise ValueError(
+                    "Invalid iterator: the dataset has moved on to another epoch."
+                )
+            if output_split_idx in self._finished_splits:
+                return None
+            output_iterator = self._output_iterator
+            next_bundle = self._next_bundle.get(output_split_idx)
 
         returned_normally = False
         try:
-            # Ensure there is at least one bundle.
-            with self._lock:
-                if output_split_idx in self._next_bundle:
-                    next_bundle = self._next_bundle[output_split_idx]
-                else:
-                    next_bundle = None
-
             # Fetch next bundle if needed.
             while next_bundle is None or not next_bundle.blocks:
                 # This is a BLOCKING call, so do it outside the lock.
-                next_bundle = self._output_iterator.get_next(output_split_idx)
+                next_bundle = output_iterator.get_next(output_split_idx)
+                if next_bundle is None or not next_bundle.blocks:
+                    # An empty bundle would otherwise retry after close or rollover.
+                    with self._lock:
+                        if (
+                            epoch_id != self._cur_epoch
+                            or output_split_idx in self._finished_splits
+                        ):
+                            return None
 
             schema = next_bundle.schema
             last_entry = next_bundle.blocks[-1]
@@ -401,6 +407,12 @@ class SplitCoordinator:
 
             # Accumulate any remaining blocks in next_bundle map as needed.
             with self._lock:
+                # An early-exit notification may arrive while this call waits.
+                if (
+                    epoch_id != self._cur_epoch
+                    or output_split_idx in self._finished_splits
+                ):
+                    return None
                 self._next_bundle[output_split_idx] = next_bundle
                 if not next_bundle.blocks:
                     del self._next_bundle[output_split_idx]
@@ -451,8 +463,9 @@ class SplitCoordinator:
             # exceptions) to avoid stale backpressure data.
             if not returned_normally:
                 with self._lock:
-                    self._client_prefetched_bytes[output_split_idx] = 0
-                    self._report_prefetched_bytes_to_executor()
+                    if epoch_id == self._cur_epoch:
+                        self._client_prefetched_bytes[output_split_idx] = 0
+                        self._report_prefetched_bytes_to_executor()
             # Track overhead time in the instance variable
             self._coordinator_overhead_s += time.perf_counter() - start_time
 
@@ -543,6 +556,8 @@ class SplitCoordinator:
             if epoch_id != self._cur_epoch:
                 return
             self._finished_splits.add(split_idx)
+            if self._current_executor is not None:
+                self._current_executor.close_output_split(split_idx)
 
             self._client_prefetched_bytes[split_idx] = 0
             # Drop any blocks buffered for this split — the consumer won't
