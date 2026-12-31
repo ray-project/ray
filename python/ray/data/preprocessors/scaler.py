@@ -345,6 +345,13 @@ class MinMaxScaler(SerializablePreprocessorBase):
             if diff < _EPSILON:
                 diff = 1
 
+            # Subtract as floats to avoid integer overflow. Skip Arrow columns: Arrow
+            # raises on overflow, and also on mixing large integers with floats.
+            if pd.api.types.is_integer_dtype(s.dtype) and not isinstance(
+                s.dtype, pd.ArrowDtype
+            ):
+                s_min = float(s_min)
+
             return (s - s_min) / diff
 
         df[self._output_columns] = df[self._columns].transform(column_min_max_scaler)
