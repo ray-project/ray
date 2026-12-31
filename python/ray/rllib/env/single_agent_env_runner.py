@@ -743,13 +743,14 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
         )
 
         # `_sample()` expects the reset observation of a done sub-env from the next
-        # `step()`. With any other mode, it would mix up consecutive episodes.
-        autoreset_mode = self.env.metadata.get("autoreset_mode")
-        if autoreset_mode in (AutoresetMode.SAME_STEP, AutoresetMode.DISABLED):
-            raise ValueError(
-                f"RLlib doesn't support vector envs with `{autoreset_mode}`, but "
-                f"{self.env.unwrapped} uses it! Create the env with "
-                "`AutoresetMode.NEXT_STEP` instead."
+        # `step()`.
+        if self.env.metadata.get("autoreset_mode") == AutoresetMode.SAME_STEP:
+            logger.warning(
+                f"{self.env.unwrapped} resets its sub-envs with "
+                "`AutoresetMode.SAME_STEP`, but RLlib expects "
+                "`AutoresetMode.NEXT_STEP`. Each episode gets the first observation "
+                "of the next one as its last, and the first timestep of the next "
+                "episode is lost."
             )
 
         self.num_envs: int = self.env.num_envs

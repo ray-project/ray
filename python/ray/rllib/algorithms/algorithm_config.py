@@ -1973,7 +1973,7 @@ class AlgorithmConfig(_Config):
                 VECTOR_ENTRY_POINT in case your env creator, also known as
                 "gym entry point", already returns a gym.vector.VectorEnv and you
                 don't need RLlib to vectorize the environments for the runners. This
-                VectorEnv must use `gymnasium.vector.AutoresetMode.NEXT_STEP`.
+                VectorEnv should use `gymnasium.vector.AutoresetMode.NEXT_STEP`.
             num_cpus_per_env_runner: Number of CPUs to allocate per EnvRunner.
             num_gpus_per_env_runner: Number of GPUs to allocate per EnvRunner. This can
                 be fractional. This is usually needed only if your env itself requires a

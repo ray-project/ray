@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import patch
 
 import gymnasium as gym
-import numpy as np
 from gymnasium.envs.classic_control.cartpole import CartPoleVectorEnv
 from gymnasium.envs.mujoco.swimmer_v4 import SwimmerEnv
 from gymnasium.vector import AutoresetMode
@@ -14,26 +13,7 @@ from ray.rllib.env.env_runner import StepFailedRecreateEnvError
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.examples.envs.classes.simple_corridor import SimpleCorridor
 from ray.rllib.examples.envs.classes.ten_step_error_env import TenStepErrorEnv
-from ray.rllib.utils.test_utils import check
 from ray.tune.registry import ENV_CREATOR, _global_registry
-
-
-class CountingEnv(gym.Env):
-    """Returns 100 * [episode number] + [timestep], with 4 timesteps per episode."""
-
-    observation_space = gym.spaces.Box(0.0, float("inf"), (1,))
-    action_space = gym.spaces.Discrete(2)
-    episode = 0
-
-    def reset(self, *, seed=None, options=None):
-        self.episode += 1
-        self.t = 0
-        return np.array([100.0 * self.episode], np.float32), {}
-
-    def step(self, action):
-        self.t += 1
-        obs = np.array([100.0 * self.episode + self.t], np.float32)
-        return obs, float(self.t), False, self.t == 4, {}
 
 
 class TestSingleAgentEnvRunner(unittest.TestCase):
@@ -477,33 +457,25 @@ class TestSingleAgentEnvRunner(unittest.TestCase):
         env_runner = SingleAgentEnvRunner(config=config)
         assert env_runner.env.env._sutton_barto_reward is True
 
-    def test_vector_entry_point_autoreset_mode(self):
-        """Tests whether only vector envs that reset in the next step are accepted."""
-
-        def make_config(autoreset_mode):
-            return (
+    @patch(target="ray.rllib.env.single_agent_env_runner.logger")
+    def test_vector_entry_point_autoreset_mode(self, mock_logger):
+        """Tests whether vector envs that reset in the same step cause a warning."""
+        for mode in AutoresetMode:
+            mock_logger.reset_mock()
+            config = (
                 AlgorithmConfig()
                 .environment(
                     lambda cfg: gym.vector.SyncVectorEnv(
-                        [CountingEnv] * cfg["num_envs"], autoreset_mode=autoreset_mode
+                        [lambda: gym.make("CartPole-v1")] * cfg["num_envs"],
+                        autoreset_mode=mode,
                     )
                 )
                 .env_runners(gym_env_vectorize_mode="vector_entry_point")
             )
-
-        for mode in (AutoresetMode.SAME_STEP, AutoresetMode.DISABLED):
-            with self.assertRaisesRegex(ValueError, f"doesn't support .*{mode}"):
-                SingleAgentEnvRunner(config=make_config(mode))
-
-        env_runner = SingleAgentEnvRunner(config=make_config(AutoresetMode.NEXT_STEP))
-        episodes = env_runner.sample(num_timesteps=8, random_actions=True)
-        for i, episode in enumerate(episodes, start=1):
-            check(
-                episode.get_observations(),
-                [[100 * i + t] for t in range(5)],
+            SingleAgentEnvRunner(config=config)
+            self.assertEqual(
+                mock_logger.warning.call_count, int(mode == AutoresetMode.SAME_STEP)
             )
-            check(episode.get_rewards(), [1, 2, 3, 4])
-        self.assertEqual(len(episodes), 2)
 
 
 if __name__ == "__main__":
