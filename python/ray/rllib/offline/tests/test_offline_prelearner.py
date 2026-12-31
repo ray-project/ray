@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gymnasium as gym
+import numpy as np
 import pytest
 
 import ray
@@ -251,6 +252,22 @@ class TestOfflinePreLearner:
         assert any("is_multi_agent" in old for old in call_olds)
         assert any("schema" in old for old in call_olds)
         assert any("input_compress_columns" in old for old in call_olds)
+
+    def test_offline_prelearner_map_sample_batch_dones(self, base_config):
+        """Tests that a `SampleBatch` only terminates if its last `dones` is True."""
+        batch = {
+            Columns.OBS: np.zeros((2, 3, 4), np.float32),
+            Columns.ACTIONS: np.array([[0, 1, 0], [0, 1, 0]]),
+            Columns.REWARDS: np.ones((2, 3)),
+            "dones": np.array([[False, False, True], [False, False, False]]),
+        }
+        base_config.offline_data(input_compress_columns=[])
+        prelearner = OfflinePreLearner(
+            config=base_config, module_spec=base_config.get_multi_rl_module_spec()
+        )
+        episodes = prelearner._map_sample_batch_to_episode(batch)["episodes"]
+        assert [eps.is_terminated for eps in episodes] == [True, False]
+        assert [eps.is_truncated for eps in episodes] == [False, True]
 
     def test_offline_prelearner_sample_from_old_sample_batch_data(self, base_config):
         """Tests sampling from a `SampleBatch` dataset."""
