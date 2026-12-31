@@ -398,6 +398,65 @@ ds = ds.with_column(
 ds.take(1)
 ```
 
+(reading-hdf5-files)=
+
+### Read HDF5 files
+
+Ray Data doesn't have an HDF5 reader. To load HDF5 files, create a dataset of file paths, and open each file with [h5py](https://docs.h5py.org/) in {meth}`~ray.data.Dataset.flat_map`. Workers then read the files in parallel. Every node needs access to the paths.
+
+In the following example, each file holds one episode, and each step of an episode becomes a row:
+
+```{testcode}
+import os
+import tempfile
+
+import h5py
+import numpy as np
+import ray
+
+# Write two example episodes with 3 and 5 steps.
+data_dir = tempfile.mkdtemp()
+paths = [os.path.join(data_dir, f"episode_{i}.hdf5") for i in range(2)]
+for path, num_steps in zip(paths, (3, 5)):
+    with h5py.File(path, "w") as f:
+        f["action"] = np.zeros((num_steps, 7), dtype=np.float32)
+        f["observations/qpos"] = np.zeros((num_steps, 14), dtype=np.float32)
+
+def read_steps(row, chunk_size=100):
+    with h5py.File(row["path"], "r") as f:
+        # Read only the arrays you need, a chunk of steps at a time, so that a
+        # long episode doesn't have to fit in memory.
+        for start in range(0, len(f["action"]), chunk_size):
+            actions = f["action"][start : start + chunk_size]
+            qpos = f["observations/qpos"][start : start + chunk_size]
+            for i in range(len(actions)):
+                yield {
+                    "path": row["path"],
+                    "step": start + i,
+                    "action": actions[i],
+                    "qpos": qpos[i],
+                }
+
+ds = ray.data.from_items([{"path": path} for path in paths]).flat_map(read_steps)
+
+print(ds.count())
+print(ds.schema())
+```
+
+```{testoutput}
+8
+Column  Type
+------  ----
+path    string
+step    int64
+action  ArrowTensorTypeV2(shape=(7,), dtype=float)
+qpos    ArrowTensorTypeV2(shape=(14,), dtype=float)
+```
+
+To read from cloud storage, open the path with `fsspec.open(path, "rb")` and pass the file object to `h5py.File`.
+
+A single task reads each file. If you read the data more than once, convert it with {meth}`~ray.data.Dataset.write_parquet` first and read the Parquet files instead.
+
 (loading-data-from-other-libraries)=
 
 ## Load data from other libraries
