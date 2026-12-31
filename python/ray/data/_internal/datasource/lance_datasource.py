@@ -1,12 +1,15 @@
+import copy
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
 from ray._common.retry import call_with_retry
+from ray.data._internal.object_extensions.arrow import _contains_pickle_object_type
 from ray.data._internal.util import _check_import
 from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
 from ray.data.datasource.datasource import Datasource, ReadTask
+from ray.data.expressions import ColumnExpr, Expr
 
 if TYPE_CHECKING:
     import pyarrow
@@ -37,6 +40,38 @@ _ROW_COUNT_PRESERVING_SCANNER_OPTIONS = {
 }
 
 
+# Options with ordinary scan output. Search, generated columns and unknown
+# options keep the original scanner and the Project above it.
+_PROJECTION_SCANNER_OPTIONS = {
+    "columns",
+    "filter",
+    "fragments",
+    "batch_size",
+    "batch_size_bytes",
+    "batch_readahead",
+    "fragment_readahead",
+    "scan_in_order",
+    "io_buffer_size",
+    "use_stats",
+    "late_materialization",
+    "use_scalar_index",
+    "scan_stats_callback",
+    "strict_batch_size",
+}
+
+
+def _contains_lance_blob(field: "pyarrow.Field") -> bool:
+    # The default scanner returns descriptors for blobs, whose Arrow type
+    # differs from the dataset field's storage type.
+    if (field.metadata or {}).get(b"lance-encoding:blob") == b"true" or getattr(
+        field.type, "extension_name", None
+    ) == "lance.blob.v2":
+        return True
+    return any(
+        _contains_lance_blob(field.type.field(i)) for i in range(field.type.num_fields)
+    )
+
+
 class LanceDatasource(Datasource):
     """Lance datasource, for reading Lance dataset."""
 
@@ -61,7 +96,7 @@ class LanceDatasource(Datasource):
             self.uris = list(uri)
         if len(self.uris) == 0:
             raise ValueError("`uri` must not be empty.")
-        self.scanner_options = scanner_options or {}
+        self.scanner_options = dict(scanner_options or {})
         if columns is not None:
             self.scanner_options["columns"] = columns
         if filter is not None:
@@ -83,6 +118,16 @@ class LanceDatasource(Datasource):
         else:
             self._schema = self.lance_datasets[0].schema
 
+        self._supports_projection = self._is_plain_scan()
+        explicit = self.scanner_options.get("columns")
+        if self._supports_projection and explicit is not None:
+            self._supports_projection = isinstance(explicit, list) and self._can_select(
+                explicit
+            )
+            if self._supports_projection:
+                self.scanner_options["columns"] = list(explicit)
+                self._schema = self._selected_schema(explicit)
+
         data_context = DataContext.get_current()
         lance_config = data_context.lance_config
         match = []
@@ -98,6 +143,101 @@ class LanceDatasource(Datasource):
     def supports_predicate_pushdown(self) -> bool:
         return True
 
+    def _is_plain_scan(self) -> bool:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        schema = self._schema
+        predicate = self.scanner_options.get("filter")
+        return (
+            self.scanner_options.keys() <= _PROJECTION_SCANNER_OPTIONS
+            and (predicate is None or isinstance(predicate, (str, pc.Expression)))
+            and isinstance(schema, pa.Schema)
+            and len(schema.names) == len(set(schema.names))
+            # Keep the existing read-time check on the original columns.
+            and not any(
+                _contains_pickle_object_type(f.type) or _contains_lance_blob(f)
+                for f in schema
+            )
+            and all(
+                ds.schema.equals(schema, check_metadata=True)
+                for ds in self.lance_datasets
+            )
+        )
+
+    def _can_select(self, names: List[str]) -> bool:
+        return (
+            bool(names)
+            and all(
+                isinstance(name, str)
+                and name.isidentifier()
+                and self._schema.get_field_index(name) >= 0
+                and (self._projection_map is None or name in self._projection_map)
+                for name in names
+            )
+            and len(names) == len(set(names))
+        )
+
+    def _selected_schema(self, names: List[str]) -> "pyarrow.Schema":
+        import pyarrow as pa
+
+        return pa.schema(
+            [self._schema.field(name) for name in names], metadata=self._schema.metadata
+        )
+
+    def supports_projection_pushdown(self) -> bool:
+        return self._supports_projection
+
+    def _can_pushdown_projection(self, exprs: List[Expr]) -> bool:
+        return all(isinstance(expr, ColumnExpr) for expr in exprs) and self._can_select(
+            [expr.name for expr in exprs]
+        )
+
+    def apply_projection(
+        self, projection_map: Optional[Dict[str, str]]
+    ) -> "LanceDatasource":
+        if projection_map is None:
+            return self
+        names = list(projection_map)
+        if not self._supports_projection or not self._can_select(names):
+            return self
+        # Names refer to the current visible schema. The downstream selection
+        # defines the new order even when a previous projection reordered it.
+        clone = copy.copy(self)
+        clone._projection_map = {name: name for name in names}
+        return clone
+
+    def _for_checkpoint_filter(
+        self, id_column: str, *, custom_filter: bool
+    ) -> "LanceDatasource":
+        """Supply restore dependencies within the original user-selected columns."""
+        if self._projection_map is None or (
+            not custom_filter and id_column in self._projection_map
+        ):
+            return self
+        clone = copy.copy(self)
+        clone._projection_map = None
+        if not custom_filter:
+            # The default filter only needs the ID in addition to the output.
+            names = [*self._projection_map, id_column]
+            if clone._can_select(names):
+                clone._projection_map = {name: name for name in names}
+        return clone
+
+    def apply_predicate(self, predicate_expr: Expr) -> "LanceDatasource":
+        if self._projection_map is not None:
+            from ray.data._internal.planner.plan_expression.expression_visitors import (
+                get_column_references,
+            )
+
+            # A subsequent Ray Filter cannot see fields removed by a Project.
+            # Filters already attached to the scanner keep their native scope.
+            if not set(get_column_references(predicate_expr)).issubset(
+                self._projection_map
+            ):
+                return self
+        return super().apply_predicate(predicate_expr)
+
     def get_read_tasks(
         self,
         parallelism: int,
@@ -105,6 +245,10 @@ class LanceDatasource(Datasource):
         data_context: Optional["DataContext"] = None,
     ) -> List[ReadTask]:
         read_tasks = []
+        # Explicit columns belong to the source. Automatic columns belong to
+        # this read and can move past a restore filter without reopening Lance.
+        columns = self._get_data_columns()
+        schema = self._schema if columns is None else self._selected_schema(columns)
 
         # Combine the pushed predicate with the scanner's filter for data scans.
         filter_expr = (
@@ -178,7 +322,6 @@ class LanceDatasource(Datasource):
                 for data_file in fragment.data_files()
             ]
 
-            # TODO(chengsu): Take column projection into consideration for schema.
             metadata = BlockMetadata(
                 num_rows=num_rows,
                 size_bytes=None,
@@ -187,6 +330,8 @@ class LanceDatasource(Datasource):
             )
             # Use a copy per task to avoid mutation races when tasks run in parallel.
             task_scanner_options = dict(self.scanner_options)
+            if columns is not None:
+                task_scanner_options["columns"] = columns
             if filter_expr is not None:
                 task_scanner_options["filter"] = filter_expr
             retry_params = self._retry_params
@@ -196,10 +341,10 @@ class LanceDatasource(Datasource):
                     dataset_fragment_groups,
                     task_scanner_options,
                     retry_params,
-                    self._schema,
+                    schema,
                 ),
                 metadata,
-                schema=self._schema,
+                schema=schema,
                 per_task_row_limit=per_task_row_limit,
             )
             read_tasks.append(read_task)

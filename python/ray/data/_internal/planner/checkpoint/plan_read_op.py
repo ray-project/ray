@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Iterable, List, Optional
 
 import numpy
@@ -5,6 +6,7 @@ import pyarrow
 import pyarrow.fs as fs
 
 from ray.data._internal.compute import ActorPoolStrategy
+from ray.data._internal.datasource.lance_datasource import LanceDatasource
 from ray.data._internal.execution.interfaces import PhysicalOperator, TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.map_transformer import (
@@ -31,6 +33,8 @@ def create_checkpoint_filter_op(
     data_context: DataContext,
     data_file_dir: Optional[str],
     data_file_filesystem: Optional["pyarrow.fs.FileSystem"],
+    *,
+    read_op: Optional[Read] = None,
 ) -> PhysicalOperator:
     """Wrap ``physical_input_op`` with an actor-pool checkpoint filter operator.
 
@@ -42,6 +46,8 @@ def create_checkpoint_filter_op(
             up orphaned data files from pending (incomplete) checkpoints.
         data_file_filesystem: Filesystem for data files. Defaults to the
             checkpoint filesystem if not provided.
+        read_op: V1 read whose automatic projection can be deferred until
+            after a custom restore filter.
 
     Returns:
         A ``CheckpointFilter`` ``MapOperator`` downstream of
@@ -71,8 +77,26 @@ def create_checkpoint_filter_op(
     if not checkpointed_ids_ref:
         return physical_input_op
 
+    output_columns = None
+    if read_op is not None and isinstance(read_op.datasource, LanceDatasource):
+        source = read_op.datasource._for_checkpoint_filter(
+            checkpoint_config.id_column,
+            custom_filter=checkpoint_config.checkpoint_filter_cls
+            not in (None, NumpyArrayBasedCheckpointFilter),
+        )
+        if source is not read_op.datasource:
+            # Widen only this execution, leaving reusable logical plans intact.
+            output_columns = list(read_op.get_projection_map())
+            wide_read = replace(
+                read_op, datasource=source, datasource_or_legacy_reader=source
+            )
+            physical_input_op = plan_read_op(wide_read, [], data_context)
+            # SetReadParallelismRule must update the Read captured by the
+            # input factory. The checkpoint actor still has the narrow output.
+            physical_input_op.set_logical_operators(wide_read)
+
     map_transformer = _get_checkpoint_map_transformer(
-        data_context, checkpointed_ids_ref
+        data_context, checkpointed_ids_ref, output_columns
     )
 
     checkpoint_op = MapOperator.create(
@@ -114,7 +138,11 @@ def plan_read_op_with_checkpoint_filter(
     """
     physical_read_op = plan_read_op(op, physical_children, data_context)
     return create_checkpoint_filter_op(
-        physical_read_op, data_context, data_file_dir, data_file_filesystem
+        physical_read_op,
+        data_context,
+        data_file_dir,
+        data_file_filesystem,
+        read_op=op,
     )
 
 
@@ -123,10 +151,12 @@ class _CheckpointFilterFn:
         self,
         checkpoint_config,
         checkpointed_ids_ref: ObjectRef[numpy.ndarray],
+        output_columns: Optional[List[str]],
     ):
         self._config = checkpoint_config
         self._ref = checkpointed_ids_ref
         self._filter = None
+        self._output_columns = output_columns
 
     def init_checkpoint_filter(self):
         """Called once per actor worker to materialize the filter."""
@@ -140,13 +170,19 @@ class _CheckpointFilterFn:
         for block in blocks:
             filtered_block = self._filter.filter_rows_for_block(block)
             if filtered_block.num_rows > 0:
+                if self._output_columns is not None:
+                    filtered_block = filtered_block.select(self._output_columns)
                 yield filtered_block
 
 
 def _get_checkpoint_map_transformer(
-    data_context: DataContext, checkpointed_ids_ref: ObjectRef[numpy.ndarray]
+    data_context: DataContext,
+    checkpointed_ids_ref: ObjectRef[numpy.ndarray],
+    output_columns: Optional[List[str]] = None,
 ) -> MapTransformer:
-    fn = _CheckpointFilterFn(data_context.checkpoint_config, checkpointed_ids_ref)
+    fn = _CheckpointFilterFn(
+        data_context.checkpoint_config, checkpointed_ids_ref, output_columns
+    )
 
     transformer_fn = BlockMapTransformFn(
         block_fn=fn,
