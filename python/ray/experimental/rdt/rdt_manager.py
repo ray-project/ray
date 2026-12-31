@@ -550,6 +550,7 @@ class RDTManager:
         self,
         obj_id: str,
         use_object_store: bool,
+        deadline: float,
     ) -> FetchRequest:
         """Start fetching an RDT object.
 
@@ -561,6 +562,8 @@ class RDTManager:
             obj_id: The object ID of the RDT object.
             use_object_store: Whether to fetch through the object store or through
                 the designated one-sided tensor transport.
+            deadline: The time.monotonic() value to stop waiting for the object
+                to be created.
 
         Returns:
             A FetchRequest. Wait on the FetchRequest to get the tensors.
@@ -613,7 +616,7 @@ class RDTManager:
                 # We can't fetch the object until we know the creator has actually created the object.
                 timeout = ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS
                 tensor_transport_meta = self.wait_for_tensor_transport_metadata(
-                    obj_id, timeout
+                    obj_id, deadline - time.monotonic()
                 )
                 if tensor_transport_meta is None:
                     raise TimeoutError(
@@ -884,6 +887,7 @@ class RDTManager:
         object_ids: List[str],
         timeout: Optional[float] = None,
         use_object_store: bool = False,
+        start_time: Optional[float] = None,
     ) -> Dict[str, List[Any]]:
         """Fetch and get RDT objects for a list of object IDs, pipelining async fetches.
 
@@ -898,6 +902,8 @@ class RDTManager:
                 RDT_FETCH_FAIL_TIMEOUT_SECONDS.
             use_object_store: Whether to fetch through the object store or through
                 the designated tensor transport.
+            start_time: The time.monotonic() value that the user-specified
+                timeout counts from. Defaults to now.
 
         Returns:
             A dict mapping object ID to the RDT object (list of tensors).
@@ -909,10 +915,10 @@ class RDTManager:
         from ray.exceptions import GetTimeoutError, ObjectFetchTimedOutError
 
         rdt_timeout = ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS
-        now = time.time()
+        now = time.monotonic()
         if timeout is not None and timeout >= 0:
             rdt_deadline = now + rdt_timeout
-            user_deadline = now + timeout
+            user_deadline = (now if start_time is None else start_time) + timeout
             if user_deadline < rdt_deadline:
                 deadline = user_deadline
                 user_timeout_is_smaller = True
@@ -947,12 +953,19 @@ class RDTManager:
                 object_id
             ), f"No metadata found for {object_id}"
 
-            fetch_requests[object_id] = self._trigger_fetch(object_id, use_object_store)
+            try:
+                fetch_requests[object_id] = self._trigger_fetch(
+                    object_id, use_object_store, deadline
+                )
+            except (TimeoutError, ObjectFetchTimedOutError):
+                if user_timeout_is_smaller:
+                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                raise
 
         # Wait for all in-flight fetches to complete.
         while fetch_requests:
             object_id, fetch_request = fetch_requests.popitem()
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining < 0:
                 if user_timeout_is_smaller:
                     # User passed a timeout to ray.get that expired.

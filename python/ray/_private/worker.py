@@ -1002,6 +1002,7 @@ class Worker:
             bytes: UUID of the debugger breakpoint we should drop
                 into or b"" if there is no breakpoint.
         """
+        start_time = time.monotonic()
         # Make sure that the values are object refs.
         for object_ref in object_refs:
             if not isinstance(object_ref, ObjectRef):
@@ -1037,13 +1038,11 @@ class Worker:
         rdt_objects = {}
         rdt_ids = self._get_rdt_ids(serialized_objects, object_refs)
         if rdt_ids:
-            # TODO(swang): Some of the timeout may have already passed. Pass in
-            # the remaining timeout, but the error message should still reflect
-            # the user's timeout.
             rdt_objects = self.rdt_manager.fetch_and_get_rdt_objects(
                 rdt_ids,
                 timeout=timeout,
                 use_object_store=use_object_store,
+                start_time=start_time,
             )
 
         values = self.deserialize_objects(
