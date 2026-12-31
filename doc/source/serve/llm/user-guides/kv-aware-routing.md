@@ -201,6 +201,24 @@ To set the overlap credit or the active request weight for one deployment, set `
 
 For the full set of selection-service settings, see NVIDIA's [standalone selection service](https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/standalone-selection) documentation.
 
+### Monitor the scoring inputs
+
+Each ingress replica exports the load that the selection service scores every engine replica on. It refreshes the metrics every 10 seconds, which `RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S` sets, and the Serve LLM Grafana dashboard charts them in its **KV Router** row. The router exports three metrics:
+
+| Metric | Description |
+| --- | --- |
+| `ray_serve_llm_kv_router_queued_prefill_tokens` | Uncached prompt tokens of the requests booked on the replica that haven't finished prefill. |
+| `ray_serve_llm_kv_router_decode_blocks` | Prompt KV blocks of the requests booked on the replica. |
+| `ray_serve_llm_kv_router_active_requests` | Requests booked on the replica. |
+
+The `deployment`, `replica`, and `application` labels name the engine replica, not the ingress replica that reports it. Every ingress replica reports the same values, so take the maximum across them.
+
+To tune the scoring weights, read these metrics next to the engine metrics on the same dashboard:
+
+- **Prefill overlap credit**: Lower the prefill stage's `kv_overlap_score_credit` when queued prefill tokens stay uneven across prefill replicas and the busiest one has the highest TTFT. Raise it when they stay even but **GPU KV Cache Hit Rate** is low.
+- **Decode active request weight**: Raise the decode stage's `active_request_weight` when active requests stay uneven across decode replicas while decode blocks are even.
+- **Decode overlap credit**: Raise the decode stage's `kv_overlap_score_credit` when **NIXL: Transfer Throughput** is high while decode blocks are even, so decode prefers replicas that already hold the prompt.
+
 ### Tokenization at the ingress
 
 The router scores requests using token IDs, so each request is tokenized at the ingress using the same renderer and chat template as the engine. This has two implications:
