@@ -694,6 +694,20 @@ def test_tensor_array_concat(a1, a2, tensor_format_context):
             np.testing.assert_array_equal(arr, expected)
 
 
+def test_pandas_concat_tensor_rows_with_different_widths():
+    rows = [np.arange(width).reshape(1, width) for width in (3, 5)]
+    blocks = [pd.DataFrame({"x": TensorArray([row])}) for row in rows]
+
+    column = pd.concat(blocks, ignore_index=True)["x"]
+
+    assert isinstance(column.array, TensorArray)
+    assert column.dtype.element_shape == (None, None)
+    assert column.dtype.element_dtype == rows[0].dtype
+    assert len(column) == len(rows)
+    for actual, expected in zip(column.to_numpy(), rows):
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("a1,a2", pytest_tensor_array_concat_arr_combinations)
 def test_arrow_tensor_array_concat(a1, a2, tensor_format_context):
     tensor_format = tensor_format_context
