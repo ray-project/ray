@@ -808,6 +808,10 @@ py_test_module_list(
 
 py_test_module_list(
     size = "medium",
+    data = [
+        "//python/ray/autoscaler/aws:example",
+        "//python/ray/autoscaler/aws:test_configs",
+    ],
     files = [
         "test_autoscaler.py",
         "test_autoscaler_auth_token.py",
