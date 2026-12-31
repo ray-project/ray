@@ -65,7 +65,11 @@ class HealthCallback(WorkerGroupCallback):
                 ``Reattempt`` or ``Evict``, which keeps training from starting.
         """
         node_ids = {worker.metadata.node_id for worker in worker_group.get_workers()}
-        self._health_manager.reset(sorted(node_ids), worker_group)
+        self._health_manager.reset(
+            sorted(node_ids),
+            worker_group,
+            attempt_id=worker_group.get_worker_group_context().run_attempt_id,
+        )
 
         checks = self._preflight_checks + self._next_start_checks
         self._next_start_checks = []

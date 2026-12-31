@@ -39,14 +39,19 @@ from ray.train.health.probe import (
     WorkerProbe,
 )
 from ray.train.health.state import HealthState
+from ray.train.v2._internal.health.event_exporter import make_subject
 
 if TYPE_CHECKING:
     from ray.train.v2._internal.execution.worker_group import (
         WorkerGroup,
         WorkerStatus,
     )
+    from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 
 logger = logging.getLogger(__name__)
+
+# The schema of a Diagnose decision's HealthEvent details.
+DIAGNOSE_DETAILS_SCHEMA = "ray.train.health_diagnose/v1"
 
 _DECISION_TYPES = (Noop, Reattempt, Evict, Diagnose)
 
@@ -121,14 +126,23 @@ class HealthManager:
       ``evaluate_on_demand_checks()`` evaluates their results once they are
       back. In-flight checks keep running meanwhile.
 
+    Each health decision it returns is exported as a HealthEvent, and each
+    attempt's open findings are STOPPED when it ends.
+
     Args:
         inflight_checks: The in-flight health checks.
+        event_exporter: Exports the run's HealthEvents, if given.
 
     Raises:
         ValueError: If two different probe classes have the same name.
     """
 
-    def __init__(self, inflight_checks: Sequence[PeriodicHealthCheck]):
+    def __init__(
+        self,
+        inflight_checks: Sequence[PeriodicHealthCheck],
+        event_exporter: Optional["HealthEventExporter"] = None,
+    ):
+        self._event_exporter = event_exporter
         inflight_probes = merge_probes(inflight_checks)
         self._inflight_evaluators: List[Evaluator] = [
             evaluator
@@ -173,6 +187,7 @@ class HealthManager:
         self,
         node_ids: List[NodeIdStr],
         worker_group: Optional["WorkerGroup"] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """Start monitoring a new attempt of the training run, and stop
         monitoring the previous one. Called at the start of each attempt, before
@@ -182,7 +197,10 @@ class HealthManager:
             node_ids: The nodes the attempt's workers run on.
             worker_group: The attempt's worker group, which runs the on-demand
                 WorkerProbes.
+            attempt_id: The attempt's ID, which labels its HealthEvents.
         """
+        if self._event_exporter is not None and attempt_id is not None:
+            self._event_exporter.start_attempt(attempt_id)
         self._last_node_monitor_group_status = NodeMonitorGroupPollStatus(
             node_monitor_statuses={}
         )
@@ -206,7 +224,9 @@ class HealthManager:
                 )
 
     def shutdown(self) -> None:
-        """Stop monitoring."""
+        """Stop monitoring, and STOP the attempt's open findings."""
+        if self._event_exporter is not None:
+            self._event_exporter.stop_all_open_findings()
         self._node_monitor_group.shutdown()
         for evaluator in self._inflight_evaluators:
             try:
@@ -247,7 +267,9 @@ class HealthManager:
                 check.requires_idle_workers for check in inflight_decision.checks
             ):
                 inflight_decision = Noop()
-        return merge_decisions([on_demand_decision, inflight_decision])
+        decision = merge_decisions([on_demand_decision, inflight_decision])
+        self._export_decision(decision)
+        return decision
 
     def evaluate_inflight_checks(
         self,
@@ -365,7 +387,47 @@ class HealthManager:
         while decision is None:
             time.sleep(DEFAULT_ON_DEMAND_PROBE_POLL_INTERVAL_S)
             decision = self.evaluate_on_demand_checks()
+        self._export_decision(decision)
         return decision
+
+    def _export_decision(self, decision: HealthDecision) -> None:
+        """Export a health decision that will be carried out. A ``Noop`` is
+        not exported. Never raises.
+
+        Args:
+            decision: The health decision.
+        """
+        if self._event_exporter is None or isinstance(decision, Noop):
+            return
+        try:
+            targets = []
+            details = None
+            if isinstance(decision, Evict):
+                targets = [make_subject("node", node) for node in decision.target_nodes]
+            elif isinstance(decision, Diagnose):
+                details = {
+                    "probes": sorted(
+                        {
+                            probe.probe_name()
+                            for check in decision.checks
+                            for probe in check.probe_creator()
+                        }
+                    ),
+                    "requires_idle_workers": any(
+                        check.requires_idle_workers for check in decision.checks
+                    ),
+                }
+            self._event_exporter.emit_decision(
+                type(decision).__name__.upper(),
+                reason=decision.reason,
+                targets=targets,
+                details_schema=(
+                    DIAGNOSE_DETAILS_SCHEMA if details is not None else None
+                ),
+                details=details,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to export the health decision.", exc_info=True)
 
     def _merge_worker_statuses(
         self, worker_statuses: Mapping[int, "WorkerStatus"]

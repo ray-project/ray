@@ -78,6 +78,7 @@ from ray.train.v2._internal.execution.worker_group import (
     WorkerGroupContext,
     WorkerGroupPollStatus,
 )
+from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 from ray.train.v2._internal.logging import LoggingManager
 from ray.train.v2._internal.util import (
     ObjectRefWrapper,
@@ -236,12 +237,24 @@ class TrainController:
 
         self._health_manager = None
         self._health_callback = None
+        # Exports the health plane's HealthEvents. Kept only for a run with
+        # health checks: a run without them has nothing to export, and leaves
+        # the process's event recorder alone.
+        self._health_event_exporter: Optional[
+            HealthEventExporter
+        ] = HealthEventExporter(
+            run_id=self._train_run_context.run_id,
+            job_id=ray.get_runtime_context().get_job_id(),
+        )
         health_config = self._run_config.health_config
         builtin_health_checks = self._create_builtin_health_checks()
-        if health_config is not None or builtin_health_checks:
+        if health_config is None and not builtin_health_checks:
+            self._health_event_exporter = None
+        else:
             self._health_manager = HealthManager(
                 (list(health_config.inflight_checks) if health_config else [])
-                + builtin_health_checks
+                + builtin_health_checks,
+                event_exporter=self._health_event_exporter,
             )
             self._health_callback = HealthCallback(
                 self._health_manager,
@@ -277,7 +290,13 @@ class TrainController:
         #  `health_config` already has one, so the detector doesn't run twice.
         if not ray_constants.env_bool(ENABLE_NCCL_HANG_DETECTOR_ENV_VAR, False):
             return []
-        return [nccl_hang_check(self._train_run_context, self.get_worker_group)]
+        return [
+            nccl_hang_check(
+                self._train_run_context,
+                self.get_worker_group,
+                self._health_event_exporter,
+            )
+        ]
 
     def _run_controller_hook(
         self,
@@ -1090,6 +1109,7 @@ class TrainController:
         """Run the main control loop. Exits when training is finished or errored."""
         while not self.get_state().is_terminal():
             await self._run_control_loop_iteration()
+        self._shutdown_health_events()
 
         # Call after_controller_finish with the final result.
         result = self._build_result()
@@ -1123,7 +1143,18 @@ class TrainController:
         except Exception as e:
             logger.exception("Error aborting worker group: %s", e)
 
+        self._shutdown_health_events()
         ray.actor.exit_actor()
+
+    def _shutdown_health_events(self):
+        """Stop every health checker and open finding, and flush their
+        HealthEvents. Never raises."""
+        if self._health_event_exporter is None:
+            return
+        try:
+            self._health_event_exporter.shutdown()
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to shut down the health events.", exc_info=True)
 
     def _build_result(self) -> Result:
         storage = self._checkpoint_manager._storage_context

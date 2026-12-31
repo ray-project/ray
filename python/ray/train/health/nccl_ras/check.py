@@ -21,6 +21,7 @@ from ray.train.v2._internal.constants import (
 if TYPE_CHECKING:
     from ray.train.v2._internal.execution.context import TrainRunContext
     from ray.train.v2._internal.execution.worker_group import WorkerGroup
+    from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 
 
 def nccl_hang_config() -> Tuple[float, float, str]:
@@ -60,6 +61,7 @@ def nccl_hang_config() -> Tuple[float, float, str]:
 def nccl_hang_check(
     train_run_context: "TrainRunContext",
     get_worker_group: Callable[[], Optional["WorkerGroup"]],
+    event_exporter: Optional["HealthEventExporter"] = None,
 ) -> PeriodicHealthCheck:
     """The NCCL hang detector's in-flight check, configured by
     ``nccl_hang_config()``.
@@ -69,6 +71,7 @@ def nccl_hang_check(
             the diagnostics.
         get_worker_group: Returns the attempt's worker group, whose workers
             name the ranks.
+        event_exporter: Exports the detector's HealthEvents, if given.
 
     Returns:
         The check.
@@ -86,6 +89,7 @@ def nccl_hang_check(
                 action,
                 train_run_context,
                 get_worker_group,
+                event_exporter,
             )
         ],
         poll_interval_s=poll_interval_s,
