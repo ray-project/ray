@@ -41,8 +41,16 @@ from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxErr
 
 logger = logging.getLogger(__name__)
 
-_OPAQUE_XATTR = "SCHILY.xattr.trusted.overlay.opaque"
-_OVERLAY_XATTR_PREFIX = "SCHILY.xattr.trusted.overlay."
+# overlayfs keeps its markers in trusted xattrs, or, mounted in a user
+# namespace, in user xattrs.
+_OPAQUE_XATTRS = (
+    "SCHILY.xattr.trusted.overlay.opaque",
+    "SCHILY.xattr.user.overlay.opaque",
+)
+_OVERLAY_XATTR_PREFIXES = (
+    "SCHILY.xattr.trusted.overlay.",
+    "SCHILY.xattr.user.overlay.",
+)
 _DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 _OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 _OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
@@ -97,15 +105,17 @@ class _Sha256Writer:
 def build_layers(
     rootfs_tar: str, directory: str, mount_points: Iterable[str] = ()
 ) -> List[Layer]:
-    """Convert gVisor's rootfs tar into gzipped OCI layers in ``directory``.
+    """Convert a sandbox's rootfs tar into gzipped OCI layers in ``directory``.
 
-    gVisor uses overlayfs markers, which OCI layers express differently:
+    The tar is an overlay's upper layer, gVisor's or a kernel overlay's,
+    whose markers OCI layers express differently:
 
-    - Deleted path: gVisor writes a 0/0 character device; OCI uses a
-      ``.wh.<name>`` file. All deletions share one inode, so the tar stores
-      every deletion after the first as a hardlink to it.
-    - Opaque directory: gVisor sets ``trusted.overlay.opaque=y``; OCI uses a
-      ``.wh..wh..opq`` file inside the directory.
+    - Deleted path: a 0/0 character device; OCI uses a ``.wh.<name>`` file.
+      gVisor's deletions share one inode, so its tar stores every deletion
+      after the first as a hardlink to it.
+    - Opaque directory: ``trusted.overlay.opaque=y``, or
+      ``user.overlay.opaque=y`` for an overlay mounted in a user namespace;
+      OCI uses a ``.wh..wh..opq`` file inside the directory.
 
     Large changes are split into parts that apply in order. An opaque
     marker is written right after its directory, in the same part, so it
@@ -143,11 +153,11 @@ def build_layers(
                 dst = stack.enter_context(
                     tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT)
                 )
-            opaque = member.pax_headers.get(_OPAQUE_XATTR) == "y"
+            opaque = any(member.pax_headers.get(key) == "y" for key in _OPAQUE_XATTRS)
             member.pax_headers = {
                 key: value
                 for key, value in member.pax_headers.items()
-                if not key.startswith(_OVERLAY_XATTR_PREFIX)
+                if not key.startswith(_OVERLAY_XATTR_PREFIXES)
             }
             if (member.ischr() and member.devmajor == member.devminor == 0) or (
                 member.islnk() and member.linkname in whiteouts

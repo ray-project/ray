@@ -86,6 +86,37 @@ def test_no_preference_without_ray_for_archives_or_in_placement_groups(
     assert image_scheduling_strategy("busybox:latest") is None
 
 
+def test_only_nodes_that_the_labels_allow_count(fake_nodes):
+    """A VM sandbox runs only on labeled nodes, so an image maps to one of
+    those. Mapping it to another would leave its sandboxes spread out."""
+    vm = {"sandbox.ray.io/cloud-hypervisor": "true"}
+    fake_nodes.extend(_node(f"{i:02x}" * 28, CPU=8.0) for i in range(8))
+    fake_nodes[3]["Labels"] = {**vm, "zone": "a"}
+    fake_nodes[5]["Labels"] = {**vm, "zone": "b"}
+    images = [f"task-{i}" for i in range(50)]
+
+    def nodes(**kwargs):
+        return {image_scheduling_strategy(i, **kwargs).node_id for i in images}
+
+    ids = [node["NodeID"] for node in fake_nodes]
+    assert nodes(backend="cloud-hypervisor") == {ids[3], ids[5]}
+    assert nodes(label_selector=vm) == {ids[3], ids[5]}
+    assert nodes(backend="cloud-hypervisor", label_selector={"zone": "in(b,c)"}) == {
+        ids[5]
+    }
+    assert nodes(backend="gvisor", label_selector={"zone": "!b"}) == set(ids) - {ids[5]}
+    fake_nodes[3]["Labels"] = fake_nodes[5]["Labels"] = {}
+    assert image_scheduling_strategy("task-0", backend="cloud-hypervisor") is None
+
+
+def test_the_named_backend_decides_whether_images_are_cached(fake_nodes, monkeypatch):
+    fake_nodes.append(_node("aa" * 28, CPU=8.0))
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "substrate")
+    assert image_scheduling_strategy("busybox", backend="gvisor") is not None
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "gvisor")
+    assert image_scheduling_strategy("busybox", backend="substrate") is None
+
+
 class _RemoteBackend:
     caches_images_on_node = False
 
@@ -197,8 +228,22 @@ def test_create_prefers_the_node_the_image_maps_to(monkeypatch):
     assert options["scheduling_strategy"] == (
         "strategy",
         "python:3.12-slim",
-        {"num_cpus": 2, "num_gpus": 1, "memory": 1 << 30, "resources": {"gvisor": 1}},
+        {
+            "num_cpus": 2,
+            "num_gpus": 1,
+            "memory": 1 << 30,
+            "resources": {"gvisor": 1},
+            "label_selector": None,
+            "backend": None,
+        },
     )
+    # A VM sandbox's actor asks for what the node must have and spare for it.
+    sandbox_module.create("busybox", memory="1Gi", backend="cloud-hypervisor")
+    _, _, demand = options["scheduling_strategy"]
+    assert demand["label_selector"] == options["label_selector"]
+    assert demand["label_selector"] == {"sandbox.ray.io/cloud-hypervisor": "true"}
+    assert demand["memory"] == options["memory"] > 1 << 30
+    assert demand["backend"] == "cloud-hypervisor"
 
 
 @pytest.fixture

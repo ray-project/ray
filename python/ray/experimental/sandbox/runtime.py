@@ -13,6 +13,8 @@ from ray.experimental.sandbox.backend.base import (
 )
 from ray.experimental.sandbox.backend.registry import (
     BUILTIN_BACKENDS,
+    DEFAULT_BACKEND,
+    RAY_SANDBOX_BACKEND_ENV,
     resolve_backend_factory,
 )
 from ray.experimental.sandbox.config import (
@@ -37,9 +39,36 @@ def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
         with open(
             os.path.join(checkpoint_path, "manifest.json"), encoding="utf-8"
         ) as f:
-            return json.load(f).get("backend", "gvisor")
+            name = json.load(f).get("backend", DEFAULT_BACKEND)
+        return name if name is None else str(name)
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def restoring_backend(checkpoint_path: str) -> Optional[str]:
+    """The backend to restore a checkpoint with, for a caller that names none.
+
+    It's the one this process is configured for (``RAY_SANDBOX_BACKEND``, or
+    gVisor) if that one can read the checkpoint, such as an operator's
+    subclass of a built-in backend. Otherwise it's the built-in backend that
+    took the checkpoint. A checkpoint never selects a backend by import path:
+    it may be on shared storage, and the path would run as this process.
+
+    Args:
+        checkpoint_path: A checkpoint path or handle.
+
+    Returns:
+        A backend name, or None for the configured backend.
+    """
+    found = _checkpoint_format(checkpoint_path)
+    if found is None:
+        return None
+    reads = getattr(resolve_backend_factory(), "checkpoint_format", None)
+    # A backend that declares no format may write gVisor's: a manifest without
+    # a backend, or one of a gVisor backend it wraps, is left to it.
+    if reads == found or (reads is None and found == DEFAULT_BACKEND):
+        return None
+    return found if found in BUILTIN_BACKENDS else None
 
 
 @PublicAPI(stability="alpha")
@@ -57,8 +86,19 @@ class SandboxRuntime:
         """
         if backend is None or isinstance(backend, str):
             self._backend = resolve_backend_factory(backend)()
+            name = backend
+            if name is None:
+                name = os.environ.get(RAY_SANDBOX_BACKEND_ENV, "").strip()
+            name = (name or DEFAULT_BACKEND).strip()
+            self._backend_name: Optional[str] = (
+                name.lower() if name.lower() in BUILTIN_BACKENDS else name
+            )
         else:
             self._backend = backend
+            # A built-in backend's instance; another's configs validate as
+            # gVisor's, as every config did before backends were pluggable.
+            name = getattr(type(backend), "name", "")
+            self._backend_name = name if name in BUILTIN_BACKENDS else None
         self._image_manager = self._backend.image_manager
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
@@ -136,6 +176,7 @@ class SandboxRuntime:
         _oci_spec_transform_fn: Optional[Callable[[Dict], Optional[Dict]]] = None,
         _ignore_cgroups: bool = False,
         disk: Union[str, int, float] = 0,
+        backend: Optional[str] = None,
         **kwargs,
     ) -> str:
         """Provision the sandbox instance and return unique instance ID.
@@ -182,6 +223,9 @@ class SandboxRuntime:
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            backend: The backend the sandbox needs, which must be this
+                runtime's; None takes this runtime's. Construct the runtime
+                with ``SandboxRuntime(backend=...)`` to choose another.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a
@@ -189,9 +233,23 @@ class SandboxRuntime:
 
         Returns:
             A unique string identifier for the created sandbox.
+
+        Raises:
+            ValueError: If ``backend`` isn't this runtime's backend.
         """
         # The option is gone, but callers written for it still pass it.
         pop_removed_readonly(kwargs)
+        if (
+            backend is not None
+            and backend.strip().lower() != (self._backend_name or "").lower()
+        ):
+            raise ValueError(
+                f"This runtime runs {self._backend_name or type(self._backend).__name__} "
+                f"sandboxes, not backend={backend!r}; create the sandbox with "
+                f"SandboxRuntime(backend={backend!r})."
+            )
+        if self._backend_name is not None:
+            kwargs["backend"] = self._backend_name
         cfg = SandboxConfig(
             image=image,
             cpu=cpu,
@@ -253,7 +311,9 @@ class SandboxRuntime:
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
-                the order written, in ``ExecResult.output``.
+                the order written, in ``ExecResult.output``. In a
+                "cloud-hypervisor" sandbox whose image has no ``/bin/sh``,
+                in the order that the two streams arrive, which can differ.
             max_output_bytes: Keep at most this many bytes, plus one to show
                 that there were more, of stdout and of stderr (of the
                 combined output with ``combine_output``). The rest is read
@@ -301,7 +361,9 @@ class SandboxRuntime:
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
-                the order written, in ``ExecResult.output``.
+                the order written, in ``ExecResult.output``. In a
+                "cloud-hypervisor" sandbox whose image has no ``/bin/sh``,
+                in the order that the two streams arrive, which can differ.
             max_output_bytes: Keep at most this many bytes, plus one to show
                 that there were more, of stdout and of stderr (of the
                 combined output with ``combine_output``). The rest is read

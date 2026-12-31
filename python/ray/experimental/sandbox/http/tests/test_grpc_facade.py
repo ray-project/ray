@@ -152,8 +152,10 @@ async def _make_sandbox(
                 secret_ids=[secret.secret_id],
                 timeout_secs=3600,
                 name=name,
-                resources=api_pb2.Resources(milli_cpu=2000, memory_mb=1024),
-                **definition,
+                **{
+                    "resources": api_pb2.Resources(milli_cpu=2000, memory_mb=1024),
+                    **definition,
+                },
             ),
         )
     )
@@ -855,6 +857,72 @@ def test_network_policy_maps_to_runtime_config() -> None:
         ("public", None),
         ("public", ["52.0.0.0/8", "10.0.1.0/24"]),
     ]
+
+
+def test_sandboxes_get_the_servers_default_backend() -> None:
+    """A Modal client can't name a backend, so its sandboxes get the
+    server's default_backend, or, without one, the hosting worker's
+    RAY_SANDBOX_BACKEND."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    async def scenario() -> list:
+        backends = []
+        for settings in (
+            SandboxAPISettings(),
+            SandboxAPISettings(
+                default_backend="cloud-hypervisor",
+                allowed_backends=["cloud-hypervisor"],
+            ),
+        ):
+            resolver = FakeResolver()
+            port = next(_next_port)
+            async with _Facade(resolver, port, settings):
+                channel, control, _router = _channel(port)
+                try:
+                    sandbox_id = await _make_sandbox(control)
+                    await _wait_running(control, sandbox_id)
+                    backends.append(
+                        (
+                            resolver.runtimes[-1].create_calls[0]["backend"],
+                            resolver.create_options[-1].get("label_selector"),
+                        )
+                    )
+                finally:
+                    await channel.close()
+        return backends
+
+    # A VM sandbox's host runs only on a node that can run VMs.
+    assert asyncio.run(scenario()) == [
+        (None, None),
+        ("cloud-hypervisor", {"sandbox.ray.io/cloud-hypervisor": "true"}),
+    ]
+
+
+def test_what_a_vm_cant_have_is_refused_at_once() -> None:
+    """A client whose sandboxes are VMs learns from the create, not from a
+    sandbox that never boots, that a VM needs more memory."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    async def scenario() -> Any:
+        resolver = FakeResolver()
+        port = next(_next_port)
+        settings = SandboxAPISettings(
+            default_backend="cloud-hypervisor", allowed_backends=["cloud-hypervisor"]
+        )
+        async with _Facade(resolver, port, settings):
+            channel, control, _router = _channel(port)
+            try:
+                with pytest.raises(grpc.aio.AioRpcError) as refused:
+                    await _make_sandbox(
+                        control, resources=api_pb2.Resources(memory_mb_max=128)
+                    )
+                return refused.value.code(), refused.value.details(), resolver.runtimes
+            finally:
+                await channel.close()
+
+    status, message, runtimes = asyncio.run(scenario())
+    assert status == StatusCode.INVALID_ARGUMENT and "256 MiB" in message
+    assert runtimes == []
 
 
 def test_unenforceable_network_policy_is_refused() -> None:

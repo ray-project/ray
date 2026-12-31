@@ -7,8 +7,12 @@ import time
 from typing import Any, Dict, List, Optional
 
 import ray
+from ray._raylet import node_labels_match_selector
 from ray.experimental.sandbox._internal.image_utils import parse_image_ref
-from ray.experimental.sandbox.backend.registry import resolve_backend_factory
+from ray.experimental.sandbox.backend.registry import (
+    node_label_selector,
+    resolve_backend_factory,
+)
 from ray.util.annotations import PublicAPI
 from ray.util.placement_group import get_current_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -48,15 +52,15 @@ def _alive_nodes() -> List[Dict[str, Any]]:
         return _nodes
 
 
-def _backend_caches_images() -> bool:
-    """Whether the backend that ``RAY_SANDBOX_BACKEND`` selects here caches
-    images on the node.
+def _backend_caches_images(name: Optional[str]) -> bool:
+    """Whether the backend ``name``, or the one that ``RAY_SANDBOX_BACKEND``
+    selects here if it's None, caches images on the node.
 
     The sandboxes' own runtimes read the same variable, which the workers
     usually share with this process.
     """
     try:
-        backend = resolve_backend_factory()
+        backend = resolve_backend_factory(name)
     except Exception:
         # A backend this process can't load says nothing about the workers',
         # and their runtimes report a bad name themselves.
@@ -91,14 +95,16 @@ def image_scheduling_strategy(
     num_gpus: Optional[float] = None,
     memory: Optional[float] = None,
     resources: Optional[Dict[str, float]] = None,
+    label_selector: Optional[Dict[str, str]] = None,
+    backend: Optional[str] = None,
 ) -> Optional[NodeAffinitySchedulingStrategy]:
     """Prefer the node that an image maps to, so its sandboxes share one cache.
 
     Each node caches the images its sandboxes run, and a cold pull of a large
     image takes a minute or more. This maps each image to one of the live
-    nodes whose total resources fit the actor, by rendezvous hashing: every
-    caller picks the same node for an image, however its reference is
-    spelled, with no coordination, so even a burst of sandboxes started
+    nodes whose total resources and labels fit the actor, by rendezvous
+    hashing: every caller picks the same node for an image, however its
+    reference is spelled, with no coordination, so even a burst of sandboxes started
     before any pull finishes lands on one node and pulls the image once. A
     node joining or leaving the cluster moves only the images it wins or
     held. The preference is soft: when that node lacks the resources right
@@ -116,20 +122,25 @@ def image_scheduling_strategy(
         num_gpus: The actor's GPU request.
         memory: The actor's memory request in bytes.
         resources: The actor's custom resource requests.
+        label_selector: The actor's label selector. A strategy doesn't replace
+            it, so the actor needs it too.
+        backend: The sandboxes' backend. One whose sandboxes run only on
+            labeled nodes, such as "cloud-hypervisor", maps an image only to
+            those. None uses this process's ``RAY_SANDBOX_BACKEND``, or
+            gVisor.
 
     Returns:
         A soft node affinity. None when Ray isn't initialized, when ``image`` is
         a local archive, which is on one node's filesystem only, when no live
         node fits the actor, when the caller runs in a placement group,
-        whose child actors a strategy would take out of it, or when this
-        process's ``RAY_SANDBOX_BACKEND`` selects a backend that keeps no
-        image cache on the node, such as ``substrate``.
+        whose child actors a strategy would take out of it, or when the
+        backend keeps no image cache on the node, such as ``substrate``.
     """
     if (
         not ray.is_initialized()
         or _is_local_archive(image)
         or get_current_placement_group() is not None
-        or not _backend_caches_images()
+        or not _backend_caches_images(backend)
     ):
         return None
     demand = {
@@ -138,10 +149,12 @@ def image_scheduling_strategy(
         "memory": memory or 0,
         **(resources or {}),
     }
+    labels = {**(label_selector or {}), **node_label_selector(backend)}
     candidates = [
         node["NodeID"]
         for node in _alive_nodes()
-        if all(
+        if node_labels_match_selector(node.get("Labels") or {}, labels)
+        and all(
             (node.get("Resources") or {}).get(name, 0) >= amount
             for name, amount in demand.items()
             if amount

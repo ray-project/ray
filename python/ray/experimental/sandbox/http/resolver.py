@@ -132,7 +132,8 @@ class RayActorHandleResolver:
         Returns:
             The actor handle.
         """
-        image = (ctor_kwargs.get("spec") or {}).get("image")
+        spec = ctor_kwargs.get("spec") or {}
+        image = spec.get("image")
         options = dict(actor_options)
         # A placement that the caller set wins, and Ray takes only one of the
         # two.
@@ -143,6 +144,8 @@ class RayActorHandleResolver:
                 num_gpus=options.get("num_gpus"),
                 memory=options.get("memory"),
                 resources=options.get("resources"),
+                label_selector=options.get("label_selector"),
+                backend=spec.get("backend"),
             )
         handle = (
             self._actor_class()

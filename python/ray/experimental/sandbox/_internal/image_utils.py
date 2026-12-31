@@ -1271,6 +1271,56 @@ def _dir_size_bytes(path: str) -> int:
     return total
 
 
+def record_tree_size(tree: str) -> None:
+    """Record the size of a tree extracted next to a cached image, for the
+    eviction scan of every later pull, which would otherwise walk it.
+
+    The size goes in the tree's lock file, whose lock the caller holds. A tree
+    never changes once it's extracted, so a recorded size stays.
+
+    Args:
+        tree: The extracted directory.
+    """
+    if _recorded_tree_size(tree) is not None:
+        return
+    try:
+        with open(f"{tree}.lock", "w", encoding="ascii") as f:
+            f.write(f"{_dir_size_bytes(tree)}\n")
+    except OSError as err:
+        logger.debug("Couldn't record the size of %s: %s", tree, err)
+
+
+def _recorded_tree_size(tree: str) -> Optional[int]:
+    """The size ``record_tree_size`` recorded for ``tree``, or None."""
+    try:
+        with open(f"{tree}.lock", encoding="ascii") as f:
+            # A line cut short by a crash or a full disk isn't a size.
+            line = f.readline()
+        return int(line) if line.endswith("\n") else None
+    except (OSError, ValueError):
+        return None
+
+
+def _image_size_bytes(image_dir: str) -> int:
+    """The size of a cached image: its files, and the trees extracted from
+    it, whose size is recorded, or else counted."""
+    total = 0
+    try:
+        with os.scandir(image_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        size = _recorded_tree_size(entry.path)
+                        total += _dir_size_bytes(entry.path) if size is None else size
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass  # This one is gone, such as a pin just released.
+    except OSError:
+        pass  # Concurrently deleted.
+    return total
+
+
 def _file_size_bytes(path: str) -> int:
     try:
         return os.path.getsize(path)
@@ -1307,6 +1357,12 @@ def _delete_renamed(renamed: str, lock_fd: int) -> None:
     """Delete a directory renamed for deletion, then release its lock."""
     try:
         shutil.rmtree(renamed, ignore_errors=True)
+        if os.path.lexists(renamed):
+            # An image extracted in a user namespace is owned by its ids (see
+            # overlayfs._extract_image_rootfs).
+            from ray.experimental.sandbox._internal import overlayfs
+
+            overlayfs.remove_layers(renamed)
     finally:
         os.close(lock_fd)
 
@@ -1402,7 +1458,7 @@ def evict_least_recently_used_images(
         except OSError:
             continue  # Concurrently deleted; keep going.
         tar_path = os.path.join(images_dir, f"{name}.tar")
-        size = _dir_size_bytes(path) + _file_size_bytes(tar_path)
+        size = _image_size_bytes(path) + _file_size_bytes(tar_path)
         entries.append((1, mtime, name, path, tar_path, size))
 
     total = sum(entry[-1] for entry in entries)

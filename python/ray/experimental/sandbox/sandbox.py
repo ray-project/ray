@@ -5,8 +5,9 @@ from ray.experimental.sandbox.backend.base import (
     ExecResult,
     SandboxStatus,
 )
+from ray.experimental.sandbox.backend.registry import sandbox_memory_from_actor
 from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.runtime import SandboxRuntime, restoring_backend
 
 
 @ray.remote
@@ -21,6 +22,9 @@ class Sandbox:
         image: Container image for the sandbox environment.
         cpu: Number of CPU cores allocated to the sandbox.
         memory: Amount of memory allocated to the sandbox (e.g. "1Gi", "512Mi").
+            None (default) takes the actor's own ``memory`` reservation on
+            create, less the 192 MiB that a "cloud-hypervisor" sandbox uses
+            beyond its own memory, and keeps the checkpoint's on restore.
         env: Environment variables to inject into the sandbox.
         workdir: Working directory for commands; None uses the image's
             WORKDIR.
@@ -50,6 +54,19 @@ class Sandbox:
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
         remote: If True, allow restore from a remote/shared checkpoint path across VM nodes.
+        backend: How the sandbox is isolated: "gvisor", "cloud-hypervisor"
+            (a microVM with its own kernel), "substrate", or a
+            ``module:Class`` import path; see
+            :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`. None
+            (default) reads ``RAY_SANDBOX_BACKEND``, then defaults to
+            gVisor. A restore uses that backend if it reads the checkpoint,
+            and otherwise the built-in backend that took it.
+            A "cloud-hypervisor" sandbox needs a node that can run VMs.
+            ``sandbox.create()`` and ``sandbox.restore()`` schedule its
+            actor onto one, by the node label
+            ``sandbox.ray.io/cloud-hypervisor=true``; create the actor
+            yourself with ``Sandbox.options(label_selector=
+            {"sandbox.ray.io/cloud-hypervisor": "true"})``.
         **kwargs: Additional parameters passed to runtime. The removed
             ``readonly`` option is still recognized: ``readonly=False`` is
             ignored with a deprecation warning, and ``readonly=True`` raises
@@ -73,6 +90,7 @@ class Sandbox:
         disk: Optional[Union[str, int, float]] = None,
         restore_from: Optional[str] = None,
         remote: Optional[bool] = None,
+        backend: Optional[str] = None,
         **kwargs,
     ):
         if "gpu_ids" in kwargs:
@@ -88,17 +106,24 @@ class Sandbox:
         # so that the checkpoint's recorded resource limits are preserved.
         if not restore_from:
             env = env or {}
+            reserved = 0
             try:
                 assigned = ray.get_runtime_context().get_assigned_resources()
                 if cpu is None and "CPU" in assigned and assigned["CPU"] > 0:
                     cpu = float(assigned["CPU"])
 
                 if (memory is None) and "memory" in assigned and assigned["memory"] > 0:
-                    memory = int(assigned["memory"])
+                    reserved = int(assigned["memory"])
             except Exception:
                 pass
+            if reserved:
+                memory = sandbox_memory_from_actor(reserved, backend)
 
-        self.runtime = SandboxRuntime()
+        if restore_from and backend is None:
+            backend = restoring_backend(str(restore_from))
+        self.runtime = (
+            SandboxRuntime() if backend is None else SandboxRuntime(backend=backend)
+        )
         if restore_from:
             restore_kwargs = dict(kwargs)
             if env is not None:

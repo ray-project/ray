@@ -18,6 +18,10 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ray.experimental.sandbox.backend.registry import (
+    BUILTIN_BACKENDS,
+    DEFAULT_BACKEND,
+)
 from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
@@ -117,15 +121,26 @@ class CheckpointPath(str):
 
     Subclasses ``str`` for 100% backward compatibility with filesystem path
     operations (``os.path``, ``open``, equality with ``str``), while carrying
-    ``node_id``, ``remote``, ``cpu``, and ``memory`` so ``sandbox.restore()``
-    can schedule the restored actor onto the right node with the right resources
-    even when the driver is on a different node than a node-local checkpoint.
+    ``node_id``, ``remote``, ``cpu``, ``memory`` and ``backend`` so
+    ``sandbox.restore()`` can schedule the restored actor onto the right node
+    with the right resources even when the driver is on a different node than
+    a node-local checkpoint, or can't read a remote one's manifest.
+
+    Attributes:
+        node_id: The node that took the checkpoint.
+        remote: Whether every node mounts it at the same path.
+        cpu: The checkpointed sandbox's CPU limit.
+        memory: The checkpointed sandbox's memory limit.
+        backend: The backend that took it, which restores it, such as
+            "cloud-hypervisor", whose sandboxes need a labeled node; None if
+            unknown.
     """
 
     node_id: Optional[str]
     remote: bool
     cpu: Optional[float]
     memory: Optional[Any]
+    backend: Optional[str]
 
     def __new__(
         cls,
@@ -135,12 +150,14 @@ class CheckpointPath(str):
         remote: bool = False,
         cpu: Optional[float] = None,
         memory: Optional[Any] = None,
+        backend: Optional[str] = None,
     ):
         obj = super().__new__(cls, path)
         obj.node_id = node_id
         obj.remote = bool(remote)
         obj.cpu = cpu
         obj.memory = memory
+        obj.backend = backend
         return obj
 
     def __reduce__(self):
@@ -152,7 +169,41 @@ class CheckpointPath(str):
                 "remote": self.remote,
                 "cpu": self.cpu,
                 "memory": self.memory,
+                "backend": self.backend,
             },
+        )
+
+
+def check_remote_checkpoint_path(
+    checkpoint_path: Optional[str], remote: bool, default_dir: str
+) -> None:
+    """Refuse a remote checkpoint's path that another node wouldn't find.
+
+    Args:
+        checkpoint_path: The path the caller asked for, or None for the
+            backend's default.
+        remote: Whether the checkpoint is to restore on any node.
+        default_dir: The backend's default, node-local, checkpoint directory.
+
+    Raises:
+        SandboxError: If ``remote`` and the path is the default or relative.
+    """
+    if not remote:
+        return
+    if not checkpoint_path:
+        # The default location is node-local, so a restore scheduled on
+        # another node wouldn't find it.
+        raise SandboxError(
+            "remote=True needs a checkpoint_path on storage that every node "
+            f"mounts at the same path; the default location '{default_dir}' is "
+            "node-local."
+        )
+    if not os.path.isabs(checkpoint_path):
+        # A relative or blank path resolves against this worker's cwd,
+        # which another node doesn't share.
+        raise SandboxError(
+            "remote=True needs an absolute checkpoint_path on storage that "
+            f"every node mounts at the same path, got {checkpoint_path!r}."
         )
 
 
@@ -166,6 +217,7 @@ def create_manifest(
     compression: str = "none",
     cidr_allowlist: Optional[List[str]] = None,
     image_fingerprint: Optional[str] = None,
+    backend: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate the manifest metadata dictionary for a checkpoint bundle.
 
@@ -183,15 +235,26 @@ def create_manifest(
             ``config.cidr_allowlist`` if None.
         image_fingerprint: ``erofs_superblock_fingerprint`` of the root
             filesystem image the sandbox ran on, if known.
+        backend: The ``checkpoint_format`` of the backend taking the
+            checkpoint, which a backend that subclasses a built-in one
+            shares with it. ``config.backend`` if None, or gVisor if that's
+            an import path.
 
     Returns:
         The manifest.
     """
     if cidr_allowlist is None:
         cidr_allowlist = config.cidr_allowlist
+    if backend is None:
+        backend = (
+            config.backend if config.backend in BUILTIN_BACKENDS else DEFAULT_BACKEND
+        )
     return {
         "version": "1.0",
         "created_at": time.time(),
+        # What kind of checkpoint it is: a backend that reads it restores it
+        # (see runtime.restoring_backend).
+        "backend": backend,
         "sandbox_id": sandbox_id,
         "node_id": node_id or get_current_node_id(),
         "remote": bool(remote),
@@ -263,6 +326,7 @@ def load_checkpoint_manifest(checkpoint_path: str) -> Tuple[Dict[str, Any], str]
 # dev.gvisor.* annotations, which carry ``disk`` as the rootfs overlay size.
 # A restore can't change them.
 _RESTORE_IMMUTABLE_FIELDS = (
+    "backend",
     "image",
     "network",
     "workdir",
@@ -297,6 +361,7 @@ def build_restored_config(
     manifest: Dict[str, Any],
     cpu: Optional[float] = None,
     memory: Optional[Any] = None,
+    restored_by: str = DEFAULT_BACKEND,
     **kwargs,
 ) -> SandboxConfig:
     """Build the SandboxConfig for a restored sandbox from manifest metadata.
@@ -311,6 +376,9 @@ def build_restored_config(
         manifest: The checkpoint's manifest.
         cpu: CPU override, or None.
         memory: Memory override, or None.
+        restored_by: The name of the backend restoring it, which the
+            configuration gets. It never comes from the manifest: a name can
+            be an import path, and a manifest may be on shared storage.
         **kwargs: Other SandboxConfig overrides; unknown keys are ignored.
 
     Returns:
@@ -341,6 +409,7 @@ def build_restored_config(
         cfg_dict["cpu"] = cpu
     if memory is not None:
         cfg_dict["memory"] = memory
+    cfg_dict["backend"] = restored_by
 
     valid_fields = {f.name for f in dataclasses.fields(SandboxConfig)}
     if (
@@ -397,9 +466,17 @@ class StagedCheckpoint:
         # a save that may still be writing into it.
         self.keep_staging = False
 
-    def __enter__(self) -> "StagedCheckpoint":
-        # The swap moves whatever is at target_path aside and deletes it, so
-        # only ever replace an earlier checkpoint.
+    def check_target(self) -> None:
+        """Refuse a target that isn't new, empty or an earlier checkpoint.
+
+        The swap moves whatever is at the target aside and deletes it, so it
+        only ever replaces an earlier checkpoint. ``__enter__`` checks too; a
+        backend that must stop its sandbox to stage a checkpoint checks first.
+
+        Raises:
+            SandboxError: If the target is a non-empty directory that holds
+                no checkpoint.
+        """
         if (
             os.path.isdir(self.target_path)
             and os.listdir(self.target_path)
@@ -410,6 +487,9 @@ class StagedCheckpoint:
                 "that doesn't hold a checkpoint. Choose a new or empty directory, "
                 "or an earlier checkpoint to replace."
             )
+
+    def __enter__(self) -> "StagedCheckpoint":
+        self.check_target()
         parent_dir = os.path.dirname(self.target_path)
         os.makedirs(parent_dir, mode=0o700, exist_ok=True)
         os.makedirs(self.staging_path, mode=0o700, exist_ok=True)
