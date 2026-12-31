@@ -1,6 +1,9 @@
 import asyncio
+import gc
 import logging
 import time
+import weakref
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import AsyncIterator, Dict, List
 from unittest.mock import call, patch
@@ -8,14 +11,14 @@ from unittest.mock import call, patch
 import pytest
 
 import ray
-from ray import serve
+from ray import cloudpickle, serve
 from ray._common.utils import get_or_create_event_loop
 from ray.serve._private.common import DeploymentID, ReplicaID
 from ray.serve._private.config import DeploymentConfig
 from ray.serve._private.constants import SERVE_LOGGER_NAME
 from ray.serve._private.test_utils import passthrough_decorator
 from ray.serve._private.utils import extract_self_if_method_call
-from ray.serve.batching import _BatchQueue
+from ray.serve.batching import _BatchQueue, _LazyBatchQueueWrapper, _SingleRequest
 from ray.serve.exceptions import RayServeException
 
 # Setup the global replica context for the test.
@@ -314,6 +317,126 @@ async def test_batch_size_multiple_long_timeout(use_class):
         t2.result()
     with pytest.raises(ZeroDivisionError):
         t3.result()
+
+
+@pytest.mark.asyncio
+async def test_initialized_batched_function_can_be_serialized():
+    @serve.batch(max_batch_size=3, batch_wait_timeout_s=0, batch_size_fn=len)
+    async def echo(items):
+        return items
+
+    assert await echo("before") == "before"
+    restored = cloudpickle.loads(cloudpickle.dumps(echo))
+    assert restored._get_max_batch_size() == 3
+    assert await restored("after") == "after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_requests", [False, True], ids=["idle", "active"])
+async def test_batch_workers_stop_when_wrapper_is_released(has_requests):
+    async def handle(receiver, items):
+        return items
+
+    wrapper = _LazyBatchQueueWrapper(handle_batch_func=handle)
+    if has_requests:
+        for receiver in (object(), object()):
+            wrapper.put(
+                _SingleRequest(
+                    self_arg=receiver,
+                    flattened_args=[],
+                    future=asyncio.get_running_loop().create_future(),
+                    request_context=serve.context._get_serve_request_context(),
+                    trace_context=None,
+                )
+            )
+    else:
+        assert await wrapper._is_batching_task_alive()
+
+    workers = [queue._handle_batch_task for queue in wrapper._queues()]
+    wrapper_ref = weakref.ref(wrapper)
+    try:
+        del wrapper
+        gc.collect()
+        assert wrapper_ref() is None
+        await asyncio.sleep(0)
+        assert all(worker.cancelled() for worker in workers)
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_batch_wrapper_without_handler_has_no_worker():
+    wrapper = _LazyBatchQueueWrapper()
+    assert not await wrapper._is_batching_task_alive()
+    assert await wrapper._get_handling_task_stack() == ""
+
+
+@pytest.mark.asyncio
+async def test_batch_method_groups_requests_by_instance():
+    @dataclass
+    class Model:
+        name: str = field(compare=False)
+
+        @serve.batch(max_batch_size=2, batch_wait_timeout_s=10)
+        async def predict(self, items):
+            return [(self.name, tuple(items)) for _ in items]
+
+    class ImageModel(Model):
+        pass
+
+    first = ImageModel("first")
+    second = ImageModel("second")
+    # Equal, unhashable instances inherit the same decorated method.
+    assert first == second
+    results = await asyncio.gather(
+        first.predict(1), second.predict(2), first.predict(3), second.predict(4)
+    )
+    assert results == [
+        ("first", (1, 3)),
+        ("second", (2, 4)),
+        ("first", (1, 3)),
+        ("second", (2, 4)),
+    ]
+
+    refs = [weakref.ref(first), weakref.ref(second)]
+    del first, second
+    await asyncio.sleep(0)  # Let the completed batch tasks release their inputs.
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.asyncio
+async def test_batch_method_gauge_includes_other_instances_backlog():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Model:
+        @serve.batch(max_batch_size=1)
+        async def predict(self, items):
+            if "hold" in items:
+                started.set()
+                await release.wait()
+            return items
+
+    first, second = Model(), Model()
+    with patch("ray.serve.batching.Gauge") as gauge:
+        held = asyncio.create_task(first.predict("hold"))
+        try:
+            await started.wait()
+            pending = asyncio.create_task(first.predict("queued"))
+            assert await asyncio.wait_for(second.predict("other"), timeout=5) == "other"
+            assert gauge.return_value.set.call_args == call(
+                1, tags={"function_name": "predict"}
+            )
+        finally:
+            release.set()
+            await held
+        assert await pending == "queued"
+        assert gauge.return_value.set.call_args == call(
+            0, tags={"function_name": "predict"}
+        )
 
 
 @pytest.mark.asyncio
