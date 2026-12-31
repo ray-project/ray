@@ -2646,28 +2646,20 @@ class MultiAgentEpisode:
         if what == "extra_model_outputs" and extra_model_outputs_key is None:
             assert hanging_val is None or isinstance(hanging_val, dict)
             ret = {}
-            if inf_lookback_buffer:
-                for key, sub_buffer in inf_lookback_buffer.items():
-                    if fill is None and index < -sub_buffer.lookback:
-                        continue
-                    ret[key] = sub_buffer.get(
-                        indices=index,
-                        neg_index_as_lookback=True,
-                        fill=fill,
-                        _add_last_ts_value=(
-                            None if hanging_val is None else hanging_val[key]
-                        ),
-                        **one_hot_discrete,
-                    )
-            else:
-                for key in hanging_val.keys():
-                    ret[key] = InfiniteLookbackBuffer().get(
-                        indices=index_incl_lookback,
-                        neg_index_as_lookback=True,
-                        fill=fill,
-                        _add_last_ts_value=hanging_val[key],
-                        **one_hot_discrete,
-                    )
+            if not inf_lookback_buffer:
+                inf_lookback_buffer = {k: InfiniteLookbackBuffer() for k in hanging_val}
+            for key, sub_buffer in inf_lookback_buffer.items():
+                if fill is None and index < -sub_buffer.lookback:
+                    continue
+                ret[key] = sub_buffer.get(
+                    indices=index,
+                    neg_index_as_lookback=True,
+                    fill=fill,
+                    _add_last_ts_value=(
+                        None if hanging_val is None else hanging_val[key]
+                    ),
+                    **one_hot_discrete,
+                )
             return ret
 
         # Extract data directly from the infinite lookback buffer object.

@@ -3080,16 +3080,20 @@ class TestMultiAgentEpisode(unittest.TestCase):
 
     def test_extra_model_outputs_missing_in_lookback(self):
         """Tests an episode chunk, whose lookback has no extra model outputs."""
-        episode = MultiAgentEpisode()
-        episode.add_env_reset(observations={"a0": 0, "a1": 0})
-        # No extra model outputs, for example because the agents act randomly.
-        episode.add_env_step(
-            observations={"a0": 1, "a1": 1},
-            actions={"a0": 0, "a1": 0},
-            rewards={"a0": 0.0, "a1": 0.0},
-        )
-        episode = episode.cut(len_lookback_buffer=1)
+
+        def _create_chunk():
+            episode = MultiAgentEpisode()
+            episode.add_env_reset(observations={"a0": 0, "a1": 0})
+            # No extra model outputs, for example because the agents act randomly.
+            episode.add_env_step(
+                observations={"a0": 1, "a1": 1},
+                actions={"a0": 0, "a1": 0},
+                rewards={"a0": 0.0, "a1": 0.0},
+            )
+            return episode.cut(len_lookback_buffer=1)
+
         # a0 is done one env step before the next cut.
+        episode = _create_chunk()
         episode.add_env_step(
             observations={"a0": 2, "a1": 2},
             actions={"a0": 1, "a1": 1},
@@ -3111,6 +3115,19 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check(
             episode.get_extra_model_outputs("x", [0, 1]), {"a0": [10], "a1": [11, 21]}
         )
+
+        # a0 has acted, but not received its next observation at the next cut.
+        episode = _create_chunk()
+        episode.add_env_step(
+            observations={"a1": 2},
+            actions={"a0": 1, "a1": 1},
+            rewards={"a0": 0.0, "a1": 0.0},
+            extra_model_outputs={"a0": {"x": 10}, "a1": {"x": 11}},
+        )
+        successor = episode.cut(len_lookback_buffer=1)
+        check(successor._hanging_actions_end, {"a0": 1})
+        check(successor._hanging_extra_model_outputs_end, {"a0": {"x": 10}})
+        check(successor.agent_episodes["a1"].extra_model_outputs["x"].data, [11])
 
     def test_slice(self):
         # Generate a simple multi-agent episode.
