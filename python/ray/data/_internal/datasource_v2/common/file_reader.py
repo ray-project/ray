@@ -1,9 +1,15 @@
+from collections import deque
+from contextlib import closing
+from contextvars import copy_context
 from enum import Enum
 from functools import cached_property, partial
+from queue import SimpleQueue
+from threading import Event, Thread
 from typing import (
     Any,
     Collection,
     Dict,
+    Generator,
     Iterator,
     List,
     Mapping,
@@ -66,6 +72,8 @@ _ARROW_SCANNER_BATCH_READAHEAD = env_integer(
 # Maximum number of concurrent Python fragment scans per read task.
 # A value of 1 or less makes the task scan fragments sequentially.
 _MAX_FRAGMENT_WORKERS = env_integer("RAY_DATA_FILE_READER_MAX_FRAGMENT_WORKERS", 64)
+# Overlap short multi-file previews without starting all 64 scans on a guess.
+_INITIAL_FRAGMENT_READS = 4
 
 
 def file_dataset_schema(
@@ -551,7 +559,7 @@ class FileReader(Reader[FileManifest]):
 
         When multiple workers are available and
         ``execution_options.preserve_order`` is False, fragments are read
-        concurrently via :func:`make_async_gen`. We pass
+        concurrently. For unrestricted scans we use :func:`make_async_gen` with
         ``preserve_ordering=True`` so a retried task yields its batches in
         the same order. That order depends on the worker count, so the
         fragment worker limit must be the same on every node.
@@ -582,6 +590,15 @@ class FileReader(Reader[FileManifest]):
             )
             return
 
+        # Sparse filters and limits beyond one batch round keep full concurrency.
+        if self._limit is not None and self._predicate is None:
+            size = scanner_kwargs.get("batch_size")
+            if not size or self._limit <= num_workers * size:
+                yield from self._read_limited_batches(
+                    fragments_with_offsets, scanner_kwargs, num_workers, self._limit
+                )
+                return
+
         yield from make_async_gen(
             base_iterator=iter(fragments_with_offsets),
             fn=partial(self._read_fragments_sequential, scanner_kwargs=scanner_kwargs),
@@ -589,11 +606,114 @@ class FileReader(Reader[FileManifest]):
             num_workers=num_workers,
         )
 
+    def _read_limited_batches(
+        self,
+        fragments: List[ReadUnitFragment],
+        scanner_kwargs: dict,
+        num_workers: int,
+        limit: int,
+    ) -> Iterator[Tuple[pa.Table, ReadUnitPosition]]:
+        """Request one batch at a time in make_async_gen's round-robin order.
+
+        Each worker owns its scanner for its entire lifetime. Each request
+        carries the queue to reply on. Sending None stops a waiting worker.
+        """
+        context = copy_context()
+        stopped = Event()
+        empty = object()
+
+        def scan(index: int, requests: SimpleQueue) -> None:
+            reply = requests.get()
+            try:
+                first = True
+                for n, i in enumerate(range(index, len(fragments), num_workers)):
+                    if stopped.is_set():
+                        return
+                    # A leading empty file widens demand without forfeiting a turn.
+                    if first and n in (1, 2):
+                        reply.put(empty)
+                    batches = self._read_fragments_sequential(
+                        iter((fragments[i],)), scanner_kwargs, stopped=stopped
+                    )
+                    with closing(batches):
+                        for batch in batches:
+                            first = False
+                            reply.put(batch)
+                            del batch
+                            reply = requests.get()
+                            if reply is None or stopped.is_set():
+                                return
+                reply.put(None)
+            except BaseException as exc:
+                if reply is not None:
+                    reply.put(exc)
+                    del reply  # Break the queue -> traceback -> queue cycle.
+
+        # Pending requests always cover a prefix of the active workers.
+        workers: Dict[int, SimpleQueue] = {}
+        active = deque(range(num_workers))
+        pending = deque()
+        rows = batches_read = 0
+        initial = _INITIAL_FRAGMENT_READS
+        window = 1 if limit <= initial else initial
+        size = scanner_kwargs.get("batch_size")
+        if size:
+            window = max(window, (limit + size - 1) // size)
+        try:
+            while active:
+                while len(pending) < min(window, len(active)):
+                    if pending and not pending[0].empty():
+                        break
+                    index = active[len(pending)]
+                    if index not in workers:
+                        workers[index] = SimpleQueue()
+                        Thread(
+                            target=context.copy().run,
+                            args=(scan, index, workers[index]),
+                            name=f"file_reader-{index}",
+                            daemon=True,
+                        ).start()
+                    pending.append(SimpleQueue())
+                    workers[index].put(pending[-1])
+
+                batch = pending[0].get()
+                if isinstance(batch, BaseException):
+                    raise batch
+                if batch is empty or batch is None:
+                    if batch is None:
+                        active.popleft()
+                        pending.popleft()
+                    window = initial if window == 1 else num_workers
+                    continue
+                pending.popleft()
+                active.rotate(-1)
+                rows += len(batch[0])
+                if rows >= limit:
+                    break
+                yield batch
+                # Bound the estimate until we have a sample of several batches.
+                batches_read += 1
+                remaining = (limit - rows) * batches_read
+                window = (remaining + rows - 1) // rows
+                if batches_read < initial:
+                    window = min(window, initial)
+            else:
+                return
+        finally:
+            stopped.set()
+            for requests in workers.values():
+                requests.put(None)
+            pending.clear()
+        # Release speculative reads even if the caller never asks for more.
+        yield batch
+
     def _read_fragments_sequential(
         self,
         fragments_with_offsets: Iterator[ReadUnitFragment],
         scanner_kwargs: dict,
-    ) -> Iterator[Tuple[pa.Table, ReadUnitPosition]]:
+        *,
+        stopped: Optional[Event] = None,
+    ) -> Generator[Tuple[pa.Table, ReadUnitPosition], None, None]:
         """Read each fragment in ``fragments_with_offsets`` in order, yielding
         ``(table, position)`` pairs.
 
@@ -609,19 +729,32 @@ class FileReader(Reader[FileManifest]):
         transient I/O failure only re-reads the failing file (skipping
         batches already yielded), not the whole input.
 
-        This is the per-worker body for the threaded path in
-        :meth:`_read_fragment_batches` (one thread per call, each
-        consuming a disjoint slice of fragments via ``make_async_gen``)
-        and is also the entire read loop for the sequential path.
+        A limited parallel scan sets the stop event when the consumer leaves,
+        so a pending retry or an empty batch need not trigger more I/O.
         """
         ctx = DataContext.get_current()
+        if stopped is None:
+            read_unit = self._iter_unit_tables
+        else:
+            is_stopped = stopped.is_set
+
+            # Recheck before a retry opens the file, and after in-flight I/O
+            # returns an empty table that would otherwise trigger another read.
+            def read_unit(**kwargs):
+                if is_stopped():
+                    return
+                for table in self._iter_unit_tables(**kwargs):
+                    if is_stopped():
+                        return
+                    yield table
+
         for fragment_to_read in fragments_with_offsets:
             fragment = fragment_to_read.fragment
             # Post-filter cursor: rows already yielded from this unit.
             rows_before = 0
             for table in iterate_with_retry(
                 partial(
-                    self._iter_unit_tables,
+                    read_unit,
                     fragment_to_read=fragment_to_read,
                     scanner_kwargs=scanner_kwargs,
                 ),
