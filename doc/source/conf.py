@@ -1,3 +1,4 @@
+import importlib
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from typing import Any, Dict
 
 import sphinx
 from docutils import nodes
+from sphinx.pycode import ModuleAnalyzer
 from sphinx.util.matching import compile_matchers
 
 logger = logging.getLogger(__name__)
@@ -729,6 +731,35 @@ def process_signature(app, what, name, obj, options, signature, return_annotatio
         return signature.replace("<factory>", "..."), return_annotation
 
 
+def find_mixin_method_source(app, modname):
+    """Give the methods that ray.data.Dataset gets from its mixins a [source] link.
+
+    viewcode looks up ``Dataset.map_batches`` in the module that defines the
+    method, ``ray.data.dataset.map``, where the class is named ``_MapMixin``. So
+    also tag each mixin method under every public class that inherits it.
+    """
+    if not modname.startswith("ray.data.dataset."):
+        return None
+    try:
+        module = importlib.import_module(modname)
+        analyzer = ModuleAnalyzer.for_module(modname)
+        analyzer.find_tags()
+    except Exception:
+        return None  # viewcode then looks the module up itself.
+
+    tags = dict(analyzer.tags)
+    for name, tag in analyzer.tags.items():
+        class_name, _, attr = name.partition(".")
+        cls = getattr(module, class_name, None)
+        subclasses = cls.__subclasses__() if attr and isinstance(cls, type) else []
+        while subclasses:
+            subclass = subclasses.pop()
+            subclasses.extend(subclass.__subclasses__())
+            if not subclass.__name__.startswith("_"):
+                tags.setdefault(f"{subclass.__name__}.{attr}", tag)
+    return analyzer.code, tags
+
+
 def setup(app):
     # Only generate versions JSON during RTD build
     if os.getenv("READTHEDOCS") == "True":
@@ -778,6 +809,7 @@ def setup(app):
     app.connect("builder-inited", _autogen_apis)
 
     app.connect("autodoc-process-signature", process_signature)
+    app.connect("viewcode-find-source", find_mixin_method_source)
 
     class DuplicateObjectFilter(logging.Filter):
         def filter(self, record):

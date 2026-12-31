@@ -1550,7 +1550,7 @@ def test_catalog_refresh_advances_token_without_user_storage_options(temp_delta_
     )
 
     with mock.patch(
-        "ray.data.dataset.DeltaDatasink"
+        "ray.data.dataset.write_tables.DeltaDatasink"
     ) as datasink_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
         ray.data.from_items([{"id": 1}]).write_delta("main.db.tbl", catalog=catalog)
     _, kwargs = datasink_cls.call_args

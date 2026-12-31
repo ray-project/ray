@@ -86,7 +86,7 @@ invariant was preserved and how it was verified.
 Name the subsystems the PR changes so reviewers and CODEOWNERS can route and
 scope their review. Use these names (with the main code location):
 
-- **API** — public `Dataset`/`DataIterator`/`read_*` surface (`dataset.py`, `read_api.py`, `iterator/`)
+- **API** — public `Dataset`/`DataIterator`/`read_*` surface (`dataset/`, `read_api.py`, `iterator/`)
 - **Logical planning / query optimization** — logical operators, optimizer rules (`_internal/logical/`)
 - **Physical planning** — logical-to-physical translation (`_internal/planner/`)
 - **Execution** — streaming executor, physical operators (`_internal/execution/`)

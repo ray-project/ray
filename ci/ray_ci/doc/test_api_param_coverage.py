@@ -261,6 +261,42 @@ def test_method_of_public_class_undocumented_fails():
     assert violations[0].params == ["alpha"]
 
 
+def test_method_of_private_base_of_public_class_undocumented_fails():
+    # Users reach a private base's methods only through the @PublicAPI class that
+    # inherits it, as with the mixins that make up ray.data.Dataset. A private
+    # class that no public class inherits stays out of scope.
+    public_class_file = (
+        "python/ray/public_mod.py",
+        _src(
+            '''
+            @PublicAPI
+            class Public(_Mixin):
+                """Summary."""
+            '''
+        ),
+    )
+    head = _src(
+        '''
+        class _Base:
+            def base_method(self, alpha):
+                """Does a thing."""
+
+        class _Mixin(_Base):
+            def method(self, beta):
+                """Does a thing."""
+
+        class _Unrelated:
+            def method(self, gamma):
+                """Does a thing."""
+        '''
+    )
+    violations = _check(base=None, head=head, extra_files=[public_class_file])
+    assert [(v.qualname, v.params) for v in violations] == [
+        ("_Base.base_method", ["alpha"]),
+        ("_Mixin.method", ["beta"]),
+    ]
+
+
 def test_inherited_method_docstring_recovers_param():
     # Override has no own docstring; the base class documents `alpha`, so
     # Sphinx re-injects it and the check must not flag it.

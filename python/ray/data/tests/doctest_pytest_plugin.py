@@ -25,9 +25,9 @@ SKIP_EXAMPLE = doctest.register_optionflag("SKIP_EXAMPLE")
 # Ray Train and Tune overwrite `__module__` on public re-exports in their package
 # `__init__.py`, so `ray.train.report` presents as `ray.train` rather than its
 # defining module. Doctest only collects an object from the module its
-# `__module__` names, and the `doctest()` macro never scans package `__init__.py`
-# files, so no target would collect these docstrings. Also accept a function or
-# class whose code is defined in the module being scanned.
+# `__module__` names, and the `doctest()` macro never scans a target's root
+# `__init__.py`, so no target would collect these docstrings. Also accept a
+# function or class whose code is defined in the module being scanned.
 _doctest_from_module = vars(doctest.DocTestFinder)["_from_module"]
 
 
@@ -60,6 +60,15 @@ doctest.DocTestFinder._from_module = _from_module
 
 
 def pytest_collection_modifyitems(config, items):
+    # The doctest() macro in bazel/python.bzl excludes only the target's root
+    # __init__.py, so it passes the __init__.py of nested packages such as
+    # dataset/ and datasource/. pytest 7 collects the whole package from it on top
+    # of the module files the macro also passes. Run each doctest once.
+    unique = {}
+    for item in items:
+        unique.setdefault(item.nodeid, item)
+    items[:] = unique.values()
+
     for item in items:
         dtest = getattr(item, "dtest", None)
         if dtest is not None and any(
