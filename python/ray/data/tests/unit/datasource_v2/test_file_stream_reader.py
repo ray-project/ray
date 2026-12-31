@@ -264,6 +264,21 @@ def test_reader_null_fills_partition_columns_of_root_files(tmp_path):
     ]
 
 
+def test_reader_puts_data_columns_the_schema_does_not_plan_first(tmp_path):
+    # A format whose columns come from the file, such as XML, plans only the
+    # partition and synthesized columns.
+    path = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    reader = LineReader(
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        synthesized_columns=(PathColumn(),),
+        schema=pa.schema([("year", pa.string()), ("path", pa.string())]),
+    )
+
+    table = pa.concat_tables(list(reader.read(manifest_of(path))))
+
+    assert table.column_names == ["line", "year", "path"]
+
+
 def test_reader_rejects_a_partition_field_named_like_a_data_column(tmp_path):
     path = _write(tmp_path / "line=a" / "a.txt", "a\n")
     reader = LineReader(
