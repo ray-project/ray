@@ -987,7 +987,7 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
                     extra_model_outputs={
                         **(
                             {
-                                k: [episode.get_extra_model_outputs(k, 0)]
+                                k: [episode.get_extra_model_outputs(k, episode_ts)]
                                 for k in episode.extra_model_outputs.keys()
                             }
                             if include_extra_model_outputs

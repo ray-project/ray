@@ -20,6 +20,7 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 action=int(t),
                 reward=0.1 * (t + 1),
                 infos={},
+                extra_model_outputs={"action_logp": -0.1 * t},
             )
         eps.is_terminated = np.random.random() > 0.5
         eps.is_truncated = False if eps.is_terminated else np.random.random() > 0.8
@@ -150,7 +151,12 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             buffer.add(episode)
 
         for i in range(1000):
-            sample = buffer.sample(batch_size_B=16, n_step=1, sample_episodes=True)
+            sample = buffer.sample(
+                batch_size_B=16,
+                n_step=1,
+                sample_episodes=True,
+                include_extra_model_outputs=True,
+            )
             check(buffer.get_sampled_timesteps(), 16 * (i + 1))
             for eps in sample:
 
@@ -179,6 +185,9 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
                 tolerance = 1e-8
                 # Assert that actions correspond to the observations.
                 check(obs, action, atol=tolerance)
+                # Assert that extra model outputs come from the sampled timestep.
+                action_logp = eps.get_extra_model_outputs("action_logp", 0)
+                check(action_logp, -0.1 * action, atol=tolerance)
                 # Assert that next observations are correctly one step after
                 # observations.
                 check(next_obs, obs + 1, atol=tolerance)
