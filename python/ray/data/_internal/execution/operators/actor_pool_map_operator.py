@@ -426,10 +426,15 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         try:
             ray.get(refs, timeout=configured)
         except ray.exceptions.GetTimeoutError:
+            started, _ = ray.wait(refs, num_returns=len(refs), timeout=0)
             raise ray.exceptions.GetTimeoutError(
                 "Timed out while starting actors. "
                 "This may mean that the cluster does not have "
-                "enough resources for the requested actor pool."
+                "enough resources for the requested actor pool. "
+                f"{self.name}: {len(started)}/{len(refs)} actors started in "
+                f"{configured}s. Each actor requests {self.get_resource_requests()[0]}. "
+                "If actors need longer to start, raise "
+                "`DataContext.wait_for_min_actors_s`."
             )
 
     def can_add_input(self) -> bool:
