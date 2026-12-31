@@ -439,6 +439,9 @@ def lstm(
     batch_size = x.shape[1 if time_major else 0]
     units = weights.shape[1] // 4  # 4 internal layers (3x sigmoid, 1x tanh)
 
+    if biases is None:
+        biases = np.zeros(shape=(units * 4,), dtype=weights.dtype)
+
     if initial_internal_states is None:
         c_states = np.zeros(shape=(batch_size, units))
         h_states = np.zeros(shape=(batch_size, units))
@@ -585,7 +588,9 @@ def relu(x: np.ndarray, alpha: float = 0.0) -> np.ndarray:
     Returns:
         The leaky ReLU output for x.
     """
-    return np.maximum(x, x * alpha, x)
+    if alpha == 0.0:
+        return np.maximum(x, 0.0)
+    return np.maximum(x, x * alpha)
 
 
 @PublicAPI
@@ -625,9 +630,9 @@ def softmax(
     Returns:
         The softmax over x.
     """
+    x = np.asarray(x)
     epsilon = epsilon or SMALL_NUMBER
-    # x_exp = np.maximum(np.exp(x), SMALL_NUMBER)
-    x_exp = np.exp(x)
-    # return x_exp /
-    #   np.maximum(np.sum(x_exp, axis, keepdims=True), SMALL_NUMBER)
+    # Subtract the max before exponentiating so that `np.exp` can't overflow (or
+    # underflow to all zeros).
+    x_exp = np.exp(x - np.max(x, axis, keepdims=True))
     return np.maximum(x_exp / np.sum(x_exp, axis, keepdims=True), epsilon)
