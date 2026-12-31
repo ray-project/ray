@@ -439,6 +439,9 @@ def lstm(
     batch_size = x.shape[1 if time_major else 0]
     units = weights.shape[1] // 4  # 4 internal layers (3x sigmoid, 1x tanh)
 
+    if biases is None:
+        biases = np.zeros(shape=(units * 4,))
+
     if initial_internal_states is None:
         c_states = np.zeros(shape=(batch_size, units))
         h_states = np.zeros(shape=(batch_size, units))
