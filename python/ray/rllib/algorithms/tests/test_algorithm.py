@@ -12,6 +12,8 @@ import ray.rllib.algorithms.dqn as dqn
 import ray.rllib.algorithms.ppo as ppo
 from ray.rllib.algorithms.algorithm import Algorithm
 from ray.rllib.algorithms.bc import BCConfig
+from ray.rllib.algorithms.dqn.dqn_learner import QF_LOSS_KEY
+from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
@@ -28,7 +30,18 @@ from ray.rllib.utils.metrics import (
     LEARNER_RESULTS,
 )
 from ray.rllib.utils.metrics.learner_info import LEARNER_INFO
+from ray.rllib.utils.replay_buffers.episode_replay_buffer import EpisodeReplayBuffer
 from ray.tune import register_env
+
+
+class EpisodeReplayBufferWithoutSeedArg(EpisodeReplayBuffer):
+    """A custom buffer whose constructor has neither `seed` nor `**kwargs`."""
+
+    def __init__(self, capacity, metrics_num_episodes_for_smoothing):
+        super().__init__(
+            capacity=capacity,
+            metrics_num_episodes_for_smoothing=metrics_num_episodes_for_smoothing,
+        )
 
 
 class TestAlgorithm(unittest.TestCase):
@@ -547,6 +560,44 @@ class TestAlgorithm(unittest.TestCase):
         bc = offline_rl_config.build()
         bc.train()
         bc.stop()
+
+    def test_seeded_replay(self):
+        """Tests whether two runs with the same seed learn from the same samples."""
+        config = (
+            dqn.DQNConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=0)
+            .training(num_steps_sampled_before_learning_starts=100)
+            .reporting(min_sample_timesteps_per_iteration=200)
+            .debugging(seed=42)
+        )
+        losses = []
+        for _ in range(2):
+            algo = config.build()
+            results = algo.train()
+            losses.append(results[LEARNER_RESULTS][DEFAULT_MODULE_ID][QF_LOSS_KEY])
+            algo.stop()
+        self.assertEqual(losses[0], losses[1])
+
+    def test_custom_replay_buffer_without_seed_arg(self):
+        """Tests whether custom buffers work with a seed, but no `seed` argument."""
+        config = (
+            dqn.DQNConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=0)
+            .training(
+                replay_buffer_config={
+                    "type": f"{__name__}.EpisodeReplayBufferWithoutSeedArg",
+                    "capacity": 1000,
+                }
+            )
+            .debugging(seed=42)
+        )
+        algo = config.build()
+        self.assertIsInstance(
+            algo.local_replay_buffer, EpisodeReplayBufferWithoutSeedArg
+        )
+        algo.stop()
 
     def test_counters_after_checkpoint(self):
         # We expect algorithm to no start counters from zero after loading a

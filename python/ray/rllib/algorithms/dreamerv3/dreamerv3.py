@@ -487,6 +487,7 @@ class DreamerV3(Algorithm):
         # Create a replay buffer for storing actual env samples.
         self.replay_buffer = EpisodeReplayBuffer(
             capacity=self.config.replay_buffer_config["capacity"],
+            seed=self.config.seed,
             batch_size_B=self.config.batch_size_B,
             batch_length_T=self.config.batch_length_T,
         )

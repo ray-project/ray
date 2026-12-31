@@ -858,7 +858,7 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
         # TODO (simon): Ensure that the module has data and if not, skip it.
         # TODO (sven): Should we then error out or skip? I think the Learner
         # should handle this case when a module has no train data.
-        modules_to_sample = modules_to_sample or set(self._module_to_indices.keys())
+        modules_to_sample = modules_to_sample or list(self._module_to_indices)
         for module_id in modules_to_sample:
             # Sample proportionally from the replay buffer's module segments using the
             # respective weights.

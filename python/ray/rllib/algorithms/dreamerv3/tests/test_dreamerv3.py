@@ -63,6 +63,7 @@ class TestDreamerV3(unittest.TestCase):
                 num_cpus_per_learner=1,
                 num_gpus_per_learner=0,
             )
+            .debugging(seed=42)
         )
 
         num_iterations = 3
@@ -123,6 +124,10 @@ class TestDreamerV3(unittest.TestCase):
 
             config.environment(env)
             algo = config.build_algo()
+            self.assertEqual(
+                algo.replay_buffer.rng.bit_generator.state,
+                np.random.default_rng(42).bit_generator.state,
+            )
             obs_space = algo.env_runner._env_to_module.observation_space
             act_space = algo.env_runner.env.single_action_space
             rl_module = algo.env_runner.module
