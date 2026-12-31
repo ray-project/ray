@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple, Union
@@ -12,6 +13,7 @@ from ray._common.runtime_env_package import (
     has_package_extension,
 )
 from ray._common.runtime_env_uri import parse_uri
+from ray._common.utils import get_or_create_event_loop
 from ray._private import ray_constants
 from ray._private.event.export_event_logger import (
     EventLogType,
@@ -288,6 +290,7 @@ class JobInfoStorageClient:
         gcs_client: GcsClient,
         export_event_log_dir_root: Optional[str] = None,
         session_name: str = "",
+        executor: Optional[ThreadPoolExecutor] = None,
     ):
         """Initialize the JobInfoStorageClient which manages data in the internal KV store.
         Export Submission Job events are written when the KV store is updated if
@@ -295,9 +298,12 @@ class JobInfoStorageClient:
         export_event_log_dir_root doesn't need to be passed if the caller
         is not modifying data in the KV store. session_name is attached to
         submission job events emitted via the Ray event export framework.
+        executor is an optional shared thread pool used to offload blocking
+        export event writes off the event loop.
         """
         self._gcs_client = gcs_client
         self._session_name = session_name
+        self._executor = executor
         self._export_submission_job_event_logger: logging.Logger = None
         try:
             if (
@@ -363,7 +369,15 @@ class JobInfoStorageClient:
             # fields; keep writing it unless both Ray events fully replace it.
             if not (definition_enabled and lifecycle_enabled):
                 try:
-                    self._write_submission_job_export_event(job_id, job_info)
+                    if self._executor is None:
+                        self._write_submission_job_export_event(job_id, job_info)
+                    else:
+                        await get_or_create_event_loop().run_in_executor(
+                            self._executor,
+                            self._write_submission_job_export_event,
+                            job_id,
+                            job_info,
+                        )
                 except Exception:
                     logger.exception("Error while writing job submission export event.")
         return added_num == 1

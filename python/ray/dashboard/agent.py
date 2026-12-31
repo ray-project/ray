@@ -5,6 +5,8 @@ import logging
 import os
 import signal
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from typing import Optional
 
 import ray
@@ -111,6 +113,13 @@ class DashboardAgent:
                 "Retrying until this GCS is promoted."
             ),
             action_desc_promoted="GCS was promoted to leader. Registered the agent address.",
+        )
+
+        # Shared thread pool for modules to offload blocking IO off the
+        # asyncio event loop. See `dashboard_consts.RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS`.
+        self._executor = ThreadPoolExecutor(
+            max_workers=dashboard_consts.RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS,
+            thread_name_prefix="dashboard_agent_executor",
         )
 
         if not self.minimal:
@@ -259,6 +268,13 @@ class DashboardAgent:
         self._address_passive_latch.promoted()
 
     async def run(self):
+        async with AsyncExitStack() as cleanup:
+            # Keep the pool available until HTTP requests have drained, even
+            # when startup fails or a module is cancelled.
+            cleanup.callback(self._executor.shutdown, wait=False)
+            await self._run(cleanup)
+
+    async def _run(self, cleanup: AsyncExitStack):
         # Start a grpc asyncio server.
         if self.server:
             await self.server.start()
@@ -267,6 +283,7 @@ class DashboardAgent:
 
         launch_http_server = True
         if self.http_server:
+            cleanup.push_async_callback(self.http_server.cleanup)
             try:
                 await self.http_server.start(modules)
                 # listen_port can be 0 for dynamic port assignment. get the actual bound port.
@@ -329,21 +346,14 @@ class DashboardAgent:
         # Watch the serving event loop for stalls while the module tasks run;
         # this loop also handles job submission and metric/event export.
         # Started here (not during startup) so slow module loading isn't misread
-        # as a stall, and kept adjacent to the try/finally so stop() always
-        # runs. Not started for minimal agents; opt in elsewhere with
+        # as a stall. Not started for minimal agents; opt in elsewhere with
         # RAY_DASHBOARD_AGENT_LOOP_MONITOR_ENABLED=1.
         if not self.minimal and EVENT_LOOP_MONITOR_ENABLED:
             self._event_loop_monitor = EventLoopMonitor()
+            cleanup.callback(self._event_loop_monitor.stop)
             self._event_loop_monitor.start()
 
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            if self._event_loop_monitor is not None:
-                self._event_loop_monitor.stop()
-
-        if self.http_server:
-            await self.http_server.cleanup()
+        await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
