@@ -14,6 +14,7 @@ from ray.data.expressions import (
     DownloadExpr,
     MonotonicallyIncreasingIdExpr,
     RandomExpr,
+    StarExpr,
     UDFExpr,
     UUIDExpr,
     col,
@@ -277,6 +278,11 @@ class TestExpandStarExprs:
     def test_passthrough_when_schema_is_none(self):
         exprs = [star(), col("a")]
         assert expand_star_exprs(exprs, None) is exprs
+
+    def test_star_with_dropped_column(self, schema):
+        exprs = [StarExpr(dropped=frozenset({"a", "missing"})), col("b").alias("x")]
+        names = [e.name for e in expand_star_exprs(exprs, schema)]
+        assert names == [n for n in schema.names if n != "a"] + ["x"]
 
     def test_simple_star(self, schema):
         # ``[star()]`` -> one ``col()`` per input column.

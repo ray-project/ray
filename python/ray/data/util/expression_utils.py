@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         MonotonicallyIncreasingIdExpr,
         Operation,
         RandomExpr,
+        StarExpr,
         UDFExpr,
         UnaryExpr,
         UUIDExpr,
@@ -243,8 +244,8 @@ def _download_fingerprint_key(expr: "DownloadExpr") -> Hashable:
     return ("download", expr.uri_column_name)
 
 
-def _star_fingerprint_key() -> Hashable:
-    return ("star",)
+def _star_fingerprint_key(expr: "StarExpr") -> Hashable:
+    return ("star", expr.dropped)
 
 
 def _monotonically_increasing_id_fingerprint_key(

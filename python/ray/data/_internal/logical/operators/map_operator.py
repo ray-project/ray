@@ -630,7 +630,7 @@ class Project(
     def preserves_columns(self, columns: Sequence[str]) -> bool:
         """Whether each of ``columns`` passes through unchanged, same name."""
 
-        has_star = any(isinstance(e, StarExpr) for e in self.exprs)
+        star = self.get_star_expr()
         # The last expression for a name wins, as in eval_projection.
         final_exprs: Dict[str, "Expr"] = {}
         for e in self.exprs:
@@ -643,7 +643,7 @@ class Project(
             expr = final_exprs.get(column)
             if expr is None:
                 # Only star() can pass it along.
-                if not has_star or column in rename_sources:
+                if star is None or column in star.dropped or column in rename_sources:
                     return False
                 continue
             # Must be the same column, maybe aliased to its own name.

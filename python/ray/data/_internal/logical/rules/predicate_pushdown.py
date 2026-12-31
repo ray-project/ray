@@ -154,6 +154,9 @@ class PredicatePushdown(Rule):
         output_columns = set()
         new_names = set()
         original_columns_being_renamed = set()
+        star = projection_op.get_star_expr()
+        # Columns the star drops are gone from the output, like renamed ones.
+        dropped_columns = star.dropped if star is not None else frozenset()
 
         for expr in projection_op.exprs:
             if expr.name is not None:
@@ -184,7 +187,7 @@ class PredicatePushdown(Rule):
             return False
 
         # Find old names that are:
-        # 1. Being renamed away (in original_columns_being_renamed), AND
+        # 1. Being renamed away (in original_columns_being_renamed) or dropped, AND
         # 2. Referenced in predicate (in predicate_columns), AND
         # 3. NOT recreated as new names (not in new_names)
         #
@@ -198,7 +201,7 @@ class PredicatePushdown(Rule):
         #   rename({'b': 'B'}).filter(col('B'))
         #     → {'b'} & {'B'} - {'B'} = {} → ALLOWS (using new name 'B')
         invalid_old_names = (
-            original_columns_being_renamed & predicate_columns
+            (original_columns_being_renamed | dropped_columns) & predicate_columns
         ) - new_names
         if invalid_old_names:
             return False  # Old name after rename

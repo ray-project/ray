@@ -1016,11 +1016,12 @@ def _eval_projection_without_cse(projection_exprs: List[Expr], block: Block) -> 
             else:
                 extra_exprs.append(expr)
 
+        dropped = projection_exprs[0].dropped
         ordered_exprs: List[Expr] = []
         for c in input_column_names:
             if c in rename_exprs_by_source:
                 ordered_exprs.append(rename_exprs_by_source.pop(c))
-            elif c not in input_column_rename_map:
+            elif c not in input_column_rename_map and c not in dropped:
                 ordered_exprs.append(col(c))
 
         # Any rename whose source column isn't in the block falls through to

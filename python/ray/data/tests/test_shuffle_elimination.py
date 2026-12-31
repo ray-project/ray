@@ -51,7 +51,7 @@ from ray.data.aggregate import (
 )
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
-from ray.data.expressions import col
+from ray.data.expressions import StarExpr, col
 from ray.data.tests.conftest import *  # noqa: F401, F403
 from ray.tests.conftest import *  # noqa: F401, F403
 
@@ -321,6 +321,13 @@ def test_project_preserves_columns_without_schema(
     assert not project.preserves_columns(["id"])
 
     project = _project(opaque.rename_columns({"id": "key"}))
+    assert not project.preserves_columns(["id"])
+    assert project.preserves_columns(["grp"])
+
+    project = Project(
+        exprs=[StarExpr(dropped=frozenset({"id"}))],
+        input_dependencies=[opaque._logical_plan.dag],
+    )
     assert not project.preserves_columns(["id"])
     assert project.preserves_columns(["grp"])
 
