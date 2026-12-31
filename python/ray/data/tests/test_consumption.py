@@ -21,6 +21,7 @@ from ray.data.dataset import Dataset, MaterializedDataset
 from ray.data.datasource.util import (
     _validate_head_node_resources_for_local_scheduling,
 )
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -133,6 +134,201 @@ def test_schema_cached(ray_start_regular):
         },
         last_snapshot,
     )
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "bare",
+        "filter",
+        "project",
+        "limit",
+        "sort",
+        "randomize",
+        "union",
+    ],
+)
+@pytest.mark.parametrize(
+    "operation, prefetch_schema",
+    [
+        ("take_all", False),
+        ("take_all", True),
+        ("materialize", False),
+        ("split", False),
+    ],
+)
+def test_schema_preserved_after_execution(
+    ray_start_regular_shared,
+    restore_data_context,
+    plan,
+    operation,
+    prefetch_schema,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    tables = [
+        pa.table({"id": pa.array([1], type=pa.int32())}),
+        pa.table({"id": pa.array([2**40], type=pa.int64())}),
+    ]
+
+    if plan == "union":
+        ds = ray.data.from_arrow(tables[0]).union(ray.data.from_arrow(tables[1]))
+    else:
+        ds = ray.data.from_arrow(tables)
+
+        if plan == "filter":
+            ds = ds.filter(expr=col("id") > 0)
+        elif plan == "project":
+            ds = ds.select_columns(["id"])
+        elif plan == "limit":
+            ds = ds.limit(2)
+        elif plan == "sort":
+            ds = ds.sort("id")
+        elif plan == "randomize":
+            ds = ds.randomize_block_order(seed=42)
+
+    expected_schema = pa.schema([("id", pa.int64())])
+
+    if prefetch_schema:
+        assert ds.schema().base_schema == expected_schema
+
+    if operation == "materialize":
+        ds = ds.materialize()
+    elif operation == "split":
+        ds = ds.split(1)[0]
+
+    if operation != "take_all":
+        assert ds.schema().base_schema == expected_schema
+
+    rows = ds.take_all()
+
+    assert ds.schema().base_schema == expected_schema
+    assert sorted(row["id"] for row in rows) == [1, 2**40]
+
+
+@pytest.mark.parametrize("operation", ["take_all", "materialize"])
+@pytest.mark.parametrize("project", [False, True])
+def test_schema_reconciliation_with_different_columns(
+    ray_start_regular_shared,
+    restore_data_context,
+    operation,
+    project,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    ds = ray.data.from_arrow(
+        [
+            pa.table({"a": [1]}),
+            pa.table({"a": [2], "b": ["y"]}),
+        ]
+    )
+
+    if project:
+        ds = ds.select_columns(["a"])
+        expected_schema = pa.schema([("a", pa.int64())])
+        expected_rows = [{"a": 1}, {"a": 2}]
+    else:
+        expected_schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+        expected_rows = [{"a": 1}, {"a": 2, "b": "y"}]
+
+    if operation == "materialize":
+        ds = ds.materialize()
+        assert ds.schema().base_schema == expected_schema
+
+    assert ds.take_all() == expected_rows
+    assert ds.schema().base_schema == expected_schema
+
+
+@pytest.mark.parametrize("schema_kind", ["primitive", "tensor_object"])
+def test_schema_reconciliation_incompatible_types(
+    ray_start_regular_shared,
+    restore_data_context,
+    schema_kind,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    if schema_kind == "primitive":
+        ds = ray.data.from_arrow(
+            [
+                pa.table({"id": pa.array([1], type=pa.int64())}),
+                pa.table({"id": pa.array(["hello"], type=pa.string())}),
+            ]
+        )
+        assert ds.take_all() == [{"id": 1}, {"id": "hello"}]
+    else:
+
+        class P:
+            pass
+
+        ds = ray.data.from_items(
+            [{"x": np.zeros(2)}, {"x": P()}],
+            override_num_blocks=2,
+        )
+
+        rows = ds.take_all()
+        assert len(rows) == 2
+        np.testing.assert_array_equal(rows[0]["x"], np.zeros(2))
+        assert isinstance(rows[1]["x"], P)
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize("materialize", [False, True])
+def test_schema_reconciliation_does_not_trigger_read_inference(
+    ray_start_regular_shared,
+    restore_data_context,
+    monkeypatch,
+    tmp_path,
+    materialize,
+    randomize,
+):
+    import pyarrow.parquet as pq
+
+    from ray.data._internal.logical.operators.read_operator import (
+        ReadFiles,
+    )
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.use_datasource_v2 = True
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3]}), path)
+
+    ds = ray.data.read_parquet(str(path))
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles)
+
+    if randomize:
+        ds = ds.randomize_block_order(seed=42)
+
+    original_infer_schema = ReadFiles.infer_schema
+    inference_calls = []
+
+    def tracked_infer_schema(self):
+        inference_calls.append(self)
+        return original_infer_schema(self)
+
+    monkeypatch.setattr(
+        ReadFiles,
+        "infer_schema",
+        tracked_infer_schema,
+    )
+
+    if materialize:
+        ds = ds.materialize()
+
+    assert ds.take_all() == [
+        {"id": 1},
+        {"id": 2},
+        {"id": 3},
+    ]
+
+    assert not inference_calls
 
 
 def test_avoid_placement_group_capture(shutdown_only):
