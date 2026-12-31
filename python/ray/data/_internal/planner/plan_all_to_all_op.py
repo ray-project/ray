@@ -86,10 +86,11 @@ from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
 from ray.data.context import (
-    OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
     DataContext,
     ShuffleStrategy,
     _shuffle_v1_deprecation_message,
+    object_store_shuffle_deprecation_message,
+    require_pyarrow_flight,
 )
 from ray.util.annotations import RayDeprecationWarning
 
@@ -258,6 +259,9 @@ def _plan_disk_shuffle_writer(
 ) -> MapOperator:
     """A task-pool ``MapOperator`` running the block transform
     ``make_write_fn(map_dir, shuffle_id)`` builds, for a fresh shuffle id."""
+    # Before any map task is submitted. A missing Flight library otherwise
+    # surfaces in the reduce task, after the map stage has already run.
+    require_pyarrow_flight()
     shuffle_id = secrets.token_hex(8)
     map_dir, _ = disk_shuffle_dirs(shuffle_id)
     write_fn = make_write_fn(map_dir, shuffle_id)
@@ -379,7 +383,7 @@ def _select_shuffle_v2_op_classes(
 
 
 def _warn_object_store_shuffle_deprecated() -> None:
-    warnings.warn(OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning)
+    warnings.warn(object_store_shuffle_deprecation_message(), RayDeprecationWarning)
 
 
 def _plan_gpu_shuffle_repartition(
