@@ -6305,6 +6305,8 @@ class Dataset:
         connection_factory: Callable[[], Connection],
         ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
+        *,
+        batch_size: int = 128,
     ) -> None:
         """Write to a database that provides a
         `Python DB API2-compliant <https://peps.python.org/pep-0249/>`_ connector.
@@ -6354,12 +6356,17 @@ class Dataset:
                 to control number of tasks to run concurrently. This doesn't change the
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
+            batch_size: The maximum number of rows to pass to each ``executemany``
+                call. A larger value means fewer round trips to the database.
+                Batches don't span blocks, so the last call for each block can
+                have fewer rows. Defaults to ``128``.
         """  # noqa: E501
         datasink = SQLDatasink(
             sql=sql,
             connection_factory=connection_factory,
             # Fetching a missing schema would run part of the dataset an extra time.
             column_names=self.columns(fetch_if_missing=False),
+            batch_size=batch_size,
         )
         self.write_datasink(
             datasink,
