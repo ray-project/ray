@@ -4,6 +4,7 @@ import pytest
 
 import ray
 from ray._raylet import NodeID
+from ray.data._internal import remote_fn
 from ray.data._internal.planner.exchange.push_based_shuffle_task_scheduler import (
     PushBasedShuffleTaskScheduler,
 )
@@ -310,6 +311,38 @@ def test_push_based_shuffle_reduce_stage_scheduling(ray_start_cluster, pipeline)
         ctx.use_push_based_shuffle = original
         ray.remote = ray_remote
         ray.get = ray_get
+
+
+def test_repeated_shuffles_do_not_grow_driver_cache(
+    ray_start_regular_shared, restore_data_context
+):
+    """Running the same shuffle again must not add entries to the driver caches.
+
+    The push-based shuffle scheduler built its remote map and merge tasks inside
+    ``execute()``, closing over the exchange functions. That gave each execution a
+    fresh cache key in ``cached_remote_fn``'s ``CACHED_FUNCTIONS``, so a long-lived
+    driver accumulated remote functions (and their exports) with every run.
+    """
+    ray.data.DataContext.get_current().shuffle_strategy = "sort_shuffle_push_based"
+
+    def run():
+        ds = ray.data.range(100, override_num_blocks=4).random_shuffle().sort("id")
+        assert [row["id"] for row in ds.iter_rows()] == list(range(100))
+
+    run()
+    # Guard against a vacuous pass: only the push-based scheduler creates its
+    # map/merge wrappers in this module, so seeing two of them means the shuffle
+    # actually took this path (a pull-based fallback would show none).
+    scheduler_fn_names = {
+        fn.__qualname__
+        for fn, _ in remote_fn.CACHED_FUNCTIONS
+        if fn.__module__ == PushBasedShuffleTaskScheduler.__module__
+    }
+    assert len(scheduler_fn_names) >= 2, scheduler_fn_names
+    size = len(remote_fn.CACHED_FUNCTIONS)
+    for _ in range(3):
+        run()
+    assert len(remote_fn.CACHED_FUNCTIONS) == size
 
 
 if __name__ == "__main__":
