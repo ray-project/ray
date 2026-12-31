@@ -3,6 +3,8 @@ import os
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
+from packaging.version import parse as parse_version
+
 from ray.data._internal.util import _check_import
 from ray.data.block import BlockMetadata
 from ray.data.datasource.datasource import Datasource, ReadTask
@@ -47,18 +49,14 @@ class HudiDatasource(Datasource):
         per_task_row_limit: Optional[int] = None,
         data_context: Optional["DataContext"] = None,
     ) -> List["ReadTask"]:
+        import hudi
         import numpy as np
         import pyarrow
         from hudi import HudiQueryType as HudiRsQueryType, HudiReadOptions
 
         table_uri = self._table_uri
         storage_options = self._storage_options
-        hudi_options = {
-            **self._hudi_options,
-            # Restrain reading only on parquet files (read optimized mode) for
-            # now. This won't affect reading COW.
-            "hoodie.read.use.read_optimized.mode": "true",
-        }
+        hudi_options = self._hudi_options
 
         def _build_table():
             from hudi import HudiTableBuilder
@@ -93,6 +91,19 @@ class HudiDatasource(Datasource):
 
         hudi_table = _build_table()
 
+        if (
+            hudi_table.is_mor
+            and hudi_options.get("hoodie.read.use.read_optimized.mode") != "true"
+            and parse_version(hudi.__version__) < parse_version("0.7.0")
+        ):
+            raise ImportError(
+                "Reading a Hudi Merge-on-Read table requires hudi>=0.7.0, but "
+                f"hudi=={hudi.__version__} is installed. Earlier versions can skip "
+                "data that is only in log files. Upgrade hudi, or set "
+                "'hoodie.read.use.read_optimized.mode' to 'true' in `hudi_options` "
+                "to read only the base files."
+            )
+
         logger.info("Collecting file slices for Hudi table at: %s", self._table_uri)
 
         if self._query_type == HudiQueryType.SNAPSHOT:
@@ -113,6 +124,19 @@ class HudiDatasource(Datasource):
             )
 
         file_slices = hudi_table.get_file_slices(read_options)
+        if file_slices:
+            # Each read task loads the timeline again. Without the driver's latest
+            # commit, a task also reads commits that complete after planning.
+            latest_ts = hudi_table.get_timeline().get_latest_commit_timestamp()
+            table_version = int(
+                hudi_table.hudi_options().get("hoodie.table.version", "6")
+            )
+            if self._query_type == HudiQueryType.SNAPSHOT:
+                read_options = read_options.with_as_of_timestamp(latest_ts)
+            elif end_ts is None and table_version < 8:
+                # From version 8 on, the range is by completion time, and a log file
+                # belongs to one commit, so planning already fixes what is read.
+                read_options = read_options.with_end_timestamp(latest_ts)
         file_slices_splits = [
             split for split in np.array_split(file_slices, parallelism) if len(split)
         ]
@@ -132,10 +156,15 @@ class HudiDatasource(Datasource):
                 # within a physical partition. Records stored in a file slice
                 # are associated with a commit on the Hudi table's timeline.
                 # For more info, see https://hudi.apache.org/docs/file_layouts
-                base_file_path = file_slice.base_file_relative_path()
+                # A slice with only log files has no base file name, and hudi 0.7.0
+                # reports a base file path for it that is not a file.
+                base_file_path = (
+                    file_slice.base_file_relative_path()
+                    if file_slice.base_file_name
+                    else ""
+                )
                 log_file_paths = file_slice.log_files_relative_paths()
                 file_slice_paths.append((base_file_path, log_file_paths))
-                # hudi-rs returns an empty base file path for log-only slices.
                 for relative_path in [base_file_path, *log_file_paths]:
                     if relative_path:
                         input_files.append(os.path.join(self._table_uri, relative_path))

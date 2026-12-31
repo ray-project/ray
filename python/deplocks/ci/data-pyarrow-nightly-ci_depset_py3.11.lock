@@ -2034,13 +2034,13 @@ httpx==0.28.1 \
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.11.lock
     #   huggingface-hub
-hudi==0.6.0 \
-    --hash=sha256:10d40c241a83212094ca6e6007593c6ba0f5f20ac8fcaed53c8bbee8adaeb4a9 \
-    --hash=sha256:610ebcc7a34ab191392419892c163e9748040761c32feeac1d25311f2d4baf16 \
-    --hash=sha256:aaf161a20dfe96d20757d117db4e8fbe294e86f429fba3a743511ed6ec180cc9 \
-    --hash=sha256:b5cab644156234eedac45fbda7df8f3b039b1ad45dafd8185be91ab17d8947f0 \
-    --hash=sha256:bcf699722e67edf93bbba354a9561a25e7c7f9e68e7d220309ec460cb29fb607 \
-    --hash=sha256:f4cb027bb5cb3c80c9ea1c805a013d101b0bc4d952734a49215eaa2ed0ee6f07
+hudi==0.7.0 \
+    --hash=sha256:0f0eee70a65677fdeb70fb54a11f67d2bf4b05816b7f6b38b04e24ccd5fb7503 \
+    --hash=sha256:4b2602b96e5fc227dff27b63dd7c1b5cc0527bc442f71b9c0c9710e0872506d9 \
+    --hash=sha256:6aa1c3e7b331666bd4671d7e4104de346fdf0b84750e37bc3b71640c36d9a6c1 \
+    --hash=sha256:852a59d2b9bd6a2649199ff40dd9db1ca1d07d2b4d1c7712d1749fafa3744764 \
+    --hash=sha256:e2d68a3fe71dded5f1e4794f019f60f8d761b97845d30b964b99ff0c982293db \
+    --hash=sha256:edff0e671cdd0777f94b390e09dc0bd2ecb5ed3de4a525d00663263b0ee2b2e0
     # via -r python/requirements/data/pyarrow-nightly.txt
 huggingface-hub==1.16.1 \
     --hash=sha256:64340de934b9ce37857ef85a82de72f5629e8a270f9119eabb12bf495eb53c22 \

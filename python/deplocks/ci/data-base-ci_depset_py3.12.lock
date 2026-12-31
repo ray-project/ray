@@ -2235,13 +2235,13 @@ httpx==0.28.1 \
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   datasets
     #   huggingface-hub
-hudi==0.5.0 \
-    --hash=sha256:1e74026233673856b263f926ea41ebf8d1c74edb3c5fc5994b6c79864e3c8543 \
-    --hash=sha256:241356603960ad33962fa9fc48507c414552169f95082a4d4ba42bf62c66536f \
-    --hash=sha256:6020363c1642b14fb9fe84170923208ab48fde0505aac4c18c0c8df450b5a17c \
-    --hash=sha256:89619571d0848922f679e7cade3a24dd32894755cd5739701908e35a3e48d322 \
-    --hash=sha256:a17831c43bfb99460f251e53e8900b4b52bb0907dcb41235df48809c2748ad43 \
-    --hash=sha256:dc8e1f3405d262491b97e8f009bcae2cbd66279dd2a8300b738ecdc3d9cba51d
+hudi==0.7.0 \
+    --hash=sha256:0f0eee70a65677fdeb70fb54a11f67d2bf4b05816b7f6b38b04e24ccd5fb7503 \
+    --hash=sha256:4b2602b96e5fc227dff27b63dd7c1b5cc0527bc442f71b9c0c9710e0872506d9 \
+    --hash=sha256:6aa1c3e7b331666bd4671d7e4104de346fdf0b84750e37bc3b71640c36d9a6c1 \
+    --hash=sha256:852a59d2b9bd6a2649199ff40dd9db1ca1d07d2b4d1c7712d1749fafa3744764 \
+    --hash=sha256:e2d68a3fe71dded5f1e4794f019f60f8d761b97845d30b964b99ff0c982293db \
+    --hash=sha256:edff0e671cdd0777f94b390e09dc0bd2ecb5ed3de4a525d00663263b0ee2b2e0
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   -r python/requirements/ml/data-test-requirements.txt

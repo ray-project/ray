@@ -678,7 +678,7 @@ httpx==0.28.1
     #   huggingface-hub
     #   jupyterlab
     #   openlineage-python
-hudi==0.5.0
+hudi==0.7.0
     # via -r python/requirements/ml/data-test-requirements.txt
 huey==2.6.0
     # via mlflow
