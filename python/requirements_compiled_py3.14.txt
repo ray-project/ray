@@ -80,7 +80,7 @@ annotated-types==0.7.0
     # via pydantic
 antlr4-python3-runtime==4.13.2
     # via moto
-anyio==4.16.0
+anyio==4.17.0
     # via
     #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
