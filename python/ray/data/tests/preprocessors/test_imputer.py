@@ -178,6 +178,35 @@ def test_simple_imputer():
     )
 
 
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        pytest.param(
+            {"A": [1.0, None], "B": [None, 2.0]},
+            {"A": [1.0, None], "B": [1.0, 0.0], "C": [0.0, 2.0]},
+            id="existing_input",
+        ),
+        pytest.param(
+            {"A": [1.0, None]},
+            {"A": [1.0, None], "B": [1.0, 0.0], "C": [0.0, 0.0]},
+            id="missing_input",
+        ),
+    ],
+)
+def test_imputer_overlapping_columns(data, expected):
+    """Writing A to B must not change the input used to impute B into C."""
+    imputer = SimpleImputer(
+        columns=["A", "B"],
+        output_columns=["B", "C"],
+        strategy="constant",
+        fill_value=0.0,
+    )
+
+    result = imputer.transform_batch(pd.DataFrame(data))
+
+    pd.testing.assert_frame_equal(result, pd.DataFrame(expected))
+
+
 def test_imputer_all_nan_raise_error():
     data = {
         "A": [np.nan, np.nan, np.nan, np.nan],

@@ -2,9 +2,7 @@ import logging
 from numbers import Number
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-import numpy as np
 import pandas as pd
-from pandas.api.types import is_categorical_dtype
 
 from ray.data.aggregate import Mean, TopKUnique
 from ray.data.preprocessor import SerializablePreprocessorBase
@@ -97,10 +95,9 @@ class SimpleImputer(SerializablePreprocessorBase):
             * ``"constant"``: The value passed to ``fill_value``.
 
         fill_value: The value to use when ``strategy`` is ``"constant"``.
-        output_columns: The names of the transformed columns. If None, the transformed
-            columns will be the same as the input columns. If not None, the length of
-            ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+        output_columns: The names of the transformed columns. Defaults to
+            ``columns`` and must have the same length. Each output uses the
+            original input column, even when another output overwrites it.
 
     Raises:
         ValueError: if ``strategy`` is not ``"mean"``, ``"most_frequent"``, or
@@ -192,6 +189,8 @@ class SimpleImputer(SerializablePreprocessorBase):
         return self
 
     def _transform_pandas(self, df: pd.DataFrame):
+        # An output may replace or create a column needed as a later input.
+        result = df.copy(deep=False)
         for column, output_column in zip(self._columns, self._output_columns):
             value = self._get_fill_value(column)
 
@@ -202,30 +201,19 @@ class SimpleImputer(SerializablePreprocessorBase):
                 )
 
             if column not in df.columns:
-                # Create the column with the fill_value if it doesn't exist
-                df[output_column] = value
-            else:
-                if (
-                    output_column != column
-                    # If the backing array is memory-mapped from shared memory, then the
-                    # array won't be writeable.
-                    or (
-                        isinstance(df[column].values, np.ndarray)
-                        and not df[column].values.flags.writeable
-                    )
-                    or is_categorical_dtype(df.dtypes[column])
-                ):
-                    df[output_column] = df[column].copy(deep=True)
+                result[output_column] = value
+                continue
 
-                if (
-                    is_categorical_dtype(df.dtypes[output_column])
-                    and value not in df[output_column].cat.categories
-                ):
-                    df[output_column] = df[output_column].cat.add_categories([value])
+            series = df[column]
+            if (
+                isinstance(series.dtype, pd.CategoricalDtype)
+                and value not in series.cat.categories
+            ):
+                series = series.cat.add_categories([value])
 
-                df.fillna({output_column: value}, inplace=True)
+            result[output_column] = series.fillna(value)
 
-        return df
+        return result
 
     def _get_fill_value(self, column):
         if self._strategy == "mean":
