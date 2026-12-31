@@ -187,6 +187,57 @@ def test_a_skipped_error_keeps_the_rows_a_fused_batcher_holds(restore_data_conte
     assert rows == list(range(FAILING_ROW))
 
 
+@pytest.mark.parametrize("budget", [1, -1])
+def test_input_row_mismatch_is_not_a_skippable_error(
+    restore_data_context, monkeypatch, budget
+):
+    """A replay mismatch must reach the caller even with a skip budget."""
+    from ray.data._internal.execution.operators.map_operator import MapOperator
+    from ray.data.exceptions import InputBlockRowCountMismatch
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.set_config("execution.verify_input_block_rows", True)
+    ctx.max_errored_blocks = budget
+    original = MapOperator._expected_input_block_rows
+
+    def with_stale_count(self, inputs):
+        counts = original(self, inputs)
+        if counts and counts[0] is not None:
+            return (counts[0] + 1, *counts[1:])
+        return counts
+
+    monkeypatch.setattr(MapOperator, "_expected_input_block_rows", with_stale_count)
+    ds = ray.data.from_items([{"id": 0}], override_num_blocks=1).map(lambda row: row)
+    with pytest.raises(InputBlockRowCountMismatch):
+        ds.take_all()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("prefetch_batches", [0, 1])
+def test_iterator_row_check_uses_dataset_context(
+    restore_data_context, enabled, prefetch_batches
+):
+    import pyarrow as pa
+
+    from ray.data.exceptions import InputBlockRowCountMismatch
+
+    ctx = ray.data.DataContext.get_current()
+    key = "execution.verify_input_block_rows"
+    ctx.set_config(key, enabled)
+    ds = ray.data.from_arrow(pa.table({"x": [1, 2, 3]}))
+    # Simulate metadata recorded before a replay produced one fewer row.
+    entry = ds._logical_plan.dag.input_data[0].blocks[0]
+    object.__setattr__(entry.metadata, "num_rows", 4)
+    ctx.set_config(key, not enabled)
+
+    batches = ds.iter_batches(batch_format="numpy", prefetch_batches=prefetch_batches)
+    if enabled:
+        with pytest.raises(InputBlockRowCountMismatch, match="3 rows, expected 4"):
+            next(iter(batches))
+    else:
+        assert [x for batch in batches for x in batch["x"]] == [1, 2, 3]
+
+
 if __name__ == "__main__":
     import sys
 

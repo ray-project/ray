@@ -1,7 +1,7 @@
 import collections
 import time
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 import ray
 from ray._common.utils import env_integer
@@ -22,7 +22,7 @@ from ray.data._internal.block_batching.util import (
     iter_threaded,
     resolve_block_refs,
 )
-from ray.data._internal.execution.interfaces.ref_bundle import RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.memory_tracing import trace_deallocation
 from ray.data._internal.stats import DatasetStats, TimeSpan, _StatsManager
 from ray.data.block import Block, DataBatch
@@ -126,6 +126,7 @@ class BatchIterator:
             formatting to be overlapped with the UDF. Defaults to 1.
         prefetch_bytes_callback: A callback to report prefetched bytes to the executor's
             resource manager.
+        verify_input_block_rows: Check fetched rows against dataset metadata.
         preserve_order: Whether to maintain the original order that the batches
             were formed from the blocks (e.g., the input block order).
             This only takes effect in the case that the format/collate threadpool
@@ -152,6 +153,7 @@ class BatchIterator:
         prefetch_batches: int = 1,
         prefetch_bytes_callback: Optional[Callable[[int], None]] = None,
         preserve_order: bool = False,
+        verify_input_block_rows: bool = False,
     ):
         self._ref_bundles = ref_bundles
         self._stats = stats
@@ -165,6 +167,7 @@ class BatchIterator:
         self._shuffle_seed = shuffle_seed
         self._ensure_copy = ensure_copy
         self._prefetch_batches = prefetch_batches
+        self._verify_input_block_rows = verify_input_block_rows
         self._prefetch_bytes_callback = prefetch_bytes_callback
         self._preserve_order = preserve_order
 
@@ -188,17 +191,18 @@ class BatchIterator:
 
     def _prefetch_blocks(
         self, ref_bundles: Iterator[RefBundle]
-    ) -> Iterator[ObjectRef[Block]]:
+    ) -> Iterator[Union[BlockEntry, ObjectRef[Block]]]:
         return prefetch_batches_locally(
             ref_bundles=ref_bundles,
             prefetcher=self._prefetcher,
             num_batches_to_prefetch=self._prefetch_batches,
             batch_size=self._batch_size,
             stats=self._stats,
+            include_metadata=self._verify_input_block_rows,
         )
 
     def _resolve_block_refs(
-        self, block_refs: Iterator[ObjectRef[Block]]
+        self, block_refs: Iterator[Union[BlockEntry, ObjectRef[Block]]]
     ) -> Iterator[Any]:
         return resolve_block_refs(block_ref_iter=block_refs, stats=self._stats)
 
@@ -470,7 +474,9 @@ def prefetch_batches_locally(
     num_batches_to_prefetch: int,
     batch_size: Optional[int],
     stats: Optional[DatasetStats] = None,
-) -> Iterator[ObjectRef[Block]]:
+    *,
+    include_metadata: bool = False,
+) -> Iterator[Union[BlockEntry, ObjectRef[Block]]]:
     """Given an iterator of batched RefBundles, returns an iterator over the
     corresponding block references while prefetching `num_batches_to_prefetch`
     batches in advance.
@@ -482,6 +488,7 @@ def prefetch_batches_locally(
             current batch during the scan.
         batch_size: User specified batch size, or None to let the system pick.
         stats: Dataset stats object used to store ref bundle retrieval time.
+        include_metadata: Yield block entries so the caller can validate fetched rows.
 
     Yields:
         ObjectRef[Block]: Block references, in order.
@@ -501,8 +508,8 @@ def prefetch_batches_locally(
             if stats:
                 stats.iter_prefetched_bytes = 0
             for ref_bundle in ref_bundles:
-                for block_ref in ref_bundle.block_refs:
-                    yield block_ref
+                for entry in ref_bundle.blocks:
+                    yield entry if include_metadata else entry.ref
             return
 
         if batch_size is not None:
@@ -546,7 +553,7 @@ def prefetch_batches_locally(
                 stats.iter_prefetched_bytes = sum(
                     entry.metadata.size_bytes or 0 for entry in sliding_window
                 )
-            yield entry.ref
+            yield entry if include_metadata else entry.ref
             trace_deallocation(entry.ref, loc="iter_batches")
     finally:
         prefetcher.stop()
