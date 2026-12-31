@@ -364,6 +364,29 @@ def test_object_fetch_timed_out_error():
             rc.RDT_FETCH_FAIL_TIMEOUT_SECONDS = original
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_object_fetch_timed_out_error_message(monkeypatch, created):
+    """The error says what timed out and how to wait longer, also after pickling."""
+    from ray.cloudpickle import dumps, loads
+    from ray.exceptions import ObjectFetchTimedOutError
+
+    # The timeout has expired as soon as the fetch starts.
+    monkeypatch.setattr("ray._private.ray_constants.RDT_FETCH_FAIL_TIMEOUT_SECONDS", -1)
+    manager = _build_manager(["obj1"])
+    if not created:
+        metadata = manager.get_rdt_metadata("obj1")
+        manager.set_rdt_metadata("obj1", metadata._replace(tensor_transport_meta=None))
+
+    with pytest.raises(ObjectFetchTimedOutError) as exc_info:
+        manager.fetch_and_get_rdt_objects(["obj1"])
+
+    # An error raised in a task reaches the caller through pickle.
+    message = str(loads(dumps(exc_info.value)))
+    assert ("transfer did not finish" if created else "was not created") in message
+    assert "RAY_rdt_fetch_fail_timeout_milliseconds" in message
+    assert "no locations were found" not in message
+
+
 def test_get_timed_out_error():
     """fetch_and_get_rdt_objects raises GetTimeoutError when user timeout is hit."""
     object_ids = ["obj1", "obj2"]
