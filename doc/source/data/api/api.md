@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "API reference index for Ray Data, covering loading and saving data, Dataset, DataIterator, expressions, aggregations, preprocessors, configuration, and the LLM API."
+    description: "API reference index for Ray Data, covering loading and saving data, Dataset, DataIterator, expressions, SQL, aggregations, preprocessors, configuration, and the LLM API."
 ---
 
 (data-api)=
@@ -22,6 +22,7 @@ checkpoint.rst
 aggregate.rst
 grouped_data.rst
 expressions.rst
+sql.md
 datatype.rst
 data_context.rst
 preprocessor.rst

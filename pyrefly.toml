@@ -52,6 +52,7 @@ ignore-missing-imports = [
     "snappy.*",
     "snowflake.*",
     "soundfile.*",
+    "sqlglot.*",
     "tensorflow.*",
     "tensorflow_datasets.*",
     "tensorflow_metadata.*",

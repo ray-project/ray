@@ -552,6 +552,7 @@ doctest_each(
         "source/data/mixing-data.md",
         "source/data/monitoring-your-workload.md",
         "source/data/performance-tips.md",
+        "source/data/querying-data-with-sql.md",
         "source/data/quickstart.md",
         "source/data/saving-data.md",
         "source/data/shuffling-data.md",
