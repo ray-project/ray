@@ -1,6 +1,6 @@
 import logging
+import struct
 import warnings
-from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
@@ -103,68 +103,382 @@ def choose_row_group_limits(
         return clamped_group_size, clamped_group_size, max_rows_per_file
 
 
+_UNPACK_INT32 = struct.Struct("=i").unpack_from
+_UNPACK_INT64 = struct.Struct("=q").unpack_from
+
+
+def _offset_span(array: "pyarrow.Array", *, large: bool) -> tuple[int, int]:
+    """Return ``(start, length)`` from an offset-backed Arrow array's buffer.
+
+    Reads only the two boundary offsets for ``array``'s logical slice
+    ``[array.offset, array.offset + len(array)]`` without copying or
+    materializing array data.
+
+    Args:
+        array: An offset-backed Arrow array (``string``, ``binary``, ``list``,
+            ``map``, or their ``large_*`` variants).
+        large: True if ``array`` uses 64-bit signed offsets, False for 32-bit.
+
+    Returns:
+        A ``(start, length)`` tuple giving the active byte span (for
+        ``string``/``binary``) or child element slice (for ``list``/``map``).
+    """
+    n = len(array)
+    if n == 0:
+        return 0, 0
+    offsets_buf = array.buffers()[1]
+    if offsets_buf is None:
+        return 0, 0
+    if large:
+        start = _UNPACK_INT64(offsets_buf, array.offset * 8)[0]
+        end = _UNPACK_INT64(offsets_buf, (array.offset + n) * 8)[0]
+    else:
+        start = _UNPACK_INT32(offsets_buf, array.offset * 4)[0]
+        end = _UNPACK_INT32(offsets_buf, (array.offset + n) * 4)[0]
+    return start, end - start
+
+
+class _OffsetCheckNode:
+    """Tracks cumulative 32-bit offset usage for one node in an Arrow type tree."""
+
+    __slots__ = (
+        "field",
+        "kind",
+        "cumulative",
+        "overflowed",
+        "fully_overflowed",
+        "child",
+        "item_child",
+        "struct_children",
+    )
+
+    def __init__(
+        self,
+        field: "pyarrow.Field",
+        kind: str,
+        *,
+        child: Optional["_OffsetCheckNode"] = None,
+        item_child: Optional["_OffsetCheckNode"] = None,
+        struct_children: Optional[List[tuple[int, str, "_OffsetCheckNode"]]] = None,
+    ):
+        self.field = field
+        self.kind = kind
+        self.cumulative = 0
+        self.overflowed = False
+        self.fully_overflowed = False
+        self.child = child
+        self.item_child = item_child
+        self.struct_children = struct_children
+
+    def accumulate(self, array: "pyarrow.Array") -> None:
+        """Accumulate active value bytes or child element counts from one chunk."""
+        import pyarrow as pa
+
+        if self.fully_overflowed or len(array) == 0:
+            return
+        atype = array.type
+        if pa.types.is_null(atype):
+            return
+
+        kind = self.kind
+        if kind == "string" or kind == "binary":
+            if pa.types.is_string(atype) or pa.types.is_binary(atype):
+                _, nbytes = _offset_span(array, large=False)
+            elif pa.types.is_large_string(atype) or pa.types.is_large_binary(atype):
+                _, nbytes = _offset_span(array, large=True)
+            else:
+                return
+            self.cumulative += nbytes
+            if self.cumulative > INT32_MAX:
+                self.overflowed = True
+                self.fully_overflowed = True
+
+        elif kind == "list" or kind == "large_list":
+            if pa.types.is_list(atype):
+                start, count = _offset_span(array, large=False)
+            elif pa.types.is_large_list(atype):
+                start, count = _offset_span(array, large=True)
+            elif pa.types.is_fixed_size_list(atype):
+                # Heterogeneous-width fixed_size_list blocks unify to list /
+                # large_list in the target schema while individual block chunks
+                # remain FixedSizeListArray.
+                start = array.offset * atype.list_size
+                count = len(array) * atype.list_size
+            else:
+                return
+            if kind == "list" and not self.overflowed:
+                self.cumulative += count
+                if self.cumulative > INT32_MAX:
+                    self.overflowed = True
+            child = self.child
+            if child is not None and not child.fully_overflowed and count > 0:
+                values = array.values
+                if start != 0 or count != len(values):
+                    values = values.slice(start, count)
+                child.accumulate(values)
+            if kind == "list":
+                self.fully_overflowed = self.overflowed and (
+                    child is None or child.fully_overflowed
+                )
+            else:
+                assert child is not None
+                self.fully_overflowed = child.fully_overflowed
+
+        elif kind == "fixed_size_list":
+            if not pa.types.is_fixed_size_list(atype):
+                return
+            child = self.child
+            assert child is not None
+            list_size = atype.list_size
+            count = len(array) * list_size
+            if count > 0:
+                start = array.offset * list_size
+                values = array.values
+                if start != 0 or count != len(values):
+                    values = values.slice(start, count)
+                child.accumulate(values)
+            self.fully_overflowed = child.fully_overflowed
+
+        elif kind == "struct":
+            if not pa.types.is_struct(atype):
+                return
+            struct_children = self.struct_children
+            assert struct_children is not None
+            num_fields = atype.num_fields
+            all_done = True
+            for idx, sub_name, sub_node in struct_children:
+                if not sub_node.fully_overflowed:
+                    if idx < num_fields and atype[idx].name == sub_name:
+                        sub_node.accumulate(array.field(idx))
+                    else:
+                        found_idx = atype.get_field_index(sub_name)
+                        if found_idx != -1:
+                            sub_node.accumulate(array.field(found_idx))
+                if not sub_node.fully_overflowed:
+                    all_done = False
+            self.fully_overflowed = all_done
+
+        elif kind == "map":
+            if not pa.types.is_map(atype):
+                return
+            start, count = _offset_span(array, large=False)
+            key_node = self.child
+            item_node = self.item_child
+            if count > 0:
+                # Access children through `array.values.field(...)` rather than
+                # `array.keys` / `array.items` so any slice offset on the inner
+                # entries StructArray is applied before slicing `[start, start + count]`.
+                entries = array.values
+                if key_node is not None and not key_node.fully_overflowed:
+                    keys = entries.field(0)
+                    if start != 0 or count != len(keys):
+                        keys = keys.slice(start, count)
+                    key_node.accumulate(keys)
+                if item_node is not None and not item_node.fully_overflowed:
+                    items = entries.field(1)
+                    if start != 0 or count != len(items):
+                        items = items.slice(start, count)
+                    item_node.accumulate(items)
+            self.fully_overflowed = (
+                key_node is None or key_node.fully_overflowed
+            ) and (item_node is None or item_node.fully_overflowed)
+
+    def any_overflowed(self) -> bool:
+        """Return True if this node or any descendant exceeded ``INT32_MAX``."""
+        if self.overflowed:
+            return True
+        if self.child is not None and self.child.any_overflowed():
+            return True
+        if self.item_child is not None and self.item_child.any_overflowed():
+            return True
+        if self.struct_children is not None and any(
+            sub_node.any_overflowed() for _, _, sub_node in self.struct_children
+        ):
+            return True
+        return False
+
+    def widen_field(self) -> "pyarrow.Field":
+        """Rebuild ``self.field`` widening only overflowing nodes in its subtree."""
+        import pyarrow as pa
+
+        if not self.any_overflowed():
+            return self.field
+
+        dtype = self.field.type
+        kind = self.kind
+        if kind == "string":
+            return self.field.with_type(pa.large_string())
+        if kind == "binary":
+            return self.field.with_type(pa.large_binary())
+        if kind == "list":
+            value_field = (
+                self.child.widen_field()
+                if self.child is not None
+                else dtype.value_field
+            )
+            new_type = (
+                pa.large_list(value_field) if self.overflowed else pa.list_(value_field)
+            )
+            return self.field.with_type(new_type)
+        if kind == "large_list":
+            assert self.child is not None
+            return self.field.with_type(pa.large_list(self.child.widen_field()))
+        if kind == "fixed_size_list":
+            assert self.child is not None
+            return self.field.with_type(
+                pa.list_(self.child.widen_field(), dtype.list_size)
+            )
+        if kind == "struct":
+            assert self.struct_children is not None
+            widened_by_idx = {
+                idx: sub_node.widen_field()
+                for idx, _, sub_node in self.struct_children
+                if sub_node.any_overflowed()
+            }
+            new_sub_fields = [
+                widened_by_idx.get(idx, dtype[idx]) for idx in range(dtype.num_fields)
+            ]
+            return self.field.with_type(pa.struct(new_sub_fields))
+        if kind == "map":
+            new_key_field = (
+                self.child.widen_field() if self.child is not None else dtype.key_field
+            )
+            new_item_field = (
+                self.item_child.widen_field()
+                if self.item_child is not None
+                else dtype.item_field
+            )
+            return self.field.with_type(
+                pa.map_(new_key_field, new_item_field, keys_sorted=dtype.keys_sorted)
+            )
+        return self.field
+
+
+def _build_offset_check_node(field: "pyarrow.Field") -> Optional[_OffsetCheckNode]:
+    """Build an ``_OffsetCheckNode`` tree for ``field``, or ``None`` if immune."""
+    import pyarrow as pa
+
+    dtype = field.type
+    if isinstance(dtype, pa.BaseExtensionType):
+        return None
+    if pa.types.is_string(dtype):
+        return _OffsetCheckNode(field, "string")
+    if pa.types.is_binary(dtype):
+        return _OffsetCheckNode(field, "binary")
+    if pa.types.is_map(dtype):
+        key_node = _build_offset_check_node(dtype.key_field)
+        item_node = _build_offset_check_node(dtype.item_field)
+        if key_node is None and item_node is None:
+            return None
+        return _OffsetCheckNode(field, "map", child=key_node, item_child=item_node)
+    if pa.types.is_list(dtype):
+        child = _build_offset_check_node(dtype.value_field)
+        return _OffsetCheckNode(field, "list", child=child)
+    if pa.types.is_large_list(dtype):
+        child = _build_offset_check_node(dtype.value_field)
+        if child is None:
+            return None
+        return _OffsetCheckNode(field, "large_list", child=child)
+    if pa.types.is_fixed_size_list(dtype):
+        child = _build_offset_check_node(dtype.value_field)
+        if child is None:
+            return None
+        return _OffsetCheckNode(field, "fixed_size_list", child=child)
+    if pa.types.is_struct(dtype):
+        struct_children: List[tuple[int, str, _OffsetCheckNode]] = []
+        for idx, sub_field in enumerate(dtype):
+            sub_node = _build_offset_check_node(sub_field)
+            if sub_node is not None:
+                struct_children.append((idx, sub_field.name, sub_node))
+        if not struct_children:
+            return None
+        return _OffsetCheckNode(field, "struct", struct_children=struct_children)
+    return None
+
+
 def _widen_offset_overflowing_columns(
     tables: List["pyarrow.Table"], schema: "pyarrow.Schema"
 ) -> "pyarrow.Schema":
-    """Promote `string`/`binary` columns to 64-bit-offset variants when needed.
+    """Promote 32-bit-offset Arrow types to 64-bit variants when needed.
 
-    Arrow addresses the data of `string` and `binary` columns with int32
-    offsets, so a single contiguous array can hold at most `INT32_MAX` bytes.
-    When the writer coalesces blocks into a large row group (e.g. because
-    `min_rows_per_file` set `min_rows_per_group`), pyarrow must materialize each
-    column of that row group as one contiguous array. If a `string`/`binary`
-    column's combined size across the blocks in this write exceeds the int32
-    limit, `write_dataset` fails with an offset-overflow error that surfaces as
-    a column-length mismatch (the column is truncated to what fits).
+    Arrow addresses the data of ``string`` and ``binary`` arrays (at most
+    ``INT32_MAX`` value bytes) and the child elements of ``list`` arrays (at
+    most ``INT32_MAX`` child elements) with int32 offsets. When the Parquet
+    writer coalesces blocks into a large row group (e.g. because
+    ``min_rows_per_file`` set ``min_rows_per_group``), PyArrow concatenates
+    each column and nested child array of that row group into one contiguous
+    array. If any ``string``, ``binary``, or ``list`` node -- whether top-level
+    or nested inside ``list``, ``large_list``, ``fixed_size_list``, ``struct``,
+    or ``map`` -- exceeds ``INT32_MAX`` across the blocks in this write,
+    ``write_dataset`` fails with an offset-overflow error or truncates data.
 
-    Promoting such columns to `large_string`/`large_binary` (int64 offsets)
-    removes the ceiling. The promotion is invisible on disk -- parquet stores
-    both as `BYTE_ARRAY` -- so only the in-memory Arrow type changes.
-
-    Only top-level `string`/`binary` columns are promoted. Other int32-offset
-    types are not handled: `string`/`binary` nested inside `list`/`struct`/`map`
-    (whose inner offsets carry the same byte ceiling) and `list`/`map` columns
-    themselves (which overflow on cumulative child-element count rather than
-    bytes). These require recursive type rewriting and are far rarer in practice.
+    Recursively inspects candidate columns by reading only the two boundary
+    offsets per chunk (accounting for sliced chunks without materializing or
+    concatenating data) across the write task's blocks and promotes only the
+    specific overflowing nodes (``string -> large_string``,
+    ``binary -> large_binary``, ``list -> large_list``), preserving field
+    names, nullability, and field/schema metadata. Note that accumulation spans
+    all blocks handed to the write task (so multi-row-group writes may promote
+    conservatively), and ``map`` entry-offset counts exceeding ``INT32_MAX``
+    cannot be widened because Arrow has no ``large_map`` type, though keys and
+    values inside ``map`` are widened normally.
 
     Args:
         tables: The blocks about to be written together in one task.
         schema: The unified output schema for those blocks.
 
     Returns:
-        ``schema`` unchanged when no column overflows, otherwise a copy with the
-        overflowing variable-width columns promoted to their ``large_*`` type.
+        ``schema`` unchanged when no node overflows, otherwise a copy with the
+        overflowing 32-bit-offset nodes promoted to their ``large_*`` variant.
     """
     import pyarrow as pa
 
-    candidate_types = {}
-    for field in schema:
-        if pa.types.is_string(field.type):
-            candidate_types[field.name] = pa.large_string()
-        elif pa.types.is_binary(field.type):
-            candidate_types[field.name] = pa.large_binary()
-    if not candidate_types:
+    root_nodes: List[tuple[int, str, _OffsetCheckNode]] = []
+    for schema_idx, field in enumerate(schema):
+        node = _build_offset_check_node(field)
+        if node is not None:
+            root_nodes.append((schema_idx, field.name, node))
+    if not root_nodes:
         return schema
 
-    # `.nbytes` is O(1) buffer metadata, so summing across blocks is cheap.
-    overflowing: set = set()
-    combined_nbytes: Dict[str, int] = defaultdict(int)
     for table in tables:
-        for name in candidate_types:
-            idx = table.schema.get_field_index(name)
-            if idx != -1:
-                combined_nbytes[name] += table.column(idx).nbytes
-                if combined_nbytes[name] > INT32_MAX:
-                    overflowing.add(name)
+        if table.num_rows == 0:
+            continue
+        table_schema = table.schema
+        num_cols = len(table_schema)
+        all_done = True
+        for schema_idx, name, node in root_nodes:
+            if not node.fully_overflowed:
+                if (
+                    schema_idx < num_cols
+                    and table_schema.field(schema_idx).name == name
+                ):
+                    col = table.column(schema_idx)
+                else:
+                    col_idx = table_schema.get_field_index(name)
+                    if col_idx == -1:
+                        all_done = False
+                        continue
+                    col = table.column(col_idx)
+                for chunk in col.chunks:
+                    node.accumulate(chunk)
+                    if node.fully_overflowed:
+                        break
+            if not node.fully_overflowed:
+                all_done = False
+        if all_done:
+            break
 
-    if not overflowing:
+    if not any(node.any_overflowed() for _, _, node in root_nodes):
         return schema
 
+    widened_by_idx = {
+        schema_idx: node.widen_field()
+        for schema_idx, _, node in root_nodes
+        if node.any_overflowed()
+    }
     new_fields = [
-        field.with_type(candidate_types[field.name])
-        if field.name in overflowing
-        else field
-        for field in schema
+        widened_by_idx.get(idx, schema.field(idx)) for idx in range(len(schema))
     ]
     return pa.schema(new_fields, metadata=schema.metadata)
 
@@ -297,10 +611,10 @@ class ParquetDatasink(_FileDatasink):
             tables = [BlockAccessor.for_block(block).to_arrow() for block in blocks]
             if user_schema is None:
                 output_schema = pa.unify_schemas([table.schema for table in tables])
-                # Coalescing many blocks into one row group can push a
-                # `string`/`binary` column past Arrow's 2 GiB int32-offset
-                # limit; promote such columns to their `large_*` variant so the
-                # contiguous row-group array can address all of its bytes.
+                # Coalescing many blocks into one row group can push top-level
+                # or nested `string`/`binary`/`list` nodes past Arrow's
+                # int32-offset limit; promote overflowing nodes to their
+                # `large_*` variant before writing.
                 output_schema = _widen_offset_overflowing_columns(tables, output_schema)
             else:
                 output_schema = user_schema
