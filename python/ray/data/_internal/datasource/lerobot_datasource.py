@@ -1213,7 +1213,7 @@ def _decode_frames_by_file(
     ``[(slot, timestamp), ...]``; each file's timestamps are decoded once through
     the shared per-segment ``cache`` (a file's decoder is reused, not reopened).
     Returns ``{slot: HWC uint8 frame}`` -- ``slot`` is an opaque key (a row index,
-    or an ``(anchor, step)`` pair) so both the per-row and windowed callers can
+    or a global frame index) so both the per-row and windowed callers can
     reshape the result."""
     # Imported here, not at module top, so ``import ray.data`` stays lerobot-free
     # until video is actually decoded on a worker.
@@ -1264,9 +1264,9 @@ def _decode_video_delta(
     """Decode a temporal window of video frames per anchor for one video key.
 
     Resolves each anchor's ``steps`` offsets to in-episode timestamps (clamped to
-    the episode), decodes them via ``_decode_frames_by_file``, then stacks the
-    window per anchor. Returns ``([per-anchor (T, H, W, C) uint8], [per-anchor
-    (T,) bool pad])``.
+    the episode), decodes each distinct frame once via ``_decode_frames_by_file``,
+    then stacks the window per anchor. Returns ``([per-anchor (T, H, W, C) uint8],
+    [per-anchor (T,) bool pad])``.
     """
     n_anchors = len(anchors)
     if n_anchors == 0:
@@ -1274,7 +1274,6 @@ def _decode_video_delta(
 
     fps = float(root.fps)
     ep_info = video_meta[vk]
-    n_steps = len(steps)
 
     anchor_indices = np.asarray(anchors, dtype=np.intp)
     anchor_global_idx = np.asarray(global_idx)[anchor_indices]
@@ -1286,29 +1285,29 @@ def _decode_video_delta(
     )
     pads: List[np.ndarray] = list(np.asarray(all_pads, dtype=bool))
 
-    # (chunk, fi) -> [((anchor, step), timestamp), ...]
-    file_requests: Dict[tuple, list] = {}
+    # (chunk, fi) -> {global frame index: timestamp}, since neighboring anchors'
+    # windows share frames.
+    file_requests: Dict[tuple, Dict[int, float]] = {}
     for anchor_idx in range(n_anchors):
         episode_start = int(anchor_row_from[anchor_idx])
         chunk, fi, from_ts = ep_info[int(anchor_episodes[anchor_idx])]
-        targets = all_targets[anchor_idx]
-        for step_idx, target in enumerate(targets):
+        timestamps = file_requests.setdefault((chunk, fi), {})
+        for target in all_targets[anchor_idx]:
             # int(target) keeps the timestamp a Python float so lerobot's
             # torch.tensor(timestamps) is float32 and matches the decoder's
             # loaded_ts (cdist needs one dtype).
-            file_requests.setdefault((chunk, fi), []).append(
-                (
-                    (anchor_idx, step_idx),
-                    from_ts + (int(target) - episode_start) / fps,
-                )
-            )
+            timestamps[int(target)] = from_ts + (int(target) - episode_start) / fps
 
-    frames = _decode_frames_by_file(root, vk, file_requests, tolerance_s, cache)
+    frames = _decode_frames_by_file(
+        root,
+        vk,
+        {file: list(requests.items()) for file, requests in file_requests.items()},
+        tolerance_s,
+        cache,
+    )
     stacked = [
-        np.stack(
-            [frames[(anchor_idx, step_idx)] for step_idx in range(n_steps)], axis=0
-        )
-        for anchor_idx in range(n_anchors)
+        np.stack([frames[int(target)] for target in targets], axis=0)
+        for targets in all_targets
     ]
     return stacked, pads
 
