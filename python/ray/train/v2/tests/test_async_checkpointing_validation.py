@@ -774,9 +774,12 @@ def test_report_validation_fn_overrides_default_kwargs(tmp_path):
     }
 
 
-def test_report_validation_fn_error(tmp_path):
+@pytest.mark.parametrize("process_dies", [False, True])
+def test_report_validation_fn_error(tmp_path, process_dies):
     def validation_fn(checkpoint, rank=None, iteration=None):
         if rank == 0 and iteration == 0:
+            if process_dies:
+                os._exit(1)
             raise ValueError("validation failed")
         return {"validation_score": iteration}
 
@@ -813,7 +816,9 @@ def test_report_validation_fn_error(tmp_path):
 
     trainer = DataParallelTrainer(
         train_fn,
-        validation_config=ValidationConfig(fn=validation_fn),
+        validation_config=ValidationConfig(
+            fn=validation_fn, ray_remote_kwargs={"max_retries": 0}
+        ),
         scaling_config=ScalingConfig(num_workers=2),
         run_config=RunConfig(storage_path=str(tmp_path)),
     )

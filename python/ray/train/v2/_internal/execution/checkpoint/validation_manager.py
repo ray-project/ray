@@ -249,7 +249,8 @@ class ValidationManager(ControllerCallback, ReportCallback, WorkerGroupCallback)
                 "It will be retried in the next train run with the same storage path if there is one."
             )
             return None
-        except ray.exceptions.RayTaskError:
+        except ray.exceptions.RayError:
+            # Either validation_fn raised, or its process or node died.
             logger.exception(f"Validation failed for checkpoint {checkpoint}")
             return {}, ReportedCheckpointStatus.VALIDATION_FAILED
 
