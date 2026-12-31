@@ -580,7 +580,7 @@ class TestAlgorithm(unittest.TestCase):
         self.assertEqual(losses[0], losses[1])
 
     def test_custom_replay_buffer_without_seed_arg(self):
-        """Tests whether custom buffers work without a `seed` argument if none is set."""
+        """Tests whether custom buffers work with a seed, but no `seed` argument."""
         config = (
             dqn.DQNConfig()
             .environment("CartPole-v1")
@@ -591,6 +591,7 @@ class TestAlgorithm(unittest.TestCase):
                     "capacity": 1000,
                 }
             )
+            .debugging(seed=42)
         )
         algo = config.build()
         self.assertIsInstance(

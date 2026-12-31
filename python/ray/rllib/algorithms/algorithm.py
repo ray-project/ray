@@ -4535,9 +4535,14 @@ class Algorithm(Checkpointable, Trainable):
             config["replay_buffer_config"][
                 "metrics_num_episodes_for_smoothing"
             ] = self.config.metrics_num_episodes_for_smoothing
-            # A seed in the `replay_buffer_config` has priority. Only pass one if set,
-            # because custom buffers might not have a `seed` argument.
-            if self.config.seed is not None:
+            # A seed in the `replay_buffer_config` has priority. Custom buffers don't
+            # get one from here, because they might not have a `seed` argument.
+            if config["replay_buffer_config"]["type"] in (
+                "EpisodeReplayBuffer",
+                "PrioritizedEpisodeReplayBuffer",
+                "MultiAgentEpisodeReplayBuffer",
+                "MultiAgentPrioritizedEpisodeReplayBuffer",
+            ):
                 return from_config(
                     ReplayBuffer,
                     {"seed": self.config.seed, **config["replay_buffer_config"]},
