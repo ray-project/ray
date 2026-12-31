@@ -243,6 +243,12 @@ class LogMonitor:
                             )
                         else:
                             raise e
+                    # Once the file is gone, forget its name too. Otherwise
+                    # log_filenames grows by one entry per dead worker. If the move
+                    # failed and the file is still here, keep the name, or the next
+                    # scan picks the file up again and re-reads it from the start.
+                    if not os.path.exists(file_info.filename):
+                        self.log_filenames.discard(file_info.filename)
 
             if proc_alive:
                 self.closed_file_infos.append(file_info)
