@@ -1,9 +1,36 @@
 import logging
 import sys
+from datetime import timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ray.dashboard import timezone_utils
 from ray.dashboard.utils import close_logger_file_descriptor
+
+
+def test_get_current_timezone_info_negative_sub_hour_offset():
+    fake_tz = MagicMock()
+    fake_tz.utcoffset.return_value = timedelta(hours=-3, minutes=-30)
+    fake_datetime = MagicMock()
+    fake_datetime.now.return_value.astimezone.return_value.tzinfo = fake_tz
+    with patch.object(timezone_utils, "datetime", fake_datetime):
+        assert timezone_utils.get_current_timezone_info() == {
+            "offset": "-03:30",
+            "value": "America/St_Johns",
+        }
+
+
+def test_get_current_timezone_info_missing_offset():
+    fake_tz = MagicMock()
+    fake_tz.utcoffset.return_value = None
+    fake_datetime = MagicMock()
+    fake_datetime.now.return_value.astimezone.return_value.tzinfo = fake_tz
+    with patch.object(timezone_utils, "datetime", fake_datetime):
+        assert timezone_utils.get_current_timezone_info() == {
+            "offset": None,
+            "value": None,
+        }
 
 
 def test_close_logger_file_descriptor():
