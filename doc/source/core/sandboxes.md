@@ -1110,6 +1110,12 @@ Ray owns the cgroup, so `--ignore-cgroups` disables runsc's own cgroup managemen
 
 Ray picks a sandbox's CPUs under a file lock in `/tmp/ray/sandbox` and records them in the sandbox's directory there, so sandboxes created at the same time spread across the pool too. Every worker on a node must see the same `/tmp/ray/sandbox` and the same cgroup mount path. When a worker exits or crashes, its sandboxes stop with it, and the cleanup that sandbox creation runs on the node also removes their cgroups. See [Manage sandboxes inside custom actors with SandboxRuntime](#manage-sandboxes-inside-custom-actors-with-sandboxruntime).
 
+By default, a sandbox without a CPU limit can run on every CPU available to its worker. On large nodes, gVisor sizes thread pools accordingly, which can slow down startup. Set `RAY_SANDBOX_CPU_WINDOW=8`, for example, to narrow CPU affinity for sandboxes with no CPU limit, including those with only a memory limit. Unset the variable or set it to `0` or an empty string to disable the window. An invalid value fails sandbox creation before the image pull.
+
+gVisor sizes the sandbox from the smaller of the window and the CPUs allowed by the worker's affinity or cpuset, subject to gVisor's two-CPU minimum. An otherwise unlimited sandbox stays in its worker's cgroup. A container or Pod quota still throttles execution. For example, a worker with a four-CPU quota and eight available CPUs can expose eight CPUs to a sandbox with an eight-CPU window.
+
+Ray rotates windows across the available CPUs. Windows can overlap and don't reserve CPUs. A running sandbox keeps its window. A restored sandbox keeps the CPU count in its checkpoint and uses the restoring node's window policy.
+
 :::{note}
 A CPU limit caps what a sandbox uses but doesn't reserve CPU time for it. Other work on the node still affects how long a task takes, so resource limits don't guarantee a wall-clock deadline.
 :::
