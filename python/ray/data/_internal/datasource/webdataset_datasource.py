@@ -25,6 +25,9 @@ if TYPE_CHECKING:
 
 extension_to_format = {"jpg": "jpeg"}
 
+# Extensions whose format can store a null value.
+_NULLABLE_EXTENSIONS = {"json", "mp", "pt", "pth", "pickle", "pkl"}
+
 
 def _default_encoder(sample: Dict[str, Any], format: Optional[Union[str, bool]] = True):
     """A default encoder for webdataset.
@@ -46,6 +49,9 @@ def _default_encoder(sample: Dict[str, Any], format: Optional[Union[str, bool]] 
     for key, value in sample.items():
         extension = key.split(".")[-1]
         if key.startswith("__"):
+            continue
+        elif value is None and extension not in _NULLABLE_EXTENSIONS:
+            # Leave the value as None, so that the datasink omits the member.
             continue
         elif extension in ["txt"]:
             sample[key] = value.encode("utf-8")

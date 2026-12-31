@@ -6119,7 +6119,9 @@ class Dataset:
         """Writes the dataset to `WebDataset <https://github.com/webdataset/webdataset>`_
         tar archives.
 
-        Each row is written as a WebDataset sample.
+        Each row is written as a WebDataset sample. The built-in encoder omits a
+        member if its value is ``None``, unless the member's format can store a null
+        value, like JSON.
 
         This is only supported for datasets convertible to Arrow records.
         To control the number of files, use :meth:`Dataset.repartition`.
