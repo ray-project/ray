@@ -1991,6 +1991,11 @@ class SharedRouterLongPollClient:
             DeploymentID, weakref.WeakSet[AsyncioRouter]
         ] = defaultdict(weakref.WeakSet)
 
+        # The latest updates received for each deployment. The controller only sends
+        # what changed, so Routers that register later get the rest from here.
+        self.deployment_targets: Dict[DeploymentID, DeploymentTargetInfo] = {}
+        self.deployment_configs: Dict[DeploymentID, DeploymentConfig] = {}
+
         # Creating the LongPollClient implicitly starts it
         self.long_poll_client = LongPollClient(
             controller_handle,
@@ -2013,6 +2018,7 @@ class SharedRouterLongPollClient:
         deployment_target_info: DeploymentTargetInfo,
         deployment_id: DeploymentID,
     ) -> None:
+        self.deployment_targets[deployment_id] = deployment_target_info
         for router in self.routers[deployment_id]:
             router.update_deployment_targets(deployment_target_info)
             router.long_poll_client.stop()
@@ -2020,6 +2026,7 @@ class SharedRouterLongPollClient:
     def update_deployment_config(
         self, deployment_config: DeploymentConfig, deployment_id: DeploymentID
     ) -> None:
+        self.deployment_configs[deployment_id] = deployment_config
         for router in self.routers[deployment_id]:
             router.update_deployment_config(deployment_config)
             router.long_poll_client.stop()
@@ -2035,6 +2042,12 @@ class SharedRouterLongPollClient:
 
     def _register(self, router: AsyncioRouter) -> None:
         self.routers[router.deployment_id].add(router)
+        targets = self.deployment_targets.get(router.deployment_id)
+        if targets is not None:
+            router.update_deployment_targets(targets)
+        config = self.deployment_configs.get(router.deployment_id)
+        if config is not None:
+            router.update_deployment_config(config)
 
         # Remove the entries for any deployment ids that no longer have any routers.
         # The WeakSets will automatically lose track of Routers that get GC'd,
