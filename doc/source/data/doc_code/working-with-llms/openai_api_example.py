@@ -24,7 +24,7 @@ def run_openai_example():
         config,
         preprocess=lambda row: dict(
             payload=dict(
-                model="gpt-4o-mini",
+                model="gpt-6-luna",
                 messages=[
                     {
                         "role": "system",
@@ -33,7 +33,8 @@ def run_openai_example():
                     {"role": "user", "content": row["item"]},
                 ],
                 temperature=0.0,
-                max_tokens=150,
+                max_completion_tokens=150,
+                reasoning_effort="none",
             ),
         ),
         postprocess=lambda row: dict(
@@ -66,13 +67,14 @@ def preprocess_for_openai(row):
     """Preprocess function for OpenAI API requests."""
     return dict(
         payload=dict(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             messages=[
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": row["item"]},
             ],
             temperature=0.0,
-            max_tokens=150,
+            max_completion_tokens=150,
+            reasoning_effort="none",
         )
     )
 
