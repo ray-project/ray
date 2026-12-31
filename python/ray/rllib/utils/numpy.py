@@ -630,6 +630,7 @@ def softmax(
     Returns:
         The softmax over x.
     """
+    x = np.asarray(x)
     epsilon = epsilon or SMALL_NUMBER
     # Subtract the max before exponentiating so that `np.exp` can't overflow (or
     # underflow to all zeros).
