@@ -385,6 +385,21 @@ def test_custom_arrow_data_serializer_fallback(
         assert buf_size / slice_buf_size - len(data) / len(post_slice) < 100
 
 
+def test_custom_arrow_data_serializer_table_without_columns(
+    ray_start_regular_shared,
+):
+    ray._private.worker.global_worker.get_serialization_context()
+    batch = pa.record_batch({"a": pa.nulls(3)}).select([])
+    t = pa.Table.from_batches([batch], schema=pa.schema([], metadata={"k": "v"}))
+    assert t.num_rows == 3
+
+    restored = pickle.loads(pickle.dumps(t))
+
+    assert restored.num_rows == 3
+    assert restored.schema.metadata == {b"k": b"v"}
+    assert ray.get(ray.put(t)).num_rows == 3
+
+
 def test_arrow_scalar_conversion(ray_start_regular_shared):
     ds = ray.data.from_items([1])
 
