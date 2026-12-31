@@ -10,6 +10,7 @@ import pytest
 
 from ray.data._internal.arrow_ops.transform_pyarrow import (
     _align_struct_fields,
+    _fold_segments,
     _group_indices,
     _has_unhashable_pandas_types,
     _has_unhashable_polars_types,
@@ -214,6 +215,71 @@ def test_hash_partition_null_struct_consistent_across_blocks():
         return next(iter(null_pids))
 
     assert null_partition_id(p1) == null_partition_id(p2)
+
+
+@pytest.mark.parametrize(
+    "key_type,values",
+    [
+        # [0] and [2] are the same key; [1] and [4] are the same key.
+        (
+            pa.struct([("a", pa.int64())]),
+            [{"a": 1}, {"a": 2}, {"a": 1}, None, {"a": 2}],
+        ),
+        (
+            pa.list_(pa.int64()),
+            [[1, 2], [3], [1, 2], None, [3]],
+        ),
+        (
+            pa.map_(pa.string(), pa.int64()),
+            [[("k", 1)], [("k", 2)], [("k", 1)], None, [("k", 2)]],
+        ),
+    ],
+)
+def test_hash_partition_nested_keys_co_locate(key_type, values):
+    # The vectorized nested hash must assign identical keys to the same
+    # partition and treat nulls consistently within a single block.
+    keys = pa.array(values, type=key_type)
+    table = pa.table({"k": keys, "idx": list(range(len(values)))})
+    partitions = _hash_partition(table, num_partitions=8)
+
+    assert partitions[0] == partitions[2]
+    assert partitions[1] == partitions[4]
+    assert 0 <= partitions[3] < 8  # null key hashes to a valid partition
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        # Null struct rows keep arbitrary child values; they must hash alike.
+        pa.StructArray.from_arrays(
+            [pa.array([111, 222, 333], type=pa.int64())],
+            names=["a"],
+            mask=pa.array([True, True, False]),
+        ),
+        # Null fixed-size-list rows likewise keep arbitrary child values.
+        pa.FixedSizeListArray.from_arrays(
+            pa.array([1, 2, 3, 4, 5, 6]), 2, mask=pa.array([True, True, False])
+        ),
+    ],
+)
+def test_hash_partition_nested_nulls_co_locate(keys):
+    # A null nested value's child data is arbitrary; hashing it directly would
+    # split identical null keys. Null rows are masked to a constant hash.
+    table = pa.table({"k": keys})
+    partitions = _hash_partition(table, num_partitions=8)
+    assert partitions[0] == partitions[1]
+
+
+def test_fold_segments_normalizes_sliced_offsets():
+    # A sliced list/map has non-zero-based offsets; folding must normalize them
+    # so the per-row positions don't underflow to uint64 max.
+    hashes = np.array([10, 20, 30], dtype=np.uint64)
+    sliced_offsets = pa.array([5, 6, 8])  # offsets[0] == 5
+    normalized_offsets = pa.array([0, 1, 3])
+    assert np.array_equal(
+        _fold_segments(hashes, sliced_offsets),
+        _fold_segments(hashes, normalized_offsets),
+    )
 
 
 def _assert_valid_grouping(grouped_indices, offsets, partition_mask, counts):
