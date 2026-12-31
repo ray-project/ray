@@ -2692,13 +2692,9 @@ cdef execute_task_with_cancellation_handler(
             if original_visible_accelerator_env_vars:
                 # Reset the visible accelerator env vars for normal tasks, since they may be reused.
                 ray._private.utils.reset_visible_accelerator_env_vars(original_visible_accelerator_env_vars)
-            # Reset the num threads env vars if they were set.
-            for env_var in num_threads_env_vars_set:
-                os.environ.pop(env_var, None)
-            if "OMP_NUM_THREADS" in num_threads_env_vars_set:
-                # Restore default single-thread fallback (set_num_threads_env_vars_if_unset()
-                # sets OMP_NUM_THREADS when unset) if modules were imported pre-fork.
-                ray._private.utils.set_thread_pool_module_threads(1)
+            # Don't remove the num threads env vars. The next task overwrites them, and
+            # adding them again could crash a native thread that's in getenv().
+            ray._private.utils.reset_num_threads_after_task(num_threads_env_vars_set)
 
 
     if execution_info.max_calls != 0:

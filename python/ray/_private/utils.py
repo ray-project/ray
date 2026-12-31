@@ -22,6 +22,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
 )
@@ -234,21 +235,62 @@ def get_visible_accelerator_ids() -> Mapping[str, Optional[List[str]]]:
     }
 
 
+# Num threads env vars whose value came from Ray rather than from the user. Task
+# workers are reused, so Ray updates these for each task.
+_ray_set_num_threads_env_vars: Set[str] = set()
+
+
+def reserve_worker_env_vars() -> None:
+    """Create the env vars Ray sets later in a worker, before any thread starts.
+
+    setenv() isn't thread-safe. Adding a variable can move the C `environ` array and
+    free the old one while a native thread, such as gRPC resolving an address, is
+    scanning it in getenv(), which segfaults. Overwriting a variable that already
+    exists doesn't resize the array. So add the variables here, while the process is
+    still single-threaded, and only overwrite them afterwards.
+
+    This uses os.putenv() so that the variables stay out of `os.environ`. Until Ray or
+    the user sets them, Python code, such as a worker setup hook, still sees them as
+    unset. Native libraries and child processes do see the reserved values, so those
+    match what an unset variable means: use every available CPU.
+    """
+    try:
+        num_cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # Not available on macOS and Windows.
+        num_cpus = os.cpu_count() or 1
+    reserved = {
+        name: str(num_cpus) for name in ray_constants.get_num_threads_env_vars()
+    }
+    # worker.connect() sets this one after the GCS client has started gRPC threads.
+    reserved["PYTHONBREAKPOINT"] = "ray.util.rpdb.set_trace"
+    # NumPy sets these while it's being imported, then removes them. Ray imports NumPy
+    # lazily in most workers, when gRPC threads are already running.
+    reserved["OPENBLAS_MAIN_FREE"] = "1"
+    reserved["GOTOBLAS_MAIN_FREE"] = "1"
+    for name, value in reserved.items():
+        if name not in os.environ:
+            os.putenv(name, value)
+
+
 def set_num_threads_env_vars_if_unset() -> List[str]:
     """Default the num threads env vars to the num cpus assigned to the worker.
 
     The env vars come from `ray_constants.get_num_threads_env_vars()`, which
-    defaults to OMP_NUM_THREADS. This function only sets the ones that aren't
-    already set, and only when it's running in a worker (WORKER_MODE).
+    defaults to OMP_NUM_THREADS. This function only sets the ones that the user
+    hasn't set, and only when it's running in a worker (WORKER_MODE).
+
+    The env vars stay set after the task. Removing them would make the next task add
+    them again, which isn't safe once the worker has native threads. See
+    `reserve_worker_env_vars()`.
 
     Returns:
-        The names of the env vars set by this function, so the caller can unset
-        them after a normal task, since task workers may be reused.
+        The names of the env vars set by this function, to pass to
+        `reset_num_threads_after_task()` after a normal task.
     """
     unset_env_vars = [
         name
         for name in ray_constants.get_num_threads_env_vars()
-        if os.environ.get(name) is None
+        if os.environ.get(name) is None or name in _ray_set_num_threads_env_vars
     ]
     if not unset_env_vars:
         # No ops if they're all set
@@ -280,11 +322,23 @@ def set_num_threads_env_vars_if_unset() -> List[str]:
     num_threads = str(num_threads_int)
     for name in unset_env_vars:
         os.environ[name] = num_threads
+    _ray_set_num_threads_env_vars.update(unset_env_vars)
     if "OMP_NUM_THREADS" in unset_env_vars:
         # If modules like torch or numpy/OpenBLAS were pre-imported before fork(), their
         # internal thread pool is already initialized and ignores subsequent env updates.
         set_thread_pool_module_threads(num_threads_int, unset_env_vars)
     return unset_env_vars
+
+
+def reset_num_threads_after_task(env_vars_set: Sequence[str]) -> None:
+    """Restore the single-thread default of already-imported thread pools.
+
+    Args:
+        env_vars_set: What `set_num_threads_env_vars_if_unset()` returned for the
+            task. The env vars themselves keep their values until the next task.
+    """
+    if "OMP_NUM_THREADS" in env_vars_set:
+        set_thread_pool_module_threads(1, env_vars_set)
 
 
 _cached_native_thread_pool_setters: Optional[List[Tuple[str, Any, Any]]] = None

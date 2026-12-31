@@ -7,9 +7,76 @@ import pytest
 import ray
 import ray._private.utils as ray_utils
 from ray._private.utils import (
+    reserve_worker_env_vars,
+    reset_num_threads_after_task,
     set_num_threads_env_vars_if_unset,
     set_thread_pool_module_threads,
 )
+
+
+@pytest.fixture(autouse=True)
+def reset_ray_set_num_threads_env_vars(monkeypatch):
+    monkeypatch.setattr(ray_utils, "_ray_set_num_threads_env_vars", set())
+
+
+def _mock_worker_context(num_cpus):
+    mock_ctx = MagicMock()
+    mock_ctx.worker.mode = ray._private.worker.WORKER_MODE
+    mock_ctx.get_assigned_resources.return_value = {"CPU": num_cpus}
+    return patch("ray.get_runtime_context", return_value=mock_ctx)
+
+
+def test_reserve_worker_env_vars(monkeypatch):
+    """Missing env vars are added to the C environment but not to os.environ."""
+    monkeypatch.setenv("RAY_NUM_THREADS_ENV_VARS", "OMP_NUM_THREADS,RAYON_NUM_THREADS")
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    hidden = {
+        "RAYON_NUM_THREADS",
+        "PYTHONBREAKPOINT",
+        "OPENBLAS_MAIN_FREE",
+        "GOTOBLAS_MAIN_FREE",
+    }
+    for name in hidden:
+        monkeypatch.delenv(name, raising=False)
+
+    with patch("os.putenv") as putenv:
+        reserve_worker_env_vars()
+
+    reserved = {call.args[0]: call.args[1] for call in putenv.call_args_list}
+    assert reserved.keys() == hidden
+    assert int(reserved["RAYON_NUM_THREADS"]) >= 1
+    assert os.environ["OMP_NUM_THREADS"] == "3"
+    assert hidden.isdisjoint(os.environ)
+
+
+def test_num_threads_env_vars_overwritten_across_tasks(monkeypatch):
+    """A reused worker overwrites the env vars and never removes them."""
+    monkeypatch.delenv("RAY_NUM_THREADS_ENV_VARS", raising=False)
+    # So that monkeypatch removes the variable after the test.
+    monkeypatch.setenv("OMP_NUM_THREADS", "")
+    del os.environ["OMP_NUM_THREADS"]
+
+    with patch("os.unsetenv") as unsetenv:
+        for num_cpus in (4, 2):
+            with _mock_worker_context(num_cpus):
+                env_vars_set = set_num_threads_env_vars_if_unset()
+            assert env_vars_set == ["OMP_NUM_THREADS"]
+            assert os.environ["OMP_NUM_THREADS"] == str(num_cpus)
+            reset_num_threads_after_task(env_vars_set)
+            assert os.environ["OMP_NUM_THREADS"] == str(num_cpus)
+        unsetenv.assert_not_called()
+
+
+def test_num_threads_env_vars_keep_value_set_after_startup(monkeypatch):
+    """A value that a setup hook sets after worker startup isn't overwritten."""
+    monkeypatch.delenv("RAY_NUM_THREADS_ENV_VARS", raising=False)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    with patch("os.putenv"):
+        reserve_worker_env_vars()
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    with _mock_worker_context(2):
+        assert set_num_threads_env_vars_if_unset() == []
+    assert os.environ["OMP_NUM_THREADS"] == "8"
 
 
 @pytest.mark.parametrize(

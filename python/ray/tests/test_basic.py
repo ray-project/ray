@@ -422,6 +422,35 @@ def test_num_threads_env_vars_config(
     assert ray.get(f.remote()) == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Reads the libc environment.")
+def test_worker_env_vars_reserved_before_first_task(shutdown_only, monkeypatch):
+    """Env vars that Ray sets for a task exist before the worker has native threads.
+
+    Adding a variable while a gRPC thread is in getenv() can segfault the worker.
+    """
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("RAY_NUM_THREADS_ENV_VARS", raising=False)
+
+    def setup_hook():
+        # Runs after the worker connects and before its first task.
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.getenv.restype = ctypes.c_char_p
+        os.environ["TEST_LIBC_OMP"] = str(libc.getenv(b"OMP_NUM_THREADS") is not None)
+        # The reserved value is hidden from Python code, so setdefault() still works.
+        os.environ["TEST_PYTHON_OMP"] = str("OMP_NUM_THREADS" in os.environ)
+
+    ray.init(num_cpus=2, runtime_env={"worker_process_setup_hook": setup_hook})
+
+    @ray.remote
+    def f():
+        names = ["TEST_LIBC_OMP", "TEST_PYTHON_OMP", "OMP_NUM_THREADS"]
+        return [os.environ[name] for name in names]
+
+    assert ray.get(f.options(num_cpus=2).remote()) == ["True", "False", "2"]
+
+
 def test_submit_api(shutdown_only):
     ray.init(num_cpus=2, num_gpus=1, resources={"Custom": 1})
 
