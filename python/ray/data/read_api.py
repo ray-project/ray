@@ -158,7 +158,7 @@ if TYPE_CHECKING:
     from tensorflow_metadata.proto.v0 import schema_pb2
 
     from ray.data._internal.datasource_v2.interfaces.datasource_v2 import DataSourceV2
-    from ray.data.catalog import Catalog
+    from ray.data.catalog import Catalog, ReaderFormat
 
 T = TypeVar("T")
 
@@ -1867,7 +1867,8 @@ def read_parquet(
 
     Args:
         paths: A single file path, directory, a list of file paths, or a table name
-            (when used with ``catalog``). Multiple directories/tables are not supported.
+            or volume path (when used with ``catalog``). Multiple
+            directories/tables are not supported.
         filesystem: The PyArrow filesystem
             implementation to read from. These filesystems are specified in the
             `pyarrow docs <https://arrow.apache.org/docs/python/api/\
@@ -1879,8 +1880,9 @@ def read_parquet(
         catalog: An optional :class:`~ray.data.Catalog` (e.g.
             :class:`~ray.data.DatabricksUnityCatalog`) used to authenticate access.
             When provided, ``paths`` is interpreted as a catalog table identifier
-            (e.g. ``"catalog.schema.table"``) rather than a filesystem path, and
-            the catalog resolves the physical location and credentials.
+            (e.g. ``"catalog.schema.table"``) or volume path (e.g.
+            ``"/Volumes/catalog/schema/volume/dir"``) rather than a filesystem
+            path, and the catalog resolves the physical location and credentials.
         columns: A list of column names to read. Only the specified columns are
             read during the file scan. Deprecated — use
             :meth:`~ray.data.Dataset.select_columns` on the returned dataset
@@ -2009,21 +2011,11 @@ def read_parquet(
     _validate_shuffle_arg(shuffle)
 
     if catalog is not None:
-        if not isinstance(paths, str):
-            raise ValueError("Specifying multiple table identifiers is not supported.")
-
         from ray.data.catalog import ReaderFormat
 
-        resolved = catalog.resolve(paths, reader=ReaderFormat.PARQUET)
-        paths = resolved.path
-        if resolved.filesystem is not None:
-            if filesystem is not None:
-                logger.warning(
-                    "Both `filesystem` and `catalog` were specified. Overriding "
-                    "the provided `filesystem` with the catalog-resolved "
-                    "credentials."
-                )
-            filesystem = resolved.filesystem
+        paths, filesystem = _resolve_catalog_paths(
+            paths, filesystem, catalog, ReaderFormat.PARQUET
+        )
 
     # Check for deprecated filter parameter
     if "filter" in arrow_parquet_args:
@@ -2231,6 +2223,7 @@ def read_images(
     paths: Union[str, List[str]],
     *,
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    catalog: Optional["Catalog"] = None,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
     num_gpus: Optional[float] = None,
@@ -2313,6 +2306,10 @@ def read_images(
             you need to provide specific configurations to the filesystem. By default,
             the filesystem is automatically selected based on the scheme of the paths.
             For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        catalog: An optional :class:`~ray.data.Catalog` (e.g.
+            :class:`~ray.data.DatabricksUnityCatalog`). When provided, ``paths`` is
+            a single volume path (e.g. ``"/Volumes/main/raw/landing/images"``)
+            that the catalog resolves to its cloud location and credentials.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -2375,6 +2372,12 @@ def read_images(
         ValueError: if ``size`` contains non-positive numbers.
         ValueError: if ``mode`` is unsupported.
     """
+    if catalog is not None:
+        from ray.data.catalog import ReaderFormat
+
+        paths, filesystem = _resolve_catalog_paths(
+            paths, filesystem, catalog, ReaderFormat.FILES
+        )
 
     datasource = ImageDatasource(
         paths,
@@ -4519,6 +4522,7 @@ def read_binary_files(
     *,
     include_paths: bool = False,
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    catalog: Optional["Catalog"] = None,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
     num_gpus: Optional[float] = None,
@@ -4578,6 +4582,10 @@ def read_binary_files(
             you need to provide specific configurations to the filesystem. By default,
             the filesystem is automatically selected based on the scheme of the paths.
             For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        catalog: An optional :class:`~ray.data.Catalog` (e.g.
+            :class:`~ray.data.DatabricksUnityCatalog`). When provided, ``paths`` is
+            a single volume path (e.g. ``"/Volumes/main/raw/landing/docs"``)
+            that the catalog resolves to its cloud location and credentials.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -4624,6 +4632,12 @@ def read_binary_files(
     Returns:
         :class:`~ray.data.Dataset` producing rows read from the specified paths.
     """
+    if catalog is not None:
+        from ray.data.catalog import ReaderFormat
+
+        paths, filesystem = _resolve_catalog_paths(
+            paths, filesystem, catalog, ReaderFormat.FILES
+        )
 
     datasource = BinaryDatasource(
         paths,
@@ -6976,8 +6990,7 @@ def read_unity_catalog(
         if fmt is None:
             raise ValueError(
                 f"Could not infer the data format for table {table!r}. Pass "
-                f"`data_format` explicitly (one of: "
-                f"{', '.join(f.value for f in ReaderFormat)})."
+                "`data_format` explicitly (one of: delta, parquet, iceberg)."
             )
 
     if fmt is ReaderFormat.DELTA:
@@ -7513,6 +7526,31 @@ def _get_datasource_or_legacy_reader(
         datasource_or_legacy_reader = ds
 
     return datasource_or_legacy_reader
+
+
+def _resolve_catalog_paths(
+    paths: Union[str, List[str]],
+    filesystem: Optional["pyarrow.fs.FileSystem"],
+    catalog: "Catalog",
+    reader: "ReaderFormat",
+) -> Tuple[str, Optional["pyarrow.fs.FileSystem"]]:
+    """Resolve a file reader's table name or volume path through ``catalog``.
+
+    Returns the physical path and the filesystem that carries the vended
+    credentials.
+    """
+    if not isinstance(paths, str):
+        raise ValueError("`catalog` takes a single table name or volume path.")
+    resolved = catalog.resolve(paths, reader=reader)
+    if resolved.filesystem is not None:
+        if filesystem is not None:
+            logger.warning(
+                "Both `filesystem` and `catalog` were specified. Overriding "
+                "the provided `filesystem` with the catalog-resolved "
+                "credentials."
+            )
+        filesystem = resolved.filesystem
+    return resolved.path, filesystem
 
 
 def _resolve_parquet_args(
