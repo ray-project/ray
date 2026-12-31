@@ -159,6 +159,28 @@ def test_unknown_file_size_estimate_precedence(user_estimate, expected_groups):
     assert [FileManifest(block).paths.tolist() for block in outputs] == expected_groups
 
 
+def test_listing_shard_keeps_datasource_unknown_size_estimate():
+    manifest = FileManifest.construct_manifest(
+        paths=["a", "b", "c"], sizes=[None] * 3, chunk_metadatas=[None] * 3
+    )
+    partitioner = RoundRobinPartitioner(
+        OnDiskSizeEstimator(),
+        hints=PartitionHints(
+            min_bucket_size=0,
+            max_bucket_size=8,
+            num_buckets=2,
+            min_bucket_size_for_shards=4,
+        ),
+        default_unknown_file_size_bytes=2,
+    )
+    shard = partitioner.for_listing_shard()
+    outputs = partition_files([manifest.as_block()], MagicMock(), shard)
+    assert [FileManifest(block).paths.tolist() for block in outputs] == [
+        ["a", "b"],
+        ["c"],
+    ]
+
+
 @pytest.mark.parametrize(
     "invalid", [0, -1, float("nan")], ids=["zero", "negative", "nan"]
 )

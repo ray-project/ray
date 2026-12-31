@@ -723,12 +723,8 @@ def _read_datasource_v2(
         partitioning=resolved_partitioning,
     )
 
-    # Sizing hints for the datasource's partitioner. ``num_buckets`` is a
-    # hint; ``RoundRobinPartitioner`` honors the ``[min, max]`` block-size
-    # limits first, so the actual bucket count scales with total data size.
-    # ``target_*_block_size`` can be ``None`` (block sizing disabled); fall
-    # back to sentinel bounds so the partitioner just rolls every file
-    # into a single bucket.
+    # Only a partitioner that sees the full listing can apply the caller's
+    # target without multiplying it across independent listing tasks.
     import sys
 
     min_bucket_size = ctx.target_min_block_size or 0
@@ -745,7 +741,8 @@ def _read_datasource_v2(
     # which size estimator, if any, its partitioner uses.
     partitioner = datasource.get_file_partitioner(
         hints=PartitionHints(
-            min_bucket_size=min_bucket_size,
+            min_bucket_size=0 if parallelism != -1 else min_bucket_size,
+            min_bucket_size_for_shards=min_bucket_size,
             max_bucket_size=max_bucket_size,
             num_buckets=num_buckets,
             unknown_file_size_estimate_bytes=ctx.unknown_file_size_estimate_bytes,
@@ -1951,10 +1948,15 @@ def read_parquet(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Override the number of output blocks from all read tasks.
-            By default, the number of output blocks is dynamically decided based on
-            input data size and available resources. You shouldn't manually set this
-            value in most cases.
+        override_num_blocks: Target number of output blocks. V2 uses this hint to
+            split a multi-file read across tasks only if it fits in one buffered
+            bin (512 MiB of estimated decoded data by default). Larger reads may
+            produce fewer tasks than requested.
+
+            Setting this parameter explicitly disables the minimum block
+            size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
+            and respects the minimum block size. Reads that preserve order or
+            shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
@@ -7146,10 +7148,15 @@ def read_delta(
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
-        override_num_blocks: Override the number of output blocks from all read tasks.
-            By default, the number of output blocks is dynamically decided based on
-            input data size and available resources. You shouldn't manually set this
-            value in most cases.
+        override_num_blocks: Target number of output blocks. V2 uses this hint to
+            split a multi-file read across tasks only if it fits in one buffered
+            bin (512 MiB of estimated decoded data by default). Larger reads may
+            produce fewer tasks than requested.
+
+            Setting this parameter explicitly disables the minimum block
+            size for this split. Otherwise, V2 uses ``DataContext.read_op_min_num_blocks``
+            and respects the minimum block size. Reads that preserve order or
+            shuffle row groups skip this split.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.

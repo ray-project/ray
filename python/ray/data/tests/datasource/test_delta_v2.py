@@ -477,6 +477,16 @@ def row_group_table(tmp_path) -> str:
     return path
 
 
+def test_small_files_respect_read_task_hint(tmp_path):
+    path = str(tmp_path / "table")
+    for i in range(3):
+        deltalake.write_deltalake(path, pa.table({"id": [i]}), mode="append")
+    ds = _read(path, override_num_blocks=2).materialize()
+    (read_op,) = ds.get_stats_summary().operators_stats
+    assert read_op.task_rows is not None and read_op.task_rows.count == 2
+    assert sorted(row["id"] for row in ds.take_all()) == [0, 1, 2]
+
+
 def test_row_groups_are_split_into_read_tasks(row_group_table, monkeypatch):
     """Which row groups the listing yields is tested in
     ``tests/datasource_v2/test_delta_footer_listing.py``."""

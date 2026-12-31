@@ -18,7 +18,12 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     sum_matched_rows,
     sum_peak_decoded_memory_bytes,
 )
-from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
+from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
+    FilePartitioner,
+    PartitionHints,
+)
+from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
+from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +402,10 @@ class OnlineBinPacker(FilePartitioner):
         split_coalesced: bool = False,
         isolate_heavy_files: bool = True,
         requires_global_input: bool = True,
+        hints: Optional[PartitionHints] = None,
     ):
+        # Only a listing that fits in one open bin can use the hints.
+        self._hints = hints
         # ``max_bin_bytes`` doubles as the "file turns heavy" isolate threshold.
         self._cap = max_bin_bytes
         # Whether the planner must feed every listing row to one instance
@@ -431,6 +439,10 @@ class OnlineBinPacker(FilePartitioner):
     def add_input(self, input_manifest: FileManifest) -> None:
         for item in _bin_items(input_manifest):
             self._place(item)
+        # The caller drains sealed bins between inputs. An empty output queue
+        # at finalize() alone doesn't tell us whether this was a small read.
+        if self._output:
+            self._hints = None
 
     def _units(self, item: BinItem) -> List[int]:
         # The boundaries an item may be cut between, as unit sizes. A splittable
@@ -516,6 +528,42 @@ class OnlineBinPacker(FilePartitioner):
         # shared ones.
         self._heavy.flush()
         self._shared.flush()
+
+        hints = self._hints
+        if (
+            hints is None
+            or hints.num_buckets <= 1
+            or len(self._output) != 1
+            or len(self._seen_bytes_by_path) <= 1
+            or self._output[0].total_bytes <= hints.min_bucket_size
+            or DataContext.get_current().execution_options.preserve_order
+        ):
+            return
+        bin_ = self._output.popleft()
+        self._output.extend(self._split_single_bin(bin_, hints))
+
+    def _split_single_bin(self, bin_: Bin, hints: PartitionHints) -> Iterator[Bin]:
+        """Spread a small read across tasks without reopening a file per row group."""
+        by_path: Dict[str, List[BinItem]] = defaultdict(list)
+        for item in bin_.items:
+            # Keep counts that the footer can answer on their existing path.
+            if item.run is not None and not item.run.needs_read:
+                yield bin_
+                return
+            by_path[item.file.path].append(item)
+
+        partitioner = WeightedRoundRobinPartitioner[List[BinItem]](
+            min_bucket_size=hints.min_bucket_size,
+            max_bucket_size=hints.max_bucket_size,
+            num_buckets=min(hints.num_buckets, len(by_path)),
+        )
+        for path, items in by_path.items():
+            partitioner.add_item(items, self._seen_bytes_by_path[path])
+        partitioner.finalize()
+        while partitioner.has_partition():
+            groups = partitioner.next_partition()
+            packed = tuple(item for group in groups for item in group)
+            yield Bin(packed, sum(item.size_bytes for item in packed))
 
     @staticmethod
     def _bin_to_manifest(bin_: Bin) -> FileManifest:

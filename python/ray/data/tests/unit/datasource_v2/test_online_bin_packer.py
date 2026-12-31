@@ -8,6 +8,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
+from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
 from ray.data.block import BlockAccessor
 
 
@@ -104,6 +105,55 @@ def test_packer_placement(
     expected_bins: list[dict[str, Optional[list[int]]]],
 ) -> None:
     assert _pack(files, max_bin) == expected_bins
+
+
+def test_single_bin_split_keeps_file_runs_and_memory_together() -> None:
+    files = [
+        _file("a", 10, [_run((0,), 4, memory=8)]),
+        _file("b", 8, [_run((0,), 8, memory=16)]),
+        _file("a", 10, [_run((1,), 6, memory=12)]),
+        _file("c", 1, [_run((0,), 1, memory=2)]),
+    ]
+    assert _pack(
+        files,
+        100,
+        hints=PartitionHints(min_bucket_size=8, max_bucket_size=100, num_buckets=2),
+        per_bin=lambda m: (_manifest_map(m), _consumer_memory_bytes(m)),
+    ) == [({"a": [0, 1], "c": [0]}, 22), ({"b": [0]}, 16)]
+
+
+def test_single_bin_split_respects_minimum_size_and_duplicate_paths() -> None:
+    files = [_units("a", [2]), _units("b", [1]), _units("a", [2]), _units("c", [2])]
+    hints = PartitionHints(min_bucket_size=5, max_bucket_size=10, num_buckets=3)
+    assert _pack(files, 10, hints=hints, per_bin=_rows) == [
+        [("a", [0]), ("a", [0]), ("b", [0])],
+        [("c", [0])],
+    ]
+
+
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        pytest.param(
+            [_units("a", [10]), _units("b", [2]), _units("c", [2])],
+            [{"a": [0]}, {"b": [0], "c": [0]}],
+            id="already-emitted",
+        ),
+        pytest.param(
+            [_units("a", [6]), _units("b", [6]), _units("c", [2])],
+            [{"a": [0], "c": [0]}, {"b": [0]}],
+            id="multiple-open-bins",
+        ),
+        pytest.param(
+            [_file("a", 2, [_run((0,), 2, matched_rows=5)]), _units("b", [2])],
+            [{"a": [0], "b": [0]}],
+            id="footer-answer",
+        ),
+    ],
+)
+def test_hints_leave_existing_groups_intact(files, expected) -> None:
+    hints = PartitionHints(min_bucket_size=1, max_bucket_size=10, num_buckets=3)
+    assert _pack(files, 10, hints=hints) == expected
 
 
 def test_packer_heavy_colour_spans_multiple_bins() -> None:
