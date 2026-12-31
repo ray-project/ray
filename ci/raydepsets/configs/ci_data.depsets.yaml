@@ -60,6 +60,7 @@ depsets:
     depsets:
       - relaxed_data_ci_depset_${PYTHON_SHORT}
     requirements:
+      - python/deplocks/tests/data/requirements/gravitino_reqs.in
       - python/requirements/data/pyarrow-latest.txt
     output: python/deplocks/ci/data-pyarrow-latest-ci_depset_py${PYTHON_VERSION}.lock
     append_flags:
@@ -77,6 +78,7 @@ depsets:
     depsets:
       - relaxed_data_ci_depset_${PYTHON_SHORT}
     requirements:
+      - python/deplocks/tests/data/requirements/gravitino_reqs.in
       - python/requirements/data/pyarrow-v23.txt
     output: python/deplocks/ci/data-pyarrow-v23-ci_depset_py${PYTHON_VERSION}.lock
     append_flags:
@@ -107,6 +109,7 @@ depsets:
     depsets:
       - relaxed_data_ci_depset_${PYTHON_SHORT}
     requirements:
+      - python/deplocks/tests/data/requirements/gravitino_reqs.in
       - python/requirements/data/pyarrow-nightly.txt
     output: python/deplocks/ci/data-pyarrow-nightly-ci_depset_py${PYTHON_VERSION}.lock
     append_flags:

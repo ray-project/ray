@@ -72,6 +72,27 @@ def test_delta_read_basic(tmp_path, batch_size, write_mode):
     assert rows_same(ds.to_pandas(), expected)
 
 
+def test_read_delta_with_gravitino(tmp_path):
+    from deltalake import write_deltalake
+
+    path = tmp_path / "delta"
+    write_deltalake(str(path), pa.table({"id": [1, 2]}))
+    catalog = ray.data.GravitinoCatalog(
+        uri="https://gravitino.example.com", metalake="lakehouse"
+    )
+    with mock.patch("gravitino.GravitinoClient") as client:
+        catalog_info = client.return_value.load_catalog.return_value
+        catalog_info.provider.return_value = "lakehouse-generic"
+        tables = catalog_info.as_table_catalog.return_value
+        tables.load_table.return_value.properties.return_value = {
+            "format": "delta",
+            "external": "true",
+            "location": path.as_uri(),
+        }
+        ds = ray.data.read_delta("cat.db.tbl", catalog=catalog)
+    assert sorted(row["id"] for row in ds.take_all()) == [1, 2]
+
+
 @pytest.mark.parametrize(
     "columns, expected_columns",
     [
