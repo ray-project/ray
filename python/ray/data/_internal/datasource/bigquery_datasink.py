@@ -74,60 +74,65 @@ class BigQueryDatasink(Datasink[None]):
         blocks: Iterable[Block],
         ctx: TaskContext,
     ) -> None:
-        def _write_single_block(block: Block, project_id: str, dataset: str) -> None:
-            from google.api_core import exceptions
-            from google.cloud import bigquery
-
-            block = BlockAccessor.for_block(block).to_arrow()
-
-            client = bigquery_datasource._create_client(project_id=project_id)
-            job_config = bigquery.LoadJobConfig(autodetect=True)
-            job_config.source_format = bigquery.SourceFormat.PARQUET
-            job_config.write_disposition = bigquery.WriteDisposition.WRITE_APPEND
-
-            with tempfile.TemporaryDirectory() as temp_dir:
-                fp = os.path.join(temp_dir, f"block_{uuid.uuid4()}.parquet")
-                pq.write_table(block, fp, compression="SNAPPY")
-
-                retry_cnt = 0
-                while retry_cnt <= self.max_retry_cnt:
-                    with open(fp, "rb") as source_file:
-                        job = client.load_table_from_file(
-                            source_file, dataset, job_config=job_config
-                        )
-                    try:
-                        logger.info(job.result())
-                        break
-                    except (exceptions.Forbidden, exceptions.TooManyRequests) as e:
-                        retry_cnt += 1
-                        if retry_cnt > self.max_retry_cnt:
-                            break
-                        logger.info(
-                            "A block write encountered a rate limit exceeded error"
-                            + f" {retry_cnt} time(s). Sleeping to try again."
-                        )
-                        logging.debug(e)
-                        time.sleep(RATE_LIMIT_EXCEEDED_SLEEP_TIME)
-
-                # Raise exception if retry_cnt exceeds max_retry_cnt
-                if retry_cnt > self.max_retry_cnt:
-                    logger.info(
-                        f"Maximum ({self.max_retry_cnt}) retry count exceeded. Ray"
-                        " will attempt to retry the block write via fault tolerance."
-                    )
-                    raise RuntimeError(
-                        f"Write failed due to {retry_cnt}"
-                        " repeated API rate limit exceeded responses. Consider"
-                        " specifying the max_retry_cnt kwarg with a higher value."
-                    )
-
-        _write_single_block = cached_remote_fn(_write_single_block)
+        write_single_block = cached_remote_fn(_write_single_block)
 
         # Launch a remote task for each block within this write task
         ray.get(
             [
-                _write_single_block.remote(block, self.project_id, self.dataset)
+                write_single_block.remote(
+                    block, self.project_id, self.dataset, self.max_retry_cnt
+                )
                 for block in blocks
                 if BlockAccessor.for_block(block).num_rows() > 0
             ]
         )
+
+
+def _write_single_block(
+    block: Block, project_id: str, dataset: str, max_retry_cnt: int
+) -> None:
+    from google.api_core import exceptions
+    from google.cloud import bigquery
+
+    block = BlockAccessor.for_block(block).to_arrow()
+
+    client = bigquery_datasource._create_client(project_id=project_id)
+    job_config = bigquery.LoadJobConfig(autodetect=True)
+    job_config.source_format = bigquery.SourceFormat.PARQUET
+    job_config.write_disposition = bigquery.WriteDisposition.WRITE_APPEND
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        fp = os.path.join(temp_dir, f"block_{uuid.uuid4()}.parquet")
+        pq.write_table(block, fp, compression="SNAPPY")
+
+        retry_cnt = 0
+        while retry_cnt <= max_retry_cnt:
+            with open(fp, "rb") as source_file:
+                job = client.load_table_from_file(
+                    source_file, dataset, job_config=job_config
+                )
+            try:
+                logger.info(job.result())
+                break
+            except (exceptions.Forbidden, exceptions.TooManyRequests) as e:
+                retry_cnt += 1
+                if retry_cnt > max_retry_cnt:
+                    break
+                logger.info(
+                    "A block write encountered a rate limit exceeded error"
+                    + f" {retry_cnt} time(s). Sleeping to try again."
+                )
+                logging.debug(e)
+                time.sleep(RATE_LIMIT_EXCEEDED_SLEEP_TIME)
+
+        # Raise exception if retry_cnt exceeds max_retry_cnt
+        if retry_cnt > max_retry_cnt:
+            logger.info(
+                f"Maximum ({max_retry_cnt}) retry count exceeded. Ray"
+                " will attempt to retry the block write via fault tolerance."
+            )
+            raise RuntimeError(
+                f"Write failed due to {retry_cnt}"
+                " repeated API rate limit exceeded responses. Consider"
+                " specifying the max_retry_cnt kwarg with a higher value."
+            )
