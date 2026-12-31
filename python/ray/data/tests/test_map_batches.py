@@ -636,6 +636,41 @@ def test_map_batches_numpy_batch_mutation(
     assert_rows(source.take_all(), offset=0)
 
 
+def test_map_batches_numpy_preserves_categorical_nulls(
+    ray_start_regular_shared, tmp_path
+):
+    df = pd.DataFrame({"id": [1, 2, 3], "color": pd.Categorical(["red", None, "blue"])})
+    path = tmp_path / "colors.parquet"
+    df.to_parquet(path)
+
+    ds = ray.data.read_parquet(path)
+    expected = [
+        {"id": 1, "color": "red"},
+        {"id": 2, "color": None},
+        {"id": 3, "color": "blue"},
+    ]
+    assert (
+        sorted(
+            ds.map_batches(lambda batch: batch).take_all(), key=lambda row: row["id"]
+        )
+        == expected
+    )
+
+    [batch] = ds.iter_batches(batch_size=3, batch_format="numpy")
+    assert batch["color"].tolist() == ["red", None, "blue"]
+
+    batch = ds.take_batch(3, batch_format="numpy")
+    assert batch["color"].tolist() == ["red", None, "blue"]
+
+    copied = ds.add_column(
+        "color_copy", lambda batch: batch["color"], batch_format="numpy"
+    )
+    assert [
+        row["color_copy"]
+        for row in sorted(copied.take_all(), key=lambda row: row["id"])
+    ] == ["red", None, "blue"]
+
+
 BLOCK_BUNDLING_TEST_CASES = [
     (block_size, batch_size)
     for batch_size in range(1, 8)
