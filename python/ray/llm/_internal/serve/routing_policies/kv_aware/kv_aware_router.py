@@ -48,6 +48,12 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
     requests on the same replica. The first turn uses token-load scoring and
     KV-cache overlap. Later turns stay on that replica until the session's idle
     timeout expires or the replica becomes unavailable or ineligible.
+
+    Set ``max_prefill_tokens_per_replica`` to cap each replica's booked prefill
+    tokens that aren't cached yet. A replica at the cap takes no new requests,
+    so sessions pinned to it move to another replica. When every replica is at
+    the cap, requests wait in the handle's queue, where ``max_queued_requests``
+    and ``backpressure_config`` reject the excess (for example with a 429).
     """
 
     def initialize_state(
@@ -55,6 +61,7 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
         session_affinity_ttl_s: float = DEFAULT_SESSION_AFFINITY_TTL_S,
         kv_overlap_score_credit: Optional[float] = None,
         active_request_weight: Optional[float] = None,
+        max_prefill_tokens_per_replica: Optional[int] = None,
     ):
         """Bind to the ``KVTokenTracker`` the LLMRouter registered in this
         process. When absent (e.g. the proxy's fallback router), KV-aware
@@ -71,10 +78,23 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             active_request_weight: Cost, in KV blocks, of each request a replica
                 is serving. Defaults to 0. Overrides
                 ``DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT``.
+            max_prefill_tokens_per_replica: The most booked, uncached prefill
+                tokens a replica can hold and still take new requests. ``None``
+                (default) sets no cap.
 
-        The LLMRouter's ``KVTokenTracker`` reads these from the deployment's
-        ``request_router_kwargs``.
+        The LLMRouter's ``KVTokenTracker`` reads ``kv_overlap_score_credit`` and
+        ``active_request_weight`` from the deployment's ``request_router_kwargs``.
         """
+        if max_prefill_tokens_per_replica is not None and (
+            isinstance(max_prefill_tokens_per_replica, bool)
+            or not isinstance(max_prefill_tokens_per_replica, int)
+            or max_prefill_tokens_per_replica <= 0
+        ):
+            raise ValueError(
+                "max_prefill_tokens_per_replica must be a positive integer, got "
+                f"{max_prefill_tokens_per_replica!r}."
+            )
+        self._max_prefill_tokens_per_replica = max_prefill_tokens_per_replica
         self._kv_token_tracker = get_kv_token_tracker(self._deployment_id)
         if self._kv_token_tracker is None:
             logger.warning(
@@ -125,6 +145,24 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             if not candidate_replicas:
                 # No multiplex candidates yet (e.g. the adapter's location is
                 # still propagating). Return no ranks so the caller backs off.
+                return []
+
+        if (
+            self._max_prefill_tokens_per_replica is not None
+            and self._kv_token_tracker is not None
+        ):
+            prefill_tokens = self._kv_token_tracker.prefill_tokens_by_worker()
+            candidate_replicas = [
+                replica
+                for replica in candidate_replicas
+                if prefill_tokens.get(get_worker_id(replica.replica_id.unique_id), 0)
+                < self._max_prefill_tokens_per_replica
+            ]
+            if not candidate_replicas:
+                # Every replica is at its cap. The request waits in the handle's
+                # queue until prefill drains, and max_queued_requests bounds it.
+                if pending_request is not None:
+                    pending_request.routing_context.should_backoff = True
                 return []
 
         token_ids = (

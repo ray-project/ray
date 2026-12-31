@@ -268,6 +268,27 @@ For each chat, completions or messages request, a router replica:
 1. Selects a decode replica by decode load. By default, KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
 1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
 
+### Limit prefill load
+
+By default, the router sends every request to a prefill replica, and requests that the engine can't schedule yet wait in the engine's queue. Ray Serve doesn't see that queue, so `max_ongoing_requests` doesn't bound the wait when prompt lengths vary widely.
+
+Set `max_prefill_tokens_per_replica` in the prefill config to cap each prefill replica's booked prompt tokens that aren't in its KV cache. The router counts these tokens for every request it routes until the replica finishes prefill. A replica at the cap takes no new requests, including requests from sessions pinned to it. When every prefill replica is at the cap, requests wait in the router's queue. Set `max_queued_requests` and `backpressure_config` in the prefill config to reject requests beyond that queue, for example with a 429 and a `Retry-After` header:
+
+```yaml
+prefill_config:
+  deployment_config:
+    max_queued_requests: 32
+    backpressure_config:
+      status_code: 429
+      retry_after_s: 5
+    request_router_config:
+      request_router_class: ray.serve.llm.request_router.KVAwareRouter
+      request_router_kwargs:
+        max_prefill_tokens_per_replica: 65536
+```
+
+The router returns the rejection to the client instead of running prefill. Choose a cap from the replica's prefill throughput and the queue time you accept. For example, a replica that prefills 32,000 uncached tokens per second with a 65,536-token cap holds about 2 seconds of queued prefill. A request whose uncached prompt is larger than the cap still runs when its replica has no other booked prefill.
+
 ### Behavior and limits
 
 1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. To turn this off for a stage, set `session_affinity_ttl_s: 0` in its config's `request_router_kwargs`. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
