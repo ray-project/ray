@@ -42,6 +42,7 @@ from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
 from ray.data.datasource.datasource import Datasource, ReadTask
 from ray.util.annotations import PublicAPI
+from ray.util.debug import log_once
 
 if TYPE_CHECKING:
     import fsspec
@@ -1511,6 +1512,27 @@ def _build_batch(
     return pa.table(columns)
 
 
+def _warn_if_checkpoint_ids_repeat(
+    data_context: Optional[DataContext], num_datasets: int
+) -> None:
+    """Warn once if ``index``, which starts at 0 in each dataset, is the checkpoint's
+    ID column for a read of several datasets."""
+    config = data_context and data_context.checkpoint_config
+    if (
+        num_datasets > 1
+        and config
+        and config.id_column == "index"
+        and log_once("lerobot_checkpoint_ids_repeat")
+    ):
+        logger.warning(
+            "`index` starts at 0 in each LeRobot dataset, so it repeats across the "
+            f"{num_datasets} datasets that you read. If this run resumes from a "
+            "checkpoint with `index` as the ID column, it skips the rows whose "
+            "`index` it already processed in another dataset. To resume without "
+            "losing rows, read a single dataset."
+        )
+
+
 @PublicAPI(stability="alpha")
 class LeRobotDatasource(Datasource):
     """Ray Data ``Datasource`` for LeRobot v3 datasets."""
@@ -1905,6 +1927,7 @@ class LeRobotDatasource(Datasource):
         per_task_row_limit: Optional[int] = None,
         data_context: Optional[DataContext] = None,
     ) -> List[ReadTask]:
+        _warn_if_checkpoint_ids_repeat(data_context, len(self.distilled_metas))
         row_ranges = self._slice()
 
         # delta_timestamps gathers a temporal window per frame, clamped to the
@@ -2160,6 +2183,7 @@ class LeRobotPerDatasetDatasource(Datasource):
         # *explicit* over-request (``override_num_blocks`` > ``num_datasets``) is
         # rejected up front in ``read_lerobot`` rather than silently capped here.
         num_roots = len(self._roots)
+        _warn_if_checkpoint_ids_repeat(data_context, num_roots)
         n_tasks = max(1, min(parallelism, num_roots))
 
         tasks: List[ReadTask] = []
