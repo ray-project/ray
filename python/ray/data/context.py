@@ -849,7 +849,8 @@ class DataContext:
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
             ``ray.data.read_text()``, ``ray.data.read_json()``,
-            ``ray.data.read_audio()``, ``ray.data.read_webdataset()``,
+            ``ray.data.read_audio()``, ``ray.data.read_videos()``,
+            ``ray.data.read_webdataset()``,
             ``ray.data.read_delta()`` and ``ray.data.read_iceberg()`` route through
             the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
