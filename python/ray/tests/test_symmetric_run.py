@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -119,6 +120,34 @@ def test_symmetric_run_worker_node_behavior(monkeypatch, cleanup_ray):
                 assert "192.168.1.100:6379" in start_args
                 assert "--head" not in start_args
                 assert "--block" in start_args  # Worker nodes should block
+
+
+def test_symmetric_run_propagates_ray_start_failure(monkeypatch, cleanup_ray):
+    from ray.scripts.symmetric_run import symmetric_run
+
+    runner = CliRunner()
+    args = ["--address", "127.0.0.1:6379", "--", "echo", "test"]
+
+    with (
+        patch("ray.scripts.symmetric_run.check_ray_already_started", return_value=False),
+        _setup_mock_network_utils("127.0.0.1", "127.0.0.1"),
+        patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CalledProcessError(7, ["ray", "start"]),
+                subprocess.CompletedProcess(["ray", "stop"], 0),
+            ],
+        ) as mock_run,
+    ):
+        with patch("sys.argv", ["/bin/ray", "symmetric-run", *args]):
+            result = runner.invoke(symmetric_run, args)
+
+    assert result.exit_code == 7
+    assert "Failed to start Ray" in result.output
+    assert [call.args[0][:2] for call in mock_run.call_args_list] == [
+        ["ray", "start"],
+        ["ray", "stop"],
+    ]
 
 
 def test_symmetric_run_arg_validation(monkeypatch, cleanup_ray):
