@@ -91,14 +91,14 @@ describe("NodeRow", () => {
     // CPU Usage
     expect(screen.getByText(/15%/)).toBeVisible();
     // Memory Usage
-    expect(screen.getByText(/5\.0000B\/100\.0000B\(5\.0%\)/)).toBeVisible();
+    expect(screen.getByText(/5\.00B\/100\.00B\(5\.0%\)/)).toBeVisible();
     // Disk Usage
     expect(screen.getByText(/19\.07MB\/190\.73MB\(10\.0%\)/)).toBeVisible();
     // Object store memory
-    expect(screen.getByText(/10\.0000B\/50\.0000B\(20\.0%\)/)).toBeVisible();
+    expect(screen.getByText(/10\.00B\/50\.00B\(20\.0%\)/)).toBeVisible();
     // Network usage
-    expect(screen.getByText(/5.0000B\/s/)).toBeVisible();
-    expect(screen.getByText(/10.0000B\/s/)).toBeVisible();
+    expect(screen.getByText(/5\.00B\/s/)).toBeVisible();
+    expect(screen.getByText(/10\.00B\/s/)).toBeVisible();
   });
 
   it("Disable actions for Dead node", async () => {
@@ -127,7 +127,7 @@ describe("WorkerRow", () => {
     // CPU Usage
     expect(screen.getByText(/14%/)).toBeVisible();
     // Memory Usage
-    expect(screen.getByText(/75\.0000B\/100\.0000B\(75\.0%\)/)).toBeVisible();
+    expect(screen.getByText(/75\.00B\/100\.00B\(75\.0%\)/)).toBeVisible();
   });
 
   it("renders a link to the Actor Detail page if the worker is an actor", async () => {

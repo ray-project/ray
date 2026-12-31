@@ -1,6 +1,6 @@
 export const memoryConverter = (bytes: number) => {
   if (bytes < 1024) {
-    return `${bytes.toFixed(4)}B`;
+    return `${bytes.toFixed(2)}B`;
   }
 
   if (bytes < 1024 ** 2) {

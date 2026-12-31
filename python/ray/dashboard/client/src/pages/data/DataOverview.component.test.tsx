@@ -100,8 +100,8 @@ describe("DataOverview", () => {
     expect(screen.getByText("50 / 100")).toBeVisible();
     expect(screen.getByText("1969/12/31 16:00:00")).toBeVisible();
     expect(screen.getByText("10")).toBeVisible();
-    expect(screen.getByText("20.0000B")).toBeVisible();
-    expect(screen.getByText("30.0000B/40.0000B")).toBeVisible();
+    expect(screen.getByText("20.00B")).toBeVisible();
+    expect(screen.getByText("30.00B/40.00B")).toBeVisible();
     expect(screen.getByText("50/60")).toBeVisible();
     expect(screen.getByText("70/80")).toBeVisible();
 
@@ -120,8 +120,8 @@ describe("DataOverview", () => {
     expect(screen.getByText("1969/12/31 16:00:01")).toBeVisible();
     expect(screen.getByText("1969/12/31 16:00:02")).toBeVisible();
     expect(screen.getByText("50")).toBeVisible();
-    expect(screen.getByText("60.0000B")).toBeVisible();
-    expect(screen.getByText("70.0000B/80.0000B")).toBeVisible();
+    expect(screen.getByText("60.00B")).toBeVisible();
+    expect(screen.getByText("70.00B/80.00B")).toBeVisible();
     expect(screen.getByText("90/100")).toBeVisible();
     expect(screen.getByText("110/120")).toBeVisible();
   });

@@ -5,7 +5,7 @@ describe("memoryConverter", () => {
     {
       name: "convert to Bytes",
       input: 4,
-      expected: "4.0000B",
+      expected: "4.00B",
     },
     {
       name: "convert to KB",
