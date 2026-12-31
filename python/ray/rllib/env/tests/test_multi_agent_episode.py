@@ -1,3 +1,4 @@
+import functools
 import unittest
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -1770,6 +1771,46 @@ class TestMultiAgentEpisode(unittest.TestCase):
         )
         self.assertIn("a0", result)
         check(result["a0"], 0.7)
+
+    def test_getters_after_cut(self):
+        """Tests that the getters return all steps of an episode chunk after a cut."""
+
+        def _step(t):
+            # a0 is done at t=21.
+            agents = ["a0", "a1"] if t <= 21 else ["a1"]
+            episode.add_env_step(
+                observations=dict.fromkeys(agents, t),
+                actions=dict.fromkeys(agents, t),
+                rewards=dict.fromkeys(agents, t),
+                terminateds={"a0": t == 21, "__all__": False},
+                extra_model_outputs=dict.fromkeys(agents, {"x": t}),
+            )
+
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0, "a1": 0})
+        for t in range(1, 6):
+            _step(t)
+        episode = episode.cut(len_lookback_buffer=1)
+        for t in range(6, 21):
+            _step(t)
+
+        getters = [
+            episode.get_actions,
+            episode.get_rewards,
+            functools.partial(episode.get_extra_model_outputs, "x"),
+        ]
+        for getter in getters:
+            steps = list(range(6, 21))
+            check(getter(), {"a0": steps, "a1": steps})
+            check(getter(11), {"a0": 17, "a1": 17})
+            check(getter([10, 11]), {"a0": [16, 17], "a1": [16, 17]})
+
+        # a0 is done one env step before the end.
+        _step(21)
+        _step(22)
+        for getter in getters:
+            check(getter(-1), {"a1": 22})
+            check(getter([-2, -1]), {"a0": [21], "a1": [21, 22]})
 
     def test_other_getters(self):
         # TODO (simon): Revisit this test and the MultiAgentEpisode.episode_concat API.
