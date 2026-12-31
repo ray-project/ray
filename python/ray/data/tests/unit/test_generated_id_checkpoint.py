@@ -285,6 +285,46 @@ def test_drop_committed_rows_in_sliced_mixed_chunks():
     assert kept.combine_chunks().equals(table.take([0, 3, 5, 7, 8]))
 
 
+@pytest.mark.parametrize(
+    "masks, expected_positions",
+    [
+        pytest.param(
+            {
+                f"{PATH}#rg0": np.ones(ROW_GROUP_SIZE, dtype=bool),
+                f"{PATH}#rg1": np.array([True, False, True, False]),
+            },
+            [2, 4, 6, 9, 10],
+            id="mixed_commit_states",
+        ),
+        pytest.param(
+            {f"{PATH}#rg1": np.array([], dtype=bool)}, range(11), id="empty_mask"
+        ),
+        pytest.param(
+            {
+                f"{PATH}#rg{g}": np.ones(ROW_GROUP_SIZE, dtype=bool)
+                for g in range(NUM_ROW_GROUPS)
+            },
+            [],
+            id="all_committed",
+        ),
+    ],
+)
+def test_drop_committed_rows_with_repeated_groups_across_chunks(
+    masks, expected_positions
+):
+    # Group 1 has different dictionary codes in each chunk. Its row 1 occurs
+    # twice, so use distinct payloads to check that both copies stay in order.
+    first = _ids(PATH, [(0, [0, 1]), (1, [1, 0]), (2, [0])]).combine_chunks()
+    second = _ids(PATH, [(1, [2, 3]), (0, [2, 3]), (2, [1]), (1, [1])]).combine_chunks()
+    ids = pa.chunked_array([first, first.slice(0, 0), second])
+    table = pa.table({"generated_id": ids, "value": range(len(ids))})
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    expected = table.take(pa.array(expected_positions, type=pa.int64()))
+    assert kept.combine_chunks().equals(expected)
+
+
 def test_drop_committed_rows_in_interleaved_chunk_preserves_order():
     """Sorting by file and row group must not reorder the surviving rows."""
     other = "bucket/dir/b.parquet"
