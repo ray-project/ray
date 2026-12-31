@@ -11,9 +11,10 @@ from ray.util.annotations import PublicAPI
 class PrefixCacheAffinityRouter(_PrefixCacheAffinityRouter):
     """A request router that is aware of the KV cache.
 
-    This router optimizes request routing by considering KV cache locality,
-    directing requests with similar prefixes to the same replica to improve
-    cache hit rates.
+    This router favors replicas that have processed a similar prompt prefix
+    to improve KV cache hit rates. Requests can share prefix affinity only
+    if they have the same ``cache_salt`` or both are unsalted. A salted request
+    never matches an unsalted request, even when their prompts are identical.
 
     The internal policy is this (it may change in the future):
 

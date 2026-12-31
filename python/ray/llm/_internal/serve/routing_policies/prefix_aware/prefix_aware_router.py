@@ -1,4 +1,5 @@
 # These imports are used for metrics tracking, will remove for PR
+import hashlib
 import logging
 import random
 import time
@@ -137,6 +138,19 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         else:
             self._tree_actor = tree_actor
 
+    def _get_prompt_and_salt(
+        self, pending_request: PendingRequest
+    ) -> tuple[Any, Optional[str]]:
+        """Read the text and cache salt from the same request argument."""
+        for arg in pending_request.args:
+            for attr in ("messages", "prompt"):
+                prompt = getattr(arg, attr, None)
+                if prompt is not None:
+                    return prompt, getattr(arg, "cache_salt", None)
+        raise ValueError(
+            "No request with message or prompt attribute found in pending_request.args"
+        )
+
     def _extract_text_from_request(self, pending_request: PendingRequest) -> str:
         """Extracts the text content from a pending request for prefix matching.
 
@@ -153,22 +167,7 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         Raises:
             ValueError: If no prompt or messages attribute is found in the request
         """
-        prompt = None
-        for arg in pending_request.args:
-            valid_input_types = ["messages", "prompt"]
-            for valid_input_type in valid_input_types:
-                if hasattr(arg, valid_input_type):
-                    prompt = (
-                        arg.prompt if valid_input_type == "prompt" else arg.messages
-                    )
-                    break
-            if prompt is not None:
-                break
-        if prompt is None:
-            raise ValueError(
-                "No request with message or prompt attribute found in pending_request.args"
-            )
-
+        prompt, _ = self._get_prompt_and_salt(pending_request)
         return self._normalize_prompt_to_string(prompt)
 
     def _coerce_to_text(self, value: Any) -> str:
@@ -214,11 +213,25 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
     def _prefix_tree_key_prefix(self, pending_request: PendingRequest) -> str:
         """Returns what a request's text is prefixed with in the prefix tree.
 
-        vLLM's prefix cache doesn't share KV across LoRA adapters, so the text of a
-        multiplexed request goes under its model ID.
+        vLLM only reuses KV within the same LoRA adapter and cache salt.
         """
+        # The model id and cache salt don't change for a pending request,
+        # so cache the prefix on it instead of re-extracting and re-hashing
+        # the salt on every routing attempt.
+        cached = getattr(pending_request, "_cached_prefix_tree_key_prefix", None)
+        if cached is not None:
+            return cached
         model_id = pending_request.metadata.multiplexed_model_id
-        return f"\0{model_id}\0" if model_id else ""
+        _, cache_salt = self._get_prompt_and_salt(pending_request)
+        if isinstance(cache_salt, str) and cache_salt:
+            # A second NUL distinguishes salted keys from model-only keys.
+            # Keep the raw salt out of the shared tree.
+            digest = hashlib.sha256(cache_salt.encode()).hexdigest()
+            key_prefix = f"\0\0{digest}\0{model_id or ''}\0"
+        else:
+            key_prefix = f"\0{model_id}\0" if model_id else ""
+        setattr(pending_request, "_cached_prefix_tree_key_prefix", key_prefix)
+        return key_prefix
 
     def _send_tree_lookup(
         self,

@@ -15,7 +15,7 @@ This API is in alpha and may change before becoming stable.
 
 LLM inference can benefit significantly from cache locality optimization. When one replica processes multiple prompts that share a prefix, the engine can reuse previously computed KV-cache entries, reducing computation overhead and improving response times. This technique is known as [Automatic Prefix Caching (APC)](https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/) in vLLM.
 
-The `PrefixCacheAffinityRouter` routes requests with similar prefixes to the same replicas, maximizing KV cache hit rates.
+The `PrefixCacheAffinityRouter` favors replicas that have processed a matching prompt prefix. The request's cache salt and multiplexed model ID determine which prefixes can match.
 
 ## When to use prefix-aware routing
 
@@ -44,6 +44,12 @@ When load is balanced, the router uses a prefix tree to find replicas that have 
 ### 3. Imbalanced load fallback
 
 When load is imbalanced (queue length difference exceeds threshold), the router prioritizes load balancing over cache locality and falls back to the standard Power of Two Choices algorithm.
+
+### Cache salts
+
+If you set `cache_salt` on a request, the router considers only prefixes from requests with the same salt. Unsalted requests can reuse prefixes only from other unsalted requests.
+
+For example, two requests with identical prompts have no prefix affinity if they use different salts or if only one sets a salt. Load balancing can still send both requests to the same replica.
 
 ### Multiplexed models (LoRA adapters)
 
