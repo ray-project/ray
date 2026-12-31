@@ -3078,6 +3078,38 @@ class TestMultiAgentEpisode(unittest.TestCase):
         # observations.
         self.assertTrue(episode_2.agent_buffers["agent_1"]["actions"].empty())
 
+    def test_extra_model_outputs_missing_in_lookback(self):
+        """Tests an episode chunk, whose lookback has no extra model outputs."""
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0, "a1": 0})
+        # No extra model outputs, for example because the agents act randomly.
+        episode.add_env_step(
+            observations={"a0": 1, "a1": 1},
+            actions={"a0": 0, "a1": 0},
+            rewards={"a0": 0.0, "a1": 0.0},
+        )
+        episode = episode.cut(len_lookback_buffer=1)
+        # a0 is done one env step before the next cut.
+        episode.add_env_step(
+            observations={"a0": 2, "a1": 2},
+            actions={"a0": 1, "a1": 1},
+            rewards={"a0": 0.0, "a1": 0.0},
+            terminateds={"a0": True, "__all__": False},
+            extra_model_outputs={"a0": {"x": 10}, "a1": {"x": 11}},
+        )
+        episode.add_env_step(
+            observations={"a1": 3},
+            actions={"a1": 2},
+            rewards={"a1": 0.0},
+            extra_model_outputs={"a1": {"x": 21}},
+        )
+        check(episode.get_extra_model_outputs("x", -1), {"a1": 21})
+        check(episode.get_extra_model_outputs("x", [0, 1]), {"a0": [10], "a1": [11, 21]})
+
+        successor = episode.cut(len_lookback_buffer=1)
+        check(successor.agent_episodes["a1"].actions.data, [2])
+        check(successor.agent_episodes["a1"].extra_model_outputs["x"].data, [21])
+
     def test_slice(self):
         # Generate a simple multi-agent episode.
         episode = self._create_simple_episode(

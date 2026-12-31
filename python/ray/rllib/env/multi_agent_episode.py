@@ -2635,18 +2635,23 @@ class MultiAgentEpisode:
             )
 
         # No skip timestep -> Provide value at given index for this agent.
+        # Extra model outputs can have a shorter lookback than the observations, for
+        # example if the agent acted randomly before.
+        index = index_incl_lookback - sa_episode.observations.lookback
 
         # Special case: extra_model_outputs and key=None (return all keys as
         # a dict). Note that `inf_lookback_buffer` is NOT an infinite lookback
         # buffer, but a dict mapping keys to individual infinite lookback
         # buffers.
-        elif what == "extra_model_outputs" and extra_model_outputs_key is None:
+        if what == "extra_model_outputs" and extra_model_outputs_key is None:
             assert hanging_val is None or isinstance(hanging_val, dict)
             ret = {}
             if inf_lookback_buffer:
                 for key, sub_buffer in inf_lookback_buffer.items():
+                    if fill is None and index < -sub_buffer.lookback:
+                        continue
                     ret[key] = sub_buffer.get(
-                        indices=index_incl_lookback - sub_buffer.lookback,
+                        indices=index,
                         neg_index_as_lookback=True,
                         fill=fill,
                         _add_last_ts_value=(
@@ -2676,7 +2681,7 @@ class MultiAgentEpisode:
                 if hanging_val is not None and isinstance(hanging_val, dict):
                     hanging_val = hanging_val[extra_model_outputs_key]
             return inf_lookback_buffer.get(
-                indices=index_incl_lookback - inf_lookback_buffer.lookback,
+                indices=index,
                 neg_index_as_lookback=True,
                 fill=fill,
                 _add_last_ts_value=hanging_val,
@@ -2765,7 +2770,7 @@ class MultiAgentEpisode:
                 else:
                     ret.append(
                         inf_lookback_buffer.get(
-                            indices=i - getattr(sa_episode, what).lookback,
+                            indices=i - sa_episode.observations.lookback,
                             neg_index_as_lookback=True,
                             fill=fill,
                             _add_last_ts_value=hanging_val,
@@ -2777,7 +2782,7 @@ class MultiAgentEpisode:
         else:
             # Filter these indices out up front.
             indices = [
-                i - inf_lookback_buffer.lookback
+                i - sa_episode.observations.lookback
                 for i in indices_incl_lookback
                 if i != self.SKIP_ENV_TS_TAG
             ]
@@ -2867,9 +2872,10 @@ class MultiAgentEpisode:
                 return inf_lookback_buffer_or_dict
 
         if filter_for_skip_indices is not None:
+            # The indices count from the start of the observations' lookback buffer.
             inf_lookback_buffer_len = (
                 len(inf_lookback_buffer)
-                + inf_lookback_buffer.lookback
+                + self.agent_episodes[agent_id].observations.lookback
                 + (hanging_val is not None)
             )
             ignore_last_ts = what not in ["observations", "infos"]
