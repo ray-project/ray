@@ -959,6 +959,13 @@ class Worker:
             rdt_objects = {}
             rdt_ids = self._get_rdt_ids(serialized_objects, object_refs)
             if rdt_ids:
+                if self.current_task_function_name.endswith(".__init__"):
+                    # The receive is an actor task, so it can't run yet.
+                    raise ValueError(
+                        f"ObjectRef({rdt_ids[0]}) was created with a tensor transport, "
+                        "and an actor can't receive it until its constructor returns. "
+                        "Pass the ref to one of the actor's methods instead."
+                    )
                 rdt_objects = self.rdt_manager.get_rdt_objects(rdt_ids)
 
         # Function actor manager or the import thread may call pickle.loads

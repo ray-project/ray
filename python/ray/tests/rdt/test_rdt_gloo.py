@@ -652,19 +652,30 @@ def test_invalid_tensor_transport(ray_start_regular):
         ray.put(torch.randn((1,)), _tensor_transport="invalid")
 
 
-def test_actor_constructor_rejects_rdt_ref(ray_start_regular):
-    @ray.remote
+def test_rdt_ref_as_constructor_argument(ray_start_regular):
     class Holder:
         def __init__(self, data):
             self.data = data
 
+        def get(self):
+            return self.data
+
+    class AsyncHolder(Holder):
+        async def get(self):
+            return self.data
+
     sender = GPUTestActor.remote()
     create_collective_group([sender], backend="gloo")
-    ref = sender.echo.remote(torch.randn((1,)))
-    with pytest.raises(ValueError, match="argument to an actor constructor"):
-        Holder.remote(ref)
-    with pytest.raises(ValueError, match="argument to an actor constructor"):
-        Holder.options(num_cpus=0).remote(data=ref)
+    for cls in (Holder, AsyncHolder):
+        holder = ray.remote(cls).remote(sender.echo.remote(torch.randn((1,))))
+        with pytest.raises(
+            ray.exceptions.ActorDiedError, match="until its constructor returns"
+        ):
+            ray.get(holder.get.remote())
+
+        # A result without tensors doesn't need a transfer.
+        holder = ray.remote(cls).remote(sender.echo.remote(1))
+        assert ray.get(holder.get.remote()) == 1
 
 
 @pytest.mark.skipif(
