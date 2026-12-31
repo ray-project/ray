@@ -810,9 +810,14 @@ def _backfill_missing_fields(
             "unified schema expects a struct."
         )
 
-    # Flatten chunked arrays into a single array if necessary
     if isinstance(column, pa.ChunkedArray):
-        column = column.combine_chunks()
+        # combine_chunks() cannot build a nested extension array from zero chunks.
+        # Keep the source type so nested fields are still checked below.
+        column = (
+            column.combine_chunks()
+            if column.num_chunks
+            else pa.nulls(0, type=column_type)
+        )
 
     # Extract the current struct field names and their corresponding data
     current_fields = {
@@ -848,11 +853,14 @@ def _backfill_missing_fields(
             elif isinstance(field_type, ArrowVariableShapedTensorType) and isinstance(
                 current_array.type, get_arrow_extension_fixed_shape_tensor_types()
             ):
-                # Convert to variable-shaped if needed
                 if _is_native_tensor_type(current_array.type):
-                    current_array = ArrowVariableShapedTensorArray.from_numpy(
-                        native_tensor_array_to_numpy(current_array)
-                    )
+                    # An empty or all-null array has no tensor to infer a dtype from.
+                    if current_array.null_count == len(current_array):
+                        current_array = pa.nulls(block_length, type=field_type)
+                    else:
+                        current_array = ArrowVariableShapedTensorArray.from_numpy(
+                            native_tensor_array_to_numpy(current_array)
+                        )
                 else:
                     current_array = current_array.to_var_shaped_tensor_array(
                         ndim=field_type.ndim

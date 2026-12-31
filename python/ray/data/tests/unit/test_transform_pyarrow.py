@@ -1465,6 +1465,40 @@ def test_struct_with_additional_fields(
             assert row["extra"] == extra_values[i]
 
 
+@pytest.mark.parametrize(
+    "chunk_lengths",
+    [
+        pytest.param([2], id="all_null"),
+        pytest.param([0], id="empty_chunk"),
+        pytest.param([], id="no_chunks"),
+    ],
+)
+def test_concat_struct_with_missing_native_tensors(chunk_lengths):
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 2])
+    missing = pa.chunked_array(
+        [
+            pa.StructArray.from_arrays([pa.nulls(n, tensor_type)], names=["embedding"])
+            for n in chunk_lengths
+        ],
+        type=pa.struct([("embedding", tensor_type)]),
+    )
+    values = pa.array(
+        [list(range(6))], type=pa.fixed_shape_tensor(pa.float32(), [3, 2])
+    )
+    present = pa.StructArray.from_arrays([values], names=["embedding"])
+
+    blocks = [pa.table({"s": missing}), pa.table({"s": present})]
+    result = concat(blocks, preserve_order=True)["s"]
+
+    dtype = result.type.field("embedding").type
+    assert dtype == ArrowVariableShapedTensorType(pa.float32(), ndim=2)
+    assert dtype.ndim == 2
+    assert result[:-1].to_pylist() == [{"embedding": None}] * sum(chunk_lengths)
+    np.testing.assert_array_equal(
+        result[-1]["embedding"].as_py(), [[0, 1], [2, 3], [4, 5]]
+    )
+
+
 def test_struct_with_null_tensor_values(
     struct_with_null_tensor_values_blocks, struct_with_null_tensor_values_expected
 ):
@@ -2149,10 +2183,18 @@ def test_unify_schemas_reconciles_struct_arms_despite_null_arm():
     )
 
 
-def test_align_struct_fields_nested_non_struct_field():
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([[{"inner": 5}]], id="populated"),
+        pytest.param([], id="no_chunks"),
+    ],
+)
+def test_align_struct_fields_nested_non_struct_field(chunks):
     """A nested field that is a struct in one block and a primitive in another."""
     t1 = pa.table({"outer": pa.array([{"inner": {"y": 1}}])})
-    t2 = pa.table({"outer": pa.array([{"inner": 5}])})
+    outer = pa.chunked_array(chunks, type=pa.struct([("inner", pa.int64())]))
+    t2 = pa.table({"outer": outer})
 
     # ``unify_schemas`` now refuses this mix, so build the unsatisfiable schema by
     # hand to exercise ``_align_struct_fields`` directly. That shape is still
