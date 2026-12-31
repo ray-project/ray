@@ -881,6 +881,18 @@ def unify_ref_bundles_schema(
     return unify_schemas_with_validation(schemas_to_unify)
 
 
+def _is_missing_pivot(value: Any) -> bool:
+    """Return True if a scalar sort pivot represents a missing value
+    (``None``, ``NaN``, ``NaT``, or ``pd.NA``)."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(np.isnan(value))
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        return bool(np.isnat(value))
+    return False
+
+
 def find_insertion_index(
     key_columns: List[np.ndarray],
     pivot: Tuple[Union[Any]],
@@ -948,11 +960,11 @@ def find_insertion_index(
         # Nulls sort last in Arrow, so they accumulate at the tail of
         # column_range_view. Stripping them before searching avoids a
         # TypeError from np.searchsorted on None values — and if
-        # cur_pivot_val is also None, the answer is simply the end of
-        # the non-null region. Skip the O(n) strip when the caller has
-        # told us the column has no nulls (Arrow's null_count is O(1),
-        # so the caller can cheaply check once per column instead of us
-        # paying ``pd.isna`` per boundary).
+        # cur_pivot_val is also missing (None, NaN, NaT, or pd.NA), the
+        # answer is simply the end of the non-null region. Skip the O(n)
+        # strip when the caller has told us the column has no nulls (Arrow's
+        # null_count is O(1), so the caller can cheaply check once per column
+        # instead of us paying ``pd.isna`` per boundary).
         null_mask = null_masks[col_idx] if null_masks is not None else None
         if null_mask is not None:
             # Nulls sort last, so the mask is sorted and the non-null rows
@@ -961,7 +973,7 @@ def find_insertion_index(
             column_range_view = column_range_view[:num_non_null]
         elif has_nulls is None or has_nulls[col_idx]:
             column_range_view = column_range_view[~pd.isna(column_range_view)]
-        if cur_pivot_val is None:
+        if _is_missing_pivot(cur_pivot_val):
             return left + len(column_range_view)
 
         if descending[col_idx] is True:
