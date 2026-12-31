@@ -6,8 +6,11 @@ import pyarrow as pa
 import pytest
 
 import ray
+from ray.data._internal.tensor_extensions.arrow import ArrowVariableShapedTensorType
 from ray.data.context import DataContext
 from ray.data.dataset import Schema
+from ray.data.datasource import FileShuffleConfig
+from ray.data.datasource.partitioning import Partitioning, PathPartitionFilter
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.util import extract_values
 from ray.tests.conftest import *  # noqa
@@ -79,7 +82,7 @@ def test_to_numpy_refs(ray_start_regular_shared):
     )
 
 
-def test_numpy_roundtrip(ray_start_regular_shared, tmp_path):
+def test_numpy_roundtrip(ray_start_regular_shared, tmp_path, datasource_v2):
     tensor_type = DataContext.get_current().arrow_fixed_shape_tensor_format.to_type()
 
     ds = ray.data.range_tensor(10, override_num_blocks=2)
@@ -92,7 +95,7 @@ def test_numpy_roundtrip(ray_start_regular_shared, tmp_path):
     ]
 
 
-def test_numpy_read_x(ray_start_regular_shared, tmp_path):
+def test_numpy_read_x(ray_start_regular_shared, tmp_path, datasource_v2):
     tensor_type = DataContext.get_current().arrow_fixed_shape_tensor_format.to_type()
 
     path = os.path.join(tmp_path, "test_np_dir")
@@ -117,18 +120,20 @@ def test_numpy_write(ray_start_regular_shared, tmp_path):
     assert actual_array == np.array((0,))
 
 
-def test_read_numpy_pickle_blocked_by_default(ray_start_regular_shared, tmp_path):
+def test_read_numpy_pickle_blocked_by_default(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
     """Object-dtype .npy files must not be loaded by default (GHSA-3pfc-79r8-p8r7)."""
     arr = np.array(["hello", "world"], dtype=object)
     path = os.path.join(tmp_path, "object.npy")
     np.save(path, arr, allow_pickle=True)
 
-    ds = ray.data.read_numpy(path)
+    # V1 raises when it reads the file, V2 when it plans the read.
     with pytest.raises(ValueError, match="allow_pickle"):
-        ds.take_all()
+        ray.data.read_numpy(path).take_all()
 
 
-def test_read_numpy_pickle_opt_in(ray_start_regular_shared, tmp_path):
+def test_read_numpy_pickle_opt_in(ray_start_regular_shared, tmp_path, datasource_v2):
     """Callers can explicitly opt in to pickle loading."""
     arr = np.array(["hello", "world"], dtype=object)
     path = os.path.join(tmp_path, "object.npy")
@@ -137,6 +142,45 @@ def test_read_numpy_pickle_opt_in(ray_start_regular_shared, tmp_path):
     ds = ray.data.read_numpy(path, allow_pickle=True)
     rows = ds.take_all()
     assert sorted(r["data"] for r in rows) == ["hello", "world"]
+
+
+def test_read_numpy_options(ray_start_regular_shared, tmp_path, datasource_v2):
+    for k in (1, 2):
+        directory = tmp_path / f"k={k}"
+        directory.mkdir()
+        np.save(directory / "a.npy", np.arange(4).reshape(2, 2) + 10 * k)
+    missing = str(tmp_path / "missing.npy")
+
+    ds = ray.data.read_numpy(
+        [str(tmp_path), missing],
+        include_paths=True,
+        ignore_missing_paths=True,
+        partitioning=Partitioning("hive"),
+        partition_filter=PathPartitionFilter.of(
+            lambda partitions: partitions["k"] == "2", style="hive"
+        ),
+        shuffle=FileShuffleConfig(seed=0),
+    )
+
+    path = str(tmp_path / "k=2" / "a.npy")
+    rows = [(r["data"].tolist(), r["k"], r["path"]) for r in ds.take_all()]
+    assert rows == [([20, 21], "2", path), ([22, 23], "2", path)]
+    assert ds.count() == 2
+    assert ds.limit(1).count() == 1
+    assert ds.select_columns(["path"]).take_all() == [{"path": path}] * 2
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_numpy_v2_different_row_shapes(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    np.save(tmp_path / "a.npy", np.zeros((2, 3)))
+    np.save(tmp_path / "b.npy", np.ones((1, 4)))
+
+    ds = ray.data.read_numpy(str(tmp_path)).materialize()
+
+    assert ds.schema().types == [ArrowVariableShapedTensorType(pa.float64(), 1)]
+    assert sorted(len(row["data"]) for row in ds.take_all()) == [3, 3, 4]
 
 
 if __name__ == "__main__":
