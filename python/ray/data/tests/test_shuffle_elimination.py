@@ -57,6 +57,7 @@ from ray.tests.conftest import *  # noqa: F401, F403
 
 NUM_PARTITIONS = 4
 NUM_ROWS = 120
+REPARTITION_PARTITIONS = 8
 # Reads both sides, so PredicatePushdown can't push it below the join.
 TWO_SIDED_PREDICATE = (col("lval") + col("rval")) > 100
 
@@ -142,6 +143,11 @@ def _skips_aggregate_shuffle(ds: Dataset) -> bool:
     return any("mode=complete" in op.name for op in _physical_dag(ds).post_order_iter())
 
 
+def _num_shuffle_reducers(ds: Dataset) -> int:
+    """Shuffle reduces in the executed plan, counting each group-by's one."""
+    return sum("Reduce(" in op.name for op in _physical_dag(ds).post_order_iter())
+
+
 def _sum_every_column(
     ds: Dataset, keys: List[str], num_partitions: Optional[int] = None
 ) -> Dataset:
@@ -176,6 +182,12 @@ def _expected_partitioning(
     if shuffle_strategy != ShuffleStrategy.SHUFFLE_V2 or columns is None:
         return None
     return HashPartitioning(columns, num_partitions)
+
+
+@pytest.fixture
+def shuffle_v2_only(configure_shuffle_method):
+    if configure_shuffle_method != ShuffleStrategy.SHUFFLE_V2:
+        pytest.skip("Keyed repartition declares its partitioning on SHUFFLE_V2 only.")
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +263,95 @@ def test_aggregate_output_partitioning(
         DataContext.get_current().default_hash_shuffle_parallelism,
     )
     assert _planned_dag(ds).output_partitioning == expected
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_repartition_output_partitioning(
+    ray_start_regular_shared_2_cpus, shuffle_v2_only, sort: bool
+):
+    keyed = _left().repartition(REPARTITION_PARTITIONS, keys=["grp"], sort=sort)
+    assert _planned_dag(keyed).output_partitioning == HashPartitioning(
+        ("grp",), REPARTITION_PARTITIONS
+    )
+
+    # Slices rows by position, so nothing is hash-partitioned.
+    sliced = _left().repartition(REPARTITION_PARTITIONS, shuffle=True)
+    assert _planned_dag(sliced).output_partitioning is None
+
+
+@pytest.mark.parametrize(
+    "transform,transform_pd",
+    [
+        pytest.param(
+            lambda ds: ds.with_column("x", col("lval") + 1),
+            lambda df: df.assign(x=df["lval"] + 1),
+            id="project",
+        ),
+        # A UDF filter isn't pushed below the repartition.
+        pytest.param(
+            lambda ds: ds.filter(lambda row: row["lval"] > 20),
+            lambda df: df.query("lval > 20"),
+            id="udf_filter",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "group_keys,num_partitions,skips_shuffle",
+    [
+        pytest.param(["grp"], None, True, id="same_keys"),
+        pytest.param(["grp", "id"], None, True, id="superset_of_keys"),
+        pytest.param(["grp"], REPARTITION_PARTITIONS, True, id="same_num_partitions"),
+        pytest.param(["id"], None, False, id="other_keys"),
+        pytest.param(
+            ["grp"], REPARTITION_PARTITIONS + 1, False, id="different_num_partitions"
+        ),
+    ],
+)
+@pytest.mark.parametrize("sort", [False, True])
+def test_repartition_then_aggregate_shuffle_elimination(
+    ray_start_regular_shared_2_cpus,
+    shuffle_v2_only,
+    sort: bool,
+    group_keys: List[str],
+    num_partitions: Optional[int],
+    skips_shuffle: bool,
+    transform: Callable[[Dataset], Dataset],
+    transform_pd: Callable[[pd.DataFrame], pd.DataFrame],
+):
+    """A keyed repartition's output feeds a compatible group-by through
+    key-preserving maps without a second shuffle."""
+    repartitioned = _left().repartition(REPARTITION_PARTITIONS, keys=["grp"], sort=sort)
+    ds = _sum_every_column(transform(repartitioned), group_keys, num_partitions)
+
+    assert _skips_aggregate_shuffle(ds) == skips_shuffle
+    assert _num_shuffle_reducers(ds) == (1 if skips_shuffle else 2)
+
+    expected = _expected_sums(transform_pd(pd.DataFrame(_left_columns())), group_keys)
+    _assert_same_rows(ds, expected, group_keys)
+
+
+def test_groupby_without_num_partitions_uses_repartition_count(
+    ray_start_regular_shared_2_cpus, shuffle_v2_only
+):
+    repartitioned = _left().repartition(NUM_PARTITIONS, keys=["grp"])
+    ds = repartitioned.with_column("x", col("lval") + 1).groupby("grp").sum("x")
+
+    assert DataContext.get_current().default_hash_shuffle_parallelism != NUM_PARTITIONS
+    assert _num_shuffle_reducers(ds) == 1
+
+
+def test_repartition_adjacent_aggregate_uses_one_shuffle(
+    ray_start_regular_shared_2_cpus, shuffle_v2_only
+):
+    """CombineShuffles handles this adjacent pair before physical planning."""
+    ds = _sum_every_column(
+        _left().repartition(REPARTITION_PARTITIONS, keys=["grp"]), ["grp"]
+    )
+
+    assert _num_shuffle_reducers(ds) == 1
+    _assert_same_rows(
+        ds, _expected_sums(pd.DataFrame(_left_columns()), ["grp"]), ["grp"]
+    )
 
 
 @pytest.mark.parametrize(

@@ -456,6 +456,9 @@ def _plan_hash_shuffle_repartition_v2(
             f"{prefix}HashShuffleReduce(keys={tuple(key_list)}, "
             f"partitions={target_num_partitions})"
         ),
+        output_partitioning=HashPartitioning(
+            columns=tuple(key_list), num_partitions=target_num_partitions
+        ),
     )
     return reduce_op
 
