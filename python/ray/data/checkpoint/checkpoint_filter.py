@@ -28,7 +28,7 @@ from ray.data.checkpoint.generated_id import (
     _checkpoint_from_compacted,
     _compact_file_ids,
 )
-from ray.data.checkpoint.util import build_pending_checkpoint_trie
+from ray.data.checkpoint.util import PrefixTrie
 from ray.data.context import DataContext
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.types import ObjectRef
@@ -70,19 +70,15 @@ def _clean_pending_checkpoints_task(
     data_file_dir_unwrapped: str,
     data_file_filesystem: pyarrow.fs.FileSystem,
 ) -> int:
-    """Delete data files that have matching pending checkpoint files, then
-    delete the pending checkpoints.
+    """Delete uncommitted data files for pending checkpoints, then delete
+    the pending checkpoints.
+
+    Pending checkpoints that already have a matching committed checkpoint
+    (from a crash during a non-atomic cloud move) are treated as committed:
+    their data files are preserved and only the stale pending file is removed.
 
     This runs as a remote task to avoid blocking the driver during potentially
     slow filesystem operations (especially on cloud storage like S3).
-
-    Algorithm:
-    1. List all files in checkpoint dir, find those ending with .pending.parquet
-    2. Build a PrefixTrie from their basenames (strip .pending.parquet)
-    3. List all data files in data_file_dir (recursively for partitions)
-    4. For each data file, if trie.has_prefix_of(basename) -> delete it
-    5. Delete all the pending checkpoint files
-    6. Return count of pending checkpoints cleaned
 
     Args:
         checkpoint_path_unwrapped: The unwrapped checkpoint path.
@@ -96,51 +92,111 @@ def _clean_pending_checkpoints_task(
         Number of pending checkpoints cleaned.
     """
 
-    def _clean() -> int:
-        # 1. List all files in checkpoint dir, find pending ones
+    def _clean() -> Tuple[Optional[str], int]:
         ckpt_files = checkpoint_filesystem.get_file_info(
             FileSelector(
                 checkpoint_path_unwrapped, recursive=False, allow_not_found=True
             )
         )
-        pending_suffix = f"{PENDING_CHECKPOINT_SUFFIX}.parquet"
-        pending_file_paths = [
-            f
-            for f in ckpt_files
-            if f.type == FileType.File and f.path.endswith(pending_suffix)
-        ]
-
-        if not pending_file_paths:
-            return 0
-
-        # 2. Build prefix trie from pending checkpoint basenames
-        trie = build_pending_checkpoint_trie(pending_file_paths, pending_suffix)
-
-        # 3. List all data files (recursively for partitions)
-        data_files = data_file_filesystem.get_file_info(
-            FileSelector(data_file_dir_unwrapped, recursive=True, allow_not_found=True)
-        )
-
-        # 4. Delete data files matching a pending checkpoint prefix
-        for f in data_files:
-            if f.type != FileType.File:
+        committed_suffix = ".parquet"
+        pending_suffix = f"{PENDING_CHECKPOINT_SUFFIX}{committed_suffix}"
+        pending_entries: List[Tuple[str, str]] = []
+        committed_stems = set()
+        for f in ckpt_files:
+            if f.type != FileType.File or not f.path.endswith(committed_suffix):
                 continue
             basename = posixpath.basename(f.path)
-            if trie.has_prefix_of(basename):
-                data_file_filesystem.delete_file(f.path)
+            if basename.endswith(pending_suffix):
+                pending_entries.append((basename[: -len(pending_suffix)], f.path))
+            else:
+                committed_stems.add(basename[: -len(committed_suffix)])
 
-        # 5. Delete all pending checkpoint files
-        for f in pending_file_paths:
-            checkpoint_filesystem.delete_file(f.path)
+        if not pending_entries:
+            return None, 0
 
-        return len(pending_file_paths)
+        if any(stem.endswith(PENDING_CHECKPOINT_SUFFIX) for stem, _ in pending_entries):
+            return (
+                "Cannot safely clean pending checkpoints because checkpoint "
+                f"directory {checkpoint_path_unwrapped!r} contains a "
+                f"{PENDING_CHECKPOINT_SUFFIX}-suffixed checkpoint stem",
+                0,
+            )
 
-    return call_with_retry(
+        uncommitted_stems = {
+            stem for stem, _ in pending_entries if stem not in committed_stems
+        }
+
+        files_to_delete: List[str] = []
+        ambiguous_files: List[str] = []
+        if uncommitted_stems:
+            if "" in uncommitted_stems or "" in committed_stems:
+                return (
+                    "Cannot safely clean pending checkpoints because checkpoint "
+                    f"directory {checkpoint_path_unwrapped!r} contains an "
+                    "empty-stem checkpoint file",
+                    0,
+                )
+
+            uncommitted_trie = PrefixTrie()
+            for stem in uncommitted_stems:
+                uncommitted_trie.insert(stem)
+            committed_trie = None
+
+            data_files = data_file_filesystem.get_file_info(
+                FileSelector(
+                    data_file_dir_unwrapped, recursive=True, allow_not_found=True
+                )
+            )
+
+            for f in data_files:
+                if f.type != FileType.File:
+                    continue
+                basename = posixpath.basename(f.path)
+                if not uncommitted_trie.has_prefix_of(basename):
+                    continue
+                if committed_trie is None:
+                    committed_trie = PrefixTrie()
+                    for stem in committed_stems:
+                        committed_trie.insert(stem)
+                if not committed_trie.has_prefix_of(basename):
+                    files_to_delete.append(f.path)
+                else:
+                    uncommitted_boundary = uncommitted_trie.has_prefix_of(
+                        basename, delimiters=".-_"
+                    )
+                    committed_boundary = committed_trie.has_prefix_of(
+                        basename, delimiters=".-_"
+                    )
+                    if uncommitted_boundary == committed_boundary:
+                        ambiguous_files.append(f.path)
+                    elif uncommitted_boundary:
+                        files_to_delete.append(f.path)
+
+        if ambiguous_files:
+            return (
+                "Cannot safely clean pending checkpoints because output file(s) "
+                "match both committed and uncommitted checkpoint prefixes: "
+                f"{ambiguous_files}",
+                0,
+            )
+
+        for path in files_to_delete:
+            data_file_filesystem.delete_file(path)
+
+        for _, path in pending_entries:
+            checkpoint_filesystem.delete_file(path)
+
+        return None, len(pending_entries)
+
+    error_msg, cleaned_count = call_with_retry(
         _clean,
         description="clean pending checkpoints",
         max_attempts=CHECKPOINT_RECOVERY_MAX_ATTEMPTS,
         max_backoff_s=CHECKPOINT_RECOVERY_MAX_BACKOFF_S,
     )
+    if error_msg is not None:
+        raise RuntimeError(error_msg)
+    return cleaned_count
 
 
 @ray.remote(num_returns=2)
@@ -377,8 +433,10 @@ class CheckpointManager(abc.ABC):
     ) -> None:
         """Clean up pending checkpoints from incomplete 2-phase commits.
 
-        Finds pending checkpoint files, builds a prefix trie from their basenames,
-        deletes matching data files, then deletes the pending checkpoints.
+        Preserves data files belonging to committed checkpoints (including when
+        a stale pending file remains after a non-atomic move), deletes data
+        files for uncommitted pending checkpoints, then deletes the pending
+        checkpoint files.
 
         Runs as a Ray task to avoid blocking the driver during potentially
         slow filesystem operations (especially on cloud storage like S3).

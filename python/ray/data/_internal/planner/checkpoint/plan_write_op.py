@@ -16,6 +16,7 @@ from ray.data._internal.planner.plan_write_op import (
 )
 from ray.data.block import Block, BlockAccessor
 from ray.data.checkpoint.checkpoint_writer import (
+    PENDING_CHECKPOINT_SUFFIX,
     CheckpointWriter,
     PendingCheckpoint,
 )
@@ -192,6 +193,12 @@ def _generate_base_filename(
     # partitioning, max_rows_per_file, etc.). Use prefix matching to handle
     # cases like "{filename}-{i}.parquet".
     base, _ = _split_base_and_ext(filename)
+    if not base or base.endswith(PENDING_CHECKPOINT_SUFFIX):
+        raise ValueError(
+            f"FilenameProvider returned filename {filename!r} with invalid "
+            f"checkpoint base stem {base!r}, which cannot be tracked safely "
+            "by checkpoint recovery."
+        )
     return base
 
 
