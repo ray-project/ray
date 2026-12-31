@@ -4,7 +4,7 @@ import queue
 import threading
 import weakref
 from queue import Queue
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import ray
 from ray.rllib.algorithms.impala.impala import LEARNER_RESULTS_CURR_ENTROPY_COEFF_KEY
@@ -22,7 +22,6 @@ from ray.rllib.utils.metrics import (
     ALL_MODULES,
     NUM_ENV_STEPS_SAMPLED_LIFETIME,
 )
-from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 from ray.rllib.utils.metrics.ray_metrics import (
     DEFAULT_HISTOGRAM_BOUNDARIES_SHORT_EVENTS,
     TimerAndPrometheusLogger,
@@ -51,6 +50,27 @@ BATCHES_PER_AGGREGATION = 10
 
 # Stop sentinel for the `_LearnerThread`
 _STOP_SENTINEL = object()
+
+
+def _put_or_raise(
+    queue_: "queue.Queue[Any]",
+    item: Any,
+    check_error: Callable[[], None],
+    timeout: float = 0.1,
+) -> None:
+    """Puts `item` into `queue_`, calling `check_error()` while the queue is full.
+
+    `check_error()` raises if a worker thread has failed, so a producer blocked on
+    a full queue (whose consumer died) surfaces that error instead of waiting
+    forever.
+    """
+    while True:
+        check_error()
+        try:
+            queue_.put(item, timeout=timeout)
+            return
+        except queue.Full:
+            continue
 
 
 class IMPALALearner(Learner):
@@ -110,6 +130,11 @@ class IMPALALearner(Learner):
 
         # APPO/IMPALA require RLock for thread safety around metrics.
         self.metrics._threading_lock = threading.RLock()
+
+        # Set by the worker threads (`_LearnerThread`, `_GPULoaderThread`s) if they
+        # die with an exception, so `update()` can re-raise it in the main thread
+        # instead of blocking forever. The first error wins.
+        self._worker_thread_error: Optional[BaseException] = None
 
         # Aggregation signaling (replaces condition-variable contention) ---
         self._agg_event = threading.Event()
@@ -173,8 +198,7 @@ class IMPALALearner(Learner):
                 _GPULoaderThread(
                     in_queue=self._gpu_loader_in_queue,
                     out_queue=self._learner_thread_in_queue,
-                    device=self._device,
-                    metrics_logger=self.metrics,
+                    learner=self,
                 )
                 for _ in range(self.config.num_gpu_loader_threads)
             ]
@@ -229,6 +253,9 @@ class IMPALALearner(Learner):
             If `return_state` is True and a Learner state is available, the returned
             dict also contains the `_rl_module_state_after_update` key.
         """
+        # Fail fast if a worker thread has died since the last call.
+        self._raise_if_worker_thread_failed()
+
         # Set the update kwargs passed in the main thread for use in the learner thread.
         self._update_kwargs = kwargs
 
@@ -250,8 +277,13 @@ class IMPALALearner(Learner):
 
         # Enqeue the batch (bounded backpressure).
         if self.config.num_gpus_per_learner > 0:
-            # Pass timesteps alongside batch (no globals).
-            self._gpu_loader_in_queue.put((batch, timesteps))
+            # Pass timesteps alongside batch (no globals). Raises if a loader or
+            # the learner thread has died instead of blocking on the full queue.
+            _put_or_raise(
+                self._gpu_loader_in_queue,
+                (batch, timesteps),
+                self._raise_if_worker_thread_failed,
+            )
             # Only occasionally log loader queue size.
             if (self._submitted_updates & 0xFF) == 0:
                 self.metrics.log_value(
@@ -263,8 +295,10 @@ class IMPALALearner(Learner):
                 # RingBuffer.
         else:
             # No GPU loader: directly enqueue to learner queue.
-            _LearnerThread.enqueue(
-                self._learner_thread_in_queue, (batch, timesteps), self.metrics
+            _put_or_raise(
+                self._learner_thread_in_queue,
+                (batch, timesteps),
+                self._raise_if_worker_thread_failed,
             )
 
         # Return the module state, if requested and available.
@@ -286,6 +320,9 @@ class IMPALALearner(Learner):
 
         # Result submission: wait until learner finished BATCHES_PER_AGGREGATION updates (blocking).
         self._agg_event.wait()
+        # The learner thread also sets the event when it dies with an error (which
+        # would otherwise leave us blocked here forever).
+        self._raise_if_worker_thread_failed()
         # Reset the aggregation event to keep the `_LearnerThread` running.
         self._agg_event.clear()
 
@@ -321,6 +358,24 @@ class IMPALALearner(Learner):
         super().remove_module(module_id)
         self.entropy_coeff_schedulers_per_module.pop(module_id)
 
+    def _raise_if_worker_thread_failed(self) -> None:
+        """Re-raises the error a background worker thread died with, if any."""
+        error = self._worker_thread_error
+        if error is not None:
+            raise error
+
+    def _record_worker_thread_error(self, error: BaseException) -> None:
+        """Records a worker thread's error and wakes the main thread.
+
+        Called from `_LearnerThread` and `_GPULoaderThread` when their step raises.
+        The first error wins. Setting `_agg_event` wakes a main thread blocked in
+        `update()`; the remaining waits in `update()` poll
+        `_raise_if_worker_thread_failed()`.
+        """
+        if self._worker_thread_error is None:
+            self._worker_thread_error = error
+        self._agg_event.set()
+
     @override(Learner)
     def shutdown(self) -> None:
         # Stop the learner thread deterministically: setting the stop event
@@ -350,23 +405,23 @@ class _GPULoaderThread(threading.Thread):
         *,
         in_queue: "Queue[tuple[TrainingData, Dict[str, Any]]]",
         out_queue: "Queue[tuple[Any, Dict[str, Any]]]",
-        device: "torch.device",
-        metrics_logger: MetricsLogger,
+        learner: IMPALALearner,
     ):
         super().__init__(name="_GPULoaderThread")
         self.daemon = True
 
         self._in_queue = in_queue
         self._out_queue = out_queue
-        self._device = device
-        self.metrics = metrics_logger
+        self._learner = learner
+        self._device = learner._device
+        self.metrics = learner.metrics
 
         # Use a single CUDA stream for each loader thread.
         self._use_cuda_stream = (
             torch is not None
             and hasattr(torch, "cuda")
-            and device is not None
-            and getattr(device, "type", None) == "cuda"
+            and self._device is not None
+            and getattr(self._device, "type", None) == "cuda"
         )
         self._stream = (
             torch.cuda.Stream(device=self._device) if self._use_cuda_stream else None
@@ -423,11 +478,16 @@ class _GPULoaderThread(threading.Thread):
             raise
 
     def run(self) -> None:
-        while True:
-            with TimerAndPrometheusLogger(
-                self._metrics_impala_gpu_loader_thread_step_time
-            ):
-                self._step()
+        try:
+            while True:
+                with TimerAndPrometheusLogger(
+                    self._metrics_impala_gpu_loader_thread_step_time
+                ):
+                    self._step()
+        except Exception as e:
+            # Surface the error in the main thread instead of dying silently.
+            self._learner._record_worker_thread_error(e)
+            raise
 
     def _step(self) -> None:
         self._metrics_impala_gpu_loader_thread_in_qsize_beginning_of_step.set(
@@ -452,8 +512,11 @@ class _GPULoaderThread(threading.Thread):
                 ma_batch_on_gpu = self._to_device_safe(ma_batch_on_cpu)
 
         # Enqueue to Learner thread’s in-queue (GPU-resident batch and global timesteps).
-        _LearnerThread.enqueue(
-            self._out_queue, (ma_batch_on_gpu, timesteps), self.metrics
+        # Raises if the learner thread (the consumer) has died.
+        _put_or_raise(
+            self._out_queue,
+            (ma_batch_on_gpu, timesteps),
+            self._learner._raise_if_worker_thread_failed,
         )
 
 
@@ -529,10 +592,16 @@ class _LearnerThread(threading.Thread):
             )
 
     def run(self) -> None:
-        while True:
-            # Returns always `True` until stop-signal/sentinel is sent.
-            if not self.step():
-                break
+        try:
+            while True:
+                # Returns always `True` until stop-signal/sentinel is sent.
+                if not self.step():
+                    break
+        except Exception as e:
+            # Surface the error in the main thread instead of dying silently and
+            # leaving `update()` blocked forever.
+            self.learner._record_worker_thread_error(e)
+            raise
 
     def step(self) -> bool:
         # Get a batch and wait, if the input queue is empty (blocking; no polling).
@@ -637,12 +706,3 @@ class _LearnerThread(threading.Thread):
 
         # Keep running (see `run` method).
         return True
-
-    @staticmethod
-    def enqueue(
-        learner_queue: "queue.Queue[tuple[Any, Dict[str, Any]]]",
-        batch_with_ts,
-        metrics: MetricsLogger,
-    ):
-        # Put the batch into the queue (blocking if thread is updating).
-        learner_queue.put(batch_with_ts, block=True)
