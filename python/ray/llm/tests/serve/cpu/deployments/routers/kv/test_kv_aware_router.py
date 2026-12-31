@@ -328,6 +328,48 @@ async def test_choose_replicas_routes_to_selected_worker():
 
 
 @pytest.mark.asyncio
+async def test_worker_index_tracks_membership_and_preserves_inflight_pick():
+    router = KVAwareRouter(
+        deployment_id=DeploymentID(name="d", app_name="app"),
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+    )
+    router.initialize_state()
+    r1, r2 = FakeRunningReplica("r1"), FakeRunningReplica("r2")
+    router.update_replicas([r1, r2])
+    router._kv_token_tracker = _KVTokenTrackerStub(get_worker_id("r1"))
+    pending = PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: [10]},
+        metadata=RequestMetadata(request_id="req", internal_request_id="int"),
+    )
+
+    async def replace_during_pick(request_id, tokens, allowed, *args, **kwargs):
+        assert allowed == [get_worker_id("r1"), get_worker_id("r2")]
+        router.on_replica_actor_died(r1.replica_id)
+        return {"worker_id": get_worker_id("r1")}
+
+    router._kv_token_tracker.select_worker = replace_during_pick
+    assert await router.choose_replicas(router._replicas_list, pending) == [[r1]]
+
+    select = _SelectWorkerStub(get_worker_id("r2"))
+    router._kv_token_tracker.select_worker = select
+    assert await router.choose_replicas(router._replicas_list, pending) == [[r2]]
+    assert select.allowed == [get_worker_id("r2")]
+
+    replacement = FakeRunningReplica("r2")
+    router.update_replicas([r1, replacement])
+    with mock.patch.object(
+        router, "_index_workers", wraps=router._index_workers
+    ) as index:
+        picked = await router.choose_replicas(router._replicas_list, pending)
+        assert picked[0][0] is replacement
+        index.assert_not_called()
+        assert await router.choose_replicas([replacement], pending) == [[replacement]]
+        assert select.allowed == [get_worker_id("r2")]
+
+
+@pytest.mark.asyncio
 async def test_cold_adapter_backs_off_then_routes():
     """A LoRA request that momentarily has no multiplex candidates is still routed
     after backing off, and follows the adapter once a replica advertises it."""

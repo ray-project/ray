@@ -1,6 +1,6 @@
 import logging
 import random
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
@@ -11,6 +11,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
     get_kv_token_tracker,
     get_worker_id,
 )
+from ray.serve._private.common import ReplicaID
 from ray.serve._private.constants import SERVE_LOGGER_NAME
 from ray.serve._private.request_router.common import PendingRequest
 from ray.serve._private.request_router.replica_wrapper import RunningReplica
@@ -83,6 +84,20 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
                 self._deployment_id,
             )
 
+    _worker_id_to_replica: Optional[Dict[int, RunningReplica]] = None
+
+    @staticmethod
+    def _index_workers(replicas: List[RunningReplica]) -> Dict[int, RunningReplica]:
+        return {get_worker_id(r.replica_id.unique_id): r for r in replicas}
+
+    def update_replicas(self, replicas: List[RunningReplica]) -> None:
+        super().update_replicas(replicas)
+        self._worker_id_to_replica = self._index_workers(self._replicas_list)
+
+    def on_replica_actor_died(self, replica_id: ReplicaID) -> None:
+        super().on_replica_actor_died(replica_id)
+        self._worker_id_to_replica = self._index_workers(self._replicas_list)
+
     async def choose_replicas(
         self,
         candidate_replicas: List[RunningReplica],
@@ -140,10 +155,14 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
         # Every candidate is scored in one pick. If Serve asks for another pick
         # because this one can't take the request, it should wait first.
         pending_request.routing_context.should_backoff = True
-        worker_id_to_replica = {
-            get_worker_id(replica.replica_id.unique_id): replica
-            for replica in candidate_replicas
-        }
+        # Keep this selection's snapshot across the await. Membership changes
+        # replace the index, and LoRA or caller-supplied subsets get their own.
+        worker_id_to_replica = self._worker_id_to_replica
+        if (
+            worker_id_to_replica is None
+            or candidate_replicas is not self._replicas_list
+        ):
+            worker_id_to_replica = self._index_workers(candidate_replicas)
         selection = await self._kv_token_tracker.select_worker(
             pending_request.metadata.request_id,
             token_ids,
