@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 from typing import Optional
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -89,6 +90,89 @@ class TestWaitForHapAvailability:
 
         with pytest.raises(RuntimeError, match="crashed during startup"):
             asyncio.run(api._wait_for_hap_availability(proc, timeout_s=1))
+
+
+class TestStartAndWaitForHaproxy:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "error"])
+    async def test_failed_readiness_reaps_child(self, api, monkeypatch, cancel):
+        # Exercise real subprocess and log-file handling without requiring HAProxy.
+        exec_process = asyncio.create_subprocess_exec
+
+        async def spawn(*args, **kwargs):
+            return await exec_process(
+                sys.executable, "-c", "import time; time.sleep(60)", **kwargs
+            )
+
+        started = asyncio.get_running_loop().create_future()
+
+        async def wait_for_readiness(proc, timeout_s):
+            started.set_result(proc)
+            if cancel:
+                await asyncio.Future()
+            raise RuntimeError("readiness failed")
+
+        monkeypatch.setattr(
+            "ray.serve._private.haproxy.get_haproxy_binary", lambda: "haproxy"
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(api, "_wait_for_hap_availability", wait_for_readiness)
+        task = asyncio.create_task(api._start_and_wait_for_haproxy())
+        proc = await asyncio.wait_for(started, timeout=5)
+        try:
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(RuntimeError, match="readiness failed"):
+                    await task
+
+            assert proc.returncode not in (None, 0)
+            assert list(api._retired_logs) == [(proc._stdout_path, proc._stderr_path)]
+        finally:
+            # Don't leak the test child if the regression comes back.
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+    async def test_exit_race_and_cancellation_during_reap(
+        self, api, monkeypatch, failure
+    ):
+        proc = Mock(returncode=None)
+        proc.kill.side_effect = ProcessLookupError
+        waiting = asyncio.Event()
+        exited = asyncio.Event()
+
+        async def wait():
+            waiting.set()
+            await exited.wait()
+            proc.returncode = 1
+            return proc.returncode
+
+        proc.wait = wait
+        monkeypatch.setattr(
+            "ray.serve._private.haproxy.get_haproxy_binary", lambda: "haproxy"
+        )
+        monkeypatch.setattr(
+            asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)
+        )
+        monkeypatch.setattr(
+            api, "_wait_for_hap_availability", AsyncMock(side_effect=failure)
+        )
+        task = asyncio.create_task(api._start_and_wait_for_haproxy())
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not api._retired_logs
+        exited.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        proc.kill.assert_called_once_with()
+        assert proc.returncode == 1
+        assert list(api._retired_logs) == [(proc._stdout_path, proc._stderr_path)]
 
 
 class TestGetRunningPid:
