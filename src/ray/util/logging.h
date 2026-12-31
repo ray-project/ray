@@ -427,6 +427,20 @@ class RayLog {
     struct sigaction installed;
   };
   static std::vector<SavedSignalAction> saved_signal_actions_;
+  /// The dispositions recorded by the last call to
+  /// absl::InstallFailureSignalHandler, i.e. what absl's own (never cleared) table
+  /// of previous actions chains to. Not cleared on uninstall.
+  static std::vector<SavedSignalAction> absl_signal_actions_;
+  /// Set once UninstallSignalAction leaves absl's handler underneath another
+  /// handler that may forward to it. After that absl must not be installed again,
+  /// and InstallFailureSignalHandler uses ReinstallAbslSignalActions instead.
+  static bool absl_handler_may_be_chained_;
+  /// Put absl's handler back on each failure signal whose disposition is still
+  /// the one absl originally chained to. Signals owned by another handler are
+  /// left alone. All signals are recorded in saved_signal_actions_ so that
+  /// UninstallSignalAction can still restore one whose owner later hands it back
+  /// to absl.
+  static void ReinstallAbslSignalActions();
 #endif
   /// Whether emit json logs.
   static bool log_format_json_;
