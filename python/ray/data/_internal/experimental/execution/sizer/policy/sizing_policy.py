@@ -16,9 +16,6 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
-    Active      feeds a named bottleneck that waits for
-                input and often has none ready, with no
-                bottleneck upstream                       UPSCALE_SUPPLIER
     Active      blocked by a full consumer some of the time,
                 the allocation has settled, and a short
                 upscaler fits where it frees              DOWNSCALE_BLOCKED
@@ -51,8 +48,7 @@ again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
-tick, then bottlenecks, most severe first, then busy ops, then the ops that feed
-a waiting bottleneck, then warmup shares. So the op that limits the
+tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
 downscale frees. A bottleneck or busy upscale gets at most half of the actors
 that still fit when its turn comes (``_STEP_UPSCALE_PLACEABLE_FRACTION``), so
@@ -75,7 +71,6 @@ from ray.data._internal.execution.execution_flags import (
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
     blocked_by_full_consumer_share,
-    has_upstream_bottleneck,
     why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -144,20 +139,18 @@ _RULE_RANK = {
     OpRule.UPSCALE_RELEASED_HOLD: 1,
     OpRule.UPSCALE_BOTTLENECK: 2,
     OpRule.UPSCALE_BUSY: 3,
-    # Behind the bottleneck it feeds, which may still be able to upscale.
-    OpRule.UPSCALE_SUPPLIER: 4,
     # Behind UPSCALE_RELEASED_HOLD. Both ask for a warmup share in warmup. On
     # a tie, the scarcity order decides, and an op ahead in it would take the
-    # room the released op held. This rule never meets ranks 2 to 4, which
+    # room the released op held. This rule never meets ranks 2 and 3, which
     # fire only after warmup.
-    OpRule.UPSCALE_TO_WARMUP_SHARE: 5,
+    OpRule.UPSCALE_TO_WARMUP_SHARE: 4,
     # Then blocked ops, which make room for the upscales that did not fit.
-    OpRule.DOWNSCALE_BLOCKED: 6,
+    OpRule.DOWNSCALE_BLOCKED: 5,
     # Then the other downscales, which prefer the nodes the upscales still
     # short need freed: final only once every blocked op made its room.
-    OpRule.DOWNSCALE_IDLE: 7,
-    OpRule.RELEASE_POOL: 7,
-    OpRule.NONE: 8,
+    OpRule.DOWNSCALE_IDLE: 6,
+    OpRule.RELEASE_POOL: 6,
+    OpRule.NONE: 7,
 }
 
 # A step upscale gets at most this fraction of the op's actors that still fit
@@ -287,7 +280,6 @@ class SizingPolicy:
                 | OpRule.UPSCALE_RELEASED_HOLD
                 | OpRule.UPSCALE_BOTTLENECK
                 | OpRule.UPSCALE_BUSY
-                | OpRule.UPSCALE_SUPPLIER
             ):
                 return _grant_upscale(op=op, decision=decision, ctx=ctx)
             case OpRule.DOWNSCALE_BLOCKED:
@@ -438,36 +430,6 @@ class SizingPolicy:
             next_ops=next_ops,
         )
         is_blocked_by_full_consumer = blocked >= _WASTED_SHARE_MIN
-        # A bottleneck waiting for its input looks busy, since its slots hold
-        # tasks, so no edge points at this op. More actors here help only if the
-        # bottleneck often has no input ready. If it has input ready, it waits
-        # to fetch that input, and more of it doesn't help. Keep the size if the
-        # bottleneck's queue is full, or if another bottleneck upstream limits
-        # this op's own input.
-        bottleneck_waits_for_input_share = max(
-            (
-                bottleneck_snapshot.waiting_for_input_shares.get(consumer, 0.0)
-                for consumer in next_ops[op]
-                if consumer in named
-                and bottleneck_snapshot.no_input_ready_shares.get(consumer, 0.0)
-                >= _WASTED_SHARE_MIN
-            ),
-            default=0.0,
-        )
-        if bottleneck_waits_for_input_share >= _WASTED_SHARE_MIN:
-            if is_blocked_by_full_consumer or has_upstream_bottleneck(
-                op=op, snapshot=bottleneck_snapshot, next_ops=next_ops
-            ):
-                return OpDecision(OpRule.NONE)
-            return self._step(
-                op=op,
-                rule=OpRule.UPSCALE_SUPPLIER,
-                reason=(
-                    "feeds a bottleneck that waits for input "
-                    f"{bottleneck_waits_for_input_share:.0%} of the time"
-                ),
-                ctx=ctx,
-            )
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
