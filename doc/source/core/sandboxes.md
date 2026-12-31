@@ -649,6 +649,8 @@ The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, tha
 
 With erofs-utils 1.8 or later, every build of an image is byte-identical while files keep their modification times. That holds on any node and after the image is evicted and rebuilt, as long as every node runs the same erofs-utils version. Different versions, such as 1.8 and 1.9, build different images from the same tree, so Ray rebuilds a cached image when the node's erofs-utils version changes. Versions before 1.8 build an identical layout but stamp each build with its own time.
 
+A sandbox's first process is a shell loop that runs `sleep 2147483647` again whenever a signal ends it, so an image needs `sh` and `sleep`, as most images have. Like an init system, it reaps processes whose parents exit, so commands that leave background processes behind don't fill the sandbox with zombies, which would otherwise stay until the sandbox's 65,536 process IDs ran out. The shell ignores `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGUSR1`, and `SIGUSR2`. Other signals can still terminate the sandbox. A sandbox restored from a checkpoint keeps the first process that it was checkpointed with. To run something else first, change `process.args` with an [OCI transformation hook](#pass-custom-oci-configurations-to-gvisor).
+
 ### Pull from private registries
 
 Ray pulls a private image with the credentials that the node's Docker configuration file holds for its registry. A sandbox can boot from any private image named at its creation, with no Docker installation and no preloading. Ray reads `$DOCKER_CONFIG/config.json`, by default `~/.docker/config.json` of the user that runs Ray, and looks up a registry's credentials the way the Docker CLI does:
