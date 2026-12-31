@@ -74,6 +74,7 @@ from ray.data._internal.iterator.stream_split_iterator import StreamSplitDataIte
 from ray.data._internal.logical.interfaces import LogicalPlan, SourceOperator
 from ray.data._internal.logical.operators import (
     Count,
+    Expect,
     Filter,
     FlatMap,
     InputData,
@@ -2312,6 +2313,63 @@ class Dataset:
         )
 
         logical_plan = LogicalPlan(filter_op, self.context)
+        return Dataset._from_parent(self, logical_plan)
+
+    @PublicAPI(api_group=BT_API_GROUP, stability="alpha")
+    def expect(self, expr: Expr) -> "Dataset":
+        """Fail the execution when a row doesn't satisfy a rule.
+
+        Rows pass through unchanged. While the dataset executes, Ray Data checks
+        each block against ``expr``. A row fails when ``expr`` is False or null
+        for it, which are the rows :meth:`~Dataset.filter` with the same
+        expression would drop. The first block with a failing row raises
+        :class:`~ray.data.exceptions.DataQualityError`, which names the rule and
+        counts the block's failing rows, and the execution stops.
+        ``DataContext.max_errored_blocks`` doesn't skip this error.
+
+        Ray Data checks only the rows the execution reads. For example,
+        ``ds.expect(expr).take(10)`` checks about 10 rows. For more, see
+        :ref:`validating_data`.
+
+        Examples:
+            >>> import ray
+            >>> from ray.data.exceptions import DataQualityError
+            >>> from ray.data.expressions import col
+            >>> ds = ray.data.from_items(
+            ...     [{"id": 1, "amount": 10}, {"id": 2, "amount": None}]
+            ... )
+            >>> ds.expect(col("id") > 0).count()
+            2
+            >>> try:
+            ...     ds.expect(col("amount") >= 0).materialize()
+            ... except DataQualityError:
+            ...     print("The null amount broke the rule.")
+            The null amount broke the rule.
+
+        Time complexity: O(dataset size / parallelism)
+
+        Args:
+            expr: A boolean expression built with the
+                :ref:`expressions API <expressions-api>` that every row must
+                satisfy, such as ``col("amount") >= 0``.
+
+        Returns:
+            A :class:`Dataset` with the same rows, checked against ``expr`` as it
+            executes.
+
+        Raises:
+            TypeError: If ``expr`` isn't an expression.
+            ValueError: If ``expr`` contains a callable-class UDF.
+        """
+        if not isinstance(expr, Expr):
+            raise TypeError(
+                "Dataset.expect() takes an expression from ray.data.expressions, "
+                f"such as col('amount') >= 0, but got {type(expr).__name__}."
+            )
+        expect_op = Expect(
+            predicate_expr=expr, input_dependencies=[self._logical_plan.dag]
+        )
+        logical_plan = LogicalPlan(expect_op, self.context)
         return Dataset._from_parent(self, logical_plan)
 
     @PublicAPI(api_group=SSR_API_GROUP)

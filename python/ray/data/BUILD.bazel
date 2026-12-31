@@ -1188,6 +1188,20 @@ py_test(
 )
 
 py_test(
+    name = "test_expect",
+    size = "medium",
+    srcs = ["tests/test_expect.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_filter",
     size = "small",
     srcs = ["tests/test_filter.py"],

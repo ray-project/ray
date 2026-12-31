@@ -64,7 +64,7 @@ from ray.data._internal.execution.util import memory_string
 from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
-from ray.data.exceptions import LineageReconstructionError
+from ray.data.exceptions import DataQualityError, LineageReconstructionError
 from ray.exceptions import UserCodeException
 
 if TYPE_CHECKING:
@@ -915,7 +915,12 @@ def _handle_data_op_task_exception(
     keep a running total without relying on ``nonlocal``.
     """
     num_errored_blocks += 1
-    should_ignore = max_errored_blocks < 0 or max_errored_blocks >= num_errored_blocks
+    # A ``Dataset.expect`` failure always aborts: skipping its block would drop
+    # the rows that broke the rule without a trace.
+    skippable = not isinstance(exc, DataQualityError)
+    should_ignore = skippable and (
+        max_errored_blocks < 0 or max_errored_blocks >= num_errored_blocks
+    )
     error_message = (
         f'An exception was raised from a task of operator "{operator_name}".'
     )
@@ -931,11 +936,12 @@ def _handle_data_op_task_exception(
         )
         logger.error(error_message, exc_info=exc)
     else:
-        error_message += (
-            " Dataset execution will now abort."
-            " To ignore this exception and continue, set"
-            " DataContext.max_errored_blocks."
-        )
+        error_message += " Dataset execution will now abort."
+        if skippable:
+            error_message += (
+                " To ignore this exception and continue, set"
+                " DataContext.max_errored_blocks."
+            )
         # For a user-code error the traceback is re-logged (cleaned) when the
         # exception propagates to the top-level handler, so don't dump it here
         # too. Genuine internal / system errors keep the full traceback in

@@ -5,7 +5,7 @@ from ray.data._internal.logging import get_log_directory
 from ray.data.context import DataContext
 from ray.exceptions import ObjectLostError, UserCodeException
 from ray.util import log_once
-from ray.util.annotations import DeveloperAPI
+from ray.util.annotations import DeveloperAPI, PublicAPI
 from ray.util.rpdb import _is_ray_debugger_post_mortem_enabled
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,15 @@ class RayDataUserCodeException(UserCodeException):
     `DataContext.log_internal_stack_trace` to True."""
 
     pass
+
+
+@PublicAPI(stability="alpha")
+class DataQualityError(UserCodeException):
+    """Raised when a row doesn't satisfy a :meth:`~ray.data.Dataset.expect` rule.
+
+    The error fails the Dataset execution, and ``DataContext.max_errored_blocks``
+    doesn't skip it.
+    """
 
 
 @DeveloperAPI

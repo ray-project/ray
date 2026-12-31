@@ -555,6 +555,7 @@ doctest_each(
         "source/data/quickstart.md",
         "source/data/saving-data.md",
         "source/data/shuffling-data.md",
+        "source/data/validating-data.md",
         "source/data/working-with-images.md",
         "source/data/working-with-pytorch.md",
         "source/data/working-with-tensors.md",
