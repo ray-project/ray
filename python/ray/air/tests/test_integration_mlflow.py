@@ -4,21 +4,33 @@ import sys
 import tempfile
 import unittest
 from collections import namedtuple
+from pathlib import Path
+from types import SimpleNamespace
+from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
+import mlflow.artifacts
+import pyarrow.fs
 import pytest
 from mlflow.tracking import MlflowClient
 
 import ray
+from ray import tune
 from ray._private.dict import flatten_dict
 from ray.air._internal.mlflow import _MLflowLoggerUtil
 from ray.air.integrations.mlflow import MLflowLoggerCallback, _NoopModule, setup_mlflow
+from ray.train._internal.checkpoint_manager import _CheckpointManager
+from ray.train._internal.session import _TrainingResult
 from ray.train.torch import TorchTrainer
 from ray.tune import Tuner
 
 
 class MockTrial(
-    namedtuple("MockTrial", ["config", "trial_name", "trial_id", "local_path"])
+    namedtuple(
+        "MockTrial",
+        ["config", "trial_name", "trial_id", "local_path", "path", "run_metadata"],
+        defaults=(None, None),
+    )
 ):
     def __hash__(self):
         return hash(self.trial_id)
@@ -28,9 +40,14 @@ class MockTrial(
 
 
 class Mock_MLflowLoggerUtil(_MLflowLoggerUtil):
-    def save_artifacts(self, dir, run_id):
-        self.artifact_saved = True
-        self.artifact_info = {"dir": dir, "run_id": run_id}
+    def __init__(self):
+        super().__init__()
+        self.saved_artifacts = []
+
+    def save_artifacts(self, dir, run_id, artifact_path=None):
+        self.saved_artifacts.append(
+            {"dir": dir, "run_id": run_id, "artifact_path": artifact_path}
+        )
 
 
 def clear_env_vars():
@@ -72,6 +89,192 @@ def test_setup_mlflow_in_tune_trial(ray_start_4_cpus):
     result_grid = tuner.fit()
 
     assert all(res.error is None for res in result_grid)
+
+
+def _make_trial(
+    trial_dir: str, checkpoint_config: Optional[tune.CheckpointConfig] = None
+) -> MockTrial:
+    """Make a trial that keeps its checkpoints in `trial_dir`."""
+    os.makedirs(trial_dir, exist_ok=True)
+    return MockTrial(
+        {},
+        "trial1",
+        0,
+        "artifact",
+        path=trial_dir,
+        run_metadata=SimpleNamespace(
+            checkpoint_manager=_CheckpointManager(checkpoint_config)
+        ),
+    )
+
+
+def _register_checkpoint(trial: MockTrial, index: int, score: float = 0) -> str:
+    """Write checkpoint_<index> to the trial's directory and register it."""
+    checkpoint_dir = os.path.join(trial.path, f"checkpoint_{index:06d}")
+    os.makedirs(checkpoint_dir)
+    with open(os.path.join(checkpoint_dir, "model.txt"), "w") as f:
+        f.write(str(index))
+    trial.run_metadata.checkpoint_manager.register_checkpoint(
+        _TrainingResult(
+            checkpoint=tune.Checkpoint(checkpoint_dir), metrics={"score": score}
+        )
+    )
+    return checkpoint_dir
+
+
+def _end_trial_with_save_artifact(
+    tmp_path: Path, trial: MockTrial
+) -> MLflowLoggerCallback:
+    """Start and end `trial` with an MLflowLoggerCallback(save_artifact=True)."""
+    clear_env_vars()
+    callback = MLflowLoggerCallback(
+        tracking_uri=f"sqlite:///{tmp_path}/mlflow.db",
+        experiment_name="save_artifact",
+        save_artifact=True,
+    )
+    callback.setup()
+    callback.on_trial_start(iteration=0, trials=[trial], trial=trial)
+    callback.on_trial_complete(iteration=0, trials=[trial], trial=trial)
+    return callback
+
+
+def _get_saved_artifacts(
+    callback: MLflowLoggerCallback,
+) -> List[Tuple[str, Optional[str]]]:
+    """Return the (dir, artifact_path) pairs that `callback` saved, in order."""
+    return [
+        (artifact["dir"], artifact["artifact_path"])
+        for artifact in callback.mlflow_util.saved_artifacts
+    ]
+
+
+@patch("ray.air.integrations.mlflow._MLflowLoggerUtil", Mock_MLflowLoggerUtil)
+def test_save_artifact_checkpoints(tmp_path):
+    """Test that each best and latest checkpoint is saved to its own directory."""
+    trial = _make_trial(
+        str(tmp_path / "trial1"),
+        tune.CheckpointConfig(
+            num_to_keep=2,
+            checkpoint_score_attribute="score",
+            checkpoint_score_order="max",
+        ),
+    )
+    for index, score in enumerate([5, 1, 4, 0]):
+        _register_checkpoint(trial, index, score)
+
+    callback = _end_trial_with_save_artifact(tmp_path, trial)
+
+    # The two best checkpoints, and the latest one even though it scored worst.
+    names = ["checkpoint_000000", "checkpoint_000002", "checkpoint_000003"]
+    assert _get_saved_artifacts(callback) == [
+        (os.path.join(trial.path, name), name) for name in names
+    ] + [("artifact", None)]
+
+
+@patch("ray.air.integrations.mlflow._MLflowLoggerUtil", Mock_MLflowLoggerUtil)
+def test_save_artifact_skips_latest_checkpoint_set_by_pbt(tmp_path):
+    """Test that a latest checkpoint that PBT took from another trial isn't saved."""
+    trial = _make_trial(str(tmp_path / "trial1"))
+    checkpoint_dir = _register_checkpoint(trial, 0)
+    # The directory names share a prefix.
+    other_trial = _make_trial(str(tmp_path / "trial10"))
+    other_checkpoint = tune.Checkpoint(_register_checkpoint(other_trial, 3))
+    trial.run_metadata.checkpoint_manager._latest_checkpoint_result = _TrainingResult(
+        checkpoint=other_checkpoint, metrics={}
+    )
+
+    callback = _end_trial_with_save_artifact(tmp_path, trial)
+
+    assert _get_saved_artifacts(callback) == [
+        (checkpoint_dir, "checkpoint_000000"),
+        ("artifact", None),
+    ]
+
+
+@patch("ray.air.integrations.mlflow._MLflowLoggerUtil", Mock_MLflowLoggerUtil)
+def test_save_artifact_checkpoint_failure(tmp_path):
+    """Test that a checkpoint that fails to save only logs a warning."""
+    trial = _make_trial(str(tmp_path / "trial1"))
+    # Tune still lists this checkpoint, but it's gone from storage.
+    shutil.rmtree(_register_checkpoint(trial, 0))
+    checkpoint_dir = _register_checkpoint(trial, 1)
+
+    with patch("ray.air.integrations.mlflow.logger") as mock_logger:
+        callback = _end_trial_with_save_artifact(tmp_path, trial)
+
+    mock_logger.warning.assert_called_once()
+    assert _get_saved_artifacts(callback) == [
+        (checkpoint_dir, "checkpoint_000001"),
+        ("artifact", None),
+    ]
+    run = callback.mlflow_util._mlflow.get_run(callback._trial_runs[trial])
+    assert run.info.status == "FINISHED"
+
+
+@pytest.mark.parametrize("storage", ["local", "custom_fs"])
+def test_save_artifact_in_tune_run(ray_start_4_cpus, tmp_path, storage):
+    """Test that a Tune run saves the checkpoints it keeps, from any storage."""
+    clear_env_vars()
+    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
+    client = MlflowClient(tracking_uri=tracking_uri)
+    # Keep the artifacts out of the default ./mlruns directory.
+    experiment_id = client.create_experiment(
+        "save_artifact", artifact_location=(tmp_path / "artifacts").as_uri()
+    )
+
+    if storage == "local":
+        storage_kwargs = {"storage_path": str(tmp_path / "storage")}
+    else:
+        # Not a pyarrow LocalFileSystem, so checkpoints are downloaded first.
+        (tmp_path / "custom_fs").mkdir()
+        storage_kwargs = {
+            "storage_path": "bucket",
+            "storage_filesystem": pyarrow.fs.SubTreeFileSystem(
+                str(tmp_path / "custom_fs"), pyarrow.fs.LocalFileSystem()
+            ),
+        }
+
+    def train_fn(config):
+        for i in range(3):
+            with tempfile.TemporaryDirectory() as checkpoint_dir:
+                with open(os.path.join(checkpoint_dir, "model.txt"), "w") as f:
+                    f.write(str(i))
+                tune.report(
+                    {"score": i},
+                    checkpoint=tune.Checkpoint.from_directory(checkpoint_dir),
+                )
+
+    tuner = tune.Tuner(
+        train_fn,
+        run_config=tune.RunConfig(
+            checkpoint_config=tune.CheckpointConfig(num_to_keep=2),
+            callbacks=[
+                MLflowLoggerCallback(
+                    tracking_uri=tracking_uri,
+                    experiment_name="save_artifact",
+                    save_artifact=True,
+                )
+            ],
+            **storage_kwargs,
+        ),
+    )
+    with patch("ray.air.integrations.mlflow.logger") as mock_logger:
+        assert not tuner.fit().errors
+    mock_logger.warning.assert_not_called()
+
+    [run] = client.search_runs([experiment_id])
+    artifacts = {a.path for a in client.list_artifacts(run.info.run_id)}
+    assert {"checkpoint_000001", "checkpoint_000002"} <= artifacts
+    assert "checkpoint_000000" not in artifacts
+    assert {"params.json", "progress.csv", "result.json"} <= artifacts
+    model_file = mlflow.artifacts.download_artifacts(
+        run_id=run.info.run_id,
+        artifact_path="checkpoint_000002/model.txt",
+        dst_path=str(tmp_path / "download"),
+        tracking_uri=tracking_uri,
+    )
+    with open(model_file) as f:
+        assert f.read() == "2"
 
 
 class MLflowTest(unittest.TestCase):
@@ -181,7 +384,14 @@ class MLflowTest(unittest.TestCase):
     def testMlFlowLoggerLogging(self):
         clear_env_vars()
         trial_config = {"par1": "a", "par2": "b"}
-        trial = MockTrial(trial_config, "trial1", 0, "artifact")
+        trial = MockTrial(
+            trial_config,
+            "trial1",
+            0,
+            "artifact",
+            path="trial_dir",
+            run_metadata=SimpleNamespace(checkpoint_manager=_CheckpointManager(None)),
+        )
 
         logger = MLflowLoggerCallback(
             tracking_uri=self.tracking_uri,
@@ -228,10 +438,9 @@ class MLflowTest(unittest.TestCase):
 
         # Check that artifact is logged on termination.
         logger.on_trial_complete(0, [], trial)
-        self.assertTrue(logger.mlflow_util.artifact_saved)
-        self.assertDictEqual(
-            logger.mlflow_util.artifact_info,
-            {"dir": "artifact", "run_id": run.info.run_id},
+        self.assertListEqual(
+            logger.mlflow_util.saved_artifacts,
+            [{"dir": "artifact", "run_id": run.info.run_id, "artifact_path": None}],
         )
 
         # Check if params are logged at the end.
@@ -264,10 +473,11 @@ class MLflowTest(unittest.TestCase):
         # Params should NOT be logged at start.
         self.assertDictEqual(run.data.params, {})
 
-        # Check that params are logged at the end.
+        # Check that params are logged at the end, and no artifacts are.
         logger.on_trial_complete(0, [], trial)
         run = logger.mlflow_util._mlflow.get_run(run_id=run.info.run_id)
         self.assertDictEqual(run.data.params, trial_config)
+        self.assertListEqual(logger.mlflow_util.saved_artifacts, [])
 
     def testMlFlowSetupExplicit(self):
         clear_env_vars()
