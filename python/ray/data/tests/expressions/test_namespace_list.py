@@ -84,6 +84,61 @@ class TestListNamespace:
         )
         assert rows_same(result, expected)
 
+    def test_list_get_negative_index(self, ray_start_regular_shared, dataset_format):
+        """Test list.get() and list[] with negative indices."""
+        data = [
+            {"items": [1, 2, 3]},
+            {"items": [4, 5]},
+        ]
+        ds = _create_dataset(data, dataset_format)
+        result = (
+            ds.with_column("last_get", col("items").list.get(-1))
+            .with_column("last_idx", col("items").list[-1])
+            .with_column("prev_idx", col("items").list[-2])
+            .to_pandas()
+        )
+        expected = pd.DataFrame(
+            {
+                "items": [[1, 2, 3], [4, 5]],
+                "last_get": [3, 5],
+                "last_idx": [3, 5],
+                "prev_idx": [2, 4],
+            }
+        )
+        assert rows_same(result, expected)
+
+    def test_list_slice_negative_bounds(self, ray_start_regular_shared, dataset_format):
+        """Test list slicing with negative start and stop bounds."""
+        data = [
+            {"items": [1, 2, 3]},
+            {"items": [4, 5]},
+        ]
+        ds = _create_dataset(data, dataset_format)
+        result = (
+            ds.with_column("tail", col("items").list[-2:])
+            .with_column("init", col("items").list[:-1])
+            .with_column("mid", col("items").list[-3:-1])
+            .to_pandas()
+        )
+        expected = pd.DataFrame(
+            {
+                "items": [[1, 2, 3], [4, 5]],
+                "tail": [[2, 3], [4, 5]],
+                "init": [[1, 2], [4]],
+                "mid": [[1, 2], [4]],
+            }
+        )
+        assert rows_same(result, expected)
+
+    def test_list_get_negative_out_of_bounds_fails(
+        self, ray_start_regular_shared, dataset_format
+    ):
+        """Test negative index past the start of a list raises RayTaskError."""
+        data = [{"items": [1, 2, 3]}, {"items": [4]}]
+        ds = _create_dataset(data, dataset_format)
+        with pytest.raises(RayTaskError):
+            ds.with_column("y", col("items").list.get(-2)).materialize()
+
     def test_list_with_arithmetic(self, ray_start_regular_shared, dataset_format):
         """Test list operations combined with arithmetic."""
         data = [{"items": [1, 2, 3]}]
