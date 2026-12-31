@@ -66,6 +66,7 @@ ray_cc_library(
         "//src/ray/util:container_util",
         "//src/ray/util:logging",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_googletest//:gtest_prod",
     ],
 )
@@ -267,7 +268,9 @@ ray_cc_library(
     hdrs = ["policy/hybrid_scheduling_policy.h"],
     visibility = ["//src/ray/raylet/scheduling/policy/tests:__pkg__"],
     deps = [
+        ":cluster_resource_manager",
         ":scheduling_policy",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/random:bit_gen_ref",
         "@com_google_googletest//:gtest_prod",

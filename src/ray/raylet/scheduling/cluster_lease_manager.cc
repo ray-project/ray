@@ -54,15 +54,16 @@ void ClusterLeaseManager::QueueAndScheduleLease(
                                                grant_or_reject,
                                                is_selected_based_on_locality,
                                                std::move(reply_callbacks));
-  // If the scheduling class is infeasible, just add the work to the infeasible queue
-  // directly.
+  // If the scheduling class is already infeasible, append directly without
+  // re-scanning infeasible classes; a newly arrived lease cannot make any
+  // infeasible class feasible.
   auto infeasible_leases_iter = infeasible_leases_.find(scheduling_class);
   if (infeasible_leases_iter != infeasible_leases_.end()) {
     infeasible_leases_iter->second.emplace_back(std::move(work));
-  } else {
-    leases_to_schedule_[scheduling_class].emplace_back(std::move(work));
+    return;
   }
-  ScheduleAndGrantLeases();
+  leases_to_schedule_[scheduling_class].emplace_back(std::move(work));
+  ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
 }
 
 namespace {
@@ -99,23 +100,59 @@ bool ClusterLeaseManager::CancelLeases(
         }
       });
 
-  ray::erase_if<SchedulingClass, std::shared_ptr<internal::Work>>(
-      infeasible_leases_, [&](const std::shared_ptr<internal::Work> &work) {
-        if (predicate(work)) {
-          RAY_LOG(DEBUG) << "Canceling lease "
-                         << work->lease_.GetLeaseSpecification().LeaseId()
-                         << " from infeasible queue.";
-          ReplyCancelled(*work, failure_type, scheduling_failure_message);
-          leases_cancelled = true;
-          return true;
-        } else {
-          return false;
+  bool recheck_moved_infeasible_classes = false;
+  for (auto shapes_it = infeasible_leases_.begin();
+       shapes_it != infeasible_leases_.end();) {
+    auto &work_queue = shapes_it->second;
+    const auto &old_front_spec = work_queue.front()->lease_.GetLeaseSpecification();
+    const bool old_front_is_actor = old_front_spec.IsActorCreationTask();
+    const ResourceSet old_front_placement_resources =
+        old_front_spec.GetRequiredPlacementResources();
+    bool front_cancelled = false;
+    for (auto work_it = work_queue.begin(); work_it != work_queue.end();) {
+      if (predicate(*work_it)) {
+        if (work_it == work_queue.begin()) {
+          front_cancelled = true;
         }
-      });
+        RAY_LOG(DEBUG) << "Canceling lease "
+                       << (*work_it)->lease_.GetLeaseSpecification().LeaseId()
+                       << " from infeasible queue.";
+        ReplyCancelled(**work_it, failure_type, scheduling_failure_message);
+        leases_cancelled = true;
+        work_it = work_queue.erase(work_it);
+      } else {
+        work_it++;
+      }
+    }
+    if (work_queue.empty()) {
+      infeasible_leases_.erase(shapes_it++);
+    } else if (front_cancelled) {
+      // With `report_actor_placement_resources=false`, leases in the same
+      // SchedulingClass can have different placement resource requirements.
+      // If cancelling the head exposes a new representative with different
+      // placement requirements, re-evaluate just this class.
+      const auto &new_front_spec = work_queue.front()->lease_.GetLeaseSpecification();
+      if (new_front_spec.IsActorCreationTask() != old_front_is_actor ||
+          new_front_spec.GetRequiredPlacementResources() !=
+              old_front_placement_resources) {
+        leases_to_schedule_[shapes_it->first] = std::move(work_queue);
+        infeasible_leases_.erase(shapes_it++);
+        recheck_moved_infeasible_classes = true;
+      } else {
+        shapes_it++;
+      }
+    } else {
+      shapes_it++;
+    }
+  }
 
   if (local_lease_manager_.CancelLeases(
           predicate, failure_type, scheduling_failure_message)) {
     leases_cancelled = true;
+  }
+
+  if (recheck_moved_infeasible_classes) {
+    ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
   }
 
   return leases_cancelled;
@@ -192,9 +229,10 @@ bool ClusterLeaseManager::CancelAllLeasesOwnedBy(
   return CancelLeases(predicate, failure_type, scheduling_failure_message);
 }
 
-void ClusterLeaseManager::ScheduleAndGrantLeases() {
-  // Always try to schedule infeasible tasks in case they are now feasible.
-  TryScheduleInfeasibleLease();
+void ClusterLeaseManager::ScheduleAndGrantLeases(bool try_schedule_infeasible) {
+  if (try_schedule_infeasible) {
+    TryScheduleInfeasibleLease();
+  }
   std::deque<std::shared_ptr<internal::Work>> works_to_cancel;
   for (auto shapes_it = leases_to_schedule_.begin();
        shapes_it != leases_to_schedule_.end();) {

@@ -133,7 +133,8 @@ class ClusterLeaseManager : public ClusterLeaseManagerInterface {
       int *num_pending_actor_creation, int *num_pending_leases) const override;
 
   // Schedule and grant leases.
-  void ScheduleAndGrantLeases() override;
+  using ClusterLeaseManagerInterface::ScheduleAndGrantLeases;
+  void ScheduleAndGrantLeases(bool try_schedule_infeasible) override;
 
   /// Record the internal metrics.
   void RecordMetrics() const override;

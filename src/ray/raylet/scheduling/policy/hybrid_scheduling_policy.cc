@@ -101,7 +101,11 @@ NodeSchedulingResult HybridSchedulingPolicy::ScheduleImpl(
     NodeFilter node_filter,
     const std::string &preferred_node,
     int32_t schedule_top_k_absolute,
-    float scheduler_top_k_fraction) {
+    float scheduler_top_k_fraction,
+    const absl::flat_hash_set<scheduling::NodeID> *candidate_nodes) {
+  if (candidate_nodes != nullptr && candidate_nodes->empty()) {
+    return NodeSchedulingResult::Infeasible();
+  }
   // Nodes that are feasible and currently have available resources.
   std::vector<std::pair<scheduling::NodeID, float>> available_nodes;
   // Nodes that are feasible but currently do not have available resources.
@@ -117,11 +121,10 @@ NodeSchedulingResult HybridSchedulingPolicy::ScheduleImpl(
       preferred_node_id = new_id;
     }
   }
-  for (const auto &pair : nodes_) {
-    const auto &node_id = pair.first;
-    const auto &node_resources = pair.second.GetLocalView();
+  auto evaluate_node = [&](const scheduling::NodeID &node_id,
+                           const NodeResources &node_resources) {
     if (force_spillback && node_id == preferred_node_id) {
-      continue;
+      return;
     }
     if (IsNodeFeasible(node_id, node_filter, node_resources, resource_request)) {
       bool ignore_pull_manager_at_capacity = false;
@@ -150,6 +153,18 @@ NodeSchedulingResult HybridSchedulingPolicy::ScheduleImpl(
         feasible_and_unavailable_nodes.push_back({node_id, node_score});
       }
     }
+  };
+
+  if (candidate_nodes != nullptr) {
+    for (const auto &node_id : *candidate_nodes) {
+      const auto it = nodes_.find(node_id);
+      RAY_CHECK(it != nodes_.end());
+      evaluate_node(node_id, it->second.GetLocalView());
+    }
+  } else {
+    for (const auto &pair : nodes_) {
+      evaluate_node(pair.first, pair.second.GetLocalView());
+    }
   }
 
   size_t num_candidate_nodes =
@@ -164,7 +179,8 @@ NodeSchedulingResult HybridSchedulingPolicy::ScheduleImpl(
         num_candidate_nodes,
         prioritize_preferred_node ? std::optional<scheduling::NodeID>(preferred_node_id)
                                   : std::optional<scheduling::NodeID>(),
-        ComputeNodeScore(preferred_node_id, spread_threshold)));
+        prioritize_preferred_node ? ComputeNodeScore(preferred_node_id, spread_threshold)
+                                  : 0.0f));
   }
   if (!feasible_and_unavailable_nodes.empty() && !require_node_available) {
     bool prioritize_preferred_node = !force_spillback && preferred_node_is_feasible;
@@ -175,7 +191,8 @@ NodeSchedulingResult HybridSchedulingPolicy::ScheduleImpl(
         num_candidate_nodes,
         prioritize_preferred_node ? std::optional<scheduling::NodeID>(preferred_node_id)
                                   : std::optional<scheduling::NodeID>(),
-        ComputeNodeScore(preferred_node_id, spread_threshold)));
+        prioritize_preferred_node ? ComputeNodeScore(preferred_node_id, spread_threshold)
+                                  : 0.0f));
   }
   if (!feasible_and_unavailable_nodes.empty()) {
     return NodeSchedulingResult::NoNodeAvailable();
@@ -187,6 +204,13 @@ NodeSchedulingResult HybridSchedulingPolicy::Schedule(
     const ResourceRequest &resource_request, SchedulingOptions options) {
   RAY_CHECK(options.scheduling_type_ == SchedulingType::HYBRID)
       << "HybridPolicy policy requires type = HYBRID";
+  const absl::flat_hash_set<scheduling::NodeID> *candidate_nodes =
+      cluster_resource_manager_ != nullptr
+          ? cluster_resource_manager_->GetCandidateNodes(resource_request)
+          : nullptr;
+  if (candidate_nodes != nullptr && candidate_nodes->empty()) {
+    return NodeSchedulingResult::Infeasible();
+  }
   if (!options.avoid_gpu_nodes_ || resource_request.Has(ResourceID::GPU())) {
     return ScheduleImpl(resource_request,
                         options.spread_threshold_,
@@ -195,7 +219,8 @@ NodeSchedulingResult HybridSchedulingPolicy::Schedule(
                         NodeFilter::kAny,
                         options.preferred_node_id_,
                         options.schedule_top_k_absolute_,
-                        options.scheduler_top_k_fraction_);
+                        options.scheduler_top_k_fraction_,
+                        candidate_nodes);
   }
 
   // Try schedule on non-GPU nodes.
@@ -206,7 +231,8 @@ NodeSchedulingResult HybridSchedulingPolicy::Schedule(
                              NodeFilter::kNonGpu,
                              options.preferred_node_id_,
                              options.schedule_top_k_absolute_,
-                             options.scheduler_top_k_fraction_);
+                             options.scheduler_top_k_fraction_,
+                             candidate_nodes);
   if (result.IsScheduled()) {
     return result;
   }
@@ -220,7 +246,8 @@ NodeSchedulingResult HybridSchedulingPolicy::Schedule(
                       NodeFilter::kAny,
                       options.preferred_node_id_,
                       options.schedule_top_k_absolute_,
-                      options.scheduler_top_k_fraction_);
+                      options.scheduler_top_k_fraction_,
+                      candidate_nodes);
 }
 
 }  // namespace raylet_scheduling_policy

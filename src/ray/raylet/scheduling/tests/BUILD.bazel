@@ -87,6 +87,7 @@ ray_cc_test(
         "//src/ray/common:test_utils",
         "//src/ray/gcs_rpc_client:fake_gcs_client",
         "//src/ray/observability:fake_metric",
+        "//src/ray/raylet:fake_local_lease_manager",
         "//src/ray/raylet/scheduling:cluster_lease_manager",
         "//src/ray/raylet/scheduling:cluster_resource_scheduler",
         "//src/ray/raylet/scheduling:local_lease_manager",
