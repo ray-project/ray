@@ -311,6 +311,19 @@ class TestExpandStarExprs:
             result, [col("a"), col("b"), col("name"), col("flag"), rename]
         )
 
+    def test_star_with_rename_collision(self, schema):
+        # Renaming ``a`` to ``b`` while ``b`` remains would emit two ``b``
+        # columns; last-wins upsert would then drop the renamed source.
+        rename = col("a")._rename("b")
+        with pytest.raises(ValueError, match="duplicate column names"):
+            expand_star_exprs([star(), rename], schema)
+
+    def test_star_with_rename_swap(self, schema):
+        rename_a = col("a")._rename("b")
+        rename_b = col("b")._rename("a")
+        result = expand_star_exprs([star(), rename_a, rename_b], schema)
+        assert_exprs_equal(result, [rename_a, rename_b, col("name"), col("flag")])
+
 
 if __name__ == "__main__":
     import sys

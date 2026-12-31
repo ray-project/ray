@@ -744,6 +744,70 @@ def test_rename_columns_error_cases(
     assert str(exc_info.value) == expected_message
 
 
+def test_rename_columns_rejects_collision_with_existing_column(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    # Renaming ``a`` to ``b`` while ``b`` is still present used to keep the
+    # original ``b`` and silently drop ``a``. A known Arrow schema reports
+    # the collision at the ``rename_columns`` call.
+    ds = ray.data.from_items([{"a": 1, "b": 2, "c": 3}])
+
+    with pytest.raises(ValueError, match="duplicate column names"):
+        ds.rename_columns({"a": "b"})
+
+
+def test_rename_columns_swap_is_not_a_collision(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    ds = ray.data.from_items([{"a": 1, "b": 2, "c": 3}])
+    swapped = ds.rename_columns({"a": "b", "b": "a"}).take_all()
+    assert swapped == [{"a": 2, "b": 1, "c": 3}]
+
+
+def _assert_rename_collision_raises_at_execution(ds):
+    with pytest.raises((ValueError, RayTaskError, UserCodeException)) as exc_info:
+        ds.rename_columns({"a": "b"}).take_all()
+    assert "duplicate column names" in str(exc_info.value)
+
+
+def test_rename_columns_rejects_collision_when_schema_unknown(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    ds = ray.data.from_items([{"a": 1, "b": 2, "c": 3}]).map(lambda row: row)
+    _assert_rename_collision_raises_at_execution(ds)
+
+
+def test_rename_columns_rejects_collision_after_select_with_unknown_schema(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    # Projection fusion can rewrite this chain into a star-free plan. The
+    # collision must still fail instead of dropping a column.
+    ds = (
+        ray.data.from_items([{"a": 1, "b": 2, "c": 3}])
+        .map(lambda row: row)
+        .select_columns(["a", "b"])
+    )
+    _assert_rename_collision_raises_at_execution(ds)
+
+
+def test_rename_columns_rejects_collision_after_with_column_with_unknown_schema(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    ds = (
+        ray.data.from_items([{"a": 1, "b": 2, "c": 3}])
+        .map(lambda row: row)
+        .with_column("x", col("a"))
+    )
+    _assert_rename_collision_raises_at_execution(ds)
+
+
+def test_rename_columns_rejects_collision_for_pandas_schema_at_execution(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    ds = ray.data.from_pandas(pd.DataFrame({"a": [1], "b": [2], "c": [3]}))
+    _assert_rename_collision_raises_at_execution(ds)
+
+
 def test_drop_columns(
     ray_start_regular_shared, tmp_path, target_max_block_size_infinite_or_default
 ):
