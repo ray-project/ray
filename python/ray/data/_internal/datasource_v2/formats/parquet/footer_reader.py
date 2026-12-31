@@ -37,6 +37,7 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     combine_predicates,
     has_arithmetic,
 )
+from ray.data._internal.datasource_v2.common.top_n_pruner import KeyBounds
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size import (
     LeafProfile,
     Read,
@@ -62,6 +63,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_statistics im
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
+    _bounds_order_every_row,
     _row_group_uncompressed_size,
     read_format_kwargs,
 )
@@ -99,6 +101,9 @@ class ChunkedFile:
 
     file: FileInfo  # path and on-disk size, from the file listing
     row_groups: Tuple[FileChunk, ...]
+    # Each run's bounds on the top-N sort column, in ``row_groups`` order;
+    # empty when the listing wasn't asked for them.
+    key_bounds: Tuple[KeyBounds | None, ...] = ()
 
 
 def _column_leaves(
@@ -418,6 +423,7 @@ class FooterReader:
         *,
         io_retry_max_attempts: int | None = None,
         footer_answer_columns: frozenset[str] | None = None,
+        top_n_column: str | None = None,
     ):
         from ray.data.context import (
             DEFAULT_IO_RETRY_MAX_ATTEMPTS,
@@ -457,6 +463,9 @@ class FooterReader:
         # Set when the read needs only row counts and these folder columns; see
         # ``_answers_from_footer``.
         self._footer_answer_columns = footer_answer_columns
+        # The sort column of a top-N above the read; each ``ChunkedFile`` then
+        # carries its runs' bounds on it (``ChunkedFile.key_bounds``).
+        self._top_n_column = top_n_column
         self._partition_value_parser = (
             _PartitionValueParser(self.partitioning)
             if self.partitioning is not None
@@ -1190,7 +1199,20 @@ class FooterReader:
         # coalesce_bytes == 0) so only a handful of descriptors per file reach the
         # driver's bin-packer instead of one per physical row group.
         row_groups = coalesce_row_groups(per_rg, self.coalesce_bytes)
-        return ChunkedFile(file=file, row_groups=row_groups)
+        if self._top_n_column is None or self.read_schema is None:
+            return ChunkedFile(file=file, row_groups=row_groups)
+        return ChunkedFile(
+            file=file,
+            row_groups=row_groups,
+            key_bounds=_key_bounds(
+                column=self._top_n_column,
+                read_schema=self.read_schema,
+                runs=row_groups,
+                metadata=metadata,
+                physical_schema=fragment.physical_schema,
+                counted={run.unit_ids[0] for run in per_rg if run.fully_matched},
+            ),
+        )
 
     @ray.method(num_returns="streaming")
     def read_footers(
@@ -1247,6 +1269,70 @@ class FooterReader:
             len(files),
             total_row_groups,
         )
+
+
+def _key_bounds(
+    column: str,
+    read_schema: pa.Schema,
+    runs: Tuple[FileChunk, ...],
+    metadata: FileMetaData,
+    physical_schema: pa.Schema,
+    counted: AbstractSet[int],
+) -> Tuple[KeyBounds | None, ...]:
+    """Each run's bounds on the top-N sort column, from footer statistics.
+
+    Args:
+        column: The top-N sort column.
+        read_schema: The dataset schema the read casts to.
+        runs: The file's runs of row groups.
+        metadata: The file's footer.
+        physical_schema: The file's Arrow schema.
+        counted: The row groups every row of which the read returns, so
+            their non-null counts are counts of rows read.
+
+    Returns:
+        Per run, the bounds over its row groups, or ``None`` when the
+        statistics of one of them can't give them.
+    """
+    unknown = (None,) * len(runs)
+    # Bounds compare across files, so the file must store the column as the
+    # type the read gives it, and as a flat column with ordered statistics.
+    if (
+        read_schema.get_field_index(column) == -1
+        or physical_schema.get_field_index(column) == -1
+        or physical_schema.field(column).type != read_schema.field(column).type
+        or not _bounds_order_every_row(physical_schema.field(column).type)
+    ):
+        return unknown
+    parquet_schema = metadata.schema
+    leaves = _column_leaves(
+        columns=[parquet_schema.column(i) for i in range(len(parquet_schema))],
+        names=[column],
+    )[column]
+    if len(leaves) != 1:
+        return unknown
+    leaf = parquet_schema.column(leaves[0])
+    if leaf.path != column or leaf.max_repetition_level > 0:
+        return unknown
+
+    def bounds(run: FileChunk) -> KeyBounds | None:
+        lows, highs, num_rows = [], [], 0
+        for rg_idx in run.unit_ids:
+            row_group = metadata.row_group(rg_idx)
+            stats = row_group.column(leaves[0]).statistics
+            if stats is None or not stats.has_min_max or not stats.has_null_count:
+                return None
+            try:
+                lows.append(stats.min)
+                highs.append(stats.max)
+            except (OverflowError, ValueError):
+                # A date or timestamp outside Python's years 1 to 9999.
+                return None
+            if rg_idx in counted:
+                num_rows += row_group.num_rows - stats.null_count
+        return KeyBounds(min=min(lows), max=max(highs), num_rows=num_rows)
+
+    return tuple(bounds(run) for run in runs)
 
 
 # Restart a dead actor and retry its in-flight ``read_footers`` calls, so a

@@ -9,6 +9,7 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
     SupportsLimitPushdown,
     SupportsPartitionPruning,
+    SupportsTopNPushdown,
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
@@ -83,6 +84,11 @@ def derive_list_files_pushdown(
         projected_columns=projected_columns,
         limit=limit,
         partition_pruner=partition_pruner,
+        top_n=(
+            scanner.pushed_top_n()
+            if isinstance(scanner, SupportsTopNPushdown)
+            else None
+        ),
     )
 
 

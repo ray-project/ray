@@ -116,6 +116,8 @@ def plan_list_files_op(
     partition_filter = op.partition_filter
     filesystem = op.filesystem
     indexer = op.file_indexer
+    if op.top_n is not None:
+        indexer = indexer.with_top_n(op.top_n)
     partitioner = op.file_partitioner
 
     shuffle_config = op.shuffle_config_factory()

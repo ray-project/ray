@@ -21,6 +21,7 @@ from .predicate_pushdown import PredicatePushdown
 from .projection_pushdown import ProjectionPushdown
 from .pushdown_count_files import PushdownCountFiles
 from .pushdown_min_max_files import PushdownMinMaxFiles
+from .pushdown_top_n_files import PushdownTopNFiles
 from .set_read_parallelism import (
     SetReadParallelismRule,
     compute_additional_split_factor,
@@ -45,6 +46,7 @@ __all__ = [
     "ProjectionPushdown",
     "PushdownCountFiles",
     "PushdownMinMaxFiles",
+    "PushdownTopNFiles",
     "SetReadParallelismRule",
     "TopNRewriteRule",
     "are_remote_args_compatible",

@@ -188,6 +188,58 @@ class SupportsMinMaxPushdown(ABC):
 
 
 @DeveloperAPI
+@dataclass(frozen=True)
+class TopNPushdown:
+    """The top-N a read feeds: the ``limit`` first rows of a sort on ``column``.
+
+    A multi-column sort names its first column, which decides every row's
+    place up to ties.
+    """
+
+    column: str
+    descending: bool
+    limit: int
+
+
+@DeveloperAPI
+class SupportsTopNPushdown(ABC):
+    """Mixin for scanners whose listing can skip the parts of a file that a
+    top-N above the read can't use.
+
+    The top-N stays in the plan and the reader is unchanged: the listing only
+    leaves out parts whose metadata proves that every sort key in them comes
+    strictly after ``limit`` other rows the read returns.
+
+    Mix this in when your listing reads exact bounds and row counts. Your
+    scanner should:
+
+    1. Return ``None`` from :meth:`push_top_n` when a limit was pushed, or when
+       the column's values don't come from the file or its bounds may be
+       rounded, truncated or blind to some values (NaN).
+    2. Report the accepted top-N from :meth:`pushed_top_n`, which the listing
+       receives through ``FileIndexer.with_top_n``.
+    """
+
+    @abstractmethod
+    def push_top_n(self, top_n: TopNPushdown) -> Optional["Scanner"]:
+        """Push the top-N above the read down to the scanner.
+
+        Args:
+            top_n: The top-N that consumes every row the read returns.
+
+        Returns:
+            A copy of this scanner whose listing may skip what ``top_n`` can't
+            use, or ``None`` if it can't do so exactly.
+        """
+        ...
+
+    @abstractmethod
+    def pushed_top_n(self) -> Optional[TopNPushdown]:
+        """The top-N this scanner accepted, or ``None``."""
+        ...
+
+
+@DeveloperAPI
 class SupportsPartitionPruning(ABC):
     """Mixin for scanners that support partition pruning.
 
@@ -261,3 +313,4 @@ class ListFilesPushdown:
     projected_columns: Optional[List[str]] = None
     limit: Optional[int] = None
     partition_pruner: Optional["FilePruner"] = None
+    top_n: Optional[TopNPushdown] = None

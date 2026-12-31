@@ -53,6 +53,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 from ray.data._internal.logical.operators import ListFiles, ReadFiles
 from ray.data._internal.planner.plan_list_files_op import plan_list_files_op
 from ray.data.aggregate import Max, Min, Sum
+from ray.data.checkpoint import CheckpointConfig
 from ray.data.context import DataContext
 from ray.data.datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
@@ -2575,6 +2576,180 @@ def test_count_pushdown_preserves_environment_and_placement(
         assert [dataset.count() for dataset in datasets[1:3]] == [3, 3]
     finally:
         remove_placement_group(pg)
+
+
+@pytest.fixture
+def clustered_parquet(tmp_path):
+    """Three files of two 10-row row groups each, with ``k`` ascending across
+    them (f0: 0-19, f1: 20-39, f2: 40-59), and f3 whose ``k`` is all null."""
+    for i in range(3):
+        keys = list(range(i * 20, i * 20 + 20))
+        table = pa.table({"k": keys, "f": [float(key) for key in keys]})
+        pq.write_table(table, str(tmp_path / f"f{i}.parquet"), row_group_size=10)
+    nulls = pa.table({"k": pa.nulls(10, pa.int64()), "f": [0.0] * 10})
+    pq.write_table(nulls, str(tmp_path / "f3.parquet"))
+    return str(tmp_path)
+
+
+def _listed_row_groups(ds) -> list:
+    """The ``(file, row group)`` pairs the optimized plan's listing emits."""
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (list_files,) = [op for op in _walk(plan.dag) if isinstance(op, ListFiles)]
+    indexer = list_files.file_indexer
+    if list_files.top_n is not None:
+        indexer = indexer.with_top_n(list_files.top_n)
+    manifests = indexer.list_files(
+        pa.array(list_files.paths),
+        filesystem=list_files.filesystem,
+        predicate=list_files.predicate,
+        projected_columns=list_files.projected_columns,
+    )
+    return sorted(
+        (os.path.basename(str(path)), int(unit))
+        for manifest in manifests
+        for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+        for unit in metadata["unit_ids"]
+    )
+
+
+def _no_config(ctx, path):
+    pass
+
+
+_ALL_ROW_GROUPS = [(f"f{i}.parquet", rg) for i in range(3) for rg in range(2)] + [
+    ("f3.parquet", 0)
+]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "top_n, configure, expected_listed, expected_keys",
+    [
+        pytest.param(
+            lambda ds: ds.sort("k", descending=True).limit(5),
+            _no_config,
+            # The all-null row group has no min or max, so it is always listed.
+            [("f2.parquet", 1), ("f3.parquet", 0)],
+            [59, 58, 57, 56, 55],
+            id="descending",
+        ),
+        pytest.param(
+            lambda ds: ds.sort("k").limit(5),
+            _no_config,
+            [("f0.parquet", 0), ("f3.parquet", 0)],
+            [0, 1, 2, 3, 4],
+            id="ascending",
+        ),
+        pytest.param(
+            lambda ds: ds.sort("k", descending=True).limit(15),
+            _no_config,
+            [("f2.parquet", 0), ("f2.parquet", 1), ("f3.parquet", 0)],
+            list(range(59, 44, -1)),
+            id="limit_spans_row_groups",
+        ),
+        pytest.param(
+            lambda ds: ds.sort(["k", "f"], descending=True).limit(5),
+            _no_config,
+            [("f2.parquet", 1), ("f3.parquet", 0)],
+            [59, 58, 57, 56, 55],
+            id="first_of_two_sort_columns",
+        ),
+        pytest.param(
+            # Row group 30-39 passes the filter in part, so its rows aren't
+            # counted and 20-29 is needed to hold five rows.
+            lambda ds: ds.filter(expr=col("k") < 35)
+            .sort("k", descending=True)
+            .limit(5),
+            _no_config,
+            [("f1.parquet", 0), ("f1.parquet", 1)],
+            [34, 33, 32, 31, 30],
+            id="filter_counts_only_fully_matched_row_groups",
+        ),
+        pytest.param(
+            lambda ds: ds.sort("k", descending=True).limit(100),
+            _no_config,
+            _ALL_ROW_GROUPS,
+            list(range(59, -1, -1)) + [None] * 10,
+            id="limit_above_row_count",
+        ),
+        pytest.param(
+            # Footer bounds skip NaN, which a sort still places.
+            lambda ds: ds.sort("f", descending=True).limit(5).select_columns(["k"]),
+            _no_config,
+            _ALL_ROW_GROUPS,
+            [59, 58, 57, 56, 55],
+            id="float_key_is_not_pruned",
+        ),
+        pytest.param(
+            lambda ds: ds.map_batches(lambda batch: batch)
+            .sort("k", descending=True)
+            .limit(5),
+            _no_config,
+            _ALL_ROW_GROUPS,
+            [59, 58, 57, 56, 55],
+            id="map_below_sort_is_not_pruned",
+        ),
+        pytest.param(
+            lambda ds: ds.sort("k", descending=True).limit(5),
+            lambda ctx, path: setattr(ctx.execution_options, "preserve_order", True),
+            _ALL_ROW_GROUPS,
+            [59, 58, 57, 56, 55],
+            id="preserve_order_is_not_pruned",
+        ),
+        pytest.param(
+            # A read task that fails may drop rows the listing counted.
+            lambda ds: ds.sort("k", descending=True).limit(5),
+            lambda ctx, path: setattr(ctx, "max_errored_blocks", 1),
+            _ALL_ROW_GROUPS,
+            [59, 58, 57, 56, 55],
+            id="max_errored_blocks_is_not_pruned",
+        ),
+        pytest.param(
+            # A checkpoint filters finished rows out after the read.
+            lambda ds: ds.sort("k", descending=True).limit(5),
+            lambda ctx, path: setattr(
+                ctx,
+                "checkpoint_config",
+                CheckpointConfig(id_column="k", checkpoint_path=path + "-checkpoint"),
+            ),
+            _ALL_ROW_GROUPS,
+            [59, 58, 57, 56, 55],
+            id="checkpoint_is_not_pruned",
+        ),
+    ],
+)
+def test_top_n_lists_only_row_groups_it_may_need(
+    clustered_parquet,
+    datasource_v2,
+    restore_data_context,
+    top_n,
+    configure,
+    expected_listed,
+    expected_keys,
+):
+    configure(restore_data_context, clustered_parquet)
+    ds = top_n(ray.data.read_parquet(clustered_parquet))
+
+    assert _listed_row_groups(ds) == expected_listed
+    assert [row["k"] for row in ds.take_all()] == expected_keys
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_top_n_reads_row_group_whose_bounds_python_cannot_hold(tmp_path, datasource_v2):
+    """A date past year 9999 has no Python value, so its row group has no
+    bounds to prune by and is read."""
+    far_future = 2932897  # 10000-01-01 as days since the epoch
+    for name, days in [("far.parquet", [far_future, 1]), ("near.parquet", [5, 6])]:
+        _write(tmp_path / name, pa.table({"k": pa.array(days, pa.date32())}))
+
+    ds = ray.data.read_parquet(str(tmp_path)).sort("k", descending=True).limit(2)
+    keys = ds.to_arrow_refs()
+    assert pa.concat_tables(ray.get(keys))["k"].cast(pa.int32()).to_pylist() == [
+        far_future,
+        6,
+    ]
 
 
 if __name__ == "__main__":
