@@ -14,7 +14,10 @@ from ray.train.health import (
     PeriodicHealthCheck,
     Reattempt,
 )
-from ray.train.health.nccl_ras.evaluators import NCCLHangEvaluator
+from ray.train.health.nccl_ras.evaluators import (
+    NCCLHangEvaluator,
+    TorchNCCLTimeoutEvaluator,
+)
 from ray.train.v2._internal.callbacks.health_callback import HealthCallback
 from ray.train.v2._internal.callbacks.user_callback import UserCallbackHandler
 from ray.train.v2._internal.constants import (
@@ -337,8 +340,9 @@ def _has_health_callback(controller):
 
 
 @pytest.mark.parametrize("with_health_config", [False, True])
-def test_the_nccl_hang_detector_adds_its_check(monkeypatch, with_health_config):
-    # The detector's check runs with the user's in-flight checks, or alone.
+def test_the_nccl_hang_detector_adds_its_checks(monkeypatch, with_health_config):
+    # The detector's checks, of NCCL RAS then of PyTorch's NCCL watchdog
+    # timeout, run with the user's in-flight checks, or alone.
     monkeypatch.setenv(ENABLE_NCCL_HANG_DETECTOR_ENV_VAR, "1")
     user_check = PeriodicHealthCheck(poll_interval_s=5)
     controller = _controller_with(
@@ -346,9 +350,11 @@ def test_the_nccl_hang_detector_adds_its_check(monkeypatch, with_health_config):
     )
 
     checks = controller._health_manager.inflight_checks
-    assert checks[:-1] == ([user_check] if with_health_config else [])
-    (evaluator,) = checks[-1].evaluator_creator()
-    assert isinstance(evaluator, NCCLHangEvaluator)
+    assert checks[:-2] == ([user_check] if with_health_config else [])
+    (ras_evaluator,) = checks[-2].evaluator_creator()
+    assert isinstance(ras_evaluator, NCCLHangEvaluator)
+    (timeout_evaluator,) = checks[-1].evaluator_creator()
+    assert isinstance(timeout_evaluator, TorchNCCLTimeoutEvaluator)
     assert _has_health_callback(controller)
 
 
