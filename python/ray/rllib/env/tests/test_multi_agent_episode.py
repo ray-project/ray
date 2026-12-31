@@ -1,4 +1,3 @@
-import itertools
 import unittest
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -3343,7 +3342,7 @@ class TestMultiAgentEpisode(unittest.TestCase):
     def test_slice_keeps_done_flags(self):
         """Tests that slices keep the terminated/truncated flags of their agents."""
 
-        for terminated, cut in itertools.product([True, False], [0, 5]):
+        for terminated, cut in [(True, 0), (True, 5), (False, 0), (False, 5)]:
             episode = MultiAgentEpisode()
             episode.add_env_reset(observations={"a0": 0, "a1": 0})
             for t in range(1, 13):
