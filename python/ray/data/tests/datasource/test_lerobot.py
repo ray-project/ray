@@ -651,6 +651,21 @@ def test_read_lerobot_multi_root_mismatch_raises(
         LeRobotDatasource([root_a, root_b])
 
 
+@pytest.mark.parametrize("scheme", ["", "file://"], ids=["local", "uri"])
+def test_read_lerobot_without_episodes_raises(
+    ray_start_regular_shared, tmp_path, scheme
+):
+    """A recording stopped before its first episode only has info.json."""
+    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+
+    root = tmp_path / "ds"
+    LeRobotDatasetMetadata.create(
+        repo_id="test/empty", fps=10, features={}, root=root, use_videos=False
+    )
+    with pytest.raises(ValueError, match=f"{root}' has no episodes"):
+        ray.data.read_lerobot(f"{scheme}{root}")
+
+
 def test_read_lerobot_missing_dependency(ray_start_regular_shared, lerobot_dataset):
     """Test graceful failure when av is missing."""
     from unittest.mock import patch
