@@ -281,6 +281,33 @@ def test_global_aggregation_over_empty_dataset(ray_start_regular_shared_2_cpus):
     assert empty.groupby("id").count().take_all() == []
 
 
+def test_std_combine_empty_accumulators():
+    from ray.data.aggregate import Std
+
+    std_agg = Std(on="id", ignore_nulls=False)
+    combined = std_agg.combine([0, 0, 0], [0, 0, 0])
+    assert combined == [0, 0, 0]
+    assert np.isnan(std_agg.finalize(combined))
+
+
+@pytest.mark.parametrize("ddof", [0, 1])
+def test_global_std_empty_multi_block(ray_start_regular_shared_2_cpus, ddof):
+    from ray.data.aggregate import Std
+
+    empty = ray.data.range(10, override_num_blocks=2).filter(lambda row: False)
+    result = empty.aggregate(Std(on="id", ddof=ddof, ignore_nulls=False))
+    assert np.isnan(result["std(id)"])
+
+
+@pytest.mark.parametrize("ddof", [0, 1])
+def test_global_std_partially_empty_multi_block(ray_start_regular_shared_2_cpus, ddof):
+    from ray.data.aggregate import Std
+
+    ds = ray.data.range(10, override_num_blocks=3).filter(lambda r: r["id"] >= 7)
+    result = ds.aggregate(Std(on="id", ddof=ddof, ignore_nulls=False))
+    assert math.isclose(result["std(id)"], np.std([7, 8, 9], ddof=ddof))
+
+
 @pytest.mark.parametrize(
     "names,expected",
     [
