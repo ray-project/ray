@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import importlib
+import logging
 import os
 import random
 import sys
@@ -24,6 +26,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_ROUTER_RETRY_BACKOFF_MULTIPLIER,
     RAY_SERVE_ROUTER_RETRY_INITIAL_BACKOFF_S,
     RAY_SERVE_ROUTER_RETRY_MAX_BACKOFF_S,
+    SERVE_LOGGER_NAME,
 )
 from ray.serve._private.request_router import (
     PendingRequest,
@@ -2252,6 +2255,203 @@ def test_compute_backoff_s_does_not_overflow():
     )
 
     assert router._compute_backoff_s(2048) == router.max_backoff_s
+
+
+class _DelayedCancelProbeReplica(FakeRunningReplica):
+    """Fake replica whose get_queue_len delays or fails during cancellation cleanup."""
+
+    def __init__(
+        self,
+        replica_id: str,
+        *,
+        cleanup_delay_s: float = 0.0,
+        cleanup_gate: Optional[asyncio.Event] = None,
+        raise_on_cancel: Optional[Exception] = None,
+    ):
+        super().__init__(replica_id)
+        self.cleanup_delay_s = cleanup_delay_s
+        self.cleanup_gate = cleanup_gate
+        self.raise_on_cancel = raise_on_cancel
+        self.cancel_received = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+        self.probe_count = 0
+
+    async def get_queue_len(self, *, deadline_s: float) -> int:
+        self.probe_count += 1
+        self.cancel_received.clear()
+        self.cleanup_finished.clear()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            self.cancel_received.set()
+            if self.cleanup_gate is not None:
+                await self.cleanup_gate.wait()
+            elif self.cleanup_delay_s > 0:
+                await asyncio.sleep(self.cleanup_delay_s)
+            self.cleanup_finished.set()
+            if self.raise_on_cancel is not None:
+                raise self.raise_on_cancel
+            raise
+        raise AssertionError("unreachable")
+
+
+class _ImmediateErrorProbeReplica(FakeRunningReplica):
+    """Fake replica whose get_queue_len immediately raises a fixed exception."""
+
+    def __init__(self, replica_id: str, exc: Exception):
+        super().__init__(replica_id)
+        self._exc = exc
+        self.raised = asyncio.Event()
+
+    async def get_queue_len(self, *, deadline_s: float) -> int:
+        self.raised.set()
+        raise self._exc
+
+
+@pytest.mark.asyncio
+async def test_probe_queue_lens_drains_cancelled_probes_before_return(pow_2_router):
+    """Cancelled probes finish cooperative cleanup before _probe_queue_lens returns."""
+    s = pow_2_router
+    s.queue_len_response_deadline_s = 0.05
+    s.max_queue_len_response_deadline_s = 0.2
+
+    slow = _DelayedCancelProbeReplica("r_slow", cleanup_delay_s=0.015)
+    fast = FakeRunningReplica("r_fast")
+    fast.set_queue_len_response(4)
+
+    for _ in range(2):
+        results = await s._probe_queue_lens([slow, fast], backoff_index=0)
+        assert slow.cancel_received.is_set()
+        assert slow.cleanup_finished.is_set()
+        result_map = {r.replica_id: q for r, q in results}
+        assert result_map == {slow.replica_id: None, fast.replica_id: 4}
+
+
+@pytest.mark.asyncio
+async def test_probe_queue_lens_logs_cancelled_probe_cleanup_error(pow_2_router):
+    """Exceptions raised during cancelled probe cleanup are logged, not left unretrieved."""
+    s = pow_2_router
+    s.queue_len_response_deadline_s = 0.03
+    s.max_queue_len_response_deadline_s = 0.2
+
+    loop = asyncio.get_running_loop()
+    unretrieved = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+
+    warnings = []
+
+    class _WarningCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            warnings.append(record.getMessage())
+
+    serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
+    handler = _WarningCapture(level=logging.WARNING)
+    serve_logger.addHandler(handler)
+    try:
+        failing = _DelayedCancelProbeReplica(
+            "r_cleanup_err",
+            cleanup_delay_s=0.005,
+            raise_on_cancel=RuntimeError("cleanup_failed"),
+        )
+        results = await s._probe_queue_lens([failing], backoff_index=0)
+        assert results == [(failing, None)]
+        assert failing.cleanup_finished.is_set()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert any("cleanup_failed" in msg for msg in warnings)
+        assert unretrieved == []
+    finally:
+        serve_logger.removeHandler(handler)
+        loop.set_exception_handler(prev_handler)
+
+
+@pytest.mark.asyncio
+async def test_probe_queue_lens_slow_to_cancel_probe_bounded_by_round_deadline(
+    pow_2_router,
+):
+    """Drain wait is bounded by the round deadline, not max_queue_len_response_deadline_s."""
+    s = pow_2_router
+    s.queue_len_response_deadline_s = 0.05
+    s.max_queue_len_response_deadline_s = 100.0
+
+    gate = asyncio.Event()
+    stuck = _DelayedCancelProbeReplica("r_stuck", cleanup_gate=gate)
+
+    start = time.monotonic()
+    results = await s._probe_queue_lens([stuck], backoff_index=0)
+    elapsed = time.monotonic() - start
+    assert results == [(stuck, None)]
+    assert stuck.cancel_received.is_set()
+    assert elapsed < 1.0
+
+    gate.set()
+    await asyncio.wait_for(stuck.cleanup_finished.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_probe_queue_lens_cancel_during_drain_keeps_done_results(pow_2_router):
+    """Cancelling during the drain wait keeps ActorDiedError eviction and exits promptly."""
+    s = pow_2_router
+    s.queue_len_response_deadline_s = 0.3
+    s.max_queue_len_response_deadline_s = 5.0
+
+    gate = asyncio.Event()
+    dead = _ImmediateErrorProbeReplica("r_dead", ActorDiedError())
+    slow = _DelayedCancelProbeReplica("r_slow", cleanup_gate=gate)
+    s._replicas[dead.replica_id] = dead
+    s._replicas[slow.replica_id] = slow
+
+    probe_task = asyncio.create_task(s._probe_queue_lens([dead, slow], backoff_index=0))
+    await asyncio.wait_for(slow.cancel_received.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+
+    cancel_start = time.monotonic()
+    probe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe_task
+    assert time.monotonic() - cancel_start < 0.2
+    assert dead.replica_id not in s._replicas
+
+    gate.set()
+    await asyncio.wait_for(slow.cleanup_finished.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_probe_queue_lens_cancel_during_wait_retrieves_failed_probe(pow_2_router):
+    """Cancelling during initial wait retrieves already-failed probes and exits promptly."""
+    s = pow_2_router
+    s.queue_len_response_deadline_s = 2.0
+    s.max_queue_len_response_deadline_s = 5.0
+
+    loop = asyncio.get_running_loop()
+    unretrieved = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+
+    gate = asyncio.Event()
+    failed = _ImmediateErrorProbeReplica("r_failed", RuntimeError("probe_boom"))
+    hanging = _DelayedCancelProbeReplica("r_hanging", cleanup_gate=gate)
+    try:
+        probe_task = asyncio.create_task(
+            s._probe_queue_lens([failed, hanging], backoff_index=0)
+        )
+        await asyncio.wait_for(failed.raised.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+
+        cancel_start = time.monotonic()
+        probe_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe_task
+        assert time.monotonic() - cancel_start < 0.2
+
+        gate.set()
+        await asyncio.wait_for(hanging.cleanup_finished.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        gc.collect()
+        assert unretrieved == []
+    finally:
+        loop.set_exception_handler(prev_handler)
 
 
 if __name__ == "__main__":

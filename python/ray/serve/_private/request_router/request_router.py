@@ -1101,6 +1101,17 @@ class RequestRouter(ABC):
             task_to_replica[t] = r
             get_queue_len_tasks.append(t)
 
+        def _log_cancelled_probe_error(task: asyncio.Task) -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                replica = task_to_replica[task]
+                logger.warning(
+                    f"Cancelled queue length probe for {replica.replica_id} "
+                    f"raised an exception during cleanup: '{exc}'"
+                )
+
         try:
             done, pending = await asyncio.wait(
                 get_queue_len_tasks,
@@ -1110,8 +1121,11 @@ class RequestRouter(ABC):
         finally:
             # `asyncio.wait` cancels none of its tasks, on the deadline or when the
             # caller is cancelled (e.g. a routing task whose request was fulfilled by
-            # another task). Cancel them all so `get_queue_len` cancels its RPC.
+            # another task). Cancel them all so `get_queue_len` requests cancellation
+            # of its RPC and already-failed tasks do not leak unretrieved exceptions.
             for t in get_queue_len_tasks:
+                if not t.done():
+                    t.add_done_callback(_log_cancelled_probe_error)
                 t.cancel()
         for t in pending:
             replica = task_to_replica[t]
@@ -1160,6 +1174,17 @@ class RequestRouter(ABC):
                 result.append((replica, queue_len))
                 self._replica_queue_len_cache.update(replica.replica_id, queue_len)
                 self._update_router_queue_len_gauge(replica.replica_id, queue_len)
+
+        if pending:
+            # Drain cancelled probes with a bound equal to this round's deadline
+            # after processing `done` results so timed-out probes finish cleanup
+            # before the next routing round without dropping observed failures or
+            # blocking indefinitely if a custom probe delays cancellation.
+            await asyncio.wait(
+                pending,
+                timeout=queue_len_response_deadline_s,
+                return_when=asyncio.ALL_COMPLETED,
+            )
 
         assert len(result) == len(replicas)
         return result
