@@ -692,6 +692,14 @@ RAY_SERVE_PROXY_GC_THRESHOLD = get_env_int("RAY_SERVE_PROXY_GC_THRESHOLD", 700)
 # the request path. Set to 0 to disable (e.g. if memory usage is a concern).
 RAY_SERVE_FREEZE_GC_ON_STARTUP = get_env_bool("RAY_SERVE_FREEZE_GC_ON_STARTUP", "1")
 
+# Used for gc.set_threshold() at the end of replica initialization. Unset leaves the
+# threshold alone. A higher value lets the objects of a running request die before the
+# GC promotes them, so full collections, which walk everything the replica has stored
+# since startup and block its event loop, become rare.
+RAY_SERVE_REPLICA_GC_THRESHOLD = get_env_int_positive(
+    "RAY_SERVE_REPLICA_GC_THRESHOLD", None
+)
+
 # Interval at which cached metrics will be exported using the Ray metric API.
 # Set to `0` to disable caching entirely.
 RAY_SERVE_METRICS_EXPORT_INTERVAL_MS = get_env_int(

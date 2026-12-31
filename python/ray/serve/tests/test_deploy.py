@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 import time
@@ -783,6 +784,26 @@ def test_redeploy_multiple_apps_batched(serve_instance):
 
     assert a1 == a2
     assert pida1 == pida2
+
+
+@pytest.mark.parametrize("threshold", [None, 50_000])
+def test_replica_gc_threshold(serve_instance, threshold):
+    """RAY_SERVE_REPLICA_GC_THRESHOLD applies per deployment and defaults to no change."""
+    env_vars = {}
+    if threshold is not None:
+        env_vars["RAY_SERVE_REPLICA_GC_THRESHOLD"] = str(threshold)
+
+    @serve.deployment(ray_actor_options={"runtime_env": {"env_vars": env_vars}})
+    class A:
+        def __init__(self):
+            self.threshold_in_init = gc.get_threshold()
+
+        def __call__(self):
+            return self.threshold_in_init, gc.get_threshold()
+
+    in_init, current = serve.run(A.bind()).remote().result()
+    assert current[0] == (threshold or in_init[0])
+    assert current[1:] == in_init[1:]
 
 
 if __name__ == "__main__":
