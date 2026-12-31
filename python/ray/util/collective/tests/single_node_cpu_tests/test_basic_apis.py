@@ -1,7 +1,11 @@
 """Test the collective group APIs."""
+
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 import ray
+from ray.util.collective import collective, types
 from ray.util.collective.tests.cpu_util import Worker, create_collective_workers
 from ray.util.collective.types import Backend
 
@@ -120,6 +124,44 @@ def test_destroy_group(ray_start_single_node, backend):
     assert actor0_is_init
     actor1_is_init = ray.get(actors[0].report_is_group_initialized.remote())
     assert actor1_is_init
+
+
+def test_allreduce_does_not_mutate_options_class():
+    """Verify allreduce and allreduce_multigpu instantiate AllReduceOptions."""
+    mock_group = MagicMock()
+    with (
+        patch.object(collective, "_check_single_tensor_input"),
+        patch.object(collective, "_check_tensor_list_input"),
+        patch.object(types, "cupy_available", return_value=True),
+        patch.object(collective, "get_group_handle", return_value=mock_group),
+    ):
+        collective.allreduce(object(), op=types.ReduceOp.MAX)
+        assert types.AllReduceOptions.reduceOp == types.ReduceOp.SUM
+        passed_opts = mock_group.allreduce.call_args[0][1]
+        assert isinstance(passed_opts, types.AllReduceOptions)
+        assert passed_opts.reduceOp == types.ReduceOp.MAX
+
+        collective.allreduce_multigpu([object()], op=types.ReduceOp.MIN)
+        assert types.AllReduceOptions.reduceOp == types.ReduceOp.SUM
+        passed_opts_multi = mock_group.allreduce.call_args[0][1]
+        assert isinstance(passed_opts_multi, types.AllReduceOptions)
+        assert passed_opts_multi.reduceOp == types.ReduceOp.MIN
+        assert passed_opts is not passed_opts_multi
+
+
+def test_create_collective_group_rank_bounds():
+    """Verify create_collective_group rejects ranks >= world_size."""
+    actors = [MagicMock(), MagicMock()]
+    with patch("ray.get_actor", side_effect=ValueError("not found")):
+        with pytest.raises(
+            RuntimeError, match="Ranks cannot be greater than world_size"
+        ):
+            collective.create_collective_group(
+                actors,
+                world_size=1,
+                ranks=[0, 1],
+                backend=Backend.GLOO,
+            )
 
 
 if __name__ == "__main__":
