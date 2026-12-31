@@ -481,6 +481,9 @@ def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     """
     import pyarrow.compute as pac
 
+    if not keys:
+        # With nothing to compare, every row matches the first.
+        return table.slice(0, 1)
     # Arrow's group-by and the shuffle's hash compare floats bit by bit, but
     # NaNs can differ in sign and payload bits, and -0.0 equals 0.0.
     for i, field in enumerate(table.schema):
@@ -497,6 +500,40 @@ def drop_duplicates(table: "pyarrow.Table", keys: List[str]) -> "pyarrow.Table":
     )
     first_rows = indexed.group_by(names, use_threads=False).aggregate([("row", "min")])
     return take_table(table, first_rows["row_min"])
+
+
+# The column that `Dataset.distinct()` without keys shuffles on.
+ROW_HASH_COLUMN = "__ray_distinct_row_hash"
+
+
+def drop_duplicates_and_hash_rows(table: "pyarrow.Table") -> "pyarrow.Table":
+    """Drop duplicate rows, comparing all columns, and add each row's hash.
+
+    The hash goes in ``ROW_HASH_COLUMN``. Equal rows get equal hashes in every
+    block with the same schema, so a hash shuffle on that column brings every
+    copy of a row together without the plan naming the other columns.
+    """
+    if ROW_HASH_COLUMN in table.column_names:
+        raise ValueError(
+            f"distinct() without keys can't compare a column named "
+            f"{ROW_HASH_COLUMN!r}. Pass keys, or rename the column."
+        )
+    table = drop_duplicates(table, table.column_names)
+    if table.num_columns:
+        # The row hash the shuffle partitions by, cut to 32 bits. The shuffle
+        # hashes this column again, so 32 bits spread rows evenly.
+        hashes = _hash_partition_vectorized(table, 2**32)
+    else:
+        hashes = np.zeros(table.num_rows)
+    return table.append_column(
+        ROW_HASH_COLUMN, pyarrow.array(np.asarray(hashes, dtype=np.int64))
+    )
+
+
+def drop_row_hashes_and_duplicates(table: "pyarrow.Table") -> "pyarrow.Table":
+    """Remove ``ROW_HASH_COLUMN``, then drop duplicate rows over all columns."""
+    table = table.drop_columns([ROW_HASH_COLUMN])
+    return drop_duplicates(table, table.column_names)
 
 
 def _reconcile_diverging_fields(

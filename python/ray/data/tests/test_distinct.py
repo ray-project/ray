@@ -4,7 +4,9 @@ import pyarrow as pa
 import pytest
 
 import ray
+from ray.data._internal.arrow_ops.transform_pyarrow import ROW_HASH_COLUMN
 from ray.data._internal.util import rows_same
+from ray.exceptions import UserCodeException
 from ray.tests.conftest import *  # noqa
 
 ALL_COLUMNS = pytest.param(None, id="all_columns")
@@ -72,6 +74,23 @@ def test_distinct_unknown_schema(ray_start_regular_shared, keys):
     )
     assert ds.schema(fetch_if_missing=False) is None
     assert sorted(row["k"] for row in ds.distinct(keys=keys).take_all()) == [0, 1]
+
+
+@pytest.mark.parametrize("keys", [ALL_COLUMNS, pytest.param(["k"], id="key_subset")])
+def test_distinct_doesnt_run_dataset(ray_start_regular_shared, keys):
+    def fail(batch):
+        raise AssertionError("distinct() ran the dataset")
+
+    # The UDF hides the schema from the plan, so finding the columns would run it.
+    ds = ray.data.range(3).map_batches(fail)
+    ds.distinct(keys=keys)
+
+
+def test_distinct_row_hash_column_name(ray_start_regular_shared):
+    ds = ray.data.from_items([{ROW_HASH_COLUMN: 1}])
+    with pytest.raises(UserCodeException, match=ROW_HASH_COLUMN):
+        ds.distinct().take_all()
+    assert ds.distinct(keys=ROW_HASH_COLUMN).take_all() == [{ROW_HASH_COLUMN: 1}]
 
 
 @pytest.mark.parametrize("keys", [ALL_COLUMNS, pytest.param(["id"], id="key_subset")])
