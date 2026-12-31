@@ -384,6 +384,70 @@ class IcebergWriteResult:
 _UPSERT_COLS_ID = "join_cols"
 
 
+def _contains_null_type(dtype: "pa.DataType") -> bool:
+    """Return True if a PyArrow DataType is ``null`` or contains a nested ``null``."""
+    import pyarrow as pa
+
+    if pa.types.is_null(dtype):
+        return True
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+    ):
+        return _contains_null_type(dtype.value_type)
+    if pa.types.is_struct(dtype):
+        return any(_contains_null_type(dtype[i].type) for i in range(dtype.num_fields))
+    if pa.types.is_map(dtype):
+        return _contains_null_type(dtype.key_type) or _contains_null_type(
+            dtype.item_type
+        )
+    return False
+
+
+def _strip_null_type(dtype: "pa.DataType") -> Optional["pa.DataType"]:
+    """Strip ``pa.null()`` types recursively, returning None if nothing concrete remains."""
+    import pyarrow as pa
+
+    if not _contains_null_type(dtype):
+        return dtype
+    if pa.types.is_struct(dtype):
+        fields = []
+        for i in range(dtype.num_fields):
+            sub_field = dtype[i]
+            stripped = _strip_null_type(sub_field.type)
+            if stripped is not None:
+                fields.append(
+                    pa.field(
+                        sub_field.name,
+                        stripped,
+                        nullable=sub_field.nullable,
+                        metadata=sub_field.metadata,
+                    )
+                )
+        return pa.struct(fields) if fields else None
+    return None
+
+
+def _strip_null_fields_from_schema(schema: "pa.Schema") -> "pa.Schema":
+    """Return a copy of ``schema`` without ``pa.null()``-typed fields or subfields."""
+    import pyarrow as pa
+
+    fields = []
+    for arrow_field in schema:
+        stripped = _strip_null_type(arrow_field.type)
+        if stripped is not None:
+            fields.append(
+                pa.field(
+                    arrow_field.name,
+                    stripped,
+                    nullable=arrow_field.nullable,
+                    metadata=arrow_field.metadata,
+                )
+            )
+    return pa.schema(fields, metadata=schema.metadata)
+
+
 @DeveloperAPI
 class IcebergDatasink(Datasink[IcebergWriteResult]):
     """Iceberg datasink to write a Ray Dataset into an existing Iceberg table.
@@ -939,17 +1003,25 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         # This prevents PyIceberg name mapping errors when incoming data has new columns
         if schema is not None:
             table_schema = self._table.metadata.schema()
-
-            def _update_schema():
-                with self._table.update_schema() as update:
-                    self._update_schema_with_union(update, schema, table_schema)
-
-            self._with_retry(
-                _update_schema,
-                description=f"update schema for Iceberg table '{self.table_identifier}'",
+            schema_to_union = (
+                _strip_null_fields_from_schema(schema)
+                if self._table_metadata.format_version < 3
+                else schema
             )
-            # Succeeded, reload to get latest table version and exit.
-            self._reload_table()
+            if len(schema_to_union) > 0:
+
+                def _update_schema():
+                    with self._table.update_schema() as update:
+                        self._update_schema_with_union(
+                            update, schema_to_union, table_schema
+                        )
+
+                self._with_retry(
+                    _update_schema,
+                    description=f"update schema for Iceberg table '{self.table_identifier}'",
+                )
+                # Succeeded, reload to get latest table version and exit.
+                self._reload_table()
 
         # Validate join_cols for UPSERT mode before writing any files
         if self._mode == SaveMode.UPSERT:
@@ -964,6 +1036,53 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
                         "join_cols must be specified in upsert_kwargs for UPSERT mode "
                         "when table has no identifier fields"
                     )
+
+    def _cast_null_columns_to_table_schema(
+        self,
+        pa_table: "pa.Table",
+        table_arrow_schema: Optional["pa.Schema"],
+    ) -> Tuple["pa.Table", Optional["pa.Schema"]]:
+        """Cast null-typed columns to the Iceberg table's concrete Arrow types.
+
+        PyArrow infers ``pa.null()`` for blocks where every row in a column is None,
+        which PyIceberg rejects on format-version 2 tables. When the target column
+        already exists in the table schema, casting the column preserves its nulls
+        while giving PyIceberg a concrete type.
+        """
+        if not any(_contains_null_type(field.type) for field in pa_table.schema):
+            return pa_table, table_arrow_schema
+
+        import pyarrow as pa
+        from pyiceberg.io import pyarrow as pyi_pa_io
+
+        if table_arrow_schema is None:
+            table_arrow_schema = pyi_pa_io.schema_to_pyarrow(
+                self._table_metadata.schema()
+            )
+
+        for idx, arrow_field in enumerate(pa_table.schema):
+            if not _contains_null_type(arrow_field.type):
+                continue
+            target_idx = table_arrow_schema.get_field_index(arrow_field.name)
+            if target_idx == -1:
+                if self._table_metadata.format_version < 3:
+                    raise ValueError(
+                        f"Column {arrow_field.name!r} has PyArrow null type (all values are "
+                        f"null), which is not supported in Iceberg format version "
+                        f"{self._table_metadata.format_version} and does not exist in "
+                        f"table '{self.table_identifier}'. Cast the column to a "
+                        f"concrete type before writing."
+                    )
+                continue
+            target_type = table_arrow_schema.field(target_idx).type
+            casted = pa_table.column(idx).cast(target_type)
+            pa_table = pa_table.set_column(
+                idx,
+                pa.field(arrow_field.name, target_type, nullable=True),
+                casted,
+            )
+
+        return pa_table, table_arrow_schema
 
     def write(self, blocks: Iterable[Block], ctx: TaskContext) -> IcebergWriteResult:
         """Write blocks to Parquet files in storage and return DataFile metadata with schemas.
@@ -988,9 +1107,14 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         key_rows = 0
         null_key_rows = 0
 
+        table_arrow_schema: Optional["pa.Schema"] = None
+
         for block in blocks:
             pa_table = BlockAccessor.for_block(block).to_arrow()
             if pa_table.num_rows > 0:
+                pa_table, table_arrow_schema = self._cast_null_columns_to_table_schema(
+                    pa_table, table_arrow_schema
+                )
                 block_schemas.append(pa_table.schema)
 
                 # Fold this block's join keys into the running per-column bounds. Only
