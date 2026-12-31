@@ -468,6 +468,9 @@ class StreamingExecutor(Executor, threading.Thread):
             self._data_context,
             self._block_ref_counter,
             has_external_consumer=self._has_external_consumer,
+            is_initial_reservation_pending=(
+                lambda: self._cluster_autoscaler.has_pending_initial_reservation()
+            ),
         )
 
         # Constructed once per executor (not per scheduling iteration) so the

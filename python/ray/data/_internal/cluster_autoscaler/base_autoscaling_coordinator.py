@@ -151,3 +151,8 @@ class AutoscalingCoordinator(abc.ABC):
         everyone else's capacity. Replaces the previous set; empty unregisters
         them."""
         ...
+
+    @property
+    def is_initial_reservation_pending(self) -> bool:
+        """Whether the initial asynchronous reservation query is still in flight."""
+        return False

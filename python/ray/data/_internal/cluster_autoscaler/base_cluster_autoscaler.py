@@ -32,3 +32,7 @@ class ClusterAutoscaler(ABC):
     def get_total_resources(self) -> "ExecutionResources":
         """Get the total resources that are available to this data execution."""
         ...
+
+    def has_pending_initial_reservation(self) -> bool:
+        """Whether the initial asynchronous resource reservation is still in flight."""
+        return False

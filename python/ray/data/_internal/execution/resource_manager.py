@@ -97,10 +97,12 @@ class ResourceManager:
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
         has_external_consumer: bool = True,
+        is_initial_reservation_pending: Callable[[], bool] = lambda: False,
     ):
         self._topology = topology
         self._options = options
         self._get_total_resources = get_total_resources
+        self._is_initial_reservation_pending = is_initial_reservation_pending
         self._global_limits = ExecutionResources.zero()
         self._global_limits_last_update_time = 0
         self._global_usage = ExecutionResources.zero()
@@ -314,10 +316,15 @@ class ResourceManager:
         ):
             return self._global_limits
 
-        self._global_limits_last_update_time = time.time()
         default_limits = self._options.resource_limits
         exclude = self._options.exclude_resources
         total_resources = self._get_total_resources()
+        # Only arm the steady-state cache interval once the initial async
+        # reservation has settled. While the first query is still in flight,
+        # keep polling on subsequent calls (without blocking or sending extra
+        # RPCs) so the first completed reservation is collected promptly.
+        if not self._is_initial_reservation_pending():
+            self._global_limits_last_update_time = time.time()
         default_mem_fraction = self._object_store_memory_limit_fraction
         total_resources = total_resources.copy(
             object_store_memory=total_resources.object_store_memory
