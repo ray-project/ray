@@ -2802,8 +2802,12 @@
   cluster:
     anyscale_sdk_2026: true
     byod:
-      # The ray-torch cu133 image already has everything Footsies needs.
-      type: torch-cu133
+      # Same image and depset as the other RLlib release tests. On the
+      # torch-cu133 image the Learner dies on its first cuBLASLt call on the
+      # g5.4xlarge (A10G) nodes: "CUDA error: CUBLAS_STATUS_NOT_INITIALIZED when
+      # calling cublasLtMatmulAlgoGetHeuristic".
+      type: torch-cu128
+      python_depset: torch_cu128_rllib_py3.11.lock
     cluster_compute: multi_node_2x1gpu_2x16cpus.yaml
 
   run:
