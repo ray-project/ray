@@ -100,6 +100,14 @@ class RayRuntime {
   virtual std::string SerializeActorHandle(const std::string &actor_id) = 0;
   virtual std::string DeserializeAndRegisterActorHandle(
       const std::string &serialized_actor_handle) = 0;
+  // IDs of the current job, node, worker, task, actor and placement group, as hex
+  // strings. Empty when there is none.
+  virtual std::string GetCurrentJobIdHex() = 0;
+  virtual std::string GetCurrentNodeIdHex() = 0;
+  virtual std::string GetCurrentWorkerIdHex() = 0;
+  virtual std::string GetCurrentTaskIdHex() = 0;
+  virtual std::string GetCurrentActorIdHex() = 0;
+  virtual std::string GetCurrentPlacementGroupIdHex() = 0;
 };
 }  // namespace internal
 }  // namespace ray

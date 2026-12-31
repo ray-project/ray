@@ -524,6 +524,74 @@ TEST(RayClusterModeTest, TaskWithPlacementGroup) {
   ray::RemovePlacementGroup(placement_group.GetID());
 }
 
+TEST(RayClusterModeTest, RuntimeContextApiTest) {
+  if (!ray::IsInitialized()) {
+    ray::RayConfig config;
+    ray::Init(config, cmd_argc, cmd_argv);
+  }
+  // The driver has a job, a node and a worker ID, but it runs no task and is no actor.
+  auto job_id = ray::GetJobId();
+  auto node_id = ray::GetNodeId();
+  auto driver_worker_id = ray::GetWorkerId();
+  EXPECT_EQ(ray::JobID::FromHex(job_id).Hex(), job_id);
+  EXPECT_EQ(ray::WorkerID::FromHex(driver_worker_id).Hex(), driver_worker_id);
+  EXPECT_TRUE(ray::GetTaskId().empty());
+  EXPECT_TRUE(ray::GetActorId().empty());
+  EXPECT_TRUE(ray::GetPlacementGroupId().empty());
+
+  // The node ID is the hex form of the only node in the cluster.
+  const auto &gcs_client =
+      ray::internal::AbstractRayRuntime::GetInstance()->GetGlobalStateAccessor();
+  auto all_node_info = gcs_client->GetAllNodeInfo();
+  ASSERT_EQ(all_node_info.size(), 1);
+  ray::rpc::GcsNodeInfo node_info;
+  node_info.ParseFromString(all_node_info[0]);
+  EXPECT_EQ(node_id, ray::NodeID::FromBinary(node_info.node_id()).Hex());
+
+  // A normal task runs in another worker of the same job and node. Its task ID is the
+  // one encoded in the ID of the object it returns.
+  auto task_ref = ray::Task(GetRuntimeContextInTask).Remote();
+  auto task_ids = *task_ref.Get();
+  EXPECT_EQ(task_ids[0], job_id);
+  EXPECT_EQ(task_ids[1], node_id);
+  EXPECT_EQ(ray::WorkerID::FromHex(task_ids[2]).Hex(), task_ids[2]);
+  EXPECT_NE(task_ids[2], driver_worker_id);
+  EXPECT_EQ(task_ids[3], ray::ObjectID::FromBinary(task_ref.ID()).TaskId().Hex());
+  EXPECT_TRUE(task_ids[4].empty());
+  EXPECT_TRUE(task_ids[5].empty());
+
+  // An actor task sees the actor's ID.
+  auto actor = ray::Actor(RAY_FUNC(Counter::FactoryCreate)).Remote();
+  auto actor_ref = actor.Task(&Counter::GetRuntimeContextInActor).Remote();
+  auto actor_ids = *actor_ref.Get();
+  EXPECT_EQ(actor_ids[0], job_id);
+  EXPECT_EQ(actor_ids[1], node_id);
+  EXPECT_NE(actor_ids[2], driver_worker_id);
+  EXPECT_EQ(actor_ids[3], ray::ObjectID::FromBinary(actor_ref.ID()).TaskId().Hex());
+  EXPECT_EQ(actor_ids[4], ray::ActorID::FromBinary(actor.ID()).Hex());
+  EXPECT_TRUE(actor_ids[5].empty());
+
+  // Tasks and actors scheduled in a placement group see its ID.
+  auto placement_group = CreateSimplePlacementGroup("runtime_context_placement_group");
+  ASSERT_TRUE(placement_group.Wait(10));
+  auto placement_group_id =
+      ray::PlacementGroupID::FromBinary(placement_group.GetID()).Hex();
+  auto pg_task_ids = *ray::Task(GetRuntimeContextInTask)
+                          .SetResources({{"CPU", 1.0}})
+                          .SetPlacementGroup(placement_group, 0)
+                          .Remote()
+                          .Get();
+  EXPECT_EQ(pg_task_ids[5], placement_group_id);
+  auto pg_actor = ray::Actor(RAY_FUNC(Counter::FactoryCreate))
+                      .SetResources({{"CPU", 1.0}})
+                      .SetPlacementGroup(placement_group, 0)
+                      .Remote();
+  auto pg_actor_ids = *pg_actor.Task(&Counter::GetRuntimeContextInActor).Remote().Get();
+  EXPECT_EQ(pg_actor_ids[4], ray::ActorID::FromBinary(pg_actor.ID()).Hex());
+  EXPECT_EQ(pg_actor_ids[5], placement_group_id);
+  ray::RemovePlacementGroup(placement_group.GetID());
+}
+
 TEST(RayClusterModeTest, NamespaceTest) {
   if (ray::IsInitialized()) {
     ray::Shutdown();

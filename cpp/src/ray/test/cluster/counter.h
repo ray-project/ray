@@ -45,6 +45,8 @@ class Counter {
 
   std::string GetNamespaceInActor();
 
+  std::vector<std::string> GetRuntimeContextInActor();
+
   std::string GetVal(ray::ObjectRef<std::string> obj) { return *obj.Get(); }
 
   std::vector<std::byte> GetBytes(std::string s) {

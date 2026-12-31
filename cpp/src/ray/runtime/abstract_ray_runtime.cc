@@ -376,6 +376,40 @@ std::string AbstractRayRuntime::GetNamespace() {
   return core_worker.GetJobConfig().ray_namespace();
 }
 
+std::string AbstractRayRuntime::GetCurrentJobIdHex() { return GetCurrentJobID().Hex(); }
+
+std::string AbstractRayRuntime::GetCurrentNodeIdHex() {
+  // Local mode runs without a raylet, so there is no node.
+  if (ConfigInternal::Instance().run_mode == RunMode::SINGLE_PROCESS) {
+    return "";
+  }
+  return CoreWorkerProcess::GetCoreWorker().GetCurrentNodeId().Hex();
+}
+
+std::string AbstractRayRuntime::GetCurrentWorkerIdHex() {
+  return GetWorkerContext().GetWorkerID().Hex();
+}
+
+std::string AbstractRayRuntime::GetCurrentTaskIdHex() {
+  // Like Python's RuntimeContext.get_task_id(), report a task ID only in workers. The
+  // driver, and local mode which runs every task in the driver, report none.
+  if (ConfigInternal::Instance().worker_type != WorkerType::WORKER) {
+    return "";
+  }
+  const auto &task_id = GetCurrentTaskId();
+  return task_id.IsNil() ? "" : task_id.Hex();
+}
+
+std::string AbstractRayRuntime::GetCurrentActorIdHex() {
+  const auto &actor_id = GetCurrentActorID();
+  return actor_id.IsNil() ? "" : actor_id.Hex();
+}
+
+std::string AbstractRayRuntime::GetCurrentPlacementGroupIdHex() {
+  auto placement_group_id = GetWorkerContext().GetCurrentPlacementGroupId();
+  return placement_group_id.IsNil() ? "" : placement_group_id.Hex();
+}
+
 std::string AbstractRayRuntime::SerializeActorHandle(const std::string &actor_id) {
   auto &core_worker = CoreWorkerProcess::GetCoreWorker();
   std::string output;
