@@ -38,6 +38,20 @@ def decode_prompt_token_ids(payload: bytes) -> List[int]:
     return np.frombuffer(payload, dtype="<u4").tolist()
 
 
+class PromptTokenIds(list):
+    """Prompt token IDs that are encoded once and serialize as those bytes.
+
+    They arrive as a plain list.
+    """
+
+    def __init__(self, token_ids: List[int]):
+        super().__init__(token_ids)
+        self.encoded = encode_prompt_token_ids(token_ids)
+
+    def __reduce__(self):
+        return decode_prompt_token_ids, (self.encoded,)
+
+
 # zmq.Context is generic in its socket type and zmq.asyncio.Context subclasses
 # Context[zmq.asyncio.Socket], so the returned socket matches the context passed.
 _SocketT = TypeVar("_SocketT", bound=zmq.Socket)

@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import gc
+import pickle
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -17,6 +18,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TOKEN_KEY_HEADER,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import (
+    PromptTokenIds,
     TokenReceiver,
     TokenSender,
     TokenStore,
@@ -79,6 +81,15 @@ async def _wait_until_staged(store, keys):
 def test_encode_rejects_invalid_ids(ids, match):
     with pytest.raises(ValueError, match=match):
         encode_prompt_token_ids(ids)
+
+
+def test_prompt_token_ids_serialize_as_bytes():
+    ids = list(range(100_000, 101_000))
+    data = pickle.dumps(PromptTokenIds(ids))
+    assert len(data) < 5 * len(ids)
+    received = pickle.loads(data)
+    assert type(received) is list
+    assert received == ids
 
 
 def test_sender_exceeds_default_socket_cap():

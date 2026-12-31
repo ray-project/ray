@@ -24,6 +24,9 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TRANSFER_PARAMS_HEADER,
     PREFILL_SELECTION_SVC_ENV,
 )
+from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import (
+    PromptTokenIds,
+)
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PD_SPLIT_PATHS,
     PrefillResult,
@@ -33,6 +36,32 @@ from ray.serve._private.constants import (
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
 )
 from ray.serve._private.http_util import session_id_from_headers
+
+
+# The fields that only build the prompt, which the prompt token IDs replace.
+_PROMPT_FIELDS = ("system", "tools", "tool_choice")
+
+
+def _get_prefill_payload(payload: SimpleNamespace) -> SimpleNamespace:
+    """The body P builds its request from.
+
+    P runs a text-only chat from the prompt token IDs, and D ignores the token P
+    samples, so the prompt and the tools stay out of the body.
+    """
+    from ray.llm._internal.serve.routing_policies.kv_aware.vllm.prompt_token_forwarding import (  # noqa: E501
+        is_text_only_chat,
+    )
+
+    body = vars(payload)
+    if (
+        not is_text_only_chat(body.get("messages"))
+        or body.get("echo")
+        or body.get("return_prompt_text")
+    ):
+        return payload
+    body = {k: v for k, v in body.items() if k not in _PROMPT_FIELDS}
+    body["messages"] = [{"role": "user", "content": ""}]
+    return SimpleNamespace(**body)
 
 
 @serve._router_application
@@ -103,6 +132,7 @@ class LLMPDRouter(LLMRouter):
         # batch of prompts, or a body the engine will reject. D serves it alone.
         transfer_params = None
         if token_ids:
+            token_ids = PromptTokenIds(token_ids)
             transfer_params = await self._run_prefill(
                 path, routing_payload, token_ids, session_id
             )
@@ -151,7 +181,9 @@ class LLMPDRouter(LLMRouter):
         # P's request router picks on the token IDs. P builds the request from
         # the payload, so the router doesn't build one just to send it.
         response = prefill.prefill.remote(
-            routing_payload, path, request_token_ids=token_ids
+            _get_prefill_payload(routing_payload),
+            path,
+            request_token_ids=token_ids,
         )
         result = None
         try:
