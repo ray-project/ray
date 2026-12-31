@@ -5449,6 +5449,12 @@ sqlalchemy==2.0.49 ; python_full_version < '3.14' \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   pyiceberg
+sqlglot==30.41.0 \
+    --hash=sha256:82c34854caa8a70e8d7eb0527fed35a093a0625caa88537dee4ef9bee3d82fec \
+    --hash=sha256:fe974bf4560d68a748c2defe14eba2873af6308a16fb43aa482d7539d86ae502
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
+    #   -r python/requirements/ml/data-test-requirements.txt
 starlette==1.7.0 \
     --hash=sha256:67f8e99895493dd2911a03f11314af6ceebeae4e704bb9f43dfc6a9db151c93e \
     --hash=sha256:c79f74ea63cff761804fbbfb182f1e0b440c2d07b164d24700c5a1bab5d6ff5d
