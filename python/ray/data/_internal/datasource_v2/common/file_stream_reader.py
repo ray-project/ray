@@ -37,6 +37,7 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
+    partition_value_schema,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
@@ -116,7 +117,8 @@ class FileStreamReader(Reader[FileManifest], ABC):
             schema: Dataset schema, used to type partition columns and to
                 null-fill the columns a file's path lacks. A partition key
                 the schema doesn't plan, because the sampled paths didn't
-                have it, is dropped.
+                have it, is dropped. Without a schema, partition columns are
+                typed by ``partitioning.field_types``.
         """
         # ``read`` retries each file's open and decode as one unit, so a
         # ``RetryingPyFileSystem`` would only stack a second retry loop
@@ -140,6 +142,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
             synthesized_columns
         )
         self._schema = schema
+        self._partition_value_schema = partition_value_schema(schema, partitioning)
 
     @abstractmethod
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
@@ -226,12 +229,19 @@ class FileStreamReader(Reader[FileManifest], ABC):
         values = {name: parsed.get(name) for name in self._predicate_columns}
         return bool(
             _evaluate_path_predicate(
-                self._partition_predicate, values, self._schema, path=path
+                self._partition_predicate,
+                values,
+                self._partition_value_schema,
+                path=path,
             )
         )
 
     def _finish(self, table: pa.Table, path: str, rows_before: int) -> pa.Table:
-        """Append partition and synthesized columns, then apply the projection."""
+        """Append partition and synthesized columns, then apply the projection.
+
+        Without a planned schema, nothing checked the projection before the
+        read, so a projected column the table lacks raises here.
+        """
         wanted = set(self._columns) if self._columns is not None else None
         num_rows = table.num_rows
         unit = ReadUnit(id=path, source=path, count=1)
@@ -240,6 +250,13 @@ class FileStreamReader(Reader[FileManifest], ABC):
         table = self._fill_missing_planned_columns(table, wanted)
         if self._columns is not None:
             produced = set(table.column_names)
+            if self._schema is None:
+                missing = [c for c in self._columns if c not in produced]
+                if missing:
+                    raise ValueError(
+                        f"Column {missing[0]!r} isn't in the data read from "
+                        f"{path!r}; its columns are {sorted(produced)}."
+                    )
             kept = [c for c in self._columns if c in produced]
             if not kept and num_rows > 0:
                 # ``count()`` projects no columns; a stub keeps the row count.
@@ -293,7 +310,10 @@ class FileStreamReader(Reader[FileManifest], ABC):
             if planned is not None and name not in planned:
                 continue
             table = table.append_column(
-                name, _broadcast_partition_value(name, value, num_rows, self._schema)
+                name,
+                _broadcast_partition_value(
+                    name, value, num_rows, self._partition_value_schema
+                ),
             )
         return table
 
