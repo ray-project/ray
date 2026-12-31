@@ -303,6 +303,31 @@ def test_groupby_agg_name_conflict(
     ]
 
 
+def test_groupby_int_and_float_keys_across_blocks(
+    ray_start_regular_shared_2_cpus,
+    configure_shuffle_method,
+    disable_fallback_to_object_extension,
+):
+    # The key column is int64 in one block and float64 in another (e.g. two
+    # CSV files, one inferred as double). Equal keys must form one group.
+    ds = ray.data.from_arrow(
+        [
+            pa.table({"k": pa.array([1, 2, 3], pa.int64()), "v": [10, 20, 30]}),
+            pa.table({"k": pa.array([1.0, 2.0, 3.0], pa.float64()), "v": [1, 2, 3]}),
+        ]
+    )
+
+    result = ds.groupby("k").sum("v").take_all()
+    group_sizes = ds.groupby("k").map_groups(lambda g: {"n": [len(g["k"])]})
+
+    assert sorted((row["k"], row["sum(v)"]) for row in result) == [
+        (1, 11),
+        (2, 22),
+        (3, 33),
+    ]
+    assert sorted(group_sizes.to_pandas()["n"]) == [2, 2, 2]
+
+
 @pytest.mark.parametrize("ds_format", ["pyarrow", "numpy", "pandas"])
 def test_groupby_nans(
     ray_start_regular_shared_2_cpus,
