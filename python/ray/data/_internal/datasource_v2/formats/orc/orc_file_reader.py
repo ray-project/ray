@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import Iterator, List, Optional, Sequence
 
@@ -17,9 +18,18 @@ from ray.data._internal.datasource_v2.common.partitioning_utils import (
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
+    has_arithmetic,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
     estimate_batch_size,
+)
+from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
+    MetadataUnavailable,
+    read_metadata,
+)
+from ray.data._internal.datasource_v2.formats.orc.orc_predicate import (
+    OrcPredicate,
+    safe_scan_types,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
@@ -32,13 +42,23 @@ from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
 
+logger = logging.getLogger(__name__)
+
+
+def validate_statistics_pruning(mode):
+    if mode not in ("off", "file"):
+        raise ValueError("orc_statistics_pruning must be 'off' or 'file'")
+    return mode
+
 
 @DeveloperAPI
 class OrcFileReader(FileReader):
     """Read ORC files in batches using PyArrow Dataset fragments.
 
     Each fragment covers a whole file. PyArrow applies row filters to the
-    scanned batches; this reader does not provide ORC-native stripe pruning.
+    scanned batches. Optional file statistics pruning skips files only when
+    trustworthy metadata proves that the filter cannot match. Filters with
+    arithmetic stay on the streaming path to preserve evaluation errors.
     Path-derived partition values take precedence over same-named file columns
     and are synthesized before filtering and projection.
     """
@@ -56,6 +76,7 @@ class OrcFileReader(FileReader):
         synthesized_columns: Sequence[SynthesizedColumn] = (),
         schema: Optional[pa.Schema] = None,
         target_block_size: Optional[int] = None,
+        statistics_pruning: str = "off",
     ):
         """Initialize the ORC reader.
 
@@ -72,6 +93,7 @@ class OrcFileReader(FileReader):
             schema: Unified schema for file reads and partition values.
             target_block_size: Target output batch size in bytes when batch_size
                 is unset. Observed batches refine subsequent read() calls.
+            statistics_pruning: File statistics pruning, or off.
         """
         super().__init__(
             format=format,
@@ -90,6 +112,7 @@ class OrcFileReader(FileReader):
         self._explicit_batch_size = batch_size
         self._target_block_size = target_block_size
         self._sampled_batch_size: Optional[int] = None
+        self._statistics_pruning = validate_statistics_pruning(statistics_pruning)
 
     @override
     def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
@@ -146,14 +169,26 @@ class OrcFileReader(FileReader):
         evaluated on the resulting table.
         """
         if self._partition_parser is None:
-            yield from super()._iter_fragment_tables(fragment, scanner_kwargs)
+            scan_kwargs = dict(
+                scanner_kwargs,
+                filter=(
+                    self._predicate.to_pyarrow(schema=self._schema)
+                    if self._predicate is not None
+                    else None
+                ),
+            )
+            yield from self._scan_with_statistics(
+                fragment,
+                scan_kwargs,
+                self._get_scan_schema(fragment, scanner_kwargs),
+                self._predicate,
+            )
             return
 
         partitions = self._get_partition_values(fragment.path)
-        physical_schema = fragment.physical_schema
         schema = self._schema
         if schema is None:
-            schema = physical_schema
+            schema = fragment.physical_schema
         synthesized = {column.name for column in self._synthesized_columns}
         schema = pa.schema([field for field in schema if field.name not in synthesized])
 
@@ -217,15 +252,66 @@ class OrcFileReader(FileReader):
         file_schema = pa.schema(
             [field for field in schema if field.name not in partitions]
         )
-        scanner = fragment.scanner(**scan_kwargs, schema=file_schema)
-        for tagged in scanner.scan_batches():
-            table = pa.Table.from_batches([tagged.record_batch])
+        for table in self._scan_with_statistics(
+            fragment,
+            scan_kwargs,
+            file_schema,
+            data_predicate,
+        ):
             table = self._apply_partition_values(
                 table, partitions, required_columns=required_names
             )
             if residual_predicate is not None:
                 table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
+
+    def _scan_with_statistics(self, fragment, scan_kwargs, schema, predicate):
+        # Bind the original Arrow scanner first: pruning must not suppress
+        # missing-field, invalid-expression, or schema binding errors.
+        scanner = fragment.scanner(**scan_kwargs, schema=schema)
+        if self._can_skip_file(fragment, predicate, schema, scan_kwargs["columns"]):
+            return
+        for tagged in scanner.scan_batches():
+            yield pa.Table.from_batches([tagged.record_batch])
+
+    def _can_skip_file(
+        self,
+        fragment: pds.FileFragment,
+        predicate: Optional[Expr],
+        schema: pa.Schema,
+        columns: Optional[Sequence[str]],
+    ) -> bool:
+        """Read the footer only for filters that can safely skip a file."""
+        if (
+            self._statistics_pruning == "off"
+            or predicate is None
+            or has_arithmetic(expr=predicate)
+        ):
+            return False
+
+        # Check eligibility without opening the fragment for its physical schema.
+        bound = OrcPredicate(predicate, schema, schema)
+        if not bound.eligible:
+            return False
+        with fragment.filesystem.open_input_file(fragment.path) as source:
+            try:
+                metadata = read_metadata(source)
+            except MetadataUnavailable as exc:
+                logger.debug(
+                    "ORC statistics unavailable for %s: %s", fragment.path, exc
+                )
+                return False
+
+        physical = metadata.physical_schema
+        if physical != schema:
+            required = set(schema.names if columns is None else columns)
+            required.update(get_column_references(predicate))
+            if not safe_scan_types(physical, schema, required):
+                return False
+            bound = OrcPredicate(predicate, physical, schema)
+        return bound.eligible and not bound.can_match(
+            metadata.statistics, metadata.rows
+        )
 
     @override
     def _on_batch_read(self, table: pa.Table) -> None:
