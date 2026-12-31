@@ -1741,6 +1741,125 @@ class TestCheckpointRestore(unittest.TestCase):
             actor_class(image="busybox:latest")
             assert mock_rt.create.call_args.kwargs["rootless"] is True
 
+    def _write_full_checkpoint(self, name="ckpt", **config):
+        """Write a checkpoint the way checkpoint() leaves it; returns its path."""
+        ckpt_dir = os.path.join(self.temp_dir, name)
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        os.makedirs(os.path.join(ckpt_dir, "fs", "rootfs"))
+        manifest = {
+            "version": "1.0",
+            "image": "busybox:latest",
+            "sandbox_id": "ray-sandbox-src",
+            "config": {
+                "image": "busybox:latest",
+                "workdir": "/workspace",
+                "rootless": False,
+                "network": "none",
+                **config,
+            },
+        }
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        with open(os.path.join(ckpt_dir, "hosts"), "w") as f:
+            f.write("127.0.0.1\tlocalhost\n10.0.0.5\tdb\n")
+        for path in (ckpt_dir, os.path.join(ckpt_dir, "state")):
+            os.chmod(path, 0o700)
+        return ckpt_dir
+
+    def _restore(self, ckpt_dir, **kwargs):
+        stack, _, _ = self._fake_runsc()
+        with stack:
+            return self.backend.restore_sandbox(ckpt_dir, **kwargs)
+
+    def test_restore_keeps_only_the_contents_of_the_checkpointed_hosts(self):
+        ckpt_dir = self._write_full_checkpoint()
+        os.chmod(os.path.join(ckpt_dir, "hosts"), 0o4755)
+        restored = self._restore(ckpt_dir)
+        hosts = os.path.join(
+            self.backend._sandbox_metadata[restored]["root_dir"], "hosts"
+        )
+        with open(hosts) as f:
+            assert f.read() == "127.0.0.1\tlocalhost\n10.0.0.5\tdb\n"
+        assert not os.stat(hosts).st_mode & 0o7000
+
+    def test_restore_never_follows_links_out_of_the_checkpoint(self):
+        secret = os.path.join(self.temp_dir, "node-secret")
+        os.makedirs(secret)
+        with open(os.path.join(secret, "token"), "w") as f:
+            f.write("node-only")
+        for entry, target in [
+            ("hosts", os.path.join(secret, "token")),
+            ("manifest.json", os.path.join(secret, "token")),
+            ("state", secret),
+            (os.path.join("fs", "rootfs"), secret),
+            ("fs", secret),
+        ]:
+            ckpt_dir = self._write_full_checkpoint(
+                name=f"link-{entry.replace('/', '-')}"
+            )
+            path = os.path.join(ckpt_dir, entry)
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+            os.symlink(target, path)
+            with pytest.raises(SandboxError, match="symbolic link"):
+                self._restore(ckpt_dir)
+        for root_dir in (
+            m["root_dir"] for m in self.backend._sandbox_metadata.values()
+        ):
+            for dirpath, _, files in os.walk(root_dir):
+                for name in files:
+                    with open(os.path.join(dirpath, name), "rb") as f:
+                        assert b"node-only" not in f.read()
+
+    def test_restore_refuses_a_hosts_entry_that_is_not_a_regular_file(self):
+        ckpt_dir = self._write_full_checkpoint()
+        os.remove(os.path.join(ckpt_dir, "hosts"))
+        os.mkfifo(os.path.join(ckpt_dir, "hosts"))
+        with pytest.raises(SandboxError, match="not a regular file"):
+            self._restore(ckpt_dir)
+
+    def test_restore_refuses_an_oversized_hosts(self):
+        ckpt_dir = self._write_full_checkpoint()
+        with open(os.path.join(ckpt_dir, "hosts"), "wb") as f:
+            f.truncate(2 * 1024 * 1024)
+        with pytest.raises(SandboxError, match="larger than"):
+            self._restore(ckpt_dir)
+
+    def test_restore_refuses_a_checkpoint_that_others_can_write(self):
+        for entry, mode in [
+            ("", 0o777),
+            ("manifest.json", 0o666),
+            ("state", 0o770),
+            ("hosts", 0o646),
+            (os.path.join("fs", "rootfs"), 0o777),
+        ]:
+            ckpt_dir = self._write_full_checkpoint(
+                name=f"mode-{entry.replace('/', '-')}"
+            )
+            os.chmod(os.path.join(ckpt_dir, entry), mode)
+            with pytest.raises(SandboxError, match="no group or other user can write"):
+                self._restore(ckpt_dir)
+
+    def test_restore_needs_node_access_confirmed_by_the_caller(self):
+        archive = os.path.join(self.temp_dir, "app.tar")
+        with open(archive, "wb"):
+            pass
+        for config, confirm in [
+            ({"image": archive}, {"image": archive}),
+            ({"mounts": {"/data": "/srv/data"}}, {"mounts": {"/data": "/srv/data"}}),
+            ({"network": "host"}, {"network": "host"}),
+        ]:
+            (field,) = confirm
+            ckpt_dir = self._write_full_checkpoint(name=f"confirm-{field}", **config)
+            self.image_manager.pull_image.reset_mock()
+            with pytest.raises(SandboxError, match=f"through {field}="):
+                self._restore(ckpt_dir)
+            self.image_manager.pull_image.assert_not_called()
+            try:
+                self._restore(ckpt_dir, **confirm)
+            except SandboxError as err:
+                # Confirmed, restore goes on, as far as this host allows.
+                assert "to confirm" not in str(err)
+
 
 if __name__ == "__main__":
     import sys

@@ -37,6 +37,7 @@ from ray.experimental.sandbox._internal.overlayfs import (
 )
 from ray.experimental.sandbox.backend import gvisor
 from ray.experimental.sandbox.backend.base import SandboxStatus
+from ray.experimental.sandbox.backend.checkpoint_utils import build_restored_config
 from ray.experimental.sandbox.backend.gvisor import (
     _RESOLVER_PROBE,
     _RESOLVER_UNREACHABLE,
@@ -3007,6 +3008,45 @@ def test_reclaim_takes_only_bundles_whose_owner_is_gone(private_bundles, monkeyp
 
     # The owner of the first bundle closed its file, so it goes next.
     assert backend._reclaim_unowned_bundles() == ["ray-sandbox-00000000000a"]
+
+
+def test_relative_archive_is_pinned_by_its_absolute_path(
+    private_bundles, tmp_path, monkeypatch
+):
+    """A sandbox names a relative local archive by its absolute path, so a
+    process with another working directory that reclaims its bundle releases
+    the pin on the same cache entry."""
+    images = _RecordingImageManager()
+    backend = GVisorSandboxBackend(image_manager=images)
+    archive = tmp_path / "archives" / "app.tar"
+    archive.parent.mkdir()
+    monkeypatch.chdir(archive.parent)
+    started = []
+
+    def start(config, sandbox_id, root_dir, owner_file, cgroup):
+        started.append(config.image)
+        # The owner dies without deleting its sandbox.
+        owner_file.close()
+
+    sandbox_id = backend._provision(GVisorSandboxConfig(image="./app.tar"), None, start)
+    assert started == [str(archive)]
+    monkeypatch.chdir(tmp_path)
+    assert backend._reclaim_unowned_bundles() == [sandbox_id]
+    assert images.released == [(str(archive), sandbox_id)]
+    assert image_cache_name(str(archive)) != image_cache_name("./app.tar")
+
+
+def test_restore_matches_a_relative_archive_by_its_absolute_path(tmp_path, monkeypatch):
+    """A checkpoint records a local archive by its absolute path, and a
+    restore that names the same file relatively passes the same image."""
+    archive = tmp_path / "app.tar"
+    manifest = {"config": {"image": str(archive)}}
+    monkeypatch.chdir(tmp_path)
+    assert build_restored_config(manifest, image="app.tar").image == str(archive)
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path / "other")
+    with pytest.raises(SandboxError, match="image"):
+        build_restored_config(manifest, image="app.tar")
 
 
 def test_reclaim_never_runs_a_command_from_the_owner_file(private_bundles):
