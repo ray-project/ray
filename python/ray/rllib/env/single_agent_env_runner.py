@@ -392,6 +392,8 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
             if results == ENV_STEP_FAILURE:
                 ts = 0
                 self._reset_envs_and_episodes(explore)
+                # The next call still has to reset the envs after `num_episodes`.
+                self._needs_initial_reset = num_episodes is not None
                 continue
 
             observations, rewards, terminateds, truncateds, infos = results
