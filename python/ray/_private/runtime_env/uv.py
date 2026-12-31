@@ -177,7 +177,7 @@ class UvProcessor:
         except Exception:
             return False
 
-    async def _uv_check(sef, python: str, cwd: str, logger: logging.Logger) -> None:
+    async def _uv_check(self, python: str, cwd: str, logger: logging.Logger) -> None:
         """Check virtual env dependency compatibility.
         If any incompatibility detected, exception will be thrown.
 
