@@ -91,6 +91,9 @@ class EventLoopMonitor:
     TAG_KEY_COMPONENT = "component"
     TAG_KEY_LOOP_TYPE = "loop_type"
     TAG_KEY_ACTOR_ID = "actor_id"
+    TAG_KEY_DEPLOYMENT = "deployment"
+    TAG_KEY_APPLICATION = "application"
+    ALLOWED_EXTRA_TAG_KEYS = frozenset({TAG_KEY_DEPLOYMENT, TAG_KEY_APPLICATION})
 
     # Component types
     COMPONENT_PROXY = "proxy"
@@ -118,14 +121,25 @@ class EventLoopMonitor:
             actor_id: The ID of the actor where this event loop runs.
             interval_s: Optional override for the monitoring interval.
             extra_tags: Optional dictionary of additional tags to include in metrics.
+                Only "deployment" and "application" keys are supported.
         """
         self._interval_s = interval_s
+        # Keep the tag schema identical across all emitters (replica, proxy, router)
+        # so OpenCensus / Prometheus scrapes do not fail on label count mismatches.
         self._tags = {
             self.TAG_KEY_COMPONENT: component,
             self.TAG_KEY_LOOP_TYPE: loop_type,
             self.TAG_KEY_ACTOR_ID: actor_id,
+            self.TAG_KEY_DEPLOYMENT: "",
+            self.TAG_KEY_APPLICATION: "",
         }
         if extra_tags:
+            invalid_keys = set(extra_tags) - self.ALLOWED_EXTRA_TAG_KEYS
+            if invalid_keys:
+                raise ValueError(
+                    f"Unsupported extra_tags keys: {sorted(invalid_keys)}. "
+                    f"Only {sorted(self.ALLOWED_EXTRA_TAG_KEYS)} are allowed."
+                )
             self._tags.update(extra_tags)
         self._tag_keys = tuple(self._tags.keys())
 

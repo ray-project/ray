@@ -808,11 +808,11 @@ These metrics track the health of asyncio event loops in Serve components. High 
 
 | Metric | Type | Tags | Description |
 |--------|------|------|-------------|
-| `ray_serve_event_loop_scheduling_latency_ms` **[†]** | Histogram | `component`, `loop_type`, `actor_id`, `deployment`*, `application`* | Event loop scheduling delay in milliseconds. Measures how long the loop was blocked beyond the expected sleep interval. Values close to zero indicate a healthy loop; high values indicate either blocking code or a large number of tasks queued on the event loop. |
-| `ray_serve_event_loop_monitoring_iterations_total` **[†]** | Counter | `component`, `loop_type`, `actor_id`, `deployment`*, `application`* | Number of event loop monitoring iterations. Acts as a heartbeat; a stalled counter indicates the loop is completely blocked. |
-| `ray_serve_event_loop_tasks` **[†]** | Gauge | `component`, `loop_type`, `actor_id`, `deployment`*, `application`* | Number of pending asyncio tasks on the event loop. High values may indicate task accumulation. |
+| `ray_serve_event_loop_scheduling_latency_ms` **[†]** | Histogram | `component`, `loop_type`, `actor_id`, `deployment`, `application` | Event loop scheduling delay in milliseconds. Measures how long the loop was blocked beyond the expected sleep interval. Values close to zero indicate a healthy loop; high values indicate either blocking code or a large number of tasks queued on the event loop. |
+| `ray_serve_event_loop_monitoring_iterations_total` **[†]** | Counter | `component`, `loop_type`, `actor_id`, `deployment`, `application` | Number of event loop monitoring iterations. Acts as a heartbeat; a stalled counter indicates the loop is completely blocked. |
+| `ray_serve_event_loop_tasks` **[†]** | Gauge | `component`, `loop_type`, `actor_id`, `deployment`, `application` | Number of pending asyncio tasks on the event loop. High values may indicate task accumulation. |
 
-*\* `deployment` and `application` tags are only present for replica `main` and `user_code` loops, not for proxy or router loops.*
+All emitters include the `deployment` and `application` tags: replica `main` and `user_code` loops populate them, while proxy and router loops emit an empty string (`""`).
 
 **Tag values:**
 
@@ -825,8 +825,8 @@ These metrics track the health of asyncio event loops in Serve components. High 
   - `user_code`: Separate event loop for user handler code (replicas only, when `RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD=1`, which is the default)
   - `router`: Separate event loop for request routing (replicas only, when `RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP=1`, which is the default)
 - `actor_id`: The Ray actor ID of the proxy or replica
-- `deployment`: The deployment name (replicas only, for `main` and `user_code` loops)
-- `application`: The application name (replicas only, for `main` and `user_code` loops)
+- `deployment`: The deployment name for replica `main` and `user_code` loops, or `""` for proxy and router loops
+- `application`: The application name for replica `main` and `user_code` loops, or `""` for proxy and router loops
 
 **Interpreting scheduling latency:**
 

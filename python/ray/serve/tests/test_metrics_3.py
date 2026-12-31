@@ -949,11 +949,11 @@ def test_event_loop_monitoring_metrics(metrics_start_shutdown):
 
     This tests the following metrics:
     - serve_event_loop_scheduling_latency_ms: Event loop lag in milliseconds
-        Tags: component, loop_type, actor_id
+        Tags: component, loop_type, actor_id, deployment, application
     - serve_event_loop_monitoring_iterations: Heartbeat counter
-        Tags: component, loop_type, actor_id
+        Tags: component, loop_type, actor_id, deployment, application
     - serve_event_loop_tasks: Number of pending asyncio tasks
-        Tags: component, loop_type, actor_id
+        Tags: component, loop_type, actor_id, deployment, application
 
     Components monitored:
     - Proxy: main loop only
