@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Iterator
 
+from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data.block import Block
 from ray.data.datasource.file_based_datasource import FileBasedDatasource
 
@@ -25,6 +26,8 @@ class ORCDatasource(FileBasedDatasource):
         # needed here.
         for stripe_index in range(orc_file.nstripes):
             table = pa.Table.from_batches([orc_file.read_stripe(stripe_index)])
+            # Check each table with the shared schema check before yielding it.
+            raise_on_pickle_object_columns(table)
             if table.num_rows > 0:
                 yield table
 

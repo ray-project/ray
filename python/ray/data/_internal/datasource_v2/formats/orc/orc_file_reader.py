@@ -25,6 +25,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
+from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
@@ -124,6 +125,8 @@ class OrcFileReader(FileReader):
         """Keep the declared order after per-file partition synthesis."""
         schema = self._schema
         for table in super().read(input_split):
+            # Check each table with the shared schema check before yielding it.
+            raise_on_pickle_object_columns(table)
             if self._columns is None and schema is not None:
                 produced = set(table.column_names)
                 schema_names = schema.names
