@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 from pyarrow import orc
 
-from ray.data._internal.datasource_v2.formats.hive import hive_direct
+from ray.data._internal.datasource_v2.formats.hive import hive_direct, hive_metadata
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     HiveDirectDatasource,
@@ -102,25 +102,56 @@ def test_metadata_preserves_column_name_whitespace(file_format):
     assert all(field.metadata == {b"hive_type": b"bigint"} for field in table.schema)
 
 
+def test_describe_preserves_property_order_and_literal_values():
+    rows = _metadata(properties={"Field.Delim": "\t "}) + [
+        ("Storage Desc Params:", None, None),
+        ("field.delim", ",", None),
+        ("", "field.delim", "\t"),
+    ]
+    metadata = hive_metadata.parse_describe_formatted(rows)
+    assert metadata.table_properties == [("Field.Delim", "\t ")]
+    assert metadata.serde_properties == [("field.delim", ","), ("field.delim", "\t")]
+
+
 def test_serde_transactional_key_is_not_a_table_transaction_flag():
     rows = _metadata()
     rows.extend([("Storage Desc Params:", None, None), ("", "transactional", "true")])
     assert _parse_file_table(rows).file_format == "parquet"
 
 
-@pytest.mark.parametrize("section", ["table", "serde"])
-def test_positional_options_are_checked_in_both_namespaces(section):
-    rows = _metadata(
-        properties={"parquet.column.index.access": str(section == "table")}
-    )
+@pytest.mark.parametrize(
+    "fmt,option,section",
+    [
+        pytest.param("parquet", "parquet.column.index.access", "table", id="table"),
+        pytest.param("parquet", "parquet.column.index.access", "serde", id="serde"),
+        pytest.param(
+            "orc", "parquet.column.index.access", "table", id="parquet_on_orc"
+        ),
+        pytest.param(
+            "parquet", "orc.force.positional.evolution", "serde", id="orc_on_parquet"
+        ),
+    ],
+)
+def test_positional_options_are_checked_in_both_namespaces(fmt, option, section):
+    rows = _metadata(fmt, properties={option: str(section == "table")})
     rows.extend(
         [
             ("Storage Desc Params:", None, None),
-            ("", "parquet.column.index.access", str(section == "serde")),
+            ("", option, str(section == "serde")),
         ]
     )
     with pytest.raises(ValueError, match="positional"):
         _parse_file_table(rows)
+
+
+def test_parquet_provider_does_not_override_orc_format_or_mapping():
+    properties = {
+        "spark.sql.sources.provider": "parquet",
+        "orc.force.positional.evolution": "true",
+    }
+    table = _parse_file_table(_metadata("orc", properties=properties))
+    assert table.file_format == "orc"
+    assert not table.force_positional_evolution
 
 
 @pytest.mark.parametrize(
@@ -243,6 +274,11 @@ def test_invalid_session_settings_precede_file_planning(
         ],
         _metadata()[:3] + [("# Partition Information", None, None)],
         _metadata(table_type="VIRTUAL_VIEW"),
+        pytest.param(
+            [row for row in _metadata("parquet") if row[0] != "InputFormat:"]
+            + [row for row in _metadata("orc") if row[0] == "InputFormat:"],
+            id="orc_input_with_parquet_serde",
+        ),
         _metadata()[:-1],
         [row for row in _metadata() if row[0] != "Location:"],
         *[
