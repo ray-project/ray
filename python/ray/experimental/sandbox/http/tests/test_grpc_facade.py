@@ -26,7 +26,7 @@ from google.protobuf import empty_pb2
 from grpc import StatusCode
 
 from ray.exceptions import ActorDiedError, ActorUnavailableError, GetTimeoutError
-from ray.experimental.sandbox.http import grpc_facade
+from ray.experimental.sandbox.http import grpc_facade, node_host
 from ray.experimental.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
     sandbox_exec_pb2 as sr_pb2,
@@ -46,6 +46,7 @@ from ray.experimental.sandbox.http.resolver import (
     _hosted_sandbox_id,
     _NoRoomError,
 )
+from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.experimental.sandbox.http.tests.conftest import (
     FakeExecResult,
     FakeNodeCluster,
@@ -530,6 +531,122 @@ def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
     ((hold, status),) = answers
     assert status == "starting"
     assert hold == pytest.approx(deadline / 3, abs=0.2)
+
+
+_WARM_SETTINGS = dict(
+    host_mode="node",
+    reservation_slab_cpus=4.0,
+    warm_pool=[{"image": "ubuntu:24.04", "network": "public", "size": 2, "cpu": 0.5}],
+)
+
+
+def test_a_default_create_matches_its_warm_pool_template() -> None:
+    """A pool only helps if the spec the facade builds for a create equals
+    its template's wherever a pre-booted sandbox has to match. A client SDK
+    create with nothing but an image (its network is open by default) takes
+    a sandbox of that image's ``network="public"`` pool, however the image
+    is spelled and whatever its secrets, timeout and tags; one that blocks
+    its network or sets a workdir doesn't."""
+    settings = SandboxAPISettings(**_WARM_SETTINGS)
+    (template,) = grpc_facade._warm_templates(settings)
+    resolver = FakeResolver()
+    facade = RaySandboxFacade(
+        settings, handle_resolver=resolver, advertise_url="http://x"
+    )
+
+    async def spec_of(**definition: Any) -> Dict[str, Any]:
+        image = await _call(
+            facade,
+            "ImageGetOrCreate",
+            api_pb2.ImageGetOrCreateRequest(
+                image=api_pb2.Image(
+                    dockerfile_commands=["FROM docker.io/library/ubuntu:24.04"]
+                )
+            ),
+            _Context(),
+        )
+        created = await _call(
+            facade,
+            "SandboxCreate",
+            api_pb2.SandboxCreateRequest(
+                app_id="ap-test",
+                definition=api_pb2.Sandbox(image_id=image.image_id, **definition),
+            ),
+            _Context(),
+        )
+        return resolver.handles[created.sandbox_id].host._spec
+
+    async def scenario() -> List[Dict[str, Any]]:
+        secret = await _call(
+            facade,
+            "SecretGetOrCreate",
+            api_pb2.SecretGetOrCreateRequest(
+                object_creation_type=(
+                    api_pb2.OBJECT_CREATION_TYPE_ANONYMOUS_OWNED_BY_APP
+                ),
+                env_dict={"STARTUP": "env"},
+            ),
+            _Context(),
+        )
+        return [
+            await spec_of(),
+            await spec_of(secret_ids=[secret.secret_id], timeout_secs=600),
+            await spec_of(block_network=True),
+            await spec_of(workdir="/work"),
+        ]
+
+    key = node_host.warm_key(template["spec"])
+    default, with_env_and_ttl, blocked, with_workdir = asyncio.run(scenario())
+    assert with_env_and_ttl["env"] == {"STARTUP": "env"}
+    assert node_host.warm_key(default) == key
+    assert node_host.warm_key(with_env_and_ttl) == key
+    assert node_host.warm_key(blocked) != key
+    assert node_host.warm_key(with_workdir) != key
+
+
+def test_the_facades_warm_pool_reaches_the_node_hosts(monkeypatch) -> None:
+    """The resolver the facade builds starts and configures each node host
+    with the templates of ``settings.warm_pool``, in the argument order
+    ``SandboxNodeHost`` takes them."""
+    monkeypatch.setattr(grpc_facade.RayActorHandleResolver, "prestart", lambda self: 0)
+    settings = SandboxAPISettings(**_WARM_SETTINGS)
+    resolver = RaySandboxFacade(settings, advertise_url="http://x")._state.resolver
+    sent: List[Tuple[Any, ...]] = []
+
+    class _NodeHostActorClass:
+        def options(self, **options: Any) -> "_NodeHostActorClass":
+            return self
+
+        def remote(self, *args: Any) -> Any:
+            sent.append(args)
+            configure = types.SimpleNamespace(remote=lambda *a: sent.append(a))
+            return types.SimpleNamespace(configure=configure)
+
+    node_id = "a" * 56
+    resolver._node_host_actor_class = _NodeHostActorClass()
+    resolver._node_host(node_id)
+    (host_class, *constructed), configured = sent
+    assert tuple(constructed) == configured
+
+    host = node_host.SandboxNodeHost(host_class, *constructed)
+    (template,) = grpc_facade._warm_templates(settings)
+    key = node_host.warm_key(template["spec"])
+    assert host._warm_templates == {key: (template["spec"], 2)}
+    assert host._slab_shape == {"CPU": 4.0}
+    assert host._reserve_total == {"CPU": 1.0}
+    assert host._warm_settings["max_file_bytes"] == settings.max_file_bytes
+
+
+def test_a_warm_pool_without_node_hosts_warns(facade_log) -> None:
+    """Only node hosts keep sandboxes booted, so a pool configured with
+    ``host_mode="actor"`` does nothing: the facade says so when it starts."""
+    settings = SandboxAPISettings(host_mode="actor")
+    RaySandboxFacade(settings, handle_resolver=FakeResolver())
+    assert "warm_pool" not in facade_log.text
+    pool = [{"image": "ubuntu:24.04", "size": 2}]
+    settings = SandboxAPISettings(host_mode="actor", warm_pool=pool)
+    RaySandboxFacade(settings, handle_resolver=FakeResolver())
+    assert "warm_pool has no effect with host_mode='actor'" in facade_log.text
 
 
 @pytest.mark.parametrize(

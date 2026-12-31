@@ -49,6 +49,7 @@ from typing import (
     Union,
 )
 
+from ray.experimental.sandbox.backend.base import SandboxStatus
 from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     normalize_cidr_allowlist,
@@ -224,6 +225,8 @@ class SandboxHost:
         on_exit: Called instead of killing this actor once the sandbox is
             gone (terminate or TTL), for a host that shares its actor with
             other sandboxes (``SandboxNodeHost``).
+        pooled: True for a sandbox that a ``SandboxNodeHost`` boots ahead of
+            the create that will take it over (see ``_adopt``).
     """
 
     def __init__(
@@ -233,17 +236,17 @@ class SandboxHost:
         settings: HostSettings,
         runtime_factory: Optional[Callable[[], "SandboxRuntime"]] = None,
         on_exit: Optional[Callable[[], None]] = None,
+        pooled: bool = False,
     ) -> None:
         self._sandbox_id = sandbox_id
         self._on_exit = on_exit
         self._spec = spec
-        self._max_output_bytes = int(settings.get("max_output_bytes", 10 * 1024**2))
-        self._max_exec_history = int(settings.get("max_exec_history", 256))
-        self._max_file_bytes = int(settings.get("max_file_bytes", 256 * 1024**2))
-        budget = settings.get("max_exec_history_bytes")
-        if budget is None:
-            budget = 4 * max(self._max_file_bytes, 2 * self._max_output_bytes)
-        self._max_exec_history_bytes = int(budget)
+        # Pre-booted and not adopted yet (see _adopt).
+        self._pooled = pooled
+        # Set when a pre-booted sandbox is adopted: the create's env, which
+        # the container booted without, goes on every exec.
+        self._exec_env: Dict[str, str] = {}
+        self._set_limits(settings)
         self._runtime_factory = runtime_factory
         self._runtime: Optional["SandboxRuntime"] = None
         self._instance_id: Optional[str] = None
@@ -275,6 +278,16 @@ class SandboxHost:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _set_limits(self, settings: HostSettings) -> None:
+        """Both fresh and adopted sandboxes use the requesting replica's limits."""
+        self._max_output_bytes = int(settings.get("max_output_bytes", 10 * 1024**2))
+        self._max_exec_history = int(settings.get("max_exec_history", 256))
+        self._max_file_bytes = int(settings.get("max_file_bytes", 256 * 1024**2))
+        budget = settings.get("max_exec_history_bytes")
+        if budget is None:
+            budget = 4 * max(self._max_file_bytes, 2 * self._max_output_bytes)
+        self._max_exec_history_bytes = int(budget)
 
     async def boot(self) -> None:
         """Pull the image and start the sandbox, recording progress.
@@ -400,6 +413,57 @@ class SandboxHost:
             self._set_status("error")
             await self._delete_sandbox_instance()
 
+    def _adopt(
+        self,
+        sandbox_id: str,
+        spec: SandboxSpec,
+        settings: HostSettings,
+        on_exit: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Take over this running, pre-booted sandbox for a new create.
+
+        The container booted from a template spec that matches the create's
+        wherever a boot fixes it (see ``node_host.warm_key``). The create's
+        id, TTL, labels, server limits and ``on_exit`` apply from now on, and
+        its env goes on every exec.
+
+        Args:
+            sandbox_id: The create's sandbox id.
+            spec: The create's spec.
+            settings: The create's server limits.
+            on_exit: As in the constructor.
+
+        Raises:
+            RuntimeError: If this isn't a pre-booted sandbox that no create
+                has adopted: the method is an actor method of every
+                per-sandbox host too.
+        """
+        if not self._pooled:
+            raise RuntimeError(
+                f"sandbox {self._sandbox_id} is not a pre-booted sandbox "
+                "waiting for a create"
+            )
+        self._pooled = False
+        logger.info(
+            "Sandbox %s adopted pre-booted sandbox %s (instance %s)",
+            sandbox_id,
+            self._sandbox_id,
+            self._instance_id,
+        )
+        self._sandbox_id = sandbox_id
+        self._spec = spec
+        self._exec_env = dict(spec.get("env") or {})
+        self._set_limits(settings)
+        self._on_exit = on_exit
+        self._created_at = datetime.now(timezone.utc)
+        if self._ttl_task is not None:
+            # The template's TTL, which no longer applies.
+            self._ttl_task.cancel()
+            self._ttl_task = None
+        ttl_seconds = spec.get("ttl_seconds")
+        if ttl_seconds is not None:
+            self._ttl_task = asyncio.create_task(self._ttl_watchdog(ttl_seconds))
+
     async def _ttl_watchdog(self, ttl_seconds: float) -> None:
         await asyncio.sleep(ttl_seconds)
         logger.info(
@@ -487,6 +551,16 @@ class SandboxHost:
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------
+
+    def _container_running(self) -> bool:
+        """Whether this pre-booted sandbox's container still runs.
+
+        False for a sandbox a create owns: like ``_adopt``, this is an actor
+        method of every per-sandbox host.
+        """
+        if not self._pooled or self._runtime is None or self._instance_id is None:
+            return False
+        return self._runtime.get_status(self._instance_id) == SandboxStatus.RUNNING
 
     def _not_running_error(self) -> Optional[Dict[str, Any]]:
         """The conflict error for work on a sandbox that isn't running, or None.
@@ -676,6 +750,8 @@ class SandboxHost:
         shell: Optional[str],
         user: Optional[str],
     ) -> None:
+        if self._exec_env:
+            env = {**self._exec_env, **(env or {})}
         try:
             result = await self._runtime.exec_async(
                 self._instance_id,
