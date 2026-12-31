@@ -1,9 +1,11 @@
 import collections
 import copy
+import functools
 import html
 import inspect
 import itertools
 import logging
+import operator
 import time
 import warnings
 from typing import (
@@ -2313,6 +2315,204 @@ class Dataset:
 
         logical_plan = LogicalPlan(filter_op, self.context)
         return Dataset._from_parent(self, logical_plan)
+
+    @PublicAPI(api_group=BT_API_GROUP, stability="alpha")
+    def dropna(
+        self,
+        how: Literal["any", "all"] = "any",
+        *,
+        thresh: Optional[int] = None,
+        subset: Optional[Union[str, List[str]]] = None,
+    ) -> "Dataset":
+        """Drop rows with missing values.
+
+        A value is missing if it's null or, in a floating-point column, NaN, as
+        in pandas and PySpark. To drop rows with nulls but keep NaN, filter with
+        :meth:`Expr.is_not_null() <ray.data.expressions.Expr.is_not_null>`
+        instead.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"a": 1, "b": 1.0},
+            ...     {"a": None, "b": 2.0},
+            ...     {"a": None, "b": float("nan")},
+            ... ])
+            >>> ds.dropna().take_all()
+            [{'a': 1, 'b': 1.0}]
+            >>> ds.dropna(subset=["b"]).take_all()
+            [{'a': 1, 'b': 1.0}, {'a': None, 'b': 2.0}]
+            >>> ds.dropna(how="all").take_all()
+            [{'a': 1, 'b': 1.0}, {'a': None, 'b': 2.0}]
+
+        Time complexity: O(dataset size / parallelism)
+
+        Args:
+            how: ``"any"`` drops a row if any of the checked columns is missing
+                a value. ``"all"`` drops a row only if all of them are.
+            thresh: Keep only rows with at least this many non-missing values in
+                the checked columns. If set, ``how`` is ignored, as in PySpark.
+            subset: The column or columns to check. If ``None``, check every
+                column. Ray Data then needs the dataset's schema, and runs the
+                dataset up to its first block if the schema isn't known yet.
+
+        Returns:
+            A new dataset without the rows that have missing values.
+
+        Raises:
+            ValueError: If ``how`` isn't ``"any"`` or ``"all"``, ``thresh`` is
+                negative, or ``subset`` is empty, repeats a column, or names a
+                column the dataset doesn't have.
+        """
+        import pyarrow.compute as pc
+
+        from ray.data.expressions import _create_pyarrow_compute_udf
+
+        if how not in ("any", "all"):
+            raise ValueError(f"how must be 'any' or 'all', got {how!r}.")
+        if thresh is not None and (
+            isinstance(thresh, bool) or not isinstance(thresh, int) or thresh < 0
+        ):
+            raise ValueError(f"thresh must be a non-negative integer, got {thresh!r}.")
+
+        columns = self._na_columns(subset, "subset")
+        if not columns:
+            return self
+        is_missing = _create_pyarrow_compute_udf(
+            pc.is_null, return_dtype=DataType.bool()
+        )
+        present = [~is_missing(col(c), nan_is_null=True) for c in columns]
+        if thresh is not None:
+            num_present = functools.reduce(
+                operator.add, (p.cast(DataType.int64()) for p in present)
+            )
+            return self.filter(expr=num_present >= thresh)
+        combine = operator.and_ if how == "any" else operator.or_
+        return self.filter(expr=functools.reduce(combine, present))
+
+    @PublicAPI(api_group=BT_API_GROUP, stability="alpha")
+    def fillna(
+        self,
+        value: Union[Any, Mapping[str, Any]],
+        *,
+        subset: Optional[Union[str, List[str]]] = None,
+    ) -> "Dataset":
+        """Replace missing values.
+
+        A value is missing if it's null or, in a floating-point column, NaN, as
+        in pandas and PySpark. To replace nulls but keep NaN, use
+        :meth:`Expr.fill_null() <ray.data.expressions.Expr.fill_null>` with
+        :meth:`~ray.data.Dataset.with_column` instead.
+
+        Filled columns follow the type rules of
+        :meth:`Expr.fill_null() <ray.data.expressions.Expr.fill_null>`. For
+        example, filling an ``int64`` column with ``0`` keeps ``int64``, and
+        filling it with ``0.5`` makes it ``float64``. A fill value of another
+        kind, such as a number for a string column, raises an error, where
+        pandas stores the value in an ``object`` column and PySpark skips the
+        column. If Ray Data knows the schema, that error is a ``ValueError``
+        from this call. Otherwise it comes when the dataset runs, as a
+        ``UserCodeException`` caused by pyarrow's ``ArrowNotImplementedError``.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"a": 1.0, "b": "x"},
+            ...     {"a": float("nan"), "b": None},
+            ...     {"a": None, "b": "z"},
+            ... ])
+            >>> ds.fillna({"a": 0.0, "b": "missing"}).take_all()
+            [{'a': 1.0, 'b': 'x'}, {'a': 0.0, 'b': 'missing'}, {'a': 0.0, 'b': 'z'}]
+            >>> ds.fillna(-1.0, subset="a").take_all()
+            [{'a': 1.0, 'b': 'x'}, {'a': -1.0, 'b': None}, {'a': -1.0, 'b': 'z'}]
+
+        Time complexity: O(dataset size / parallelism)
+
+        Args:
+            value: The value to fill with, or a dict that maps each column to
+                fill to its value.
+            subset: The column or columns to fill with a scalar ``value``. If
+                ``None``, fill every column. Ray Data then needs the dataset's
+                schema, and runs the dataset up to its first block if the schema
+                isn't known yet. Must be ``None`` if ``value`` is a dict.
+
+        Returns:
+            A new dataset with the missing values replaced.
+
+        Raises:
+            ValueError: If a fill value is ``None``, or if ``subset`` is set with
+                a dict ``value``. Also if the columns to fill are empty or
+                repeat, or if the schema is known and a column is missing or a
+                fill value can't fill its column.
+        """
+        import pyarrow as pa
+
+        from ray.data._internal.arrow_aggregation import _nan_to_null
+        from ray.data._internal.planner.plan_expression.expression_evaluator import (
+            eval_expr,
+        )
+        from ray.data.expressions import pyarrow_udf
+
+        if isinstance(value, Mapping):
+            if subset is not None:
+                raise ValueError(
+                    "Pass subset only with a scalar value. A dict value names "
+                    "the columns to fill."
+                )
+            values = dict(value)
+            columns = self._na_columns(list(values), "value")
+        else:
+            columns = self._na_columns(subset, "subset")
+            values = dict.fromkeys(columns, value)
+        if not columns:
+            return self
+
+        nan_to_null = pyarrow_udf(return_dtype=DataType(object))(_nan_to_null)
+        exprs = {c: nan_to_null(col(c)).fill_null(values[c]) for c in columns}
+
+        # Evaluate the fill on an empty table so that a value that can't fill
+        # its column fails now rather than when the dataset runs.
+        schema = self.schema(fetch_if_missing=False)
+        if schema is not None and isinstance(schema.base_schema, pa.Schema):
+            empty = schema.base_schema.empty_table()
+            for c, expr in exprs.items():
+                try:
+                    eval_expr(expr, empty)
+                except pa.ArrowException as e:
+                    raise ValueError(
+                        f"Can't fill column {c!r} of type "
+                        f"{empty.schema.field(c).type} with {values[c]!r}. "
+                        "Use subset or a dict value to choose the columns to fill."
+                    ) from e
+        return self.with_columns(exprs)
+
+    def _na_columns(
+        self, columns: Optional[Union[str, List[str]]], arg_name: str
+    ) -> List[str]:
+        """Return the columns that ``dropna`` and ``fillna`` act on.
+
+        Args:
+            columns: A column name, a list of column names, or ``None`` for
+                every column.
+            arg_name: The argument ``columns`` came from, for error messages.
+
+        Returns:
+            The column names, or an empty list if ``columns`` is ``None`` and
+            the dataset has no schema because it has no blocks.
+        """
+        if columns is None:
+            return self.columns() or []
+
+        sort_key = SortKey(columns)
+        names = sort_key.get_columns()
+        if not names:
+            raise ValueError(f"{arg_name} must name at least one column.")
+        if len(set(names)) != len(names):
+            raise ValueError(f"{arg_name} repeats a column: {names}.")
+        # A no-op if the schema isn't known without running the dataset. Then a
+        # missing column fails when the dataset runs.
+        sort_key.validate_schema(self.schema(fetch_if_missing=False))
+        return names
 
     @PublicAPI(api_group=SSR_API_GROUP)
     def repartition(
