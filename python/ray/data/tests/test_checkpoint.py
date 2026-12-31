@@ -37,6 +37,7 @@ from ray.data._internal.planner.checkpoint.plan_write_op import (
 from ray.data.block import BlockAccessor
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_filter import (
+    CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR,
     GeneratedIdColumnCheckpointManager,
     IdColumnCheckpointManager,
     NumpyArrayBasedCheckpointFilter,
@@ -57,6 +58,7 @@ from ray.data.datasource import (
     BlockBasedFileDatasink,
     Datasink,
     RowBasedFileDatasink,
+    SaveMode,
 )
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.data.expressions import col
@@ -2364,6 +2366,105 @@ def test_checkpoint_restore_after_full_execution(
     assert (
         num_rows_second == 0  # No rows should be written
     ), f"Expected 0 rows, got {num_rows_second}"
+
+
+@pytest.mark.parametrize("allow_overwrite", [False, True])
+def test_overwrite_with_committed_checkpoint(
+    ray_start_10_cpus_shared, tmp_path, checkpoint_path, monkeypatch, allow_overwrite
+):
+    """OVERWRITE must not delete output that the checkpoint marks as done, unless
+    it deletes the checkpoint too."""
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
+        id_column=ID_COL,
+        checkpoint_path=checkpoint_path,
+        delete_checkpoint_on_success=False,
+    )
+    input_path, output_path = tmp_path / "input", tmp_path / "output"
+    input_path.mkdir()
+
+    def write(mode):
+        ds = ray.data.read_parquet(str(input_path))
+        ds.write_parquet(str(output_path), mode=mode)
+
+    def output_ids():
+        return sorted(pq.read_table(output_path)[ID_COL].to_pylist())
+
+    # Checkpoint only the first rows, as if the run failed partway.
+    pq.write_table(pa.table({ID_COL: [0, 1, 2]}), input_path / "0.parquet")
+    write(SaveMode.OVERWRITE)
+    pq.write_table(pa.table({ID_COL: [3, 4]}), input_path / "1.parquet")
+    old_files = set(os.listdir(output_path))
+
+    if allow_overwrite:
+        monkeypatch.setenv(CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR, "1")
+        write(SaveMode.OVERWRITE)
+        assert output_ids() == [0, 1, 2, 3, 4]
+        assert not old_files & set(os.listdir(output_path))
+    else:
+        with pytest.raises(InvalidCheckpointingConfig, match="OVERWRITE"):
+            write(SaveMode.OVERWRITE)
+        assert set(os.listdir(output_path)) == old_files
+
+        # The error suggests APPEND to finish the failed run.
+        write(SaveMode.APPEND)
+        assert output_ids() == [0, 1, 2, 3, 4]
+        assert old_files < set(os.listdir(output_path))
+
+
+@pytest.mark.parametrize(
+    "write_method, kwargs",
+    [
+        ("write_parquet", {}),
+        ("write_csv", {}),
+        ("write_json", {}),
+        ("write_orc", {}),
+        ("write_tfrecords", {}),
+        ("write_webdataset", {}),
+        ("write_numpy", {"column": ID_COL}),
+        ("write_images", {"column": ID_COL}),
+    ],
+)
+def test_overwrite_with_committed_checkpoint_raises_for_all_file_writes(
+    ray_start_10_cpus_shared, tmp_path, checkpoint_path, write_method, kwargs
+):
+    if write_method == "write_tfrecords":
+        pytest.importorskip("crc32c")
+
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
+        id_column=ID_COL, checkpoint_path=checkpoint_path
+    )
+    os.makedirs(checkpoint_path)
+    pq.write_table(pa.table({ID_COL: [0]}), os.path.join(checkpoint_path, "0.parquet"))
+    output_file = tmp_path / "output" / "old"
+    output_file.parent.mkdir()
+    output_file.touch()
+
+    write = getattr(ray.data.range(1), write_method)
+    with pytest.raises(InvalidCheckpointingConfig, match="OVERWRITE"):
+        write(str(output_file.parent), mode=SaveMode.OVERWRITE, **kwargs)
+    assert output_file.exists()
+
+
+def test_overwrite_with_only_pending_checkpoint(
+    ray_start_10_cpus_shared, tmp_path, generate_sample_data_parquet, checkpoint_path
+):
+    """A pending checkpoint marks no rows as done, so OVERWRITE is safe."""
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
+        id_column=ID_COL, checkpoint_path=checkpoint_path
+    )
+    os.makedirs(checkpoint_path)
+    pq.write_table(
+        pa.table({ID_COL: [0]}),
+        os.path.join(checkpoint_path, f"w_000000{PENDING_CHECKPOINT_SUFFIX}.parquet"),
+    )
+    output_path = str(tmp_path / "output")
+
+    ray.data.read_parquet(generate_sample_data_parquet()).write_parquet(
+        output_path, mode=SaveMode.OVERWRITE
+    )
+
+    ids = pq.read_table(output_path)[ID_COL].to_pylist()
+    assert sorted(ids) == list(range(SAMPLE_DATA_NUM_ROWS))
 
 
 def _count_rows(path: str) -> int:

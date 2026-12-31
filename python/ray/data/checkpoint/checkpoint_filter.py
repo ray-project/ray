@@ -15,6 +15,7 @@ from pyarrow.fs import FileSelector, FileType
 
 import ray
 from ray._common.retry import call_with_retry
+from ray._private.ray_constants import env_bool
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.execution.interfaces.ref_bundle import RefBundle
 from ray.data.block import Block, BlockAccessor, BlockMetadata, Schema
@@ -28,6 +29,7 @@ from ray.data.checkpoint.generated_id import (
     _checkpoint_from_compacted,
     _compact_file_ids,
 )
+from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.checkpoint.util import build_pending_checkpoint_trie
 from ray.data.context import DataContext
 from ray.data.datasource.path_util import _unwrap_protocol
@@ -44,6 +46,10 @@ CHECKPOINT_RECOVERY_MAX_ATTEMPTS = int(
 CHECKPOINT_RECOVERY_MAX_BACKOFF_S = int(
     os.environ.get("RAY_DATA_CHECKPOINT_RECOVERY_MAX_BACKOFF_S", "8")
 )
+
+# Set to 1 to let ``SaveMode.OVERWRITE`` delete an existing checkpoint along with
+# the output. By default, it raises an error.
+CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR = "RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE"
 
 
 def _numpy_size(array: np.ndarray) -> int:
@@ -177,6 +183,78 @@ def convert_and_sort_checkpointed_ids(
     return checkpointed_ids_ndarray, checkpoint_size
 
 
+def _list_committed_checkpoint_files(
+    filesystem: pyarrow.fs.FileSystem,
+    checkpoint_path_unwrapped: str,
+    *,
+    recursive: bool,
+) -> List[str]:
+    """List the committed checkpoint files, leaving out pending ones.
+
+    Args:
+        filesystem: The filesystem for checkpoint files.
+        checkpoint_path_unwrapped: The unwrapped checkpoint path. It doesn't
+            need to exist.
+        recursive: Whether to look in subdirectories. Set this when a partition
+            filter is configured because committed files then live under
+            Hive-partitioned subdirectories rather than at the top level.
+
+    Returns:
+        The paths of the committed checkpoint files.
+    """
+    entries = filesystem.get_file_info(
+        FileSelector(
+            checkpoint_path_unwrapped, recursive=recursive, allow_not_found=True
+        )
+    )
+    return [
+        entry.path
+        for entry in entries
+        if entry.type == FileType.File
+        and entry.path.endswith(".parquet")
+        and not entry.path.endswith(f"{PENDING_CHECKPOINT_SUFFIX}.parquet")
+    ]
+
+
+def prepare_checkpoint_for_overwrite(checkpoint_config: CheckpointConfig) -> None:
+    """Keep the checkpoint consistent with the output that OVERWRITE deletes.
+
+    A committed checkpoint makes the write skip rows whose output OVERWRITE is
+    about to delete. Raise instead, or delete the checkpoint too if the user
+    opted in. Call this before deleting the output.
+
+    Args:
+        checkpoint_config: The checkpoint config of the dataset being written.
+
+    Raises:
+        InvalidCheckpointingConfig: if there are committed checkpoints and
+            ``RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE`` isn't set.
+    """
+    checkpoint_path_unwrapped = _unwrap_protocol(checkpoint_config.checkpoint_path)
+    if not _list_committed_checkpoint_files(
+        checkpoint_config.filesystem,
+        checkpoint_path_unwrapped,
+        recursive=checkpoint_config.checkpoint_path_partition_filter is not None,
+    ):
+        return
+
+    if not env_bool(CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR, False):
+        raise InvalidCheckpointingConfig(
+            "Can't write with `SaveMode.OVERWRITE` because "
+            f"{checkpoint_config.checkpoint_path!r} has checkpoints from a "
+            "previous run. To finish a run that failed, use `SaveMode.APPEND`. To "
+            "replace the results of a previous run, delete the checkpoint, or set "
+            f"{CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR}=1 to always delete it when "
+            "overwriting."
+        )
+
+    logger.warning(
+        f"Deleting the checkpoint in {checkpoint_config.checkpoint_path} because "
+        "its output is being overwritten."
+    )
+    checkpoint_config.filesystem.delete_dir(checkpoint_path_unwrapped)
+
+
 @DeveloperAPI
 class CheckpointManager(abc.ABC):
     """Manage checkpoint data.
@@ -305,23 +383,11 @@ class CheckpointManager(abc.ABC):
         # the inner ``read_parquet``. V2's ``read_parquet`` raises on empty
         # directories while V1 returned a zero-row dataset; this pre-check
         # keeps ``load_checkpoint`` behaving the same under both.
-        # Recurse when a partition filter is configured because committed
-        # files live under Hive-partitioned subdirectories rather than at
-        # the top level.
-        entries = self.filesystem.get_file_info(
-            FileSelector(
-                self.checkpoint_path_unwrapped,
-                recursive=self.checkpoint_path_partition_filter is not None,
-                allow_not_found=True,
-            )
+        committed_checkpoint_paths = _list_committed_checkpoint_files(
+            self.filesystem,
+            self.checkpoint_path_unwrapped,
+            recursive=self.checkpoint_path_partition_filter is not None,
         )
-        committed_checkpoint_paths = [
-            entry.path
-            for entry in entries
-            if entry.type == FileType.File
-            and entry.path.endswith(".parquet")
-            and not entry.path.endswith(f"{PENDING_CHECKPOINT_SUFFIX}.parquet")
-        ]
         if not committed_checkpoint_paths:
             return None
 
