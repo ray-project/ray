@@ -653,7 +653,18 @@ The lifetime argument isn't implemented for Java APIs yet.
 
 Stop the script and start a new Python script. Call `ray list placement-groups`, and you can see that the placement group isn't removed.
 
-Ray decouples the lifetime option from the name option. If you specify only the name without `lifetime="detached"`, you can retrieve the placement group only while the driver that created it is still running. Always specify a name when you create a detached placement group. Otherwise, there's no way to retrieve the placement group from another process, and no way to kill it after you exit the driver script that created it.
+Ray decouples the lifetime option from the name option. If you specify only the name without `lifetime="detached"`, you can retrieve the placement group only while the driver that created it is still running.
+
+To make a detached placement group discoverable by name, specify a name when you create it. Other processes in the same namespace can then look it up with `ray.util.get_placement_group`. If you don't specify a name, save the placement group ID and recover the handle with `ray.util.get_placement_group_by_id`:
+
+```python
+from ray.util import get_placement_group_by_id
+
+# Retrieve the ID from the process that created the placement group.
+pg = get_placement_group_by_id(pg_id)
+```
+
+Unlike a name, the placement group ID isn't scoped to a namespace.
 
 
 (ray-placement-group-ft-ref)=
