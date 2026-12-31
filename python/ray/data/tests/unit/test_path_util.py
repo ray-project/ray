@@ -16,6 +16,7 @@ from ray.data.datasource.path_util import (
     _resolve_paths_and_filesystem,
     _resolve_single_path_with_fallback,
     _rewrite_azure_blob_https_url,
+    _strip_url_credentials,
     _unwrap_protocol,
 )
 from ray.util.annotations import RayDeprecationWarning
@@ -119,6 +120,19 @@ def test_resolve_local_path_when_http_filesystem_unimportable(
 )
 def test_unwrap_protocol(path: str, expected: str) -> None:
     assert _unwrap_protocol(path) == expected
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("https://host:80/a/b.jpg?X-Amz-Signature=secret#c", "https://host:80/a/b.jpg"),
+        ("https://user:secret@host/a.jpg", "https://host/a.jpg"),
+        ("bucket/a?b#c.jpg", "bucket/a?b#c.jpg"),
+        ("/tmp/a@b?c.jpg", "/tmp/a@b?c.jpg"),
+    ],
+)
+def test_strip_url_credentials(path: str, expected: str) -> None:
+    assert _strip_url_credentials(path) == expected
 
 
 def test_resolve_hdfs_uri_with_explicit_filesystem() -> None:

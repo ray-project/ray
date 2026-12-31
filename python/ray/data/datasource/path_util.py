@@ -598,6 +598,18 @@ def _is_http_url(path) -> bool:
     return parsed.scheme in ("http", "https")
 
 
+def _strip_url_credentials(path: str) -> str:
+    """Drop what can be secret in an HTTP URL, so that ``path`` fits in an error.
+
+    That's the query, which holds the signature of a presigned URL, and the user info.
+    """
+    if not _is_http_url(path):
+        return path
+    parsed = urlparse(path)
+    host = parsed.netloc.rpartition("@")[2]
+    return f"{parsed.scheme}://{host}{parsed.path}"
+
+
 def _is_local_windows_path(path: str) -> bool:
     """Determines if path is a Windows file-system location."""
     if sys.platform != "win32":

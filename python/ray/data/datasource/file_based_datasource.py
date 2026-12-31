@@ -47,6 +47,7 @@ from ray.data.datasource.partitioning import (
 from ray.data.datasource.path_util import (
     _has_file_extension,
     _resolve_paths_and_filesystem,
+    _strip_url_credentials,
 )
 from ray.util.annotations import DeveloperAPI
 
@@ -331,7 +332,7 @@ class FileBasedDatasource(Datasource):
 
                 for block in iterate_with_retry(
                     open_and_read_stream,
-                    description="read stream iteratively",
+                    description=f"read {_strip_url_credentials(read_path)}",
                     match=self._data_context.retried_io_errors,
                     max_attempts=self._data_context.io_retry_max_attempts,
                 ):
