@@ -259,7 +259,8 @@ class RuntimeEnv(dict):
             storage), each of which is an archive that Ray unpacks and
             inserts into the PYTHONPATH of the workers. Supported formats for
             remote URIs: ``.zip``, ``.whl``, ``.tar.gz``, ``.tgz``, and
-            ``.tar.xz``.
+            ``.tar.xz``. Remote archives other than wheels also accept the
+            SHA-256 fragment described under ``working_dir``.
         py_executable: Path or command to the Python executable that Ray uses to
             launch worker processes. By default, Ray uses the same interpreter
             that is running the driver.
@@ -267,6 +268,12 @@ class RuntimeEnv(dict):
             archive that Ray unpacks in the directory of each task/actor.
             Supported formats for local paths and remote URIs: ``.zip``,
             ``.tar.gz``, ``.tgz``, and ``.tar.xz``.
+            Append ``#sha256=<64 hexadecimal characters>`` to an external
+            storage URI to require SHA-256 verification of the raw archive bytes
+            before extraction on each node. The digest is part of the cache key.
+            Use a trusted expected digest. All submitting clients and cluster
+            nodes must support verification. Older Ray versions don't enforce
+            the fragment. GCS and ``local://`` URIs don't support SHA-256 fragments.
         pip: Either a list of pip packages, a string
             containing the path to a pip requirements.txt file, or a Python
             dictionary that has three fields: 1) ``packages`` (required, List[str]): a
