@@ -1,4 +1,6 @@
 import gc
+import pickle
+import weakref
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -237,6 +239,76 @@ def test_pa_infer_type_failing_to_infer():
 
     # Arrow (17.0) seems to fallback to assume the dtype of the first element
     assert pa.string().equals(inferred_dtype)
+
+
+@pytest.mark.parametrize("first_read", [str, repr])
+def test_arrow_conversion_error_renders_once(first_read):
+    class Values(list):
+        calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return "x" * 201
+
+    values = Values()
+    ref = weakref.ref(values)
+    error = ArrowConversionError(values, "c", pa.string())
+    assert values.calls == 0
+    result = first_read(error)
+    assert values.calls == 1
+
+    message = (
+        f"Error converting column 'c' (target type: string) to Arrow: {'x' * 200}..."
+    )
+    assert str(error) == message
+    assert repr(error) == f"ArrowConversionError({message!r})"
+    assert result == first_read(error)
+    assert values.calls == 1
+    del values
+    assert ref() is None
+
+
+def test_arrow_conversion_error_pickle():
+    # A local class cannot be pickled, so the original column must be released.
+    class Column(list):
+        pass
+
+    error = ArrowConversionError(Column([1] * 100), "c", pa.string())
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert type(restored) is ArrowConversionError
+    assert str(restored) == str(error)
+
+
+def test_arrow_conversion_error_pickle_args():
+    class Column(list):
+        pass
+
+    error = ArrowConversionError(Column([1]), "c")
+    assert pickle.loads(pickle.dumps(error.args)) == ("[1]",)
+
+
+def test_arrow_conversion_error_pickle_when_formatting_fails():
+    class Column(list):
+        def __str__(self):
+            raise ValueError("bad column")
+
+    error = ArrowConversionError(Column(), "c")
+    restored = pickle.loads(pickle.dumps(error))
+    assert str(restored) == (
+        "Error converting column 'c' to Arrow: "
+        "<failed to format data: ValueError: bad column>"
+    )
+
+
+def test_object_fallback_skips_column_formatting(restore_data_context):
+    class Column(list):
+        def __str__(self):
+            pytest.fail("Successful fallback should not format the column")
+
+    restore_data_context.enable_fallback_to_arrow_object_ext_type = True
+    values = Column([UserObj(i=1)])
+    assert convert_to_pyarrow_array(values, "objects").to_pylist() == values
 
 
 def test_convert_to_pyarrow_array_object_ext_type_fallback():

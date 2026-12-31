@@ -202,29 +202,68 @@ class ArrowExtensionSerializeDeserializeCache(abc.ABC):
         )
 
 
+class _LazyMessage:
+    __slots__ = ("values", "max_len", "_message")
+
+    def __init__(self, values: object, max_len: float):
+        self.values = values
+        self.max_len = max_len
+        self._message: Optional[str] = None
+
+    def __str__(self) -> str:
+        if self._message is None:
+            try:
+                message = str(self.values)
+            except Exception as exc:
+                message = f"<failed to format data: {type(exc).__name__}: {exc!s}>"
+            if len(message) > self.max_len:
+                message = message[: int(self.max_len)] + "..."
+            self._message = message
+            self.values = None
+        return self._message
+
+    def __reduce__(self):
+        # Serialize only the data description, even when pickling error.args alone.
+        return str, (str(self),)
+
+
 @DeveloperAPI
 class ArrowConversionError(Exception):
-    """Error raised when there is an issue converting data to Arrow."""
+    """Error raised when there is an issue converting data to Arrow.
+
+    The data is formatted on first use and only the truncated text is cached.
+    Use ``str(error)`` for the full message. ``error.args`` holds the lazy data
+    description.
+
+    Args:
+        data_str: Data to display, or an already formatted description.
+        column_name: Name of the column being converted.
+        pa_type: Target Arrow type, if known.
+    """
 
     MAX_DATA_STR_LEN = 200
 
     def __init__(
         self,
-        data_str: str,
+        data_str: object,
         column_name: Optional[str] = None,
         pa_type: Optional["pa.DataType"] = None,
     ):
-        if len(data_str) > self.MAX_DATA_STR_LEN:
-            data_str = data_str[: self.MAX_DATA_STR_LEN] + "..."
-        if column_name is not None:
-            type_info = f" (target type: {pa_type})" if pa_type is not None else ""
-            message = (
-                f"Error converting column '{column_name}'{type_info}"
-                f" to Arrow: {data_str}"
-            )
-        else:
-            message = f"Error converting data to Arrow: {data_str}"
-        super().__init__(message)
+        super().__init__(_LazyMessage(data_str, self.MAX_DATA_STR_LEN))
+        self.column_name = column_name
+        self.pa_type = pa_type
+
+    def __str__(self) -> str:
+        data_str = super().__str__()
+        if self.column_name is None:
+            return f"Error converting data to Arrow: {data_str}"
+        type_info = (
+            f" (target type: {self.pa_type})" if self.pa_type is not None else ""
+        )
+        return f"Error converting column '{self.column_name}'{type_info} to Arrow: {data_str}"
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({str(self)!r})"
 
 
 @DeveloperAPI
@@ -399,7 +438,7 @@ def _convert_to_pyarrow_native_array(
         return pa.array(column_values, type=pa_type)
     except Exception as e:
         raise ArrowConversionError(
-            str(column_values), column_name=column_name, pa_type=pa_type
+            column_values, column_name=column_name, pa_type=pa_type
         ) from e
 
 
