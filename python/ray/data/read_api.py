@@ -22,6 +22,7 @@ import numpy as np
 
 import ray
 from ray._private.auto_init_hook import wrap_auto_init
+from ray.data._internal import video_decode
 from ray.data._internal.compute import ComputeStrategy
 from ray.data._internal.datasource.audio_datasource import AudioDatasource
 from ray.data._internal.datasource.avro_datasource import AvroDatasource
@@ -1150,6 +1151,7 @@ def read_videos(
     include_timestamps: bool = False,
     fps: Optional[int] = None,
     resize: Optional[Tuple[int, int]] = None,
+    decode_device: Literal["cpu", "cuda"] = "cpu",
     ignore_missing_paths: bool = False,
     file_extensions: Optional[List[str]] = VideoDatasource._FILE_EXTENSIONS,
     shuffle: Union[Literal["files"], None] = None,
@@ -1172,6 +1174,15 @@ def read_videos(
     Each row in the resulting dataset represents a video frame. The column names default
     to "frame", "frame_index" and "frame_timestamp".
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. If you encounter a
+        DataSourceV2 limitation, use the V1 reader by setting
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray. This shared setting also affects other readers, such as
+        ``read_parquet()``.
+
     Examples:
         >>> import ray
         >>> path = "s3://anonymous@ray-example-data/basketball.mp4"
@@ -1187,6 +1198,12 @@ def read_videos(
 
         >>> ds = ray.data.read_videos(path, fps=5)  # doctest: +SKIP
         >>> ds = ray.data.read_videos(path, resize=(240, 320))  # doctest: +SKIP
+
+        Decode on GPUs, four read tasks to a GPU:
+
+        >>> ds = ray.data.read_videos(  # doctest: +SKIP
+        ...     path, decode_device="cuda", num_gpus=0.25
+        ... )
 
     Args:
         paths: A single file or directory, or a list of file or directory paths.
@@ -1222,6 +1239,19 @@ def read_videos(
             time. This ordering mirrors the ``size`` parameter of
             :func:`~ray.data.read_images`. If unspecified, frames retain their
             original shape.
+        decode_device: Where video frames are decoded. ``"cpu"`` (the
+            default) decodes with decord. ``"cuda"`` decodes on the GPU's
+            hardware video decoder (NVDEC), which frees the CPUs for the rest
+            of the pipeline; ``fps`` sampling and ``resize`` also run on the
+            GPU, so only the kept frames are copied to host memory. It needs
+            ``num_gpus``, the DataSourceV2 reader, torchcodec 0.14 or later
+            built for your CUDA version, and a GPU that can decode the video's
+            codec; otherwise the read raises an error that names the cause,
+            rather than falling back to the CPU. Read tasks reuse their
+            workers unless you set ``max_calls``, so CUDA starts once per
+            worker; see ``max_calls``. Rows and columns are the same as on the
+            CPU, and frames differ from CPU-decoded frames by a few levels per
+            pixel.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
             that are not found. Defaults to False.
         file_extensions: A list of file extensions to filter files by.
@@ -1236,14 +1266,20 @@ def read_videos(
             input data size and available resources. You shouldn't manually set this
             value in most cases.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
-        num_gpus: The number of GPUs to reserve for each parallel read worker. For
-            example, specify `num_gpus=1` to request 1 GPU for each parallel read
-            worker.
+        num_gpus: The number of GPUs to reserve for each parallel read worker.
+            With ``decode_device="cuda"``, each read task decodes on its GPU;
+            ``num_gpus=0.25``, for example, runs four decoding tasks per GPU.
+            Otherwise video is decoded on the CPU and this only reserves GPUs
+            for the read tasks.
         memory: The heap memory in bytes to reserve for each parallel read worker.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
         max_calls: The maximum number of read tasks a worker runs before exiting.
+            With ``decode_device="cuda"``, it defaults to ``0``, no limit: Ray
+            would otherwise start a new worker, and CUDA again, for each read
+            task that reserves a GPU. Each idle worker keeps 400 to 500 MiB of
+            GPU memory; pass ``max_calls=1`` to release it after every task.
         resources: Custom resources to reserve for each read task, expressed as a
             mapping from resource name to quantity.
         accelerator_type: The accelerator type required for each read task.
@@ -1254,6 +1290,54 @@ def read_videos(
     Returns:
         A :class:`~ray.data.Dataset` containing video frames from the video files.
     """
+    video_decode.validate_decode_device(decode_device)
+    video_decode.validate_decode_resources(
+        decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
+    max_calls = video_decode.default_max_calls(
+        decode_device, max_calls=max_calls, ray_remote_args=ray_remote_args
+    )
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.video.video_datasource_v2 import (
+            VideoDatasourceV2,
+        )
+
+        datasource_v2 = VideoDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            include_timestamps=include_timestamps,
+            fps=fps,
+            resize=resize,
+            decode_device=decode_device,
+            filesystem=filesystem,
+            open_stream_args=arrow_open_stream_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
+    if decode_device == "cuda":
+        raise ValueError(
+            "`decode_device='cuda'` needs the DataSourceV2 reader. Set "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = True`."
+        )
     datasource = VideoDatasource(
         paths,
         filesystem=filesystem,
@@ -4077,6 +4161,7 @@ def read_lerobot(
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     delta_tolerance_s: float = 1e-4,
     storage_options: Optional[Dict[str, Any]] = None,
+    decode_device: Literal["cpu", "cuda"] = "cpu",
     num_cpus: Optional[float] = None,
     num_gpus: Optional[float] = None,
     memory: Optional[float] = None,
@@ -4224,12 +4309,25 @@ def read_lerobot(
             fsspec, not through ``filesystem`` -- so pass them alongside a pyarrow
             ``filesystem`` for credentialed cloud video. When ``filesystem`` is
             not given, they also resolve the metadata / parquet filesystem.
+        decode_device: Where video frames are decoded. ``"cpu"`` (the
+            default) decodes with torchcodec on the CPU. ``"cuda"`` decodes on
+            the GPU's hardware video decoder (NVDEC), which frees the CPUs for
+            the rest of the pipeline. It needs ``num_gpus``, torchcodec 0.14 or
+            later built for your CUDA version (so lerobot 0.7 or later), and a
+            GPU that can decode the dataset's codec; otherwise the read raises
+            an error that names the cause, rather than falling back to the CPU.
+            Read tasks reuse their workers unless you set ``max_calls``, so
+            CUDA starts once per worker; see ``max_calls``.
+            Frames are copied to host memory as uint8, as on the CPU, and
+            differ from CPU-decoded frames by about one level per pixel.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
             Video decoding is CPU-intensive, so raising this (and lowering
             ``concurrency``) can prevent oversubscription.
         num_gpus: The number of GPUs to reserve for each parallel read worker.
-            Video frames are decoded on CPU (torchcodec), so this does not
-            accelerate decoding -- it only reserves GPUs for the read tasks.
+            With ``decode_device="cuda"``, each read task decodes on its GPU;
+            ``num_gpus=0.25``, for example, runs four decoding tasks per GPU.
+            Otherwise video is decoded on the CPU and this only reserves GPUs
+            for the read tasks.
         memory: The heap memory in bytes to reserve for each parallel read
             worker.
         concurrency: The maximum number of Ray tasks to run concurrently. Set
@@ -4252,6 +4350,10 @@ def read_lerobot(
         fallback_strategy: Alternative label requirements that Ray tries in order if
             ``label_selector`` can't be satisfied.
         max_calls: The maximum number of read tasks a worker runs before exiting.
+            With ``decode_device="cuda"``, it defaults to ``0``, no limit: Ray
+            would otherwise start a new worker, and CUDA again, for each read
+            task that reserves a GPU. Each idle worker keeps 400 to 500 MiB of
+            GPU memory; pass ``max_calls=1`` to release it after every task.
         resources: Custom resources to reserve for each read task, expressed as a
             mapping from resource name to quantity.
         accelerator_type: The accelerator type required for each read task.
@@ -4266,6 +4368,14 @@ def read_lerobot(
     # Validated here rather than only in ``LeRobotDatasource`` so the message
     # lists every granularity this API accepts -- the datasource proper never
     # sees ``"dataset"``, and keeps its own (narrower) check for direct use.
+    video_decode.validate_decode_device(decode_device)
+    video_decode.validate_decode_resources(
+        decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
+    max_calls = video_decode.default_max_calls(
+        decode_device, max_calls=max_calls, ray_remote_args=ray_remote_args
+    )
+
     valid_granularities = ("file", "episode", "dataset")
     if read_granularity not in valid_granularities:
         raise ValueError(
@@ -4285,6 +4395,7 @@ def read_lerobot(
             frame_tolerance_s=frame_tolerance_s,
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
+            decode_device=decode_device,
         )
         if (
             override_num_blocks is not None
@@ -4314,6 +4425,7 @@ def read_lerobot(
             frame_tolerance_s=frame_tolerance_s,
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
+            decode_device=decode_device,
         )
         if override_num_blocks is None:
             # Default to one read task per video-file group. Ray's generic
