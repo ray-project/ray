@@ -1,12 +1,12 @@
 """Build minimal LeRobot v3 datasets on disk for the ``read_lerobot`` tests.
 
-Kept apart from ``test_lerobot.py`` so other test files can build the same
-datasets.
+Shared by ``test_lerobot.py`` and the GPU tests in ``test_lerobot_gpu.py``.
 """
 
 import json
 import os
-from typing import Any, Dict, List
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -61,6 +61,9 @@ def create_lerobot_dataset(
     image_camera: bool = False,
     multidimensional_feature: bool = False,
     multidimensional_extension: bool = False,
+    frame_shape: Tuple[int, int, int] = (FRAME_H, FRAME_W, FRAME_C),
+    video_writer: Optional[Callable[[str, int], None]] = None,
+    one_video_file: bool = False,
 ) -> str:
     """Create a minimal LeRobot v3 dataset directory structure.
 
@@ -68,6 +71,11 @@ def create_lerobot_dataset(
     as encoded-image structs (``dtype: image``) inside the data parquet
     (``image_camera=True``, no ``videos/`` tree); the two are mutually
     exclusive. Pass ``has_video=False`` for a dataset with no camera at all.
+
+    ``video_writer(path, num_frames)`` writes a video whose frames have
+    ``frame_shape``; the default writes tiny solid-color MPEG-4. Each episode
+    gets its own video file, or, with ``one_video_file``, the episodes follow
+    one another in one file, as in a real LeRobot v3 dataset.
 
     Returns the root path.
     """
@@ -107,7 +115,7 @@ def create_lerobot_dataset(
     if has_video:
         features["observation.image"] = {
             "dtype": "video",
-            "shape": [FRAME_H, FRAME_W, FRAME_C],
+            "shape": list(frame_shape),
         }
         info[
             "video_path"
@@ -164,8 +172,14 @@ def create_lerobot_dataset(
     }
     if has_video:
         ep_data["videos/observation.image/chunk_index"] = [0] * num_episodes
-        ep_data["videos/observation.image/file_index"] = list(range(num_episodes))
-        ep_data["videos/observation.image/from_timestamp"] = [0.0] * num_episodes
+        if one_video_file:
+            ep_data["videos/observation.image/file_index"] = [0] * num_episodes
+            ep_data["videos/observation.image/from_timestamp"] = [
+                i * frames_per_episode / FPS for i in range(num_episodes)
+            ]
+        else:
+            ep_data["videos/observation.image/file_index"] = list(range(num_episodes))
+            ep_data["videos/observation.image/from_timestamp"] = [0.0] * num_episodes
 
     episodes_table = pa.table(ep_data)
     pq.write_table(episodes_table, os.path.join(ep_dir, "episodes-000.parquet"))
@@ -232,14 +246,15 @@ def create_lerobot_dataset(
 
     # -- videos/ --
     if has_video:
-        for ep in range(num_episodes):
-            video_path = os.path.join(
-                root,
-                "videos",
-                "observation.image",
-                "chunk-000",
-                f"file-{ep:03d}.mp4",
-            )
-            create_video(video_path, frames_per_episode, FPS)
+        if video_writer is None:
+            video_writer = partial(create_video, fps=FPS)
+        video_dir = os.path.join(root, "videos", "observation.image", "chunk-000")
+        os.makedirs(video_dir, exist_ok=True)
+        if one_video_file:
+            video_writer(os.path.join(video_dir, "file-000.mp4"), total_frames)
+        else:
+            for ep in range(num_episodes):
+                video_path = os.path.join(video_dir, f"file-{ep:03d}.mp4")
+                video_writer(video_path, frames_per_episode)
 
     return root

@@ -200,6 +200,24 @@ def test_decode_video_in_small_batches(video_path, restore_data_context, kwargs)
     assert all(torch.equal(out[name], expected[name]) for name in expected)
 
 
+@pytest.mark.parametrize("seek_mode", ["exact", "approximate"])
+def test_get_frames_in_runs_matches_get_frames_at(video_path, seek_mode):
+    # Decoding by runs, as GPU reads of LeRobot video do, returns what
+    # torchcodec does: runs, gaps, duplicates, any order, the last frame.
+    decoder = video_decode.open_decoder(
+        video_path, device="cpu", seek_mode=seek_mode, dimension_order="NCHW"
+    )
+    indices = [20, 21, 22, 3, 59, 58, 21, 0, 40]
+
+    actual = video_decode.get_frames_in_runs(decoder, indices)
+
+    expected = decoder.get_frames_at(indices)
+    assert all(
+        torch.equal(getattr(actual, name), getattr(expected, name))
+        for name in ("data", "pts_seconds", "duration_seconds")
+    )
+
+
 def test_iter_frames_batches_fit_target_block_size(video_path, restore_data_context):
     restore_data_context.target_max_block_size = 10 * HEIGHT * WIDTH * 3
     decoder = video_decode.open_decoder(video_path, device="cpu")

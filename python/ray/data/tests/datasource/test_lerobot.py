@@ -309,8 +309,8 @@ def test_read_lerobot_frame_tolerance_invalid(
 def test_lerobot_compat_shim_still_needed():
     """Tripwire: fails once lerobot's ``decode_video_frames_torchcodec`` accepts
     ``storage_options`` natively (huggingface/lerobot#3669). When this fails,
-    delete the ``_lerobot_compat`` shim and decode directly via the native
-    parameter."""
+    delete the credentials part of the ``_lerobot_compat`` shim and pass them
+    via the native parameter; GPU decoding still needs the shim's cache."""
     import inspect
 
     from lerobot.datasets.video_utils import decode_video_frames_torchcodec
@@ -319,8 +319,8 @@ def test_lerobot_compat_shim_still_needed():
     assert "storage_options" not in params, (
         "lerobot now threads storage_options through "
         "decode_video_frames_torchcodec natively (huggingface/lerobot#3669). "
-        "Remove ray.data's _lerobot_compat shim and decode directly via "
-        "decode_video_frames_torchcodec(..., storage_options=...)."
+        "Remove the credentials part of ray.data's _lerobot_compat shim and "
+        "pass them via decode_video_frames_torchcodec(..., storage_options=...)."
     )
 
 
@@ -468,12 +468,23 @@ def test_read_lerobot_grouping_same_row_count(
     assert ds.count() == 15
 
 
-def test_read_lerobot_invalid_read_granularity(
-    ray_start_regular_shared, lerobot_dataset
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        pytest.param(
+            {"read_granularity": "frame"},
+            "read_granularity must be one of",
+            id="read_granularity",
+        ),
+        pytest.param({"decode_device": "gpu"}, "'cpu' or 'cuda'", id="decode_device"),
+        pytest.param({"decode_device": "cuda"}, "num_gpus", id="cuda_without_gpus"),
+    ],
+)
+def test_read_lerobot_rejects_invalid_arguments(
+    ray_start_regular_shared, lerobot_dataset, kwargs, match
 ):
-    """An unknown ``read_granularity`` is rejected with a clear error."""
-    with pytest.raises(ValueError, match="read_granularity must be one of"):
-        ray.data.read_lerobot(lerobot_dataset, read_granularity="frame")
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_lerobot(lerobot_dataset, **kwargs)
 
 
 def test_read_lerobot_override_num_blocks_splits_and_merges(
