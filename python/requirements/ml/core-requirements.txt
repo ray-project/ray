@@ -5,7 +5,7 @@ mlflow>=3.18
 wandb>=0.23.1
 
 # ML training frameworks
-xgboost==2.1.0
+xgboost==3.2.0
 lightgbm==4.6.0
 
 # Huggingface
