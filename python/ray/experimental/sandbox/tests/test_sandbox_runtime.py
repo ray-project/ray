@@ -732,5 +732,39 @@ def test_gvisor_backend_pause_resume_lifecycle(tmp_path, monkeypatch):
         backend.pause_sandbox(sandbox_id)
 
 
+def test_gvisor_backend_rejects_worker_selector(tmp_path):
+    """GVisorSandboxBackend fails closed when worker_selector is passed or in manifest."""
+    import json
+
+    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.experimental.sandbox.config import SandboxConfig
+
+    backend = GVisorSandboxBackend(image_manager=_FakeImageManager())
+    for idx, selector in enumerate(({"domain": "dom-001"}, {})):
+        cfg = SandboxConfig(image="fake:latest", worker_selector=selector)
+        with pytest.raises(ValueError, match="worker_selector"):
+            backend.create_sandbox(cfg)
+        with pytest.raises(ValueError, match="worker_selector"):
+            backend.restore_sandbox(str(tmp_path / "ck"), worker_selector=selector)
+
+        # A checkpoint manifest carrying worker_selector must also be rejected
+        # when the worker_selector kwarg is omitted.
+        ck_dir = tmp_path / f"ck_manifest_{idx}"
+        (ck_dir / "state").mkdir(parents=True)
+        (ck_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "config": {
+                        "image": "fake:latest",
+                        "worker_selector": selector,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="worker_selector"):
+            backend.restore_sandbox(str(ck_dir))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

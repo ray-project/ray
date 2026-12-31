@@ -221,6 +221,7 @@ def create_manifest(
             "disk": config.disk,
             "mounts": config.mounts,
             "oom_score_adj": config.oom_score_adj,
+            "worker_selector": config.worker_selector,
             "_ignore_cgroups": getattr(config, "_ignore_cgroups", False),
         },
         "state_dir": "state",
