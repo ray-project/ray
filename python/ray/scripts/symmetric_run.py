@@ -252,11 +252,15 @@ def symmetric_run(address, min_nodes, ray_args_and_entrypoint):
             subprocess.run(ray_start_cmd, check=True)
 
     except subprocess.CalledProcessError as e:
-        click.echo(f"Failed to start Ray: {e}", err=True)
+        if is_head:
+            click.echo(f"Failed to start Ray: {e}", err=True)
+        else:
+            click.echo(f"Ray worker process exited: {e}", err=True)
         if e.stdout:
             click.echo(f"stdout:\n{e.stdout.decode()}", err=True)
         if e.stderr:
             click.echo(f"stderr:\n{e.stderr.decode()}", err=True)
+        raise click.exceptions.Exit(e.returncode)
     except KeyboardInterrupt:
         # This can be triggered by ctrl-c on the user's side.
         click.echo("Interrupted by user.", err=True)

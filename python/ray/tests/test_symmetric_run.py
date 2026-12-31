@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -175,6 +176,36 @@ def test_symmetric_run_arg_validation(monkeypatch, cleanup_ray):
                 ]
                 assert len(ray_start_calls) > 0
                 assert "--num-cpus=4" in ray_start_calls[0][0][0]
+
+
+@pytest.mark.parametrize("is_head", [True, False], ids=["head", "worker"])
+def test_symmetric_run_start_failure(is_head):
+    from ray.scripts.symmetric_run import symmetric_run
+
+    args = ["--address", "192.168.1.100:6379", "--", "echo", "test"]
+    local_ip = "192.168.1.100" if is_head else "192.168.1.101"
+    with _setup_mock_network_utils("192.168.1.100", local_ip):
+        with patch("sys.argv", ["/bin/ray", "symmetric-run", *args]):
+            with patch(
+                "ray.scripts.symmetric_run.check_ray_already_started",
+                return_value=False,
+            ):
+                with patch(
+                    "ray.scripts.symmetric_run.check_head_node_ready", return_value=True
+                ):
+                    with patch(
+                        "subprocess.run",
+                        side_effect=[subprocess.CalledProcessError(7, "ray"), None],
+                    ) as mock_run:
+                        result = CliRunner().invoke(symmetric_run, args)
+
+    assert result.exit_code == 7
+    expected_message = "Failed to start Ray" if is_head else "Ray worker process exited"
+    assert expected_message in result.output
+    assert [call.args[0][:2] for call in mock_run.call_args_list] == [
+        ["ray", "start"],
+        ["ray", "stop"],
+    ]
 
 
 if __name__ == "__main__":
