@@ -426,6 +426,31 @@ def _strip_null_type(dtype: "pa.DataType") -> Optional["pa.DataType"]:
                     )
                 )
         return pa.struct(fields) if fields else None
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+    ):
+        stripped = _strip_null_type(dtype.value_type)
+        if stripped is None:
+            return None
+        value_field = pa.field(
+            dtype.value_field.name,
+            stripped,
+            nullable=dtype.value_field.nullable,
+            metadata=dtype.value_field.metadata,
+        )
+        if pa.types.is_list(dtype):
+            return pa.list_(value_field)
+        if pa.types.is_large_list(dtype):
+            return pa.large_list(value_field)
+        return pa.fixed_size_list(value_field, dtype.list_size)
+    if pa.types.is_map(dtype):
+        stripped_key = _strip_null_type(dtype.key_type)
+        stripped_item = _strip_null_type(dtype.item_type)
+        if stripped_key is None or stripped_item is None:
+            return None
+        return pa.map_(stripped_key, stripped_item)
     return None
 
 

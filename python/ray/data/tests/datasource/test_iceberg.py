@@ -1873,6 +1873,49 @@ class TestSchemaEvolution:
                 catalog_kwargs=_CATALOG_KWARGS.copy(),
             )
 
+    def test_strip_null_type_preserves_nested_concrete_list_and_map_fields(self):
+        """_strip_null_type strips null subfields inside list and map containers."""
+        from ray.data._internal.datasource.iceberg_datasink import (
+            _strip_null_fields_from_schema,
+        )
+
+        schema = pa.schema(
+            [
+                pa.field(
+                    "items",
+                    pa.list_(
+                        pa.struct(
+                            [
+                                pa.field("id", pa.int64()),
+                                pa.field("empty", pa.null()),
+                            ]
+                        )
+                    ),
+                ),
+                pa.field(
+                    "attrs",
+                    pa.map_(
+                        pa.string(),
+                        pa.struct(
+                            [
+                                pa.field("k", pa.string()),
+                                pa.field("v", pa.null()),
+                            ]
+                        ),
+                    ),
+                ),
+                pa.field("empty_list", pa.list_(pa.null())),
+            ]
+        )
+        stripped = _strip_null_fields_from_schema(schema)
+        assert stripped.names == ["items", "attrs"]
+        assert stripped.field("items").type == pa.list_(
+            pa.struct([pa.field("id", pa.int64())])
+        )
+        assert stripped.field("attrs").type == pa.map_(
+            pa.string(), pa.struct([pa.field("k", pa.string())])
+        )
+
 
 def _count_driver_file_reads(monkeypatch) -> Dict[str, int]:
     """Count data files read by ``ArrowScan`` in this process.
