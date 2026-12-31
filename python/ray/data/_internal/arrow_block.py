@@ -57,7 +57,6 @@ logger = logging.getLogger(__name__)
 
 
 _BATCH_SIZE_PRESERVING_STUB_COL_NAME = "__bsp_stub"
-_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME = "__rd_internal_num_rows"
 
 
 def _is_user_visible_column(name: str) -> bool:
@@ -254,6 +253,50 @@ def _has_nested_null_type(t: "pyarrow.DataType") -> bool:
         if pyarrow.types.is_null(child) or _has_nested_null_type(child):
             return True
     return False
+
+
+def _adjacent_rows_differ(column) -> np.ndarray:
+    """Mark each row ``i`` whose value differs from the previous row's value.
+
+    Returns a boolean array of length ``len(column) - 1`` where ``result[i]``
+    is True when ``column[i]`` starts a new group (its value differs from
+    ``column[i - 1]``). Adjacent nulls and adjacent NaNs are treated as the
+    same group, matching the semantics of Arrow's ``group_by``.
+    """
+    import pyarrow.compute as pac
+
+    if isinstance(column, pyarrow.ChunkedArray) and column.num_chunks > 1:
+        # Slicing a multi-chunk column at different offsets yields ChunkedArrays
+        # with different chunk layouts, which element-wise compute functions
+        # reject. Combine first so ``prev`` and ``curr`` share one layout.
+        column = column.combine_chunks()
+
+    num_rows = len(column)
+    if num_rows <= 1:
+        return np.zeros(0, dtype=bool)
+
+    prev = column.slice(0, num_rows - 1)
+    curr = column.slice(1, num_rows - 1)
+
+    prev_null = pac.is_null(prev)
+    curr_null = pac.is_null(curr)
+    # A null boundary only when exactly one side is null: null == null is the
+    # same group.
+    null_differ = pac.xor(prev_null, curr_null)
+
+    # ``not_equal`` has no kernel for the null type, and an all-null column is a
+    # single group, so it contributes no value boundaries.
+    if pyarrow.types.is_null(column.type):
+        return null_differ.to_numpy(zero_copy_only=False)
+
+    value_differ = pac.fill_null(pac.not_equal(prev, curr), False)
+    if pyarrow.types.is_floating(column.type):
+        # IEEE ``not_equal`` says NaN != NaN, but ``group_by`` groups all NaN
+        # values together, so adjacent NaNs are not a boundary.
+        both_nan = pac.fill_null(pac.and_(pac.is_nan(prev), pac.is_nan(curr)), False)
+        value_differ = pac.and_(value_differ, pac.invert(both_nan))
+
+    return pac.or_(null_differ, value_differ).to_numpy(zero_copy_only=False)
 
 
 # TODO: Remove this class and the nested-null branch of _arrow_backed_pandas_dtype
@@ -635,7 +678,7 @@ class ArrowBlockAccessor(TableBlockAccessor):
         )
 
     def _get_group_boundaries_sorted(self, keys: List[str]) -> np.ndarray:
-        """Compute group boundaries natively in Arrow.
+        """Compute group boundaries natively in Arrow, in O(n).
 
         Overrides the base implementation, which first converts the key columns
         to NumPy. That conversion is free for fixed-width numeric columns, but
@@ -644,45 +687,25 @@ class ArrowBlockAccessor(TableBlockAccessor):
         promotes them to ``float64``.
 
         NOTE: THIS METHOD ASSUMES THAT PROVIDED BLOCK IS ALREADY SORTED
+              (ascending by ``keys``)
         """
-        import pyarrow.compute as pac
-
         if self.num_rows() == 0:
             return np.array([], dtype=np.int32)
         elif not keys:
             # If no keys are specified, whole block is considered a single group
             return np.array([0, self.num_rows()])
 
-        # This method computes offsets for individual groups with a
-        # following algorithm:
-        #
-        #   - Column with single int value of 1 (for every row) is appended
-        ones = np.ones(self._table.num_rows, dtype=np.int32)
+        # Because the block is sorted, a group boundary sits between two adjacent
+        # rows whose key tuple differs. This is a single linear pass over the
+        # key columns, instead of the previous group_by().aggregate().sort_by(),
+        # which re-hashed every row and then re-sorted the per-group output.
+        num_rows = self._table.num_rows
+        changed = np.zeros(num_rows - 1, dtype=bool)
+        for key in keys:
+            changed |= _adjacent_rows_differ(self._table[key])
 
-        extended_table = self._table.append_column(
-            _INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME, pyarrow.array(ones)
-        )
-
-        #   - Block is aggregated based on the target group-key, where
-        #       newly added column is summed up (computing the size of the group)
-        aggregated_extended_table = (
-            extended_table.group_by(keys).aggregate(
-                [(_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME, "sum")]
-            )
-            # NOTE: Arrow performs hash-based aggregations and hence returned
-            #       table could be out of order
-            .sort_by([(k, "ascending") for k in keys])
-        )
-
-        group_size_column = aggregated_extended_table[
-            f"{_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME}_sum"
-        ]
-
-        #   - Column with respective sizes of the group is transformed into
-        #       an array of offsets (by running cumulative sum on it)
-        offsets_col = pac.cumulative_sum(group_size_column)
-
-        return np.concatenate([[0], offsets_col.to_numpy()])
+        group_starts = np.nonzero(changed)[0] + 1
+        return np.concatenate([[0], group_starts, [num_rows]])
 
     def block_type(self) -> BlockType:
         return BlockType.ARROW
