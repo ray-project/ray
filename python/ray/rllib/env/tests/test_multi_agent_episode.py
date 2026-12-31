@@ -3103,14 +3103,14 @@ class TestMultiAgentEpisode(unittest.TestCase):
             rewards={"a1": 0.0},
             extra_model_outputs={"a1": {"x": 21}},
         )
+        successor = episode.cut(len_lookback_buffer=1)
+        check(successor.agent_episodes["a1"].actions.data, [2])
+        check(successor.agent_episodes["a1"].extra_model_outputs["x"].data, [21])
+
         check(episode.get_extra_model_outputs("x", -1), {"a1": 21})
         check(
             episode.get_extra_model_outputs("x", [0, 1]), {"a0": [10], "a1": [11, 21]}
         )
-
-        successor = episode.cut(len_lookback_buffer=1)
-        check(successor.agent_episodes["a1"].actions.data, [2])
-        check(successor.agent_episodes["a1"].extra_model_outputs["x"].data, [21])
 
     def test_slice(self):
         # Generate a simple multi-agent episode.
