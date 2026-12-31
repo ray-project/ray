@@ -16,6 +16,7 @@ from ray.data._internal.experimental.execution.sizer.actor_placement_strategy im
     ActorPlacementStrategy,
     OpPlacementView,
     max_placeable_actors,
+    split_in_proportion,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
@@ -205,51 +206,26 @@ class LocalityBasedActorPlacement(ActorPlacementStrategy):
         placed: List[NodeIdStr],
         placed_per_node: Counter,
     ) -> None:
-        """Spread actors across nodes in proportion to their free actor slots:
-        each node gets ``num_actors_to_place * (node_slots / total_slots)``,
-        and the rounding leftovers go to the largest fractional remainders, so
-        a node with twice the room takes about twice the actors."""
-
-        def actors_per_node(node_id: NodeIdStr) -> int:
-            cap = max_placeable_actors(free[node_id], view.per_actor_usage)
-            # An actor with no resource request fits anywhere: every node can
-            # take the whole remainder.
-            return num_actors_to_place if math.isinf(cap) else int(cap)
-
-        max_actors_per_node = {
-            node_id: actors_per_node(node_id)
-            for node_id in view.filter_schedulable_nodes(free)
-            if self._fits(view, free, node_id)
-        }
-        total_actor_slots = sum(max_actors_per_node.values())
-        if total_actor_slots == 0:
-            return
-        num_actors_to_place = min(num_actors_to_place, total_actor_slots)
-        per_node_actor_share: CountByNode = {}
-        frac: CountByNode = {}
-        for node_id, w in max_actors_per_node.items():
-            per_node_actor_share[node_id], frac[node_id] = divmod(
-                num_actors_to_place * w, total_actor_slots
-            )
-        leftover = num_actors_to_place - sum(per_node_actor_share.values())
-        # Leftovers go to the largest fractional remainders; ties broken toward
-        # the least-contended node (``capacity.contention_by_node``), then
-        # toward nodes with fewest of our actors.
-        for node_id in sorted(
-            max_actors_per_node,
-            key=lambda node_id: (
-                -frac[node_id],
+        """Spread actors across nodes in proportion to their free actor slots
+        (``split_in_proportion``). Ties go to the least-contended node
+        (``capacity.contention_by_node``), then to the node with the fewest of
+        our actors."""
+        actors_by_node = split_in_proportion(
+            max_actors_by_node={
+                node_id: max_placeable_actors(free[node_id], view.per_actor_usage)
+                for node_id in view.filter_schedulable_nodes(free)
+            },
+            count=num_actors_to_place,
+            tie_break=lambda node_id: (
                 view.contention_by_node.get(node_id, 0.0),
                 view.actors_by_node.get(node_id, 0) + placed_per_node[node_id],
                 node_id,
             ),
-        )[:leftover]:
-            per_node_actor_share[node_id] += 1
-        for node_id, k in per_node_actor_share.items():
-            if k > 0:
-                placed.extend([node_id] * k)
-                free[node_id] = free[node_id].subtract(view.per_actor_usage.scale(k))
-                placed_per_node[node_id] += k
+        )
+        for node_id, n in actors_by_node.items():
+            placed.extend([node_id] * n)
+            free[node_id] = free[node_id].subtract(view.per_actor_usage.scale(n))
+            placed_per_node[node_id] += n
 
     @override
     def pick_downscale_nodes(

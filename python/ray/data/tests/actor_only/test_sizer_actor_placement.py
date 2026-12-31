@@ -179,7 +179,7 @@ def test_locality_imbalance_outranks_queue_pressure():
             Counter(),
             id="all-full",
         ),
-        # A resource-less actor fits anywhere (inf): split evenly, and the
+        # A resource-less actor fits anywhere: split evenly, and the
         # total-capacity clamp must NOT bound the placement to the node count.
         pytest.param(
             ExecutionResources(),
