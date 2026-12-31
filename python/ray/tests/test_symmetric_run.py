@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -175,6 +176,76 @@ def test_symmetric_run_arg_validation(monkeypatch, cleanup_ray):
                 ]
                 assert len(ray_start_calls) > 0
                 assert "--num-cpus=4" in ray_start_calls[0][0][0]
+
+
+
+def test_symmetric_run_preserves_ray_start_failure_exit_code(cleanup_ray):
+    """Startup failures must propagate their exit code after cleanup."""
+    from ray.scripts.symmetric_run import symmetric_run
+
+    runner = CliRunner()
+    args = ["--address", "127.0.0.1:6379", "--", "echo", "must-not-run"]
+
+    with (
+        patch(
+            "ray.scripts.symmetric_run.check_ray_already_started",
+            return_value=False,
+        ),
+        patch("sys.argv", ["/bin/ray", "symmetric-run", *args]),
+        _setup_mock_network_utils("127.0.0.1", "127.0.0.1"),
+        patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CalledProcessError(7, ["ray", "start"]),
+                subprocess.CompletedProcess(["ray", "stop"], 0),
+            ],
+        ) as mock_run,
+    ):
+        result = runner.invoke(symmetric_run, args)
+
+    assert result.exit_code == 7
+    assert "Failed to start Ray" in result.output
+    assert [call.args[0][:2] for call in mock_run.call_args_list] == [
+        ["ray", "start"],
+        ["ray", "stop"],
+    ]
+    assert len(mock_run.call_args_list) == 2
+
+def test_symmetric_run_preserves_worker_start_failure_exit_code(cleanup_ray):
+    """Worker startup failures must propagate their exit code after cleanup."""
+    from ray.scripts.symmetric_run import symmetric_run
+
+    runner = CliRunner()
+    args = ["--address", "192.168.1.100:6379", "--", "echo", "must-not-run"]
+
+    with (
+        patch(
+            "ray.scripts.symmetric_run.check_ray_already_started",
+            return_value=False,
+        ),
+        patch(
+            "ray.scripts.symmetric_run.check_head_node_ready",
+            return_value=True,
+        ),
+        patch("sys.argv", ["/bin/ray", "symmetric-run", *args]),
+        _setup_mock_network_utils("127.0.0.1", "192.168.1.100"),
+        patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CalledProcessError(7, ["ray", "start"]),
+                subprocess.CompletedProcess(["ray", "stop"], 0),
+            ],
+        ) as mock_run,
+    ):
+        result = runner.invoke(symmetric_run, args)
+
+    assert result.exit_code == 7
+    assert "Failed to start Ray" in result.output
+    assert [call.args[0][:2] for call in mock_run.call_args_list] == [
+        ["ray", "start"],
+        ["ray", "stop"],
+    ]
+    assert len(mock_run.call_args_list) == 2
 
 
 if __name__ == "__main__":
