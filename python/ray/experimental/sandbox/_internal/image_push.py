@@ -34,6 +34,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     apply_registry_mirror,
     get_registry_auth_headers,
     image_cache_name,
+    is_local_archive,
     parse_image_ref,
     registry_base_url,
 )
@@ -313,6 +314,12 @@ def _sha256(data: bytes) -> str:
 
 def _load_base(images_dir: str, base_image: str) -> Tuple[Dict, Dict]:
     """Return the manifest and config the image cache kept for ``base_image``."""
+    if is_local_archive(base_image):
+        raise SandboxError(
+            f"Cannot commit base image '{base_image}': a commit builds on an "
+            "image in a registry, and this is a local archive. Push the image "
+            "to a registry and create the sandbox from there."
+        )
     image_dir = os.path.join(images_dir, image_cache_name(base_image))
     try:
         with open(os.path.join(image_dir, ".manifest.json")) as f:

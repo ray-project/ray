@@ -7,7 +7,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 import ray
-from ray.experimental.sandbox._internal.image_utils import parse_image_ref
+from ray.experimental.sandbox._internal.image_utils import (
+    is_local_archive,
+    parse_image_ref,
+)
 from ray.experimental.sandbox.backend.registry import resolve_backend_factory
 from ray.util.annotations import PublicAPI
 from ray.util.placement_group import get_current_placement_group
@@ -64,16 +67,6 @@ def _backend_caches_images() -> bool:
     return getattr(backend, "caches_images_on_node", True)
 
 
-def _is_local_archive(image: str) -> bool:
-    """Whether ``image`` names a tar archive on a node's filesystem.
-
-    By its spelling only. The caller's filesystem says nothing about the
-    node that pulls, and a file here named like an image, such as ``python``,
-    would otherwise turn the image's placement off.
-    """
-    return image.endswith(".tar") or image.startswith(("/", "./", "../"))
-
-
 def _image_key(image: str) -> str:
     """The image's identity, the same however its reference is spelled."""
     registry, repo, reference = parse_image_ref(image)
@@ -127,7 +120,7 @@ def image_scheduling_strategy(
     """
     if (
         not ray.is_initialized()
-        or _is_local_archive(image)
+        or is_local_archive(image)
         or get_current_placement_group() is not None
         or not _backend_caches_images()
     ):
