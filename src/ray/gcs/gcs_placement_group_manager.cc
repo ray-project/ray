@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,7 +78,7 @@ GcsPlacementGroupManager::GcsPlacementGroupManager(
     GcsPlacementGroupSchedulerInterface *scheduler,
     gcs::GcsTableStorage *gcs_table_storage,
     GcsResourceManager &gcs_resource_manager,
-    std::function<std::string(const JobID &)> get_ray_namespace,
+    std::function<std::optional<std::string>(const JobID &)> get_ray_namespace,
     ray::observability::MetricInterface &placement_group_gauge,
     ray::observability::MetricInterface &placement_group_creation_latency_in_ms_histogram,
     ray::observability::MetricInterface
@@ -391,10 +392,21 @@ void GcsPlacementGroupManager::HandleCreatePlacementGroup(
     ray::rpc::CreatePlacementGroupRequest request,
     ray::rpc::CreatePlacementGroupReply *reply,
     ray::rpc::SendReplyCallback send_reply_callback) {
+  ++counts_[CountType::CREATE_PLACEMENT_GROUP_REQUEST];
   const JobID &job_id =
       JobID::FromBinary(request.placement_group_spec().creator_job_id());
+  auto ray_namespace = get_ray_namespace_(job_id);
+  if (!ray_namespace.has_value()) {
+    // The finished job was evicted while this request was in flight.
+    auto status = Status::NotFound(
+        "Cannot create a placement group for job " + job_id.Hex() +
+        ": the job has finished and its metadata was removed from the GCS.");
+    RAY_LOG(WARNING).WithField(job_id) << status;
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
+    return;
+  }
   auto placement_group = std::make_shared<GcsPlacementGroup>(
-      request, get_ray_namespace_(job_id), placement_group_state_counter_, clock_);
+      request, *ray_namespace, placement_group_state_counter_, clock_);
   RAY_LOG(INFO) << "Registering placement group, " << placement_group->DebugString();
   RegisterPlacementGroup(
       placement_group, [reply, send_reply_callback, placement_group](Status status) {
@@ -407,7 +419,6 @@ void GcsPlacementGroupManager::HandleCreatePlacementGroup(
         }
         GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
       });
-  ++counts_[CountType::CREATE_PLACEMENT_GROUP_REQUEST];
 }
 
 void GcsPlacementGroupManager::HandleRemovePlacementGroup(
@@ -1066,6 +1077,16 @@ std::string GcsPlacementGroupManager::DebugString() const {
          << "\n- Infeasible placement groups count: "
          << infeasible_placement_groups_.size();
   return stream.str();
+}
+
+absl::flat_hash_set<JobID> GcsPlacementGroupManager::GetJobsWithLivePlacementGroups()
+    const {
+  // Removed placement groups leave `registered_placement_groups_`.
+  absl::flat_hash_set<JobID> job_ids;
+  for (const auto &[placement_group_id, placement_group] : registered_placement_groups_) {
+    job_ids.insert(placement_group->GetCreatorJobId());
+  }
+  return job_ids;
 }
 
 void GcsPlacementGroupManager::RecordMetrics() const {

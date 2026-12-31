@@ -202,6 +202,7 @@ class GcsActorManagerTest : public ::testing::Test {
         [this](const PlacementGroupID &placement_group_id) {
           return registered_placement_groups_.contains(placement_group_id);
         },
+        [this](const JobID &job_id) { return !evicted_jobs_.contains(job_id); },
         *raylet_client_pool_,
         *worker_client_pool_,
         *fake_ray_event_recorder_,
@@ -317,6 +318,7 @@ class GcsActorManagerTest : public ::testing::Test {
         [this](const PlacementGroupID &placement_group_id) {
           return registered_placement_groups_.contains(placement_group_id);
         },
+        [this](const JobID &job_id) { return !evicted_jobs_.contains(job_id); },
         *raylet_client_pool_,
         *worker_client_pool_,
         *fake_ray_event_recorder_,
@@ -430,6 +432,7 @@ class GcsActorManagerTest : public ::testing::Test {
   std::unique_ptr<rpc::CoreWorkerClientPool> worker_client_pool_;
   absl::flat_hash_map<JobID, std::string> job_namespace_table_;
   absl::flat_hash_set<PlacementGroupID> registered_placement_groups_;
+  absl::flat_hash_set<JobID> evicted_jobs_;
   std::unique_ptr<gcs::GcsActorManager> gcs_actor_manager_;
   std::shared_ptr<pubsub::GcsPublisher> gcs_publisher_;
   std::unique_ptr<pubsub::ObservabilityPublisher> observability_publisher_;
@@ -479,6 +482,23 @@ TEST_F(GcsActorManagerTest, TestBasic) {
   ASSERT_EQ(actor->GetState(), rpc::ActorTableData::DEAD);
   RAY_CHECK_EQ(gcs_actor_manager_->CountFor(rpc::ActorTableData::ALIVE, ""), 0);
   RAY_CHECK_EQ(gcs_actor_manager_->CountFor(rpc::ActorTableData::DEAD, ""), 1);
+}
+
+TEST_F(GcsActorManagerTest, TestRejectsActorOfEvictedJob) {
+  // A detached actor whose registration reaches the GCS after its finished job was
+  // evicted: registering it would leave an actor whose job metadata is gone.
+  auto job_id = JobID::FromInt(1);
+  evicted_jobs_.insert(job_id);
+  auto request = GenRegisterActorRequest(job_id, /*max_restarts=*/0, /*detached=*/true);
+  rpc::RegisterActorReply reply;
+
+  gcs_actor_manager_->HandleRegisterActor(
+      request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+  drain_io_context();
+
+  ASSERT_EQ(reply.status().code(), static_cast<int>(StatusCode::NotFound));
+  ASSERT_EQ(gcs_actor_manager_->CountFor(rpc::ActorTableData::DEPENDENCIES_UNREADY, ""),
+            0);
 }
 
 TEST_F(GcsActorManagerTest, TestActorStateMetrics) {

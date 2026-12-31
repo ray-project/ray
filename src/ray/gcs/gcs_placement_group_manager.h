@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/id.h"
 #include "ray/gcs/gcs_init_data.h"
@@ -56,13 +57,14 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
   /// \param scheduler Used to schedule placement group creation tasks.
   /// \param gcs_table_storage Used to flush placement group data to storage.
   /// \param gcs_resource_manager Reference of GcsResourceManager.
-  /// \param get_ray_namespace A callback to get the ray namespace.
+  /// \param get_ray_namespace A callback to get the ray namespace of a job, or nullopt
+  /// once the job has been evicted from the GCS.
   GcsPlacementGroupManager(
       instrumented_io_context &io_context,
       GcsPlacementGroupSchedulerInterface *scheduler,
       gcs::GcsTableStorage *gcs_table_storage,
       GcsResourceManager &gcs_resource_manager,
-      std::function<std::string(const JobID &)> get_ray_namespace,
+      std::function<std::optional<std::string>(const JobID &)> get_ray_namespace,
       ray::observability::MetricInterface &placement_group_gauge,
       ray::observability::MetricInterface
           &placement_group_creation_latency_in_ms_histogram,
@@ -226,6 +228,9 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
   /// Record internal metrics of the placement group manager.
   void RecordMetrics() const;
 
+  /// IDs of the jobs that created at least one placement group that is not REMOVED.
+  absl::flat_hash_set<JobID> GetJobsWithLivePlacementGroups() const;
+
   void SetUsageStatsClient(UsageStatsClient *usage_stats_client) {
     usage_stats_client_ = usage_stats_client;
   }
@@ -369,7 +374,7 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
   UsageStatsClient *usage_stats_client_;
 
   /// Get ray namespace.
-  std::function<std::string(const JobID &)> get_ray_namespace_;
+  std::function<std::optional<std::string>(const JobID &)> get_ray_namespace_;
 
   /// Maps placement group names to their placement group ID for lookups by
   /// name, first keyed by namespace.

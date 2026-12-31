@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -127,7 +128,12 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
         fake_placement_group_scheduler_.get(),
         gcs_table_storage_.get(),
         *gcs_resource_manager_,
-        [this](const JobID &job_id) { return job_namespace_table_[job_id]; },
+        [this](const JobID &job_id) -> std::optional<std::string> {
+          if (evicted_jobs_.contains(job_id)) {
+            return std::nullopt;
+          }
+          return job_namespace_table_[job_id];
+        },
         fake_placement_group_gauge_,
         fake_placement_group_creation_latency_in_ms_histogram_,
         fake_placement_group_scheduling_latency_in_ms_histogram_,
@@ -249,6 +255,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
   std::shared_ptr<FakePlacementGroupScheduler> fake_placement_group_scheduler_;
   std::unique_ptr<gcs::GcsPlacementGroupManager> gcs_placement_group_manager_;
   absl::flat_hash_map<JobID, std::string> job_namespace_table_;
+  absl::flat_hash_set<JobID> evicted_jobs_;
   std::shared_ptr<CounterMap<rpc::PlacementGroupTableData::PlacementGroupState>> counter_;
 
  protected:
@@ -375,6 +382,27 @@ TEST_F(GcsPlacementGroupManagerTest, TestPlacementGroupStateGaugeReEmitsAndRetra
   ASSERT_EQ(value_for_state("CREATED"), 1);
   ASSERT_EQ(value_for_state("PENDING"), 0)
       << "PENDING gauge must be retracted to 0 after creation";
+}
+
+TEST_F(GcsPlacementGroupManagerTest, TestRejectsPlacementGroupOfEvictedJob) {
+  // A request that reaches the GCS after its finished job was evicted: the job's
+  // namespace is gone, so the request fails instead of taking down the GCS.
+  const auto job_id = JobID::FromInt(2);
+  evicted_jobs_.insert(job_id);
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::SPREAD, /*bundles_count=*/2, /*cpu_num=*/1.0, job_id);
+  rpc::CreatePlacementGroupReply reply;
+  std::promise<void> promise;
+  auto callback = [&promise](Status, std::function<void()>, std::function<void()>) {
+    promise.set_value();
+  };
+
+  gcs_placement_group_manager_->HandleCreatePlacementGroup(request, &reply, callback);
+  RunIOService();
+  promise.get_future().get();
+
+  ASSERT_EQ(reply.status().code(), static_cast<int>(StatusCode::NotFound));
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 0);
 }
 
 TEST_F(GcsPlacementGroupManagerTest, TestSchedulingFailed) {

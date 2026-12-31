@@ -573,6 +573,16 @@ RAY_CONFIG(uint32_t, maximum_actor_previous_incarnations, 10)
 /// GcsNodeInfo entry ≈ ~150-250 bytes serialized (~500B-1KB deserialized).
 /// Worst-case footprint: 1,000 x ~500B-1KB =~ 0.5-1MB
 RAY_CONFIG(uint32_t, maximum_gcs_dead_node_cached_count, 1000)
+/// Maximum number of finished driver jobs kept in the GCS job table. Beyond it the
+/// oldest finished jobs are deleted from the table and from the GCS config cache, except
+/// jobs that a live actor or placement group belongs to: those can still look up the
+/// job's config. Actor and placement group requests that arrive later for a deleted
+/// job are rejected. Deleted jobs no longer show in the State API. Ray Jobs API
+/// submission records are stored separately and are not affected.
+RAY_CONFIG(uint32_t, maximum_gcs_finished_job_cached_count, 10000)
+/// How often the GCS deletes finished jobs beyond
+/// `maximum_gcs_finished_job_cached_count`.
+RAY_CONFIG(uint64_t, gcs_finished_job_eviction_interval_ms, 60 * 1000)
 /// The storage backend to use for the GCS. It can be 'memory', 'redis', or
 /// 'rocksdb'.
 RAY_CONFIG(std::string, gcs_storage, "memory")
