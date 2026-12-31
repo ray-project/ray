@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import requests
 
 import ray
+from ray._common.utils import RESOURCE_CONSTRAINT_PREFIX
 from ray._private.accelerators.accelerator import AcceleratorManager
 from ray._private.ray_constants import env_bool
 from ray.util.debug import log_once
@@ -1491,14 +1492,17 @@ class TPUAcceleratorManager(AcceleratorManager):
         annotations: Optional[Dict[str, str]] = None,
         group_name: Optional[str] = None,
     ) -> Optional[Dict[str, int]]:
-        """Derive TPU head resource (`TPU-<pod-type>-head`) for a TPU node group."""
+        """Derive TPU head and accelerator-type resources for a TPU node group."""
         resolved = _resolve_gke_tpu_node_group(
             resources, node_selector, annotations, group_name=group_name
         )
         if not resolved:
             return None
-        _, _, pod_type = resolved
-        return {f"TPU-{pod_type}-head": 1}
+        generation, _, pod_type = resolved
+        return {
+            f"TPU-{pod_type}-head": 1,
+            f"{RESOURCE_CONSTRAINT_PREFIX}TPU-{generation.upper()}": 1,
+        }
 
     @staticmethod
     def get_node_group_replica_metadata(

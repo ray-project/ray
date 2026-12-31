@@ -139,6 +139,7 @@ def _get_basic_autoscaling_config() -> dict:
                     "Custom3": 1,
                     "TPU": 4,
                     "TPU-v4-16-head": 1,
+                    "accelerator_type:TPU-V4": 1,
                 },
                 "replica_config": {
                     "workers_per_replica": 2,
@@ -448,6 +449,12 @@ def _get_autoscaling_config_with_v7x() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v7x-16-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
+    config["available_node_types"]["tpu-group"]["resources"][
+        "accelerator_type:TPU-V7X"
+    ] = 1
+    config["available_node_types"]["tpu-group"]["resources"].pop(
+        "accelerator_type:TPU-V4", None
+    )
     config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
         "TPU-v7x-16-head"
     ]
@@ -481,6 +488,12 @@ def _get_autoscaling_config_with_v5litepod() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v5litepod-8-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
+    config["available_node_types"]["tpu-group"]["resources"][
+        "accelerator_type:TPU-V5LITEPOD"
+    ] = 1
+    config["available_node_types"]["tpu-group"]["resources"].pop(
+        "accelerator_type:TPU-V4", None
+    )
     config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
         "TPU-v5litepod-8-head"
     ]
@@ -870,6 +883,7 @@ RAY_RESOURCES_TEST_DATA = (
                 "Custom3": 1,
                 "TPU": 4,
                 "TPU-v4-16-head": 1,
+                "accelerator_type:TPU-V4": 1,
             },
             id="tpu-group",
         ),
@@ -919,6 +933,7 @@ RAY_RESOURCES_TEST_DATA = (
                 "Custom3": 1,
                 "TPU": 4,
                 "TPU-v7x-16-head": 1,
+                "accelerator_type:TPU-V7X": 1,
             },
             id="tpu-group-v7x",
         ),
@@ -932,6 +947,7 @@ RAY_RESOURCES_TEST_DATA = (
                 "Custom3": 1,
                 "TPU": 4,
                 "TPU-v5litepod-8-head": 1,
+                "accelerator_type:TPU-V5LITEPOD": 1,
             },
             id="tpu-group-v5litepod",
         ),
@@ -1150,6 +1166,9 @@ def test_dynamic_slicing_tpu_labels_and_resources():
             k.startswith("TPU-") and k.endswith("-head")
             for k in nt_cfgs[name].resources
         )
+        assert not any(
+            k.startswith("accelerator_type:") for k in nt_cfgs[name].resources
+        )
         assert "ray.io/accelerator-type" not in nt_cfgs[name].labels
         assert "ray.io/tpu-topology" not in nt_cfgs[name].labels
         assert "ray.io/tpu-pod-type" not in nt_cfgs[name].labels
@@ -1163,6 +1182,7 @@ def test_dynamic_slicing_tpu_labels_and_resources():
             "ray.io/tpu-pod-type": "v7x-16",
         }
         assert nt_cfgs[name].resources["TPU-v7x-16-head"] == 1
+        assert nt_cfgs[name].resources["accelerator_type:TPU-V7X"] == 1
         assert nt_cfgs[name].replica_config == WorkerReplicaConfig(
             workers_per_replica=2,
             domain_label_key="ray.io/tpu-slice-name",
@@ -1185,6 +1205,7 @@ def test_dynamic_slicing_tpu_labels_and_resources():
             "ray.io/tpu-pod-type": "v7x-8",
         }
         assert nt_cfgs[name].resources["TPU-v7x-8-head"] == 1
+        assert nt_cfgs[name].resources["accelerator_type:TPU-V7X"] == 1
 
 
 def _required_node_affinity(
@@ -1882,6 +1903,7 @@ def test_node_affinity_tpu_labels_and_resources():
         "ray.io/tpu-pod-type": "custom-override",
     }
     assert nt_cfgs["tpu-affinity"].resources["TPU-v6e-16-head"] == 2
+    assert nt_cfgs["tpu-affinity"].resources["accelerator_type:TPU-V6E"] == 1
 
     assert nt_cfgs["tpu-ds-affinity"].labels == {
         "ray.io/accelerator-type": "TPU-V7X",
@@ -1889,6 +1911,7 @@ def test_node_affinity_tpu_labels_and_resources():
         "ray.io/tpu-pod-type": "v7x-16",
     }
     assert nt_cfgs["tpu-ds-affinity"].resources["TPU-v7x-16-head"] == 1
+    assert nt_cfgs["tpu-ds-affinity"].resources["accelerator_type:TPU-V7X"] == 1
 
     assert nt_cfgs["headgroup"].labels == {
         "ray.io/accelerator-type": "TPU-V6E",
@@ -1896,6 +1919,7 @@ def test_node_affinity_tpu_labels_and_resources():
         "ray.io/tpu-pod-type": "v6e-8",
     }
     assert nt_cfgs["headgroup"].resources["TPU-v6e-8-head"] == 1
+    assert nt_cfgs["headgroup"].resources["accelerator_type:TPU-V6E"] == 1
 
     for name in ("tpu-zero-start-param", "tpu-pod-labels-only"):
         assert "ray.io/accelerator-type" not in nt_cfgs[name].labels
@@ -1904,6 +1928,9 @@ def test_node_affinity_tpu_labels_and_resources():
         assert not any(
             k.startswith("TPU-") and k.endswith("-head")
             for k in nt_cfgs[name].resources
+        )
+        assert not any(
+            k.startswith("accelerator_type:") for k in nt_cfgs[name].resources
         )
     assert nt_cfgs["tpu-affinity"].replica_config == WorkerReplicaConfig(
         workers_per_replica=2,
@@ -2133,7 +2160,11 @@ def test_negative_num_of_hosts_and_explicit_zero_tpu_head_override():
     neg_hosts.update(
         groupName="neg-hosts-tpu", numOfHosts=-1, minReplicas=1, maxReplicas=4
     )
-    cr["spec"]["workerGroupSpecs"][2]["resources"] = {"TPU": "4", "TPU-v4-16-head": "0"}
+    cr["spec"]["workerGroupSpecs"][2]["resources"] = {
+        "TPU": "4",
+        "TPU-v4-16-head": "0",
+        "accelerator_type:TPU-V4": "0",
+    }
     none_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
     none_hosts.update(groupName="none-hosts-group", numOfHosts=None, maxReplicas=3)
     cr["spec"]["workerGroupSpecs"].extend([neg_hosts, none_hosts])
@@ -2148,6 +2179,7 @@ def test_negative_num_of_hosts_and_explicit_zero_tpu_head_override():
     nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
     assert nt_cfgs["neg-hosts-tpu"].replica_config is None
     assert nt_cfgs["tpu-group"].resources["TPU-v4-16-head"] == 0
+    assert nt_cfgs["tpu-group"].resources["accelerator_type:TPU-V4"] == 0
     assert nt_cfgs["tpu-group"].replica_config == WorkerReplicaConfig(
         workers_per_replica=2,
         domain_label_key="ray.io/tpu-slice-name",
