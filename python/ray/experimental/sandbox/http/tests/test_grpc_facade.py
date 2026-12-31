@@ -378,6 +378,13 @@ class _DeadHandle:
         return _Method()
 
 
+_WARM_SETTINGS = dict(
+    host_mode="node",
+    reservation_slab_cpus=4.0,
+    warm_pool=[{"image": "ubuntu:24.04", "network": "public", "size": 2, "cpu": 0.5}],
+)
+
+
 def _watch_describe(monkeypatch, host: Any, on_call: Any = None) -> List[Tuple]:
     """Record each ``describe`` that ``host`` answers: the wait it was asked
     for and the status it answered with."""
@@ -531,13 +538,6 @@ def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
     ((hold, status),) = answers
     assert status == "starting"
     assert hold == pytest.approx(deadline / 3, abs=0.2)
-
-
-_WARM_SETTINGS = dict(
-    host_mode="node",
-    reservation_slab_cpus=4.0,
-    warm_pool=[{"image": "ubuntu:24.04", "network": "public", "size": 2, "cpu": 0.5}],
-)
 
 
 def test_a_default_create_matches_its_warm_pool_template() -> None:
@@ -2025,7 +2025,8 @@ def test_rejected_calls_have_no_side_effects(hosting, monkeypatch) -> None:
 
 
 def _record_serve(monkeypatch) -> List[Tuple[str, int, RaySandboxFacade]]:
-    """Stub out the cluster connection and the server; record serve()."""
+    """Stub out the cluster connection, the node hosts' prestart and the
+    server; record serve()."""
     import ray
 
     calls = []
@@ -2034,6 +2035,7 @@ def _record_serve(monkeypatch) -> List[Tuple[str, int, RaySandboxFacade]]:
         calls.append((host, port, facade))
 
     monkeypatch.setattr(ray, "init", lambda *args, **kwargs: None)
+    monkeypatch.setattr(grpc_facade, "_prestart", lambda resolver: None)
     monkeypatch.setattr(grpc_facade, "serve", fake_serve)
     return calls
 
@@ -2088,6 +2090,20 @@ def test_main_serves_a_network_address_with_a_token(
     assert "RAY_SANDBOX_API_TOKEN" in facade_log.text
     captured = capsys.readouterr()
     assert _TOKEN not in facade_log.text + captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "argv, host_mode", [([], "node"), (["--host-mode", "actor"], "actor")]
+)
+def test_main_hosts_sandboxes_as_asked(monkeypatch, argv, host_mode) -> None:
+    calls = _record_serve(monkeypatch)
+    prestarted = threading.Event()
+    monkeypatch.setattr(grpc_facade, "_prestart", lambda resolver: prestarted.set())
+    grpc_facade.main(argv)
+    ((_, _, facade),) = calls
+    assert facade._state.settings.host_mode == host_mode
+    # Only node mode starts the node hosts, in a thread of its own.
+    assert prestarted.wait(5 if host_mode == "node" else 0) == (host_mode == "node")
 
 
 def test_main_allow_unauthenticated_serves_a_network_address(

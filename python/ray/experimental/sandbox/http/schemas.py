@@ -373,7 +373,10 @@ class SandboxAPISettings(BaseModel):
 
     namespace: str = Field(
         default="ray_sandbox_api",
-        description="Ray namespace holding the detached per-sandbox actors.",
+        description=(
+            "Ray namespace holding the detached sandbox actors, including "
+            "the gRPC facade's node hosts."
+        ),
     )
     token_env_var: str = Field(
         default="RAY_SANDBOX_API_TOKEN",
@@ -462,21 +465,23 @@ class SandboxAPISettings(BaseModel):
         ),
     )
     host_mode: Literal["actor", "node"] = Field(
-        default="actor",
+        default="node",
         description=(
-            "How the gRPC facade hosts sandboxes; the REST app ignores it and "
-            "always uses 'actor'. 'actor': one detached SandboxHost actor "
-            "(one Ray worker process) per sandbox. 'node': one "
-            "SandboxNodeHost actor per node hosts every sandbox placed there, "
-            "and each sandbox's resources are reserved by a placement group "
-            "(its own, or with reservation_slab_cpus a share of one its host "
-            "holds); creates skip a worker process start. Named "
-            "sandboxes always use 'actor'. A 'node' create answers only once "
-            "a node has room: it waits up to scheduling_grace_seconds, then "
-            "fails with UNAVAILABLE, which the Modal client SDK retries three "
-            "times. A cluster that takes longer than those four waits to add "
-            "a node (about four minutes by default) therefore fails creates "
-            "that 'actor' would have held until their actor was scheduled."
+            "How the gRPC facade hosts unnamed sandboxes. 'node': one "
+            "detached host actor per node runs every sandbox placed there in "
+            "one Ray worker process, and a placement group reserves each "
+            "sandbox's resources (its own, or with reservation_slab_cpus a "
+            "share of one its host holds). A host failure ends all its "
+            "sandboxes, and a host that has hosted nothing for 10 minutes "
+            "exits. A 'node' create answers only once a node has room: it "
+            "waits up to scheduling_grace_seconds, then fails with "
+            "UNAVAILABLE, which the Modal client SDK retries three times. A "
+            "cluster that takes longer than those four waits to add a node "
+            "(about four minutes by default) therefore fails creates that "
+            "'actor' would have held until their actor was scheduled. "
+            "'actor': one detached actor, and so one Ray worker process, per "
+            "sandbox. Named sandboxes always get their own actor. The REST "
+            "app ignores this setting and always uses one actor per sandbox."
         ),
     )
     warm_pool: List[WarmPoolProfile] = Field(

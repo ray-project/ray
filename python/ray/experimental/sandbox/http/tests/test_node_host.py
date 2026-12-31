@@ -34,6 +34,109 @@ from ray.experimental.sandbox.http.tests.conftest import (
 )
 
 
+def test_unnamed_sandboxes_go_to_node_hosts_by_default(monkeypatch):
+    defaults = SandboxAPISettings()
+    assert defaults.host_mode == "node"
+    # Node hosting alone: its optimizations stay off by default.
+    assert defaults.reservation_slab_cpus == 0.0
+    assert defaults.host_channel is False
+    assert not defaults.warm_pool
+
+    resolver = RayActorHandleResolver(defaults)
+    placed = []
+
+    async def place(bundle, ctor_kwargs):
+        placed.append(bundle)
+        return "hosted"
+
+    def create(*args, **kwargs):
+        raise AssertionError("created an actor for the sandbox")
+
+    monkeypatch.setattr(resolver, "_place", place)
+    monkeypatch.setattr(resolver, "create", create)
+    result = asyncio.run(
+        resolver.acreate("sb-test", {"num_cpus": 1}, {}, get_if_exists=False)
+    )
+    assert result == "hosted"
+    assert placed == [{"CPU": 1.0}]
+
+
+@pytest.mark.parametrize(
+    "settings, named",
+    [
+        # With host_mode="actor", the node-only settings change nothing.
+        (
+            {
+                "host_mode": "actor",
+                "reservation_slab_cpus": 4,
+                "host_channel": True,
+                "warm_pool": [{"image": "python:3.12-slim", "size": 2, "cpu": 1}],
+            },
+            False,
+        ),
+        # A named sandbox gets its own actor in node mode too.
+        ({"host_mode": "node", "reservation_slab_cpus": 4}, True),
+    ],
+)
+def test_actor_mode_and_named_sandboxes_get_an_actor_each(monkeypatch, settings, named):
+    resolver = RayActorHandleResolver(SandboxAPISettings(**settings))
+    calls = []
+
+    def create(name, options, kwargs, get_if_exists):
+        calls.append((name, options, kwargs, get_if_exists))
+        return "actor"
+
+    def node_host(node_id):
+        raise AssertionError("started a node host")
+
+    monkeypatch.setattr(resolver, "create", create)
+    monkeypatch.setattr(resolver, "_node_host", node_host)
+    result = asyncio.run(
+        resolver.acreate("sb-test", {"num_cpus": 0.5}, {}, get_if_exists=named)
+    )
+    assert result == "actor"
+    assert calls == [("sb-test", {"num_cpus": 0.5}, {}, named)]
+
+
+@pytest.mark.parametrize(
+    "slab_cpus, options, shares",
+    [
+        (4, {"num_cpus": 0.25}, True),
+        # Slabs hold CPUs only: any other request reserves on its own ...
+        (4, {"num_cpus": 0.25, "memory": 1 << 30}, False),
+        (4, {"num_cpus": 0.25, "resources": {"gvisor": 1}}, False),
+        # ... and without slabs, every request does.
+        (0, {"num_cpus": 0.25}, False),
+    ],
+)
+def test_only_cpu_only_creates_share_slabs(monkeypatch, slab_cpus, options, shares):
+    settings = SandboxAPISettings(host_mode="node", reservation_slab_cpus=slab_cpus)
+    resolver = RayActorHandleResolver(settings)
+    admitted = []
+    hosted = HostedSandboxHandle(None, NODE_HOST_PREFIX + "a" * 56, "sb")
+
+    class _OwnGroup(Exception):
+        """The create went on to reserve a placement group of its own."""
+
+    async def admit(demand, ctor):
+        admitted.append(demand)
+        return hosted
+
+    async def select_node(bundle):
+        raise _OwnGroup(bundle)
+
+    monkeypatch.setattr(resolver, "_admit", admit)
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    create = resolver.acreate("sb", options, {}, get_if_exists=False)
+    if shares:
+        assert asyncio.run(create) is hosted
+        assert admitted == [{"CPU": 0.25}]
+    else:
+        with pytest.raises(_OwnGroup):
+            asyncio.run(create)
+        assert admitted == []
+
+
 class _Sandbox:
     """A hosted sandbox; counts how many boots run at once."""
 
@@ -2357,6 +2460,125 @@ def test_a_hosted_sandboxs_reservation_goes_with_it_and_with_its_host():
         wait_for_condition(lambda: state(kept_group) == "REMOVED")
     finally:
         ray.shutdown()
+
+
+# The script in the "Retire node hosts" section of
+# doc/source/core/sandboxes.md; keep the two the same.
+_RETIRE_SCRIPT = """
+import time
+
+import ray
+from ray.util import list_named_actors
+
+NAMESPACE = "ray_sandbox_api"  # The facade's `namespace` setting.
+
+ray.init(address="auto")
+hosts = [
+    ray.get_actor(actor["name"], namespace=NAMESPACE)
+    for actor in list_named_actors(all_namespaces=True)
+    if actor["namespace"] == NAMESPACE
+    and actor["name"].startswith("sandbox-node-host-")
+]
+ray.get(
+    [
+        host.configure.remote(slab=None, warm_pool=[], warm_settings=None)
+        for host in hosts
+    ]
+)
+while hosts:
+    busy = []
+    snapshots = ray.get([host.sandbox_ids.remote() for host in hosts])
+    for host, sandbox_ids in zip(hosts, snapshots):
+        if sandbox_ids:
+            busy.append(host)
+        else:
+            ray.kill(host)
+    hosts = busy
+    if hosts:
+        print(f"{len(hosts)} node hosts still run sandboxes")
+        time.sleep(30)
+"""
+
+
+class _InProcessActor:
+    """An actor handle whose ``.remote`` calls return the method's coroutine."""
+
+    def __init__(self, target) -> None:
+        self.target = target
+
+    def __getattr__(self, name):
+        return SimpleNamespace(remote=getattr(self.target, name))
+
+
+def test_the_documented_retire_script_empties_then_kills_each_host(monkeypatch):
+    import ray
+    import ray.util
+
+    namespace = SandboxAPISettings().namespace
+    assert 'NAMESPACE = "%s"' % namespace in _RETIRE_SCRIPT
+    loop = asyncio.new_event_loop()
+
+    async def gather(aws):
+        return await asyncio.gather(*aws)
+
+    pool = [{"spec": {"image": "python:3.12-slim", "network": "none"}, "size": 2}]
+    hosts = {}
+    for node in ("idle", "busy"):
+        host = SandboxNodeHost(_Sandbox)
+        host._executor_set = True
+        loop.run_until_complete(host.configure(None, pool, None, host_channel=True))
+        loop.run_until_complete(host._channel.start("127.0.0.1"))
+        hosts[NODE_HOST_PREFIX + node] = host
+    idle, busy = hosts.values()
+    busy._sandboxes["sb-busy"] = _Sandbox()
+    loop.run_until_complete(gather([*idle._background, *busy._background]))
+    ready = [s for h in hosts.values() for p in h._warm.values() for s in p]
+    assert len(ready) == 4
+
+    # Only node hosts in the facade's namespace are retired.
+    actors = [{"namespace": namespace, "name": name} for name in hosts] + [
+        {"namespace": namespace, "name": "sb-0123456789"},
+        {"namespace": "other", "name": NODE_HOST_PREFIX + "other"},
+    ]
+    killed, sleeps = [], []
+
+    def get_actor(name, namespace):
+        assert namespace == SandboxAPISettings().namespace
+        return _InProcessActor(hosts[name])
+
+    batches = []
+
+    def get(refs):
+        batches.append(len(refs) if isinstance(refs, list) else 0)
+        if isinstance(refs, list):
+            return loop.run_until_complete(gather(refs))
+        return loop.run_until_complete(refs)
+
+    async def end_busy_sandbox():
+        busy._release("sb-busy")
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        # Its sandbox ends while the script waits.
+        loop.run_until_complete(end_busy_sandbox())
+
+    monkeypatch.setattr(ray, "init", lambda **kwargs: None)
+    monkeypatch.setattr(ray.util, "list_named_actors", lambda all_namespaces: actors)
+    monkeypatch.setattr(ray, "get_actor", get_actor)
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(ray, "kill", lambda handle: killed.append(handle.target))
+    monkeypatch.setattr(time, "sleep", sleep)
+    exec(compile(_RETIRE_SCRIPT, "retire_node_hosts", "exec"), {})
+
+    # The idle host goes at once, the busy one once its sandbox has ended.
+    assert killed == [idle, busy] and sleeps == [30]
+    assert batches == [2, 2, 1]  # configure, poll both, poll the busy host
+    loop.run_until_complete(asyncio.sleep(0))
+    # The pools were emptied before the hosts were polled, and nothing refilled.
+    assert all(s.shut_down for s in ready)
+    assert not any(h._warm or h._warm_booting or h._background for h in killed)
+    assert not any(h._channel_on or h._channel._server for h in killed)
+    loop.close()
 
 
 if __name__ == "__main__":

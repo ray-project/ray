@@ -3,10 +3,10 @@
 The unit tests check what Serve's proxy needs from the facade: one service
 per registration, and an ingress method per RPC that takes the call's
 context and reports failures through it. The end-to-end tests run the
-application on a local Serve instance, with the sandbox runtime faked inside
-the Serve replica, and drive it through Serve's gRPC proxy with the
-unmodified client SDK. They also need Ray Serve and ``modal``, which the
-default CI image lacks.
+application on a local Serve instance in each host mode, with the sandbox
+runtime faked (inside the Serve replica, or inside a real node host), and
+drive it through Serve's gRPC proxy with the unmodified client SDK. They
+also need Ray Serve and ``modal``, which the default CI image lacks.
 """
 
 from __future__ import annotations
@@ -31,10 +31,12 @@ from ray.experimental.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
     sandbox_exec_pb2 as sr_pb2,
 )
+from ray.experimental.sandbox.http.resolver import _HOSTED_ID, NODE_HOST_PREFIX
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.experimental.sandbox.http.tests.conftest import (
     FakeResolver,
     LoopbackResolver,
+    loopback_node_resolver,
 )
 
 _TOKEN = "grpc-app-test-token"
@@ -208,10 +210,10 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-@pytest.fixture(scope="module")
-def serve_facade() -> Iterator[Tuple[str, int]]:
-    """The application on a local Serve instance; yields its gRPC URL and
-    HTTP port."""
+@pytest.fixture(scope="module", params=["actor", "node"])
+def serve_facade(request: Any) -> Iterator[Tuple[str, int, str]]:
+    """The application on a local Serve instance, in each host mode; yields
+    its gRPC URL, its HTTP port and the host mode."""
     serve = pytest.importorskip("ray.serve")
     if not hasattr(serve, "run"):
         pytest.skip("ray.serve is present but not fully installed")
@@ -236,15 +238,20 @@ def serve_facade() -> Iterator[Tuple[str, int]]:
             http_options={"host": "127.0.0.1", "port": http_port},
         )
         url = f"http://127.0.0.1:{grpc_port}"
-        # The application build_app builds, with the sandbox runtime faked in
-        # the replica. Loopback, because the SDK accepts a plaintext command
-        # router only on localhost.
+        # The application build_app builds, with the sandbox runtime faked.
+        # Loopback, because the SDK accepts a plaintext command router only
+        # on localhost.
+        host_mode = request.param
+        if host_mode == "node":
+            resolver = loopback_node_resolver
+        else:
+            resolver = LoopbackResolver
         serve.run(
-            grpc_app._bind(SandboxAPISettings(), url, LoopbackResolver),
+            grpc_app._bind(SandboxAPISettings(host_mode=host_mode), url, resolver),
             name="sandbox-facade",
             route_prefix="/",
         )
-        yield url, http_port
+        yield url, http_port, host_mode
     finally:
         serve.shutdown()
         ray.shutdown()
@@ -269,7 +276,9 @@ def _client(url: str, secret: str, monkeypatch: Any) -> Any:
 def test_the_sdk_runs_sandboxes_through_serve(serve_facade, monkeypatch) -> None:
     import modal
 
-    url, _ = serve_facade
+    import ray
+
+    url, _, host_mode = serve_facade
     client = _client(url, _TOKEN, monkeypatch)
     app = modal.App.lookup("grpc-app-test", create_if_missing=True, client=client)
     sandbox = modal.Sandbox.create(
@@ -278,6 +287,14 @@ def test_the_sdk_runs_sandboxes_through_serve(serve_facade, monkeypatch) -> None
         timeout=600,
         client=client,
     )
+    if host_mode == "node":
+        # The sandbox runs on its node's host, whose node its id names.
+        assert _HOSTED_ID.fullmatch(sandbox.object_id)
+        host = ray.get_actor(
+            NODE_HOST_PREFIX + ray.get_runtime_context().get_node_id(),
+            namespace=SandboxAPISettings().namespace,
+        )
+        assert ray.get(host.sandbox_ids.remote()) == [sandbox.object_id]
     process = sandbox.exec("echo", "hello", "serve")
     assert process.wait() == 0
     assert process.stdout.read() == "hello serve\n"
@@ -294,14 +311,14 @@ def test_serve_rejects_a_wrong_token(serve_facade, monkeypatch) -> None:
     import modal
     from modal.exception import AuthError
 
-    url, _ = serve_facade
+    url, _, _ = serve_facade
     client = _client(url, "wrong", monkeypatch)
     with pytest.raises(AuthError):
         modal.App.lookup("grpc-app-test", create_if_missing=True, client=client)
 
 
 def test_http_requests_get_not_found(serve_facade) -> None:
-    _, http_port = serve_facade
+    _, http_port, _ = serve_facade
     with pytest.raises(urllib.error.HTTPError) as info:
         urllib.request.urlopen(f"http://127.0.0.1:{http_port}/", timeout=30)
     assert info.value.code == 404
