@@ -4655,6 +4655,154 @@ def read_binary_files(
     )
 
 
+# The reader and file extensions of each ``read_files`` format.
+_READ_FILES_FORMATS = {
+    "audio": (read_audio, AudioDatasource._FILE_EXTENSIONS),
+    "avro": (read_avro, AvroDatasource._FILE_EXTENSIONS),
+    "csv": (read_csv, CSVDatasource._FILE_EXTENSIONS),
+    "images": (read_images, ImageDatasource._FILE_EXTENSIONS),
+    "json": (read_json, JSON_FILE_EXTENSIONS),
+    "mcap": (read_mcap, MCAPDatasource._FILE_EXTENSIONS),
+    "numpy": (read_numpy, NumpyDatasource._FILE_EXTENSIONS),
+    "orc": (read_orc, ORCDatasource._FILE_EXTENSIONS),
+    "parquet": (read_parquet, ParquetDatasource._FILE_EXTENSIONS),
+    "text": (read_text, ["txt"]),
+    "tfrecords": (read_tfrecords, TFRecordDatasource._FILE_EXTENSIONS),
+    "videos": (read_videos, VideoDatasource._FILE_EXTENSIONS),
+}
+
+
+@PublicAPI(stability="alpha")
+def read_files(
+    paths: Union[str, List[str]],
+    *,
+    format: Optional[str] = None,
+    filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    include_paths: bool = False,
+    ignore_missing_paths: bool = False,
+    shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+    concurrency: Optional[int] = None,
+    override_num_blocks: Optional[int] = None,
+) -> Dataset:
+    """Create a :class:`~ray.data.Dataset` from files, picking the reader by extension.
+
+    ``read_files`` lists the files under ``paths`` and reads them with the reader
+    that their extension picks. All the files must have the same format. The
+    formats, their readers and the extensions that pick them are:
+
+    * ``"audio"``: :func:`read_audio`, for ``.mp3``, ``.wav``, ``.flac`` and other
+      audio files.
+    * ``"avro"``: :func:`read_avro`, for ``.avro``.
+    * ``"csv"``: :func:`read_csv`, for ``.csv`` and compressed ``.csv.gz``,
+      ``.csv.br``, ``.csv.zst`` and ``.csv.lz4``.
+    * ``"images"``: :func:`read_images`, for ``.png``, ``.jpg``, ``.jpeg``,
+      ``.tif``, ``.tiff``, ``.bmp`` and ``.gif``.
+    * ``"json"``: :func:`read_json`, for ``.json`` and ``.jsonl``, also compressed.
+    * ``"mcap"``: :func:`read_mcap`, for ``.mcap``.
+    * ``"numpy"``: :func:`read_numpy`, for ``.npy``.
+    * ``"orc"``: :func:`read_orc`, for ``.orc``.
+    * ``"parquet"``: :func:`read_parquet`, for ``.parquet``.
+    * ``"text"``: :func:`read_text`, for ``.txt``.
+    * ``"tfrecords"``: :func:`read_tfrecords`, for ``.tfrecords``.
+    * ``"videos"``: :func:`read_videos`, for ``.mp4``, ``.mkv``, ``.mov`` and
+      other video files.
+
+    The listing runs on the driver before the read starts, and the reader lists
+    the files again. To skip it for a large directory, pass ``format``.
+
+    ``read_files`` passes the reader only the arguments below. For a reader's
+    own options, such as ``columns`` for :func:`read_parquet`, call that reader.
+
+    Without ``format``, ``read_files`` refuses a path that is the root of a Delta
+    Lake or Hudi table, whose data files it would otherwise read as plain files,
+    including those the table no longer references. Read those tables with
+    :func:`read_delta` or :func:`read_hudi`. It doesn't look for tables below the
+    paths you pass.
+
+    Examples:
+        Read a Parquet file.
+
+        >>> import ray
+        >>> ds = ray.data.read_files("s3://anonymous@ray-example-data/iris.parquet")
+        >>> ds.schema()
+        Column        Type
+        ------        ----
+        sepal.length  double
+        sepal.width   double
+        petal.length  double
+        petal.width   double
+        variety       string
+
+        Read only the CSV files of a directory that also holds other formats.
+
+        >>> ds = ray.data.read_files("/path/to/dir", format="csv")  # doctest: +SKIP
+
+    Args:
+        paths: A single file or directory, or a list of file or directory paths.
+            A list of paths can contain both files and directories.
+        format: The format to read, as listed above. If set, ``read_files``
+            doesn't list the files itself, and the reader reads only the files
+            with that format's extensions. By default, ``read_files`` chooses
+            the format from the extensions of the files it lists.
+        filesystem: The PyArrow filesystem
+            implementation to read from. These filesystems are specified in the
+            `PyArrow docs <https://arrow.apache.org/docs/python/api/\
+            filesystems.html#filesystem-implementations>`_. Specify this parameter if
+            you need to provide specific configurations to the filesystem. By default,
+            the filesystem is automatically selected based on the scheme of the paths.
+            For example, if the path begins with ``s3://``, the `S3FileSystem` is used.
+        include_paths: If ``True``, include the path to each file. File paths are
+            stored in the ``'path'`` column.
+        ignore_missing_paths: If True, ignores any file paths in ``paths`` that are not
+            found. Defaults to False.
+        shuffle: If setting to "files", randomly shuffle input files order before read.
+            If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
+            shuffle the input files. Defaults to not shuffle with ``None``.
+        concurrency: The maximum number of Ray tasks to run concurrently. Set this
+            to control number of tasks to run concurrently. This doesn't change the
+            total number of tasks run or the total number of output blocks. By default,
+            concurrency is dynamically decided based on the available resources.
+        override_num_blocks: Override the number of output blocks from all read tasks.
+            By default, the number of output blocks is dynamically decided based on
+            input data size and available resources. You shouldn't manually set this
+            value in most cases.
+
+    Returns:
+        :class:`~ray.data.Dataset` producing the rows that the chosen reader reads.
+
+    Raises:
+        ValueError: If ``format`` isn't one of the formats above. Without
+            ``format``, if a path is the root of a Delta Lake or Hudi table, if
+            no file is found, if a file's extension matches no format or more
+            than one, or if the files have more than one format.
+    """
+    from ray.data._internal.format_detection import detect_file_format
+
+    if format is None:
+        format = detect_file_format(
+            paths,
+            filesystem,
+            ignore_missing_paths,
+            {name: extensions for name, (_, extensions) in _READ_FILES_FORMATS.items()},
+        )
+    elif format not in _READ_FILES_FORMATS:
+        raise ValueError(
+            f"Unsupported format {format!r}. Supported formats: "
+            f"{sorted(_READ_FILES_FORMATS)}."
+        )
+    reader, extensions = _READ_FILES_FORMATS[format]
+    return reader(
+        paths,
+        filesystem=filesystem,
+        include_paths=include_paths,
+        ignore_missing_paths=ignore_missing_paths,
+        shuffle=shuffle,
+        file_extensions=extensions,
+        concurrency=concurrency,
+        override_num_blocks=override_num_blocks,
+    )
+
+
 @PublicAPI(stability="alpha")
 def read_hive(
     table: Optional[str] = None,
