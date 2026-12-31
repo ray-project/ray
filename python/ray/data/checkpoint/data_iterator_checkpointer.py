@@ -471,10 +471,13 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
         flush_completed_event = self._flush_completed_event
         assert queue is not None and flush_completed_event is not None
 
+        # Clear the event before checking for an earlier failure. A failing flush
+        # thread sets the event once and exits, so clearing it after the check could
+        # discard that signal and block this thread forever.
+        flush_completed_event.clear()
         # The flush thread may have failed from a periodic flush.
         self._raise_if_flush_failed()
 
-        flush_completed_event.clear()
         queue.put(None)
         flush_completed_event.wait()
 

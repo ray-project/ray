@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -167,6 +169,51 @@ def test_force_flush(tmp_path):
 
     assert checkpoint_path.is_file()
     assert pq.read_table(checkpoint_path).column("id").to_pylist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_force_flush_raises_if_flush_thread_dies_first(tmp_path, monkeypatch):
+    """A flush thread that dies as a forced flush starts must not hang the caller."""
+    let_flush_thread_fail = threading.Event()
+
+    def fail_when_told(_):
+        let_flush_thread_fail.wait()
+        raise MemoryError("out of memory")
+
+    monkeypatch.setattr(
+        "ray.data.checkpoint.data_iterator_checkpointer.deepcopy_array", fail_when_told
+    )
+    checkpointer = RowIDBasedDataIteratorCheckpointer(
+        checkpoint_config=DatasetCheckpointConfig(
+            checkpoint_path=str(tmp_path), id_column="id"
+        )
+    )
+    checkpointer.start_epoch()
+    checkpointer.record_yielded_batch(_create_batch([1, 2, 3]))
+
+    flush_thread = checkpointer._flush_thread
+    flush_completed_event = checkpointer._flush_completed_event
+    assert flush_thread is not None and flush_completed_event is not None
+    join_flush_thread = flush_thread.join
+    raise_if_flush_failed = checkpointer._raise_if_flush_failed
+
+    def check_then_let_flush_thread_die():
+        raise_if_flush_failed()
+        let_flush_thread_fail.set()
+        join_flush_thread()
+
+    # The flush thread dies right after the caller sees no failure.
+    monkeypatch.setattr(
+        checkpointer, "_raise_if_flush_failed", check_then_let_flush_thread_die
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        flush = executor.submit(checkpointer._flush_all_staged_row_ids)
+        try:
+            with pytest.raises(RuntimeError, match="Failed to flush") as exc_info:
+                flush.result(timeout=10)
+        finally:
+            # Unblock the caller if it's stuck, so that the executor can shut down.
+            flush_completed_event.set()
+    assert isinstance(exc_info.value.__cause__, MemoryError)
 
 
 def test_multi_worker_checkpoint_commit(tmp_path):
