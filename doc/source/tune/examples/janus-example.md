@@ -12,19 +12,19 @@ Suppose the target value for a red channel is 100. Predictions of 98 and 102 bot
 
 In this example, you fit a three-by-three color correction matrix to 24 synthetic red, green, and blue (RGB) patches. Each trial computes 72 signed errors, one per patch and channel. Ray Tune ranks trials by a single metric, the sum of squared errors.
 
-[JANUS](https://github.com/hongyuanyu/JANUS/blob/186e2b0be61ba2fa9200d47b5171e5232d7c045c/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. After one batch, JANUS can propose a correction along the parameter directions the trials cover. Once the trials span all nine directions, JANUS also uses the Jacobian to guide exploration. You can supply the residuals without computing gradients or running the model again.
+[JANUS](https://github.com/hongyuanyu/JANUS/blob/a9cdddf092746dd8bb1ce01846acc3720eee3005/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. After one batch, JANUS can propose a correction along the parameter directions the trials cover. Once the trials span all nine directions, JANUS also uses the Jacobian to guide exploration. You can supply the residuals without computing gradients or running the model again.
 
 :::::{tab-set}
 
 ::::{tab-item} 100-D search in 3D
 
-![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/186e2b0be61ba2fa9200d47b5171e5232d7c045c/assets/search_3d.gif)
+![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/a9cdddf092746dd8bb1ce01846acc3720eee3005/assets/search_3d.gif)
 
 ::::
 
 ::::{tab-item} How JANUS works
 
-![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/186e2b0be61ba2fa9200d47b5171e5232d7c045c/assets/how_janus_works.gif)
+![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/a9cdddf092746dd8bb1ce01846acc3720eee3005/assets/how_janus_works.gif)
 
 ::::
 
@@ -32,10 +32,10 @@ In this example, you fit a three-by-three color correction matrix to 24 syntheti
 
 ## Install the search algorithm
 
-In a Python 3.12 environment with Git, install the versions used in this example.
+Use Python 3.12 and Git. The command pins JANUS 0.5.0 and the versions used for this comparison.
 
 ```bash
-python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@186e2b0be61ba2fa9200d47b5171e5232d7c045c" \
+python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@a9cdddf092746dd8bb1ce01846acc3720eee3005" \
     "optuna==5.1.0" \
     "ray[tune]==2.61.0" \
     "cmaes==0.13.1" \
