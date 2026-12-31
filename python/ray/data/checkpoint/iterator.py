@@ -59,9 +59,9 @@ class CheckpointingBatchIterator(BatchIterator):
     def _blocks_to_batches(self, blocks: Iterator[Block]) -> Iterator[Batch]:
         for batch in super()._blocks_to_batches(blocks):
             if self._checkpointer:
-                yield self._update_batch_with_checkpoint_metadata(batch)
-            else:
-                yield batch
+                batch = self._update_batch_with_checkpoint_metadata(batch)
+            yield batch
+            del batch
 
     def before_epoch_start(self):
         super().before_epoch_start()
