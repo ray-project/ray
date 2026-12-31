@@ -57,8 +57,9 @@ Design decisions:
 
   JSONL can't stream this way before pyarrow 20, which added
   ``pyarrow.json.open_json``.
-- Column types are inferred per fragment, as V1 infers them per file, and are
-  not pinned to the plan-time schema::
+- Column types are inferred per fragment, or for the chunks of a split CSV file
+  from the file's first block, as V1 does. They are not pinned to the plan-time
+  schema::
 
     Plan time: sample up to 16 files -> plan-time schema
       Pinning to it can fail: the sample says int64, a later file has 7.5.
@@ -68,13 +69,14 @@ Design decisions:
       |                                                 be wider than the schema
       `-- plan-time column missing from the fragment -> filled with nulls
 
-    Combining blocks: even two chunks of one file can infer different types
+    Combining blocks: even two chunks of one JSONL file can infer different types
       |-- null   + any type -> the other type
       |-- int    + float    -> float
       `-- number + string   -> schema unification fails
 - CSV chunks after the first have no header. The CSV subclass names their
-  columns from the file's own header line, which its indexer reads once
-  while listing and stores in each chunk's metadata.
+  columns, and types every chunk's, from the file's own first block, whose
+  schema its indexer reads once while listing and stores in each chunk's
+  metadata.
 - Parsing uses pyarrow (``pds.CsvFileFormat`` and ``pds.JsonFileFormat``). A
   subclass may parse the lines ``_read_chunk_lines`` returns with another
   library, as ``read_json(lines=True)`` does with pandas. JSON input must be
@@ -443,8 +445,8 @@ class LineChunkableFileReader(FileReader):
         ``physical_schema``, which pyarrow infers from the first block only.
         With the default 1 MiB block, a later value of another type fails to
         convert, and a JSON key first seen after the first block is dropped.
-        CSV also names the columns of a chunk after the first, which has no
-        header.
+        CSV instead names and types the columns of a split file's chunks from
+        the first block of the file.
 
         TODO: Move this to an ``ArrowFileReader`` when one exists, so this
         class doesn't assume pyarrow formats.

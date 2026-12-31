@@ -4,7 +4,7 @@ import collections
 import dataclasses
 import gzip
 import io
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -12,6 +12,7 @@ import pyarrow.csv as pcsv
 import pytest
 from pyarrow.fs import LocalFileSystem
 
+import ray.cloudpickle as cloudpickle
 import ray.data.read_api as read_api
 from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
     LineChunkFileIndexer,
@@ -33,8 +34,8 @@ from ray.data._internal.datasource_v2.formats.csv.csv_datasource_v2 import (
 )
 from ray.data._internal.datasource_v2.formats.csv.csv_file_reader import (
     _QUOTE_SCAN_BUFFER_BYTES,
+    FIRST_BLOCK_SCHEMA_KEY,
     _chunk_ends_in_quoted_value,
-    csv_file_format,
     invalid_csv_chunk_error,
 )
 from ray.data._internal.datasource_v2.formats.csv.header_reader import HeaderReader
@@ -99,6 +100,10 @@ def _read_all(
     )
 
 
+def _first_block_schema(chunk_metadata: Dict[str, Any]) -> pa.Schema:
+    return pa.ipc.read_schema(pa.py_buffer(chunk_metadata[FIRST_BLOCK_SCHEMA_KEY]))
+
+
 @pytest.fixture(autouse=True)
 def inline_header_reads(monkeypatch):
     # Header reads stay in this process; the actor pool is covered in
@@ -124,12 +129,133 @@ def test_reads_every_row_of_a_split_file_once(tmp_path, small_chunks):
     assert table.column_names == ["id", "name"]
 
 
-def test_infers_types_per_chunk(tmp_path, small_chunks):
-    path = _write(tmp_path / "a.csv", "x\n" + "1\n" * 60 + "1.5\n" * 60)
-    # The sample sees only int64; the later chunks infer double, which
-    # unification promotes the earlier int64 chunks to.
-    table = _read_all(CsvDatasourceV2([path]), [path])
-    assert table.column("x").to_pylist() == [1.0] * 60 + [1.5] * 60
+@pytest.fixture
+def small_first_block(small_chunks):
+    """CSV arguments whose first block is a few rows of a split file."""
+    return {"read_options": pcsv.ReadOptions(block_size=32)}
+
+
+@pytest.mark.parametrize(
+    "first, later",
+    [
+        ("SW1A 1AA", "02139"),
+        ("x", "NA"),
+        ("x", ""),
+        ("x", "true"),
+        ("x", "2024-01-01"),
+        ("4.5", "4"),
+        ("2024-01-01 00:00:00", "2024-01-02"),
+        ("1", "NA"),
+        ("", "NA"),
+    ],
+)
+def test_split_files_keep_the_types_of_the_first_block(
+    tmp_path, small_first_block, first, later
+):
+    # The later pieces hold only ``later``, which alone suggests another type.
+    rows = f"1,{first}\n" * 20 + f"2,{later}\n" * 60
+    path = _write(tmp_path / "a.csv", "id,x\n" + rows)
+    # V1 reads the file this way.
+    with pcsv.open_csv(path, **small_first_block) as file:
+        expected = file.read_all()
+
+    tables = _read_tables(
+        CsvDatasourceV2([path], arrow_csv_args=small_first_block), [path]
+    )
+
+    assert len(tables) > 2
+    assert {table.schema for table in tables} == {expected.schema}
+    assert pa.concat_tables(tables).to_pydict() == expected.to_pydict()
+
+
+@pytest.mark.parametrize(
+    "first, later",
+    [
+        ("1", "1.5"),
+        ("1", "SW1A 1AA"),
+        ("1", "12345678901234567890"),
+        ("1.5", "x"),
+        ("", "02139"),
+    ],
+)
+def test_raises_when_a_later_value_does_not_fit_the_first_block(
+    tmp_path, small_first_block, first, later
+):
+    path = _write(
+        tmp_path / "a.csv", "id,x\n" + f"1,{first}\n" * 20 + f"2,{later}\n" * 60
+    )
+    with pytest.raises(pa.ArrowInvalid), pcsv.open_csv(
+        path, **small_first_block
+    ) as file:
+        file.read_all()
+
+    with pytest.raises(ValueError, match=r"a\.csv.*column_types"):
+        _read_all(CsvDatasourceV2([path], arrow_csv_args=small_first_block), [path])
+
+
+@pytest.mark.parametrize(
+    "include_columns, columns", [(["id"], None), ([], ("id",)), ([], ())]
+)
+def test_ignores_later_values_of_a_column_that_is_not_read(
+    tmp_path, small_first_block, include_columns, columns
+):
+    path = _write(tmp_path / "a.csv", "id,x\n" + "1,1\n" * 20 + "2,abc\n" * 60)
+    datasource = CsvDatasourceV2(
+        [path],
+        arrow_csv_args={
+            **small_first_block,
+            "convert_options": pcsv.ConvertOptions(include_columns=include_columns),
+        },
+    )
+
+    assert _read_all(datasource, [path], columns=columns).num_rows == 80
+
+
+def test_column_types_win_over_the_types_of_the_first_block(
+    tmp_path, small_first_block
+):
+    path = _write(tmp_path / "a.csv", "x,y,z\n" + "1,1.5,\n" * 20 + "01,2,02139\n" * 60)
+    types = {"x": pa.string(), "y": pa.float32(), "z": pa.string()}
+    datasource = CsvDatasourceV2(
+        [path],
+        arrow_csv_args={
+            **small_first_block,
+            "convert_options": pcsv.ConvertOptions(column_types=types),
+        },
+    )
+
+    tables = _read_tables(datasource, [path])
+
+    assert {table.schema for table in tables} == {pa.schema(types)}
+    assert pa.concat_tables(tables).to_pydict() == {
+        "x": ["1"] * 20 + ["01"] * 60,
+        "y": [1.5] * 20 + [2] * 60,
+        "z": [""] * 20 + ["02139"] * 60,
+    }
+
+
+def test_each_split_file_keeps_its_own_types_in_a_projected_read(
+    tmp_path, small_first_block
+):
+    doubles = _write(tmp_path / "a.csv", "id,x\n" + "1,1.5\n" * 20 + "1,2\n" * 60)
+    ints = _write(tmp_path / "b.csv", "x,id\n" + "7,1\n" * 20 + "NA,1\n" * 60)
+    paths = [doubles, ints]
+
+    tables = _read_tables(
+        CsvDatasourceV2(paths, arrow_csv_args=small_first_block), paths, columns=("x",)
+    )
+
+    values = collections.Counter(
+        (str(table.schema.field("x").type), value)
+        for table in tables
+        for value in table.column("x").to_pylist()
+    )
+    assert values == {
+        ("double", 1.5): 20,
+        ("double", 2.0): 60,
+        ("int64", 7): 20,
+        ("int64", None): 60,
+    }
 
 
 @pytest.mark.parametrize(
@@ -140,14 +266,16 @@ def test_infers_types_per_chunk(tmp_path, small_chunks):
     ],
 )
 def test_reads_headerless_files_in_chunks(tmp_path, small_chunks, read_options):
-    path = _write(tmp_path / "a.csv", "".join(f"{i},n{i}\n" for i in range(200)))
+    # Eight bytes a row, so the last chunk is one row, which has no newline.
+    rows = {i: f"{'n' if i < 200 else '0'}{i % 100:02}" for i in range(100, 301)}
+    path = _write(tmp_path / "a.csv", "\n".join(f"{i},{rows[i]}" for i in rows))
     datasource = CsvDatasourceV2([path], arrow_csv_args={"read_options": read_options})
-    assert type(datasource._get_file_indexer()) is LineChunkFileIndexer
+    assert isinstance(datasource._get_file_indexer(), CsvFileIndexer)
 
     table = _read_all(datasource, [path])
 
-    assert table.num_rows == 200
-    assert sorted(table.column(0).to_pylist()) == list(range(200))
+    values = zip(*(column.to_pylist() for column in table.columns))
+    assert list(values) == list(rows.items())
 
 
 def test_names_a_split_file_from_its_own_header(tmp_path, small_chunks):
@@ -204,7 +332,7 @@ def test_starts_no_actors_for_few_split_files(
 
     assert provisioned_actors == []
     names = {
-        tuple(metadata["column_names"])
+        tuple(_first_block_schema(metadata).names)
         for metadata in manifest.file_chunk_metadatas
         if metadata is not None
     }
@@ -229,7 +357,7 @@ def test_lists_a_split_file_with_its_column_names(tmp_path, small_chunks):
     )
 
     names = [
-        None if metadata is None else tuple(metadata["column_names"])
+        None if metadata is None else tuple(_first_block_schema(metadata).names)
         for metadata in manifest.file_chunk_metadatas
     ]
     assert names.count(None) == 1
@@ -242,29 +370,38 @@ def test_header_reader_reads_each_files_header(tmp_path):
     filesystem = LocalFileSystem()
     reader = HeaderReader(
         filesystem=filesystem,
-        file_format=csv_file_format(
-            pcsv.ReadOptions(), pcsv.ParseOptions(), pcsv.ConvertOptions()
-        ),
+        read_options=pcsv.ReadOptions(),
+        parse_options=pcsv.ParseOptions(invalid_row_handler=lambda row: "skip"),
+        # ``include_columns`` doesn't drop names from a header.
+        convert_options=pcsv.ConvertOptions(include_columns=["x"]),
         io_concurrency=2,
     )
-    paths = [_write(tmp_path / f"{i}.csv", f"id{i},x\n1,2\n") for i in range(3)]
+    # An actor gets the options pickled, and still skips the invalid row.
+    reader = cloudpickle.loads(cloudpickle.dumps(reader))
+    paths = [_write(tmp_path / f"{i}.csv", f"id{i},x\n1,a\n1,a,b\n") for i in range(3)]
     files = [
         FileInfo(path=path, size=filesystem.get_file_info(path).size) for path in paths
     ]
 
-    assert reader.read_header(files[0]) == ["id0", "x"]
-    assert [reader.read_header(file) for file in files] == [
-        [f"id{i}", "x"] for i in range(3)
+    schemas = [
+        pa.schema([(f"id{i}", pa.int64()), ("x", pa.string())]) for i in range(3)
     ]
+    assert reader.read_header(files[0]) == schemas[0]
+    assert reader.read_headers(files) == schemas
 
 
 @pytest.mark.parametrize(
-    "chunk_bytes", [str(4 << 20), str(8 << 20)], ids=["split", "whole"]
+    "chunk_bytes, column_types",
+    [
+        # Every piece takes the types of the first MiB, which has no notes.
+        (str(4 << 20), {"note": pa.string(), "price": pa.float64()}),
+        (str(8 << 20), {}),
+    ],
+    ids=["split", "whole"],
 )
-def test_infers_types_from_every_row_of_a_large_chunk(
-    tmp_path, monkeypatch, chunk_bytes
+def test_reads_values_whose_type_shows_after_the_first_block(
+    tmp_path, monkeypatch, chunk_bytes, column_types
 ):
-    # pyarrow infers a block's types from its first MiB, which has no notes.
     monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", chunk_bytes)
 
     def rows(note: str, price: str) -> str:
@@ -273,8 +410,12 @@ def test_infers_types_from_every_row_of_a_large_chunk(
     path = _write(
         tmp_path / "a.csv", "id,pad,note,price\n" + rows("", "10") + rows("late", "7.5")
     )
+    convert_options = pcsv.ConvertOptions(column_types=column_types)
 
-    table = _read_all(CsvDatasourceV2([path]), [path])
+    table = _read_all(
+        CsvDatasourceV2([path], arrow_csv_args={"convert_options": convert_options}),
+        [path],
+    )
 
     assert table.column("note").to_pylist().count("late") == 30_000
     assert collections.Counter(table.column("price").to_pylist()) == {
@@ -524,18 +665,19 @@ def test_split_files_preserve_many_empty_quoted_values(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "message, hinted",
+    "message, hint",
     [
-        ("CSV parse error: Expected 2 columns, got 4: ...", True),
-        ("CSV conversion error to int64: invalid value 'abc'", False),
+        ("CSV parse error: Expected 2 columns, got 4: ...", "newlines_in_values"),
+        ("CSV conversion error to int64: invalid value 'abc'", "column_types"),
     ],
     ids=["column_count", "conversion"],
 )
-def test_hints_newlines_in_values_only_for_a_column_count_error(message, hinted):
+def test_hints_at_the_option_that_avoids_an_error(message, hint):
     error = invalid_csv_chunk_error("a.csv", pa.ArrowInvalid(message))
 
     assert message in str(error)
-    assert ("newlines_in_values" in str(error)) == hinted
+    hints = [h for h in ("newlines_in_values", "column_types") if h in str(error)]
+    assert hints == [hint]
 
 
 @pytest.mark.parametrize("chunk_bytes", ["64", "1073741824"], ids=["split", "whole"])
@@ -801,6 +943,7 @@ def test_reads_no_header_for_a_file_of_unknown_size(tmp_path, small_chunks):
         filesystem=LocalFileSystem(),
         read_options=pcsv.ReadOptions(),
         parse_options=pcsv.ParseOptions(),
+        convert_options=pcsv.ConvertOptions(),
     )
     assert indexer._is_chunked(FileInfo(path, 1000))
     assert not indexer._is_chunked(FileInfo(path, None))
