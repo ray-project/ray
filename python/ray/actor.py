@@ -2130,6 +2130,16 @@ class ActorClass(Generic[T]):
         if actor_method_cpu == 1:
             actor_placement_resources = resources.copy()
             actor_placement_resources["CPU"] += 1
+
+        for arg in [*args, *kwargs.values()]:
+            # The actor can't receive tensors until its constructor returns.
+            if isinstance(arg, ObjectRef) and arg.tensor_transport() is not None:
+                raise ValueError(
+                    f"{arg} uses the tensor transport {arg.tensor_transport()}. "
+                    "It can't be passed as an argument to an actor constructor. "
+                    "Pass it to a method of the actor instead."
+                )
+
         if meta.is_cross_language:
             creation_args = cross_language._format_args(worker, args, kwargs)
         else:

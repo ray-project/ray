@@ -652,6 +652,21 @@ def test_invalid_tensor_transport(ray_start_regular):
         ray.put(torch.randn((1,)), _tensor_transport="invalid")
 
 
+def test_actor_constructor_rejects_rdt_ref(ray_start_regular):
+    @ray.remote
+    class Holder:
+        def __init__(self, data):
+            self.data = data
+
+    sender = GPUTestActor.remote()
+    create_collective_group([sender], backend="gloo")
+    ref = sender.echo.remote(torch.randn((1,)))
+    with pytest.raises(ValueError, match="argument to an actor constructor"):
+        Holder.remote(ref)
+    with pytest.raises(ValueError, match="argument to an actor constructor"):
+        Holder.options(num_cpus=0).remote(data=ref)
+
+
 @pytest.mark.skipif(
     not support_tensordict,
     reason="tensordict is not supported on this platform",
