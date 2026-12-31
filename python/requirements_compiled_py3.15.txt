@@ -1515,6 +1515,8 @@ pyparsing==3.3.2
     #   moto
     #   pydot
     #   torch-geometric
+pypdf==7.4.2
+    # via -r python/requirements/ml/data-test-requirements.txt
 pyright==1.1.408
     # via -r python/requirements/test-requirements.txt
 pysocks==1.7.1

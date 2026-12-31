@@ -43,6 +43,7 @@ ignore-missing-imports = [
     "pymongo.*",
     "pymongoarrow.*",
     "pymysql.*",
+    "pypdf.*",
     "pyspark.*",
     "pytest.*",
     "pytest_lazy_fixtures.*",

@@ -6,6 +6,9 @@ tensorflow-datasets==4.9.3; python_version < '3.15'  # needs dm-tree: no cp315 w
 datasets>=3.0.2
 pytest-repeat
 soundfile
+# read_pdfs. 7.2.0 has the latest fix for malformed files that hang pypdf or
+# exhaust its memory.
+pypdf>=7.2.0
 fastavro
 google-cloud-bigquery
 google-cloud-core

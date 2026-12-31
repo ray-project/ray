@@ -51,6 +51,8 @@ pillow
 # The example for _IcebergExpressionVisitor, in ray.data._internal. The
 # read_iceberg and write_iceberg examples skip their Iceberg calls.
 pyiceberg
+# read_pdfs.
+pypdf
 # read_audio.
 soundfile
 

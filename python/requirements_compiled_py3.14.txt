@@ -1697,6 +1697,8 @@ pyparsing==3.3.2
     #   pydot
     #   pyiceberg
     #   torch-geometric
+pypdf==7.4.2
+    # via -r python/requirements/ml/data-test-requirements.txt
 pyre-extensions==0.0.32
     # via
     #   ax-platform

@@ -19,7 +19,7 @@ This guide shows you how to do the following:
 
 ## Read text files
 
-Ray Data reads lines of text and JSON Lines files. For other text formats, read the raw binary files and decode the data yourself.
+Ray Data reads lines of text, JSON Lines files, and the text of PDF files. For other text formats, read the raw binary files and decode the data yourself.
 
 ::::{tab-set}
 
@@ -61,6 +61,24 @@ ds.show(3)
 {'timestamp': datetime.datetime(2022, 2, 8, 15, 43, 41), 'size': 48261360}
 {'timestamp': datetime.datetime(2011, 12, 29, 0, 19, 10), 'size': 519523}
 {'timestamp': datetime.datetime(2028, 9, 9, 5, 6, 7), 'size': 2163626}
+```
+
+:::
+
+:::{tab-item} PDF
+
+To read the text of PDF files, call {func}`~ray.data.read_pdfs`. Ray Data creates a row for each page, with the columns `text` and `page_number`. To create a row for each file instead, pass `granularity="document"`. Install `pypdf` first, or `pypdf[crypto]` to also read files encrypted with AES.
+
+```{testcode}
+import ray
+
+ds = ray.data.read_pdfs("s3://anonymous@ray-example-data/pdf-sample_0.pdf")
+
+ds.show()
+```
+
+```{testoutput}
+{'text': 'Dummy PDF file', 'page_number': 1}
 ```
 
 :::
