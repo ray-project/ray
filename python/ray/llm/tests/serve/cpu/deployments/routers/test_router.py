@@ -117,7 +117,10 @@ def create_llm_config(stream_batching_interval_ms: Optional[int] = None):
 
 @pytest.fixture(name="client")
 def create_oai_client(llm_config: LLMConfig):
-    ServerDeployment = serve.deployment(LLMServer)
+    server_options = LLMServer.get_deployment_options(llm_config)
+    ServerDeployment = serve.deployment(
+        LLMServer, ray_actor_options=server_options["ray_actor_options"]
+    )
 
     ingress_options = OpenAiIngress.get_deployment_options(llm_configs=[llm_config])
     ingress_cls = make_fastapi_ingress(OpenAiIngress)
@@ -445,6 +448,29 @@ class TestOpenAiIngress:
         # The mock engine produces "test_0 test_1 test_2 ..." pattern
         expected_text = " ".join([f"test_{i}" for i in range(n_tokens)])
         assert text.strip() == expected_text
+
+    def test_chat_image_over_4_mib(self, client):
+        image = "data:image/jpeg;base64," + "a" * (5 * 1024 * 1024)
+        response = client.chat.completions.create(
+            model="llm_model_id",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is this?"},
+                        {"type": "image_url", "image_url": {"url": image}},
+                    ],
+                }
+            ],
+            max_tokens=2,
+        )
+        assert response.choices[0].message.content.strip() == "test_0 test_1"
+
+    def test_embeddings_response_over_4_mib(self, client):
+        response = client.embeddings.create(
+            model="llm_model_id", input=["Hello"] * 512, encoding_format="float"
+        )
+        assert len(response.data) == 512
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.asyncio

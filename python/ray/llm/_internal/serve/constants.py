@@ -80,6 +80,8 @@ CORS_ALLOWED_ORIGINS = [
 _RAY_SERVE_LLM_REPLICA_ENV_DEFAULTS = {
     "RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD": "0",
     "RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP": "0",
+    # Serve's default of 4 MiB is too small for base64 images and large embeddings.
+    "RAY_SERVE_REPLICA_GRPC_MAX_MESSAGE_LENGTH": str(2**31 - 1),
 }
 
 
