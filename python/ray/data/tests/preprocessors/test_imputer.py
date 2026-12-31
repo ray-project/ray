@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import ray
@@ -176,6 +177,58 @@ def test_simple_imputer():
     pd.testing.assert_frame_equal(
         constant_out_df, constant_expected_df, check_like=True
     )
+
+
+@pytest.mark.parametrize(
+    "imputer, expected_fill",
+    [
+        pytest.param(SimpleImputer(["clicked"]), 0.75, id="mean"),
+        pytest.param(
+            SimpleImputer(["clicked"], strategy="constant", fill_value=0.5),
+            0.5,
+            id="constant",
+        ),
+    ],
+)
+def test_simple_imputer_fractional_fill_integer_column(imputer, expected_fill):
+    """A fractional fill value must not be truncated to a whole number when
+    the column has an integer dtype (for example, ``int64[pyarrow]``)."""
+    ds = ray.data.from_arrow(pa.table({"clicked": pa.array([1, 1, 1, 0, None])}))
+
+    out_df = imputer.fit_transform(ds).to_pandas()
+
+    expected_df = pd.DataFrame({"clicked": [1.0, 1.0, 1.0, 0.0, expected_fill]})
+    assert rows_same(out_df, expected_df)
+
+
+def test_simple_imputer_integral_mean_promotes_integer_column():
+    """An integral mean is still a float fill value, so the column promotes
+    to float64. The output dtype must not depend on whether the mean
+    happens to have a fractional part."""
+    ds = ray.data.from_arrow(pa.table({"clicked": pa.array([1, 3, None])}))
+    imputer = SimpleImputer(["clicked"]).fit(ds)
+    assert imputer.stats_ == {"mean(clicked)": 2.0}
+
+    df = pd.DataFrame({"clicked": pd.array([1, None], dtype="Int64")})
+    out_df = imputer.transform_batch(df)
+
+    expected_df = pd.DataFrame({"clicked": [1.0, 2.0]})
+    pd.testing.assert_frame_equal(out_df, expected_df)
+
+
+def test_simple_imputer_integer_constant_keeps_integer_dtype():
+    """An integer constant fill value is representable in an integer
+    column, so the column keeps its integer dtype."""
+    ds = ray.data.from_arrow(pa.table({"clicked": pa.array([1, None])}))
+    imputer = SimpleImputer(
+        ["clicked"], strategy="constant", fill_value=2
+    ).fit(ds)
+
+    df = pd.DataFrame({"clicked": pd.array([1, None], dtype="Int64")})
+    out_df = imputer.transform_batch(df)
+
+    expected_df = pd.DataFrame({"clicked": pd.array([1, 2], dtype="Int64")})
+    pd.testing.assert_frame_equal(out_df, expected_df)
 
 
 def test_imputer_all_nan_raise_error():

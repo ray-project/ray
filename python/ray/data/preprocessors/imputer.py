@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_categorical_dtype
+from pandas.api.types import is_categorical_dtype, is_integer_dtype
 
 from ray.data.aggregate import Mean, TopKUnique
 from ray.data.preprocessor import SerializablePreprocessorBase
@@ -19,6 +19,17 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _is_float_number(value: Any) -> bool:
+    """Return whether ``value`` is a floating-point number.
+
+    A float fill value (for example, a mean) promotes an integer column
+    to float64 even when it is integral, so the output dtype does not
+    depend on whether the mean happens to have a fractional part.
+    Integer fill values (constant, most_frequent) keep the integer dtype.
+    """
+    return isinstance(value, (float, np.floating))
 
 
 @PublicAPI(stability="alpha")
@@ -222,6 +233,18 @@ class SimpleImputer(SerializablePreprocessorBase):
                     and value not in df[output_column].cat.categories
                 ):
                     df[output_column] = df[output_column].cat.add_categories([value])
+
+                if is_integer_dtype(df.dtypes[output_column]) and _is_float_number(
+                    value
+                ):
+                    # ``fillna`` casts a float fill value (for example, a
+                    # mean of 0.75) to the integer dtype, silently truncating
+                    # it to a whole number. Promote the column to float64
+                    # first so the fill value is preserved. Integral floats
+                    # promote too, so the output dtype does not depend on
+                    # whether the mean has a fractional part. Integer fill
+                    # values keep the integer dtype.
+                    df[output_column] = df[output_column].astype("float64")
 
                 df.fillna({output_column: value}, inplace=True)
 
