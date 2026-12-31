@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1482,6 +1483,216 @@ def reserve_image_cache_space(image_dir: str, needed_bytes: int) -> None:
         )
 
 
+def _cgroup_and_parents(root: str, path: str) -> Iterator[str]:
+    """The cgroup at ``path`` under ``root``, then each one above it."""
+    root = os.path.normpath(root)
+    directory = os.path.normpath(os.path.join(root, path.lstrip("/")))
+    while directory == root or directory.startswith(root + os.sep):
+        yield directory
+        if directory == root:
+            return
+        directory = os.path.dirname(directory)
+
+
+def _cgroup_cpu_quota(
+    cgroup_root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup"
+) -> Optional[float]:
+    """The CPUs that this process's cgroups allow it, or None without a quota.
+
+    The smallest quota of the process's own cgroup and the ones above it. A
+    container without a cgroup namespace of its own, as a privileged Pod can
+    be, sees the node's whole hierarchy, where its quota isn't at the top.
+    """
+    v2_path, v1_path = "", ""
+    try:
+        with open(proc_cgroup, encoding="utf-8") as f:
+            for line in f:
+                _, controllers, path = line.rstrip("\n").split(":", 2)
+                if not controllers:
+                    v2_path = path
+                elif "cpu" in controllers.split(","):
+                    v1_path = path
+    except (OSError, ValueError):
+        pass
+    quotas = []
+    for directory in _cgroup_and_parents(cgroup_root, v2_path):
+        try:
+            with open(os.path.join(directory, "cpu.max"), encoding="utf-8") as f:
+                quota, period = f.read().split()
+            if quota != "max":
+                quotas.append(int(quota) / int(period))
+        except (OSError, ValueError):
+            pass
+    for mount in ("cpu", "cpu,cpuacct"):  # cgroup v1
+        for directory in _cgroup_and_parents(os.path.join(cgroup_root, mount), v1_path):
+            try:
+                with open(os.path.join(directory, "cpu.cfs_quota_us")) as f:
+                    quota_us = int(f.read())
+                with open(os.path.join(directory, "cpu.cfs_period_us")) as f:
+                    period_us = int(f.read())
+                if quota_us > 0 and period_us > 0:
+                    quotas.append(quota_us / period_us)
+            except (OSError, ValueError):
+                pass
+    return min(quotas) if quotas else None
+
+
+def _usable_cpus(
+    cgroup_root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup"
+) -> int:
+    """The CPUs this process may use: its affinity, within its cgroup's quota.
+
+    ``os.cpu_count()`` is the node's count. In a container with a CPU limit,
+    such as a Kubernetes Pod, that can be many times what the process gets.
+    """
+    try:
+        count = len(os.sched_getaffinity(0))
+    except AttributeError:  # Not Linux.
+        count = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota(cgroup_root, proc_cgroup)
+    if quota is not None:
+        count = min(count, int(quota))
+    return max(1, count)
+
+
+# Flattening an image's layers and streaming the tree into mkfs.erofs read
+# and write every file through tarfile, which holds the interpreter lock, so
+# a process that pulls several images at once would build them one at a
+# time, whatever the node's CPUs. While one build runs in a process, the
+# next ones run in child interpreters, at most ``_max_builds()`` in all. A
+# build waits for its turn before it looks at this process, so builds that
+# waited use this process as soon as its build ends. A pull that waits
+# downloads nothing meanwhile: a build extracts each layer while the next
+# ones download, so its turn covers its downloads too.
+_builds = threading.Condition()
+_builds_running = 0
+_building_here = False
+# What a child runs: this module and the few it imports, without Ray.
+_CHILD_ENTRYPOINT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "image_build_child.py"
+)
+# The packages a child stands in for, so that it imports their modules.
+_CHILD_PACKAGES = (
+    "ray",
+    "ray.util",
+    "ray.experimental",
+    "ray.experimental.sandbox",
+    "ray.experimental.sandbox._internal",
+)
+
+
+@lru_cache(maxsize=1)
+def _max_builds() -> int:
+    """How many builds a process runs at once: one per two CPUs in children,
+    plus its own. The first build to ask reads the cgroup files, so a child,
+    which never asks, doesn't."""
+    return 1 + max(1, _usable_cpus() // 2)
+
+
+def _child_packages() -> Dict[str, List[str]]:
+    """Where this process loaded the child's packages from, so that a child
+    finds the same files however Ray is installed."""
+    return {name: list(sys.modules[name].__path__) for name in _CHILD_PACKAGES}
+
+
+def _build_rootfs_image(
+    image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
+) -> None:
+    """Flatten ``image`` into ``rootfs_dir`` and build its EROFS image in
+    ``image_dir``, as ``_extract_image_layers`` and ``build_erofs_image`` do."""
+    # Canonical paths of the entries Ray creates rather than the image
+    # ships, which the build gives a fixed mtime.
+    created: Set[str] = set()
+    # Archived modes of the files and directories the image ships.
+    modes: Dict[str, int] = {}
+    ownership = _extract_image_layers(
+        image,
+        rootfs_dir,
+        image_dir,
+        timeout_seconds,
+        blob_dir,
+        created,
+        modes,
+    )
+    _seed_tmp(rootfs_dir, created, modes)
+    build_erofs_image(
+        rootfs_dir,
+        ownership,
+        os.path.join(image_dir, ROOTFS_IMAGE),
+        created,
+        modes,
+    )
+
+
+def _build_rootfs_image_here_or_in_a_child(
+    image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
+) -> None:
+    """``_build_rootfs_image`` in this process, or in a child interpreter
+    while another build runs in this process."""
+    global _builds_running, _building_here
+    with _builds:
+        if _builds_running >= _max_builds():
+            logger.info(
+                "Pulling image %r waits for a build slot: this process already "
+                "runs %d image builds.",
+                image,
+                _builds_running,
+            )
+            _builds.wait_for(lambda: _builds_running < _max_builds())
+        _builds_running += 1
+        here = not _building_here
+        _building_here = True
+    try:
+        if here:
+            _build_rootfs_image(image, rootfs_dir, image_dir, timeout_seconds, blob_dir)
+        else:
+            _build_rootfs_image_in_a_child(
+                image, rootfs_dir, image_dir, timeout_seconds, blob_dir
+            )
+    finally:
+        with _builds:
+            _builds_running -= 1
+            if here:
+                _building_here = False
+            _builds.notify()
+
+
+def _build_rootfs_image_in_a_child(
+    image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
+) -> None:
+    """``_build_rootfs_image`` in a new interpreter. Its logs, and the
+    traceback of an error that isn't a ``SandboxCreationError``, go to this
+    process's stderr; its error, if any, comes back as the message of a
+    ``SandboxCreationError``."""
+    request = {
+        "packages": _child_packages(),
+        "build": {
+            "image": image,
+            "rootfs_dir": rootfs_dir,
+            "image_dir": image_dir,
+            "timeout_seconds": timeout_seconds,
+            "blob_dir": blob_dir,
+        },
+        # The child stops if this process dies.
+        "parent": os.getpid(),
+        # The child logs what a build in this process would.
+        "log_level": logger.getEffectiveLevel(),
+    }
+    proc = subprocess.run(
+        [sys.executable, _CHILD_ENTRYPOINT, json.dumps(request)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        message = f"Building the image failed (exit status {proc.returncode})"
+        try:
+            # The last line that a failed child prints is its error.
+            message = json.loads(proc.stdout.splitlines()[-1])["error"] or message
+        except (IndexError, KeyError, TypeError, ValueError):
+            pass
+        raise SandboxCreationError(message)
+
+
 def pull_and_extract_container_image(
     image: str,
     images_dir: str = DEFAULT_IMAGES_DIR,
@@ -1611,30 +1822,13 @@ def pull_and_extract_container_image(
             # The image's root directory: its mode must not depend on the
             # worker's umask.
             os.chmod(tmp_rootfs_dir, 0o755)
-            # Canonical paths of the entries Ray creates rather than the image
-            # ships, which the build gives a fixed mtime.
-            created: Set[str] = set()
-            # Archived modes of the files and directories the image ships.
-            modes: Dict[str, int] = {}
             try:
-                ownership = _extract_image_layers(
-                    image,
-                    tmp_rootfs_dir,
-                    tmp_extract_dir,
-                    timeout_seconds,
-                    images_dir,
-                    created,
-                    modes,
+                _build_rootfs_image_here_or_in_a_child(
+                    image, tmp_rootfs_dir, tmp_extract_dir, timeout_seconds, images_dir
                 )
-                _seed_tmp(tmp_rootfs_dir, created, modes)
-                build_erofs_image(
-                    tmp_rootfs_dir,
-                    ownership,
-                    os.path.join(tmp_extract_dir, ROOTFS_IMAGE),
-                    created,
-                    modes,
-                )
-            except Exception:
+            except BaseException:
+                # An interrupt or an exiting actor too: nothing else ever
+                # removes this directory.
                 shutil.rmtree(tmp_extract_dir, ignore_errors=True)
                 raise
             # The image replaces the tree; nothing reads the tree once the
