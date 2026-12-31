@@ -46,14 +46,17 @@ if [[ "${RAY_DISABLE_EXTRA_CPP:-}" != 1 ]]; then
   RAY_INSTALL_CPP=1 "/opt/python/${PYTHON}/bin/python" -m pip wheel -v -w dist . --no-deps --no-build-isolation
 fi
 
-# Rename the wheels so that they can be uploaded to PyPI. TODO(rkn): This is a
-# hack, we should use auditwheel instead.
+# Retag the wheels so that they can be uploaded to PyPI with matching
+# filename, .dist-info/WHEEL Tag, and .dist-info/RECORD metadata (PEP 427).
+# TODO(rkn): This is a hack, we should use auditwheel instead.
 for path in dist/*.whl; do
-  if [[ -f "${path}" ]]; then
-    out="${path//-linux/-manylinux2014}"
-    if [[ "$out" != "$path" ]]; then
-      mv "${path}" "${out}"
-    fi
+  if [[ -f "${path}" && "${path}" == *-linux_*.whl ]]; then
+    plat_tag="manylinux2014_${path##*-linux_}"
+    plat_tag="${plat_tag%.whl}"
+    "/opt/python/${PYTHON}/bin/python" -m wheel tags \
+      --remove \
+      --platform-tag="${plat_tag}" \
+      "${path}"
   fi
 done
 mv dist/*.whl ../.whl/
