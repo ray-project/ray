@@ -1,4 +1,6 @@
 import {
+  JobListPageRsp,
+  JobListParams,
   JobListRsp,
   StateApiJobProgressByTaskNameRsp,
   StateApiNestedJobProgressRsp,
@@ -8,6 +10,10 @@ import { get } from "./requestHandlers";
 
 export const getJobList = () => {
   return get<JobListRsp>("api/jobs/");
+};
+
+export const getJobListPage = (params: JobListParams) => {
+  return get<JobListPageRsp>("api/jobs/", { params });
 };
 
 export const getJobDetail = (id: string) => {

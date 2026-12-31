@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Ray Jobs API
-  version: 4.0.0
+  version: 5.0.0
   description: |
     This is the specification for the Ray Jobs REST API.
     See the Ray Jobs documentation for details:
@@ -71,7 +71,48 @@ paths:
     get:
       summary: List Jobs
       description: |
-        List all submitted jobs in the cluster and their details.
+        List jobs in the cluster and their details.
+        Without limit or offset, return all jobs as an array.
+        With limit or offset, return a page and the total number of matching jobs.
+        Paginated results sort by start_time in descending order, with missing
+        start times treated as zero. Submission ID and job ID break ties in
+        ascending order. Each request uses the available job history at that time.
+        Filters apply only to paginated requests. They use case-sensitive substring
+        matching and combine with AND before pagination.
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of jobs in a page. Defaults to 10 when offset is set.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: offset
+          in: query
+          description: Number of matching jobs to skip. Defaults to zero when limit is set.
+          schema:
+            type: integer
+            minimum: 0
+        - name: job_id
+          in: query
+          description: Match a substring of the job ID.
+          schema:
+            type: string
+        - name: submission_id
+          in: query
+          description: Match a substring of the submission ID.
+          schema:
+            type: string
+        - name: name
+          in: query
+          description: Match a substring of the job_name metadata value.
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Match a substring of the job status.
+          schema:
+            type: string
       responses:
         200:
           description: |
@@ -79,9 +120,17 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/JobDetails'
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/JobDetails'
+                  - $ref: '#/components/schemas/JobListPage'
+        400:
+          description: Invalid limit or offset.
+          content:
+            text/plain:
+              schema:
+                type: string
   /api/jobs/{submission_id}:
     get:
       summary: Get Job Details
@@ -295,6 +344,19 @@ paths:
 
 components:
   schemas:
+    JobListPage:
+      description: A page of jobs and the total number of matching jobs.
+      type: object
+      required: [jobs, total]
+      properties:
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobDetails'
+        total:
+          description: Number of jobs that match the filters before pagination.
+          type: integer
+          minimum: 0
     JobDetails:
       description: Job data with extra details about its driver and its submission.
       type: object
