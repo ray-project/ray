@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from typing import BinaryIO, Iterator, Tuple
+from typing import Any, BinaryIO, Callable, Iterator, Tuple
 
 from ray.experimental.sandbox.exceptions import SandboxCreationError
 
@@ -40,6 +40,7 @@ def _download(
     path: str,
     timeout: float,
     stop: threading.Event,
+    open_url: Callable[..., Any],
 ) -> None:
     """Verify a temporary download before publishing it under its digest."""
     with tempfile.NamedTemporaryFile(
@@ -49,7 +50,7 @@ def _download(
     ) as partial:
         try:
             hasher = hashlib.sha256()
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with open_url(request, timeout=timeout) as response:
                 while not stop.is_set():
                     chunk = response.read1(_CHUNK)
                     if not chunk:
@@ -83,11 +84,14 @@ def fetch_blob(
     request: urllib.request.Request,
     timeout: float,
     stop: threading.Event,
+    open_url: Callable[..., Any],
 ) -> BinaryIO:
     """Open a cached layer, downloading it once under a cross-process lock.
 
     Open the file before releasing the lock so it remains readable even if
     another pull evicts its directory entry before this image applies it.
+    ``open_url`` opens the request like ``urllib.request.urlopen``: the
+    pull's ``RegistryGuard.open``.
     """
     path = blob_path(images_dir, digest)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -110,7 +114,7 @@ def fetch_blob(
                     error,
                 )
         else:
-            _download(request, digest, path, timeout, stop)
+            _download(request, digest, path, timeout, stop, open_url)
             logger.info("Cached sandbox image layer %s", digest)
         return open(path, "rb")
 
