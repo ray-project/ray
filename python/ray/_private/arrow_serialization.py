@@ -155,6 +155,10 @@ def _arrow_table_reduce(t: "pyarrow.Table"):
     """
     global _serialization_fallback_set
 
+    if t.num_columns == 0:
+        # Rebuilding from columns would lose the rows of a table with no columns.
+        return _arrow_table_ipc_reduce(t)
+
     # Reduce the ChunkedArray columns.
     reduced_columns = []
     for column_name in t.column_names:
