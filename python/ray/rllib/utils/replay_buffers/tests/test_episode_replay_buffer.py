@@ -10,6 +10,27 @@ from ray.rllib.utils.test_utils import check
 
 
 class TestEpisodeReplayBuffer(unittest.TestCase):
+    def test_episode_sample_logic_with_min_batch_length(self):
+        """Tests that sampling raises instead of hanging if all episodes are short."""
+        sample_kwargs = {
+            "batch_size_B": 16,
+            "batch_length_T": 10,
+            "n_step": 1,
+            "min_batch_length_T": 5,
+            "sample_episodes": True,
+        }
+        buffer = EpisodeReplayBuffer(capacity=10000)
+        for episode_len in (1, 5):
+            buffer.add(self._get_episode(id_=str(episode_len), episode_len=episode_len))
+
+        with self.assertRaisesRegex(ValueError, "longest episode in the buffer has 5"):
+            buffer.sample(**sample_kwargs)
+
+        # One episode that is long enough is all it takes.
+        buffer.add(self._get_episode(id_="long", episode_len=6))
+        for eps in buffer.sample(**sample_kwargs):
+            check(eps.id_, "long")
+
     @staticmethod
     def _get_episode(episode_len=None, id_=None):
         eps = SingleAgentEpisode(id_=id_, observations=[0.0], infos=[{}])
@@ -187,27 +208,6 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
 
                 # Assert that all n-steps are 1.0 as passed into `sample`.
                 check(n_step, 1.0, atol=tolerance)
-
-    def test_episode_sample_logic_with_min_batch_length(self):
-        """Tests that sampling raises instead of hanging if all episodes are short."""
-        sample_kwargs = {
-            "batch_size_B": 16,
-            "batch_length_T": 10,
-            "n_step": 1,
-            "min_batch_length_T": 5,
-            "sample_episodes": True,
-        }
-        buffer = EpisodeReplayBuffer(capacity=10000)
-        for episode_len in (1, 5):
-            buffer.add(self._get_episode(id_=str(episode_len), episode_len=episode_len))
-
-        with self.assertRaisesRegex(ValueError, "longest episode in the buffer has 5"):
-            buffer.sample(**sample_kwargs)
-
-        # One episode that is long enough is all it takes.
-        buffer.add(self._get_episode(id_="long", episode_len=6))
-        for eps in buffer.sample(**sample_kwargs):
-            check(eps.id_, "long")
 
 
 if __name__ == "__main__":
