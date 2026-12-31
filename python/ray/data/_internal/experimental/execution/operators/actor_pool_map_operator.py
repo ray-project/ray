@@ -260,6 +260,8 @@ class SlotUsage:
     obp_slots: int
     # Of ``busy_slots``, those on output-backpressured actors.
     obp_busy_slots: int
+    # num open slots for non backpressured actors up to ``current_tasks_in_flight_limit``.
+    free_queue_positions: int
 
     @property
     def non_obp_busy_slots(self) -> int:
@@ -1698,7 +1700,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
-        serving = busy = obp_actors = obp_busy = 0
+        limit = self.actor_pool.current_tasks_in_flight_limit()
+        serving = busy = obp_actors = obp_busy = free_queue = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
@@ -1711,6 +1714,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 ):
                     obp_actors += 1
                     obp_busy += held
+                else:
+                    free_queue += max(0, limit - max(conc, state.num_tasks_in_flight))
         return SlotUsage(
             serving_actors=serving,
             slots=serving * conc,
@@ -1719,6 +1724,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             busy_slot_seconds=self.actor_pool.busy_slot_seconds(),
             obp_slots=obp_actors * conc,
             obp_busy_slots=obp_busy,
+            free_queue_positions=free_queue,
         )
 
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
