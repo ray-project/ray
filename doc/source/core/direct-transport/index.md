@@ -32,6 +32,7 @@ This walkthrough shows how to create and use RDT with different *tensor transpor
 1. [Gloo](https://github.com/pytorch/gloo): A collective communication library for PyTorch and CPUs.
 1. [NVIDIA NCCL](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html): A collective communication library for NVIDIA GPUs.
 1. [NVIDIA NIXL](https://github.com/ai-dynamo/nixl): A library for accelerating point-to-point transfers through RDMA, especially between various types of memory and NVIDIA GPUs. NIXL runs on [libfabric](https://ofiwg.github.io/libfabric/) on AWS instances with [Elastic Fabric Adapter (EFA)](https://aws.amazon.com/hpc/efa/), and on [Unified Communication X (UCX)](https://github.com/openucx/ucx) everywhere else.
+1. {ref}`CUDA IPC <direct-transport-cuda-ipc>`: Shares GPU memory between actors on the same NVIDIA GPU, without copying it.
 
 To keep the walkthrough easy to follow, start with the [Gloo](https://github.com/pytorch/gloo) transport, which works without any physical GPUs.
 
@@ -258,6 +259,39 @@ You can also use NIXL to retrieve the result from references created by {func}`r
 :end-before: __nixl_put__and_get_end__
 ```
 
+(direct-transport-cuda-ipc)=
+
+### Usage with CUDA IPC (actors on the same NVIDIA GPU)
+
+CUDA inter-process communication (IPC) gives the receiving actor direct access to the tensor in the sender's GPU memory. Use it when actors share a GPU through {ref}`fractional GPUs <fractional-resource-requirements>`. It needs no collective group and no extra package. For actors on different GPUs or nodes, use NIXL.
+
+The following example reserves one GPU with a {ref}`placement group <ray-placement-group-doc-ref>` and places both actors on it:
+
+```{literalinclude} ../doc_code/direct_transport_cuda_ipc.py
+:language: python
+:start-after: __cuda_ipc_full_example_start__
+:end-before: __cuda_ipc_full_example_end__
+```
+
+:::{caution}
+The sender and the receiver use the same memory. If the receiver modifies the tensor in place, the sender's tensor changes too.
+:::
+
+The CUDA IPC transport has the following requirements:
+
+* Ray must assign the same GPU on the same node to both actors, and `CUDA_VISIBLE_DEVICES` must keep the value that Ray sets. Otherwise, the receiving task raises a `ValueError`.
+* All tensors in one object must be on the same GPU.
+* The receiver waits only for work on the CUDA stream that's current when the sender's method returns. If you write the tensor on another stream, call `torch.cuda.current_stream().wait_stream(<stream>)` before you return it. Otherwise, the receiver can read the tensor before it's written.
+* You can't receive into existing tensors with `ray.experimental.set_target_for_ref`.
+
+To read the tensor from a process that Ray assigned a different GPU or no GPU, such as the driver, set `_use_object_store` in {func}`ray.get <ray.get>`:
+
+```{literalinclude} ../doc_code/direct_transport_cuda_ipc.py
+:language: python
+:start-after: __cuda_ipc_get_start__
+:end-before: __cuda_ipc_get_end__
+```
+
 
 ### Summary
 
@@ -284,7 +318,7 @@ RDT is currently in alpha and has the following limitations, which future releas
 
 * Support for `torch.Tensor` objects only.
 * Support for Ray actors only, not Ray tasks.
-* Support for the following transports: Gloo, NCCL, and NIXL.
+* Support for the following transports: Gloo, NCCL, NIXL, and CUDA IPC.
 * Support for CPUs and NVIDIA GPUs only.
 * RDT objects are *mutable*. Ray only holds a reference to the tensor and doesn't copy it until a transfer is requested. If the application code also keeps a reference to a tensor before returning it and modifies the tensor in place, the receiving actor might see some or all of the changes.
 * `await` on an RDT object ref is temporarily unsupported.
