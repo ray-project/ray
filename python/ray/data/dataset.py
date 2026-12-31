@@ -2320,6 +2320,7 @@ class Dataset:
         num_blocks: Optional[int] = None,
         target_num_rows_per_block: Optional[int] = None,
         *,
+        target_num_bytes_per_block: Optional[int] = None,
         strict: bool = False,
         shuffle: bool = False,
         keys: Optional[List[str]] = None,
@@ -2337,11 +2338,12 @@ class Dataset:
 
         .. note::
 
-            Repartition has three modes:
+            Repartition has four modes:
 
              * When ``num_blocks`` and ``shuffle=True`` are specified Ray Data performs a full distributed shuffle producing exactly ``num_blocks`` blocks.
              * When ``num_blocks`` and ``shuffle=False`` are specified, Ray Data does NOT perform full shuffle, instead opting in for splitting and combining of the blocks attempting to minimize the necessary data movement (relative to full-blown shuffle). Exactly ``num_blocks`` will be produced.
              * If ``target_num_rows_per_block`` is set (exclusive with ``num_blocks`` and ``shuffle``), streaming repartitioning will be executed, where blocks will be made to carry no more than ``target_num_rows_per_block`` rows. Smaller blocks will be combined into bigger ones up to ``target_num_rows_per_block`` as well.
+             * If ``target_num_bytes_per_block`` is set (exclusive with ``shuffle``), streaming repartitioning combines consecutive blocks until they reach about ``target_num_bytes_per_block`` bytes and splits larger blocks.
 
             .. image:: /data/images/dataset-shuffle.svg
                 :align: center
@@ -2366,27 +2368,47 @@ class Dataset:
             >>> ds.num_blocks()
             10
 
+            Combine 100 blocks of 80 bytes (10 rows of 8 bytes each) into blocks
+            of about 800 bytes:
+
+            >>> ds = ray.data.range(1000, override_num_blocks=100)
+            >>> ds = ds.repartition(target_num_bytes_per_block=800).materialize()
+            >>> ds.num_blocks()
+            10
+
         Time complexity: O(dataset size / parallelism)
 
         Args:
             num_blocks: Number of blocks after repartitioning.
             target_num_rows_per_block: [Experimental] The target number of rows per block to
                 repartition. Performs streaming repartitioning of the dataset (no shuffling).
-                Note that either `num_blocks` or
-                `target_num_rows_per_block` must be set, but not both. When
-                `target_num_rows_per_block` is set, it only repartitions
+                When `target_num_rows_per_block` is set, it only repartitions
                 :class:`Dataset` :ref:`blocks <dataset_concept>` that are larger than
                 `target_num_rows_per_block`. Note that the system will internally
                 figure out the number of rows per :ref:`blocks <dataset_concept>` for
                 optimal execution, based on the `target_num_rows_per_block`. This is
                 the current behavior because of the implementation and may change in
                 the future.
+            target_num_bytes_per_block: [Experimental] The target size of each
+                output block in bytes. Performs streaming repartitioning of the
+                dataset (no shuffling): Ray Data combines consecutive blocks until
+                they reach this size and splits larger ones, so it doesn't need
+                to know the size of the dataset up front. Sizes are in-memory
+                block sizes, so files written from these blocks are usually
+                smaller. A block can be up to about 1.5 times the target; the
+                last block and the remainders of split blocks can be smaller,
+                and a row larger than the target becomes a block of its own.
+                Ray Data splits a block at its average row size, so rows of very
+                different sizes in one block can land further from the target.
+                This target replaces ``DataContext.target_max_block_size`` for
+                this operation's output only.
             strict: If ``True``, ``repartition`` guarantees that all output blocks,
                 except for the last one, will have exactly ``target_num_rows_per_block`` rows.
                 If ``False``, ``repartition`` uses best-effort bundling and may produce at most
                 one block smaller than ``target_num_rows_per_block`` per input block without
                 forcing exact sizes through block splitting.
-                This parameter is only used with ``target_num_rows_per_block``.
+                This parameter is only used with ``target_num_rows_per_block``,
+                and must be ``False`` with ``target_num_bytes_per_block``.
                 Defaults to ``False``.
             shuffle: Whether to perform a distributed shuffle during the
                 repartition. When shuffle is enabled, each output block
@@ -2405,8 +2427,8 @@ class Dataset:
             sort: Whether the blocks should be sorted after repartitioning. Note,
                 that by default blocks will be sorted in the ascending order.
 
-        Note that you must set either `num_blocks` or `target_num_rows_per_block`
-        but not both.
+        Note that you must set exactly one of `num_blocks`,
+        `target_num_rows_per_block` and `target_num_bytes_per_block`.
         Additionally note that this operation materializes the entire dataset
         when you set shuffle to True, using disk when disk-based shuffle is enabled.
 
@@ -2414,15 +2436,43 @@ class Dataset:
             The repartitioned :class:`Dataset`.
         """  # noqa: E501
 
-        if target_num_rows_per_block is not None:
+        num_targets_set = sum(
+            target is not None
+            for target in (
+                num_blocks,
+                target_num_rows_per_block,
+                target_num_bytes_per_block,
+            )
+        )
+        if num_targets_set == 0:
+            raise ValueError(
+                "One of `num_blocks`, `target_num_rows_per_block` or "
+                "`target_num_bytes_per_block` must be set."
+            )
+        if num_targets_set > 1:
+            raise ValueError(
+                "Only one of `num_blocks`, `target_num_rows_per_block` or "
+                "`target_num_bytes_per_block` can be set."
+            )
+
+        if num_blocks is None:
+            target_arg = (
+                "`target_num_rows_per_block`"
+                if target_num_rows_per_block is not None
+                else "`target_num_bytes_per_block`"
+            )
+            if shuffle:
+                raise ValueError(f"`shuffle` must be False when {target_arg} is set.")
             if keys is not None:
-                warnings.warn(
-                    "`keys` is ignored when `target_num_rows_per_block` is set."
-                )
+                warnings.warn(f"`keys` is ignored when {target_arg} is set.")
             if sort is not False:
-                warnings.warn(
-                    "`sort` is ignored when `target_num_rows_per_block` is set."
-                )
+                warnings.warn(f"`sort` is ignored when {target_arg} is set.")
+            op = StreamingRepartition(
+                target_num_rows_per_block=target_num_rows_per_block,
+                target_num_bytes_per_block=target_num_bytes_per_block,
+                input_dependencies=[self._logical_plan.dag],
+                strict=strict,
+            )
         else:
             if strict:
                 # strict is used in row-based repartition only
@@ -2430,29 +2480,6 @@ class Dataset:
                     "`strict` is ignored when `target_num_rows_per_block` is not set. "
                     "Use `target_num_rows_per_block` instead of `num_blocks` to enable `strict` mode."
                 )
-
-        if (num_blocks is None) and (target_num_rows_per_block is None):
-            raise ValueError(
-                "Either `num_blocks` or `target_num_rows_per_block` must be set"
-            )
-
-        if (num_blocks is not None) and (target_num_rows_per_block is not None):
-            raise ValueError(
-                "Only one of `num_blocks` or `target_num_rows_per_block` must be set, "
-                "but not both."
-            )
-
-        if target_num_rows_per_block is not None and shuffle:
-            raise ValueError(
-                "`shuffle` must be False when `target_num_rows_per_block` is set."
-            )
-        if target_num_rows_per_block is not None:
-            op = StreamingRepartition(
-                target_num_rows_per_block=target_num_rows_per_block,
-                input_dependencies=[self._logical_plan.dag],
-                strict=strict,
-            )
-        else:
             op = Repartition(
                 num_outputs=num_blocks,
                 input_dependencies=[self._logical_plan.dag],

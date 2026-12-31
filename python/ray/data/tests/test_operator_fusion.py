@@ -1353,6 +1353,44 @@ def test_combine_streaming_repartition_to_shuffle_repartition(
     assert expected_optimized_plan in captured
 
 
+@pytest.mark.parametrize(
+    "first, second, expected_name",
+    [
+        pytest.param(
+            {"target_num_rows_per_block": 10, "strict": True},
+            {"target_num_bytes_per_block": 800},
+            "StreamingRepartition[num_bytes_per_block=800]",
+            id="rows_then_bytes",
+        ),
+        pytest.param(
+            {"target_num_bytes_per_block": 800},
+            {"target_num_rows_per_block": 10},
+            "StreamingRepartition[num_rows_per_block=10,strict=False]",
+            id="bytes_then_rows",
+        ),
+    ],
+)
+def test_combine_streaming_repartitions_with_byte_target(
+    ray_start_regular_shared_2_cpus, capsys, first, second, expected_name
+):
+    ds = (
+        ray.data.range(100, override_num_blocks=10)
+        .repartition(**first)
+        .repartition(**second)
+    )
+
+    ds.explain()
+
+    # The later repartition replaces the earlier one.
+    expected_optimized_plan = (
+        "-------- Logical Plan (Optimized) --------\n"
+        f"StreamingRepartition[{expected_name}]\n"
+        "+- Read[ReadRange]"
+    )
+    assert expected_optimized_plan in capsys.readouterr().out
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(100))
+
+
 def test_combine_sort_sort(ray_start_regular_shared_2_cpus, capsys):
     data = [{"a": i, "b": 100 - i} for i in range(50)]
     ds = ray.data.from_items(data)

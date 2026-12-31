@@ -12,16 +12,20 @@ class OutputBlockSizeOption:
     target_max_block_size: Optional[int] = None
     target_num_rows_per_block: Optional[int] = None
     disable_block_shaping: bool = False
+    # An operator's own byte target. It cuts blocks like `target_max_block_size`,
+    # but, like `target_num_rows_per_block`, no override replaces it.
+    target_num_bytes_per_block: Optional[int] = None
 
     def __post_init__(self):
         if (
             self.target_max_block_size is None
             and self.target_num_rows_per_block is None
+            and self.target_num_bytes_per_block is None
             and not self.disable_block_shaping
         ):
             raise ValueError(
-                "Either `target_max_block_size` or `target_num_rows_per_block` "
-                "must be specified"
+                "One of `target_max_block_size`, `target_num_rows_per_block` or "
+                "`target_num_bytes_per_block` must be specified"
             )
 
     @classmethod
@@ -30,10 +34,12 @@ class OutputBlockSizeOption:
         target_max_block_size: Optional[int] = None,
         target_num_rows_per_block: Optional[int] = None,
         disable_block_shaping: bool = False,
+        target_num_bytes_per_block: Optional[int] = None,
     ) -> Optional["OutputBlockSizeOption"]:
         if (
             target_max_block_size is None
             and target_num_rows_per_block is None
+            and target_num_bytes_per_block is None
             and not disable_block_shaping
         ):
             # In case
@@ -47,6 +53,7 @@ class OutputBlockSizeOption:
                 target_max_block_size=target_max_block_size,
                 target_num_rows_per_block=target_num_rows_per_block,
                 disable_block_shaping=disable_block_shaping,
+                target_num_bytes_per_block=target_num_bytes_per_block,
             )
 
 
@@ -149,6 +156,8 @@ class BlockOutputBuffer:
         if self._output_block_size_option.disable_block_shaping:
             return None
 
+        if self._output_block_size_option.target_num_bytes_per_block is not None:
+            return self._output_block_size_option.target_num_bytes_per_block
         return self._output_block_size_option.target_max_block_size
 
     def has_next(self) -> bool:

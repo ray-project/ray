@@ -714,19 +714,26 @@ class StreamingRepartition(
 ):
     """Logical operator for streaming repartition operation.
 
+    Exactly one of ``target_num_rows_per_block`` and ``target_num_bytes_per_block``
+    must be set.
+
     Args:
         input_dependencies: The operators preceding this operator in the plan DAG.
         target_num_rows_per_block: The target number of rows per block granularity for
             streaming repartition.
+        target_num_bytes_per_block: The target size of each output block in bytes.
+            Input blocks are bundled until they reach this size, and output blocks
+            are cut at it the way ``DataContext.target_max_block_size`` cuts them.
         strict: If True, guarantees that all output blocks, except for the last one,
             will have exactly target_num_rows_per_block rows. If False, uses best-effort
             bundling and may produce at most one block smaller than target_num_rows_per_block
             per input block without forcing exact sizes through block splitting.
-            Defaults to False.
+            Only valid with ``target_num_rows_per_block``. Defaults to False.
     """
 
-    target_num_rows_per_block: int
+    target_num_rows_per_block: Optional[int] = None
     input_dependencies: list[LogicalOperator] = field(repr=False, kw_only=True)
+    target_num_bytes_per_block: Optional[int] = field(default=None, kw_only=True)
     strict: bool = False
     can_modify_num_rows: bool = field(init=False, default=False)
     min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
@@ -737,18 +744,35 @@ class StreamingRepartition(
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
-        if self.target_num_rows_per_block <= 0:
+        if (self.target_num_rows_per_block is None) == (
+            self.target_num_bytes_per_block is None
+        ):
             raise ValueError(
-                "target_num_rows_per_block must be positive for streaming repartition, "
-                f"got {self.target_num_rows_per_block}"
+                "Exactly one of target_num_rows_per_block and "
+                "target_num_bytes_per_block must be set for streaming repartition"
             )
+        if self.target_num_bytes_per_block is not None:
+            if self.target_num_bytes_per_block <= 0:
+                raise ValueError(
+                    "target_num_bytes_per_block must be positive for streaming "
+                    f"repartition, got {self.target_num_bytes_per_block}"
+                )
+            if self.strict:
+                raise ValueError(
+                    "`strict` must be False when `target_num_bytes_per_block` is set: "
+                    "block sizes in bytes are estimates and can't be made exact."
+                )
+            name = f"StreamingRepartition[num_bytes_per_block={self.target_num_bytes_per_block}]"
+        else:
+            if self.target_num_rows_per_block <= 0:
+                raise ValueError(
+                    "target_num_rows_per_block must be positive for streaming "
+                    f"repartition, got {self.target_num_rows_per_block}"
+                )
+            name = f"StreamingRepartition[num_rows_per_block={self.target_num_rows_per_block},strict={self.strict}]"
         if self.compute is None:
             object.__setattr__(self, "compute", TaskPoolStrategy())
-        object.__setattr__(
-            self,
-            "_name",
-            f"StreamingRepartition[num_rows_per_block={self.target_num_rows_per_block},strict={self.strict}]",
-        )
+        object.__setattr__(self, "_name", name)
 
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]

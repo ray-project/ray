@@ -1068,19 +1068,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         position, so a re-run must cut blocks exactly like the original task,
         and the actor's budget can differ between the two runs.
 
-        It is also skipped when the map transformer sizes by row count or has
-        block shaping disabled (e.g. StreamingRepartition) -- those transforms
-        reject ``target_max_block_size`` overrides.
+        It is also skipped when the map transformer has a row or byte target of
+        its own (e.g. StreamingRepartition) or has block shaping disabled --
+        those transforms reject ``target_max_block_size`` overrides.
         """
         can_override_block_size = False
         if BUDGET_BASED_BLOCK_SIZING:
-            # Ops that size by rows / disable shaping cannot accept a bytes
-            # override.
+            # Ops with their own row or byte target, or with shaping disabled,
+            # cannot accept a bytes override.
             last_transform = self.get_map_transformer().get_transform_fns()[-1]
             block_opt = last_transform.output_block_size_option
             can_override_block_size = block_opt is None or (
                 not block_opt.disable_block_shaping
                 and block_opt.target_num_rows_per_block is None
+                and block_opt.target_num_bytes_per_block is None
             )
 
         if not can_override_block_size:

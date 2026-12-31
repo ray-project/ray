@@ -492,6 +492,28 @@ def test_a_transform_failing_before_any_output_emits_no_block(skip_errors):
         next(out)
 
 
+@pytest.mark.parametrize(
+    "output_block_size_option",
+    [
+        pytest.param(OutputBlockSizeOption(target_num_rows_per_block=10), id="rows"),
+        pytest.param(
+            OutputBlockSizeOption(target_num_bytes_per_block=1024), id="bytes"
+        ),
+    ],
+)
+def test_a_transform_s_own_block_target_rejects_a_block_size_override(
+    output_block_size_option,
+):
+    """An override must not replace the row or byte target a transform was
+    given, such as streaming repartition's."""
+    transform_fn = BlockMapTransformFn(
+        lambda blocks, ctx: blocks, output_block_size_option=output_block_size_option
+    )
+
+    with pytest.raises(ValueError, match="Cannot override target_max_block_size"):
+        transform_fn.override_target_max_block_size(128 * 1024 * 1024)
+
+
 if __name__ == "__main__":
     import sys
 
