@@ -39,9 +39,14 @@ class FakeRayletClient : public RayletClientInterface {
                     const std::vector<ObjectID> &object_ids,
                     const ObjectID &generator_id,
                     const WorkerID &producer_worker_id,
+                    const std::vector<uint64_t> &pin_epochs,
                     const ClientCallback<PinObjectIDsReply> &callback) override {
-    for (const ObjectID &object_id : object_ids) {
+    RAY_CHECK(pin_epochs.empty() || pin_epochs.size() == object_ids.size())
+        << "pin_epochs must be empty or have the same size as object_ids";
+    for (size_t i = 0; i < object_ids.size(); ++i) {
+      const ObjectID &object_id = object_ids[i];
       pinned_producer_worker_ids[object_id] = producer_worker_id;
+      pinned_pin_epochs[object_id] = pin_epochs.empty() ? 0 : pin_epochs[i];
     }
   }
 
@@ -330,6 +335,7 @@ class FakeRayletClient : public RayletClientInterface {
       const ClientCallback<FreeLocalObjectsReply> &callback = {}) override {
     num_free_local_objects_requested += 1;
     free_local_objects_batches.push_back(request.object_ids_size());
+    free_local_objects_requests.push_back(request);
     if (callback != nullptr) {
       free_local_objects_callbacks.push_back(callback);
     }
@@ -359,8 +365,10 @@ class FakeRayletClient : public RayletClientInterface {
   int num_free_local_objects_requested = 0;
   // The producer worker each PinObjectIDs request carried, by object.
   absl::flat_hash_map<ObjectID, WorkerID> pinned_producer_worker_ids;
+  absl::flat_hash_map<ObjectID, uint64_t> pinned_pin_epochs;
   // Object count of each FreeLocalObjects RPC, and the still-pending replies.
   std::vector<int> free_local_objects_batches;
+  std::vector<FreeLocalObjectsRequest> free_local_objects_requests;
   std::list<ClientCallback<FreeLocalObjectsReply>> free_local_objects_callbacks = {};
   int num_release_unused_bundles_requested = 0;
   int num_is_local_worker_dead_requests = 0;

@@ -217,6 +217,24 @@ ObjectID TaskSpecification::ReturnId(size_t return_index) const {
   return ObjectID::FromIndex(TaskId(), return_index + 1);
 }
 
+uint64_t TaskSpecification::ReturnPinEpochForId(const ObjectID &return_id) const {
+  if (return_id.TaskId() != TaskId()) {
+    return 0;
+  }
+  const auto &epochs = message_->return_pin_epochs();
+  auto it = epochs.find(return_id.ObjectIndex());
+  return it == epochs.end() ? 0 : it->second;
+}
+
+void TaskSpecification::SetReturnPinEpochs(
+    const absl::flat_hash_map<ObjectIDIndexType, uint64_t> &pin_epochs) {
+  auto *map = message_->mutable_return_pin_epochs();
+  map->clear();
+  for (const auto &[index, epoch] : pin_epochs) {
+    (*map)[index] = epoch;
+  }
+}
+
 size_t TaskSpecification::NumStreamingGeneratorReturns() const {
   return message_->num_streaming_generator_returns();
 }

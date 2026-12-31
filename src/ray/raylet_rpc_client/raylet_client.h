@@ -116,6 +116,7 @@ class RayletClient : public RayletClientInterface {
       const std::vector<ObjectID> &object_ids,
       const ObjectID &generator_id,
       const WorkerID &producer_worker_id,
+      const std::vector<uint64_t> &pin_epochs,
       const ray::rpc::ClientCallback<ray::rpc::PinObjectIDsReply> &callback) override;
 
   void ShutdownRaylet(

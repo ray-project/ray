@@ -397,4 +397,62 @@ TEST(TaskSpecTest, TestNodeLabelSchedulingStrategy) {
   ASSERT_FALSE(absl::Hash<rpc::SchedulingStrategy>()(scheduling_strategy_1) ==
                absl::Hash<rpc::SchedulingStrategy>()(scheduling_strategy_5));
 }
+
+TEST(TaskSpecTest, TestReturnPinEpochMapping) {
+  TaskID task_id = TaskID::FromRandom(JobID::FromInt(1));
+  TaskSpecification spec;
+  spec.GetMutableMessage().set_task_id(task_id.Binary());
+  spec.GetMutableMessage().set_num_returns(2);
+  spec.GetMutableMessage().set_returns_dynamic(true);
+
+  // Task specs from unversioned callers have no epochs on the wire.
+  TaskSpecification unversioned(spec.Serialize());
+  EXPECT_EQ(unversioned.ReturnPinEpochForId(spec.ReturnId(0)), 0u);
+  EXPECT_EQ(unversioned.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 3)), 0u);
+
+  const ObjectID dynamic_id = ObjectID::FromIndex(task_id, 3);
+  spec.SetReturnPinEpochs({{1, 3}, {2, 4}, {3, 7}, {5, 0}});
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(0)), 3u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(1)), 4u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(dynamic_id), 7u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 4)), 0u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 5)), 0u);
+  const TaskID other_task_id = TaskID::FromRandom(JobID::FromInt(1));
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromIndex(other_task_id, 1)), 0u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromIndex(other_task_id, 3)), 0u);
+
+  TaskSpecification round_tripped(spec.Serialize());
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(dynamic_id), 7u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(spec.ReturnId(0)), 3u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(spec.ReturnId(1)), 4u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 4)), 0u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 5)), 0u);
+
+  // Replacing a snapshot must not retain either static or dynamic entries.
+  spec.SetReturnPinEpochs({{1, 9}});
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(0)), 9u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(1)), 0u);
+  EXPECT_EQ(spec.ReturnPinEpochForId(dynamic_id), 0u);
+  spec.SetReturnPinEpochs({});
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(0)), 0u);
+  EXPECT_TRUE(spec.GetMessage().return_pin_epochs().empty());
+}
+
+TEST(TaskSpecTest, TestStreamingReturnPinEpochMapping) {
+  TaskSpecification spec;
+  spec.GetMutableMessage().set_task_id(TaskID::FromRandom(JobID::FromInt(1)).Binary());
+  spec.GetMutableMessage().set_num_returns(1);
+  spec.GetMutableMessage().set_streaming_generator(true);
+  const auto first_item = spec.StreamingGeneratorReturnId(0);
+  const auto later_item = spec.StreamingGeneratorReturnId(1000);
+  spec.SetReturnPinEpochs({{spec.ReturnId(0).ObjectIndex(), 2},
+                           {first_item.ObjectIndex(), 3},
+                           {later_item.ObjectIndex(), 7}});
+
+  TaskSpecification round_tripped(spec.Serialize());
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(spec.ReturnId(0)), 2u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(first_item), 3u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(later_item), 7u);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(spec.StreamingGeneratorReturnId(1)), 0u);
+}
 }  // namespace ray

@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "ray/common/function_descriptor.h"
 #include "ray/common/grpc_util.h"
 #include "ray/common/id.h"
@@ -198,6 +199,13 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   bool UsesTensorTransport() const;
 
   ObjectID ReturnId(size_t return_index) const;
+
+  /// Pin epoch for a return ID; missing entries and IDs from other tasks return 0.
+  uint64_t ReturnPinEpochForId(const ObjectID &return_id) const;
+
+  /// Replace the epoch snapshot, keyed by ObjectID::ObjectIndex() for this task.
+  void SetReturnPinEpochs(
+      const absl::flat_hash_map<ObjectIDIndexType, uint64_t> &pin_epochs);
 
   bool ReturnsDynamic() const;
 
