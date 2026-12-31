@@ -2891,6 +2891,48 @@ def table_with_identifier_fields() -> Generator[Tuple[Catalog, Table], None, Non
         sql_catalog.drop_table(f"{_DB_NAME}.{identifier_table_name}")
 
 
+@pytest.mark.parametrize("mode", ["upsert", "overwrite"])
+def test_failed_rewrite_does_not_change_committed_files(clean_table, mode):
+    """Two writes plan a rewrite of the same data file. The slower one fails to
+    commit, and must not have replaced files that the faster one committed."""
+    from pyiceberg.exceptions import CommitFailedException
+
+    from ray.data import SaveMode
+    from ray.data._internal.datasource.iceberg_datasink import IcebergDatasink
+    from ray.data.datasource.datasink import WriteResult
+
+    def options(ids: List[int]) -> Dict[str, Any]:
+        if mode == "upsert":
+            return {"mode": SaveMode.UPSERT, "upsert_kwargs": {"join_cols": ["col_a"]}}
+        return {"mode": SaveMode.OVERWRITE, "overwrite_filter": col("col_a").is_in(ids)}
+
+    def rows(ids: List[int], value: str) -> pd.DataFrame:
+        return _create_typed_dataframe(
+            {"col_a": ids, "col_b": [value] * len(ids), "col_c": [1] * len(ids)}
+        )
+
+    _, table = clean_table
+    _append_files(
+        table, [{"col_a": i, "col_b": "old", "col_c": 1} for i in range(1, 7)]
+    )
+
+    block = BlockAccessor.for_block(rows([2, 5], "slow")).to_arrow()
+    slow = IcebergDatasink(
+        f"{_DB_NAME}.{_TABLE_NAME}", _CATALOG_KWARGS.copy(), **options([2, 5])
+    )
+    slow.on_write_start(block.schema)
+    written = slow.write([block], None)
+
+    _write_to_iceberg(rows([1, 6], "fast"), **options([1, 6]))
+    with pytest.raises(CommitFailedException):
+        slow.on_write_complete(WriteResult(2, block.nbytes, [written]))
+
+    expected = pd.concat(
+        [rows([1], "fast"), rows([2, 3, 4, 5], "old"), rows([6], "fast")]
+    )
+    assert rows_same(_read_from_iceberg(sort_by="col_a"), expected)
+
+
 class TestUpsertWithIdentifierFields:
     """Test upsert using table's identifier fields."""
 
