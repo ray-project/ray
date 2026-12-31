@@ -13,10 +13,13 @@ import click
 from functools import partial
 import json
 import logging
+import time
 
+import aiohttp
 import grpc
 import pandas as pd
 import requests
+from starlette.responses import StreamingResponse
 from typing import Dict, List, Optional
 from collections import defaultdict
 
@@ -37,7 +40,10 @@ from ray.serve._private.benchmarks.common import (
     Streamer,
 )
 from ray.serve._private.common import RequestProtocol
-from ray.serve._private.constants import DEFAULT_MAX_ONGOING_REQUESTS
+from ray.serve._private.constants import (
+    DEFAULT_MAX_ONGOING_REQUESTS,
+    RAY_SERVE_ENABLE_DIRECT_INGRESS,
+)
 from ray.serve._private.test_utils import get_application_url
 from ray.serve.generated import serve_pb2, serve_pb2_grpc
 from ray.serve.config import gRPCOptions
@@ -63,6 +69,99 @@ STREAMING_BATCH_SIZE = 150
 STREAMING_HTTP_BATCH_SIZE = 500
 STREAMING_TOKENS_PER_REQUEST = 1000
 STREAMING_NUM_TRIALS = 10
+TIMED_CHUNKS_PER_REQUEST = 100
+
+
+@serve.deployment(
+    max_ongoing_requests=1000, logging_config={"enable_access_log": False}
+)
+async def timestamped_stream(request):
+    interval_s = int(request.query_params["interval_ms"]) / 1000
+
+    async def stream():
+        for _ in range(TIMED_CHUNKS_PER_REQUEST):
+            await asyncio.sleep(interval_s)
+            yield time.monotonic_ns().to_bytes(8, "big")
+
+    return StreamingResponse(stream())
+
+
+async def measure_http_chunk_delays(
+    url: str, num_streams: int, interval_ms: int, num_trials: int
+) -> List[pd.Series]:
+    """Measure yield-to-client delays in ms on the single-node benchmark's clock.
+
+    Each trial is one batch of `num_streams` concurrent streams. An untimed batch
+    first opens the connections and warms the replica at this size.
+    """
+    connector = aiohttp.TCPConnector(limit=num_streams)
+    async with aiohttp.ClientSession(
+        connector=connector, raise_for_status=True
+    ) as client:
+
+        async def read_stream(delays: Optional[List[float]]):
+            async with client.get(url, params={"interval_ms": interval_ms}) as response:
+                for _ in range(TIMED_CHUNKS_PER_REQUEST):
+                    # A single read from the network can contain several timestamps.
+                    data = await response.content.readexactly(8)
+                    if delays is not None:
+                        delays.append(
+                            (time.monotonic_ns() - int.from_bytes(data, "big")) / 1e6
+                        )
+                if await response.content.read(1):
+                    raise ValueError("Received more timestamps than expected")
+
+        async def run_batch(delays: Optional[List[float]]):
+            await asyncio.gather(*(read_stream(delays) for _ in range(num_streams)))
+
+        await run_batch(None)
+        trials = []
+        for _ in range(num_trials):
+            delays = []
+            await run_batch(delays)
+            trials.append(pd.Series(delays))
+    return trials
+
+
+def convert_trial_spread_to_perf_metrics(
+    name: str, trials: List[pd.Series]
+) -> List[Dict]:
+    """Report how much the trials' p50 and p99 vary, so runs can be compared."""
+    metrics = []
+    for label, quantile in (("p50", 0.5), ("p99", 0.99)):
+        values = pd.Series([trial.quantile(quantile) for trial in trials])
+        metrics.append(
+            {
+                "perf_metric_name": f"{name}_{label}_latency_std",
+                "perf_metric_value": float(values.std()) if len(values) > 1 else 0.0,
+                "perf_metric_type": "LATENCY",
+            }
+        )
+    return metrics
+
+
+async def run_http_chunk_delay_benchmark() -> List[Dict]:
+    """Time chunks separately to keep the throughput workloads unchanged."""
+    serve.run(timestamped_stream.bind())
+    try:
+        url = get_application_url(use_localhost=True)
+        metrics = []
+        # With the default budget, 20, 100 and 500 active streams get 4, 20
+        # and 100 ms respectively. At 20 streams the next chunk arrives later.
+        for num_streams, interval_ms in ((20, 10), (100, 10), (500, 10), (500, 50)):
+            trials = await measure_http_chunk_delays(
+                url, num_streams, interval_ms, STREAMING_NUM_TRIALS
+            )
+            name = f"http_streaming_chunk_{num_streams}streams_{interval_ms}ms"
+            metrics.extend(
+                convert_latencies_to_perf_metrics(
+                    name, pd.concat(trials, ignore_index=True)
+                )
+            )
+            metrics.extend(convert_trial_spread_to_perf_metrics(name, trials))
+        return metrics
+    finally:
+        await serve.shutdown_async()
 
 
 def convert_throughput_to_perf_metrics(
@@ -376,6 +475,10 @@ async def _main(
                 )
             )
             await serve.shutdown_async()
+
+            # Direct ingress bypasses the response batching queue.
+            if not RAY_SERVE_ENABLE_DIRECT_INGRESS:
+                perf_metrics.extend(await run_http_chunk_delay_benchmark())
 
     # GRPC
     if run_grpc:

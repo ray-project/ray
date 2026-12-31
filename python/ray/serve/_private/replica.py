@@ -20,6 +20,7 @@ from importlib import import_module
 from typing import (
     Any,
     AsyncGenerator,
+    AsyncIterator,
     Awaitable,
     Callable,
     DefaultDict,
@@ -83,6 +84,8 @@ from ray.serve._private.constants import (
     RAY_SERVE_ENABLE_HA_PROXY,
     RAY_SERVE_FREEZE_GC_ON_STARTUP,
     RAY_SERVE_HAPROXY_METRICS_ENABLED,
+    RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS,
+    RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S,
     RAY_SERVE_METRICS_EXPORT_INTERVAL_MS,
     RAY_SERVE_RECORD_AUTOSCALING_STATS_TIMEOUT_S,
     RAY_SERVE_REPLICA_GRPC_MAX_MESSAGE_LENGTH,
@@ -131,8 +134,10 @@ from ray.serve._private.http_util import (
     ASGIAppReplicaWrapper,
     ASGIArgs,
     ASGIReceiveProxy,
+    ASGIResponseQueue,
     MessageQueue,
     Response,
+    ResponseBatching,
     configure_http_middlewares,
     configure_http_options_with_defaults,
     convert_object_to_asgi_messages,
@@ -3716,6 +3721,15 @@ class UserCallableWrapper:
         self._destructor_called = False
         self._run_sync_methods_in_threadpool = run_sync_methods_in_threadpool
         self._run_user_code_in_separate_thread = run_user_code_in_separate_thread
+        # One for all of the replica's responses, whose budget they share.
+        self._response_batching = (
+            ResponseBatching(
+                RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS / 1000,
+                RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S,
+            )
+            if RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS > 0
+            else None
+        )
         self._warned_about_sync_method_change = False
         self._cached_user_method_info: Dict[str, UserMethodInfo] = {}
         # This is for performance optimization https://docs.python.org/3/howto/logging.html#optimization
@@ -4332,31 +4346,43 @@ class UserCallableWrapper:
         scope: Scope,
         receive: Receive,
     ) -> Any:
-        result_queue = MessageQueue()
         user_method_info = self.get_user_method_info(request_metadata.call_method)
-
-        if self._run_user_code_in_separate_thread:
-            # `asyncio.Event`s are not thread safe, so `call_soon_threadsafe` must be
-            # used to interact with the result queue from the user callable thread.
-            system_event_loop = asyncio.get_running_loop()
-
-            async def enqueue(item: Any):
-                system_event_loop.call_soon_threadsafe(result_queue.put_nowait, item)
-
-            call_future = self._call_http_entrypoint(
-                user_method_info, scope, receive, enqueue
+        put: Callable[[Any], Any]
+        batches: Callable[[Any], AsyncIterator[List[Any]]]
+        # Batching saves the proxy messages, and direct ingress has no proxy.
+        if (
+            self._response_batching is not None
+            and not request_metadata.is_direct_ingress
+        ):
+            response_queue = ASGIResponseQueue(
+                batching=self._response_batching,
+                threadsafe=self._run_user_code_in_separate_thread,
             )
+            put, batches = response_queue.put, response_queue.batches
         else:
+            result_queue = MessageQueue()
+            if self._run_user_code_in_separate_thread:
+                # `asyncio.Event`s are not thread safe, so `call_soon_threadsafe` must be
+                # used to interact with the result queue from the user callable thread.
+                put = functools.partial(
+                    asyncio.get_running_loop().call_soon_threadsafe,
+                    result_queue.put_nowait,
+                )
+            else:
+                put = result_queue.put_nowait
+            batches = result_queue.fetch_messages_from_queue
 
-            async def enqueue(item: Any):
-                result_queue.put_nowait(item)
+        async def enqueue(item: Any):
+            put(item)
 
-            call_future = asyncio.create_task(
-                self._call_http_entrypoint(user_method_info, scope, receive, enqueue)
-            )
+        call_future = self._call_http_entrypoint(
+            user_method_info, scope, receive, enqueue
+        )
+        if not self._run_user_code_in_separate_thread:
+            call_future = asyncio.create_task(call_future)
 
         first_message_peeked = False
-        async for messages in result_queue.fetch_messages_from_queue(call_future):
+        async for messages in batches(call_future):
             # HTTP (ASGI) messages are only consumed by the proxy so batch them
             # and use vanilla pickle (we know it's safe because these messages
             # only contain primitive Python types).
