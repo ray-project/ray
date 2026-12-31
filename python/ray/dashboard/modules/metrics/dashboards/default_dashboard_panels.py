@@ -67,7 +67,9 @@ OVERVIEW_AND_HEALTH_PANELS = [
     Panel(
         id=41,
         title="Cluster Utilization",
-        description="Aggregated utilization of all physical resources (CPU, GPU, memory, disk, or etc.) across the cluster.",
+        description="Aggregated utilization of all physical resources (CPU, GPU, memory, disk, or etc.) across the cluster.\n\n"
+        "Memory (Host RAM) reflects physical memory reported by the host machine. "
+        "Memory (Cgroup RAM) reflects cgroup-limited memory and is only emitted when Ray nodes reside within a cgroup.",
         unit="%",
         targets=[
             # CPU
@@ -85,10 +87,15 @@ OVERVIEW_AND_HEALTH_PANELS = [
                 expr='avg(ray_node_npus_utilization{{instance=~"$Instance",{global_filters}}})',
                 legend="NPU AI Core (physical)",
             ),
-            # Memory
+            # Memory (Host)
             Target(
                 expr='sum(ray_node_mem_used_host{{instance=~"$Instance",{global_filters}}}) / on() (sum(ray_node_mem_total_host{{instance=~"$Instance",{global_filters}}})) * 100',
-                legend="Memory (RAM)",
+                legend="Memory (Host RAM)",
+            ),
+            # Memory (Cgroup)
+            Target(
+                expr='sum(ray_node_cgroup_mem_used{{instance=~"$Instance",{global_filters}}}) / on() (sum(ray_node_cgroup_mem_total{{instance=~"$Instance",{global_filters}}})) * 100',
+                legend="Memory (Cgroup RAM)",
             ),
             # GRAM
             Target(
