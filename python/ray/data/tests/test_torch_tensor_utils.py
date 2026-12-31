@@ -1,4 +1,5 @@
 import sys
+from typing import NamedTuple
 
 import numpy as np
 import pyarrow as pa
@@ -15,6 +16,11 @@ from ray.data.util.torch_utils import (
 from ray.util.debug import _test_some_code_for_memory_leaks
 
 data_batch = pa.table({"A": [1, 2, 3], "B": [4, 5, 6]})
+
+
+class Batch(NamedTuple):
+    states: torch.Tensor
+    actions: torch.Tensor
 
 
 class TestConvertTableToTorch:
@@ -146,6 +152,16 @@ def test_move_tensors_to_device():
     assert torch.equal(t1, torch.ones(2))
     assert torch.equal(t2, torch.ones(1))
 
+    # NamedTuple of torch.Tensor, and of List[torch.Tensor]
+    for batch in (
+        Batch(states=torch.zeros(2), actions=torch.ones(1)),
+        Batch(states=[torch.zeros(1), torch.zeros(1)], actions=[torch.ones(1)]),
+    ):
+        out = move_tensors_to_device(batch, device)
+        assert isinstance(out, Batch)
+        assert torch.equal(out.states, torch.zeros(2))
+        assert torch.equal(out.actions, torch.ones(1))
+
     # Dict[str, torch.Tensor]
     batch = {"a": torch.ones(1), "b": torch.ones(1)}
     out = move_tensors_to_device(batch, device)
@@ -181,6 +197,11 @@ def test_move_tensors_to_device_no_concat():
     assert isinstance(out[0], tuple) and isinstance(out[1], list)
     assert torch.equal(out[0][1], torch.ones(2))
     assert torch.equal(out[1][0], torch.ones(3))
+
+    batch = Batch(states=[torch.ones(1), torch.ones(2)], actions=[torch.ones(3)])
+    out = move_tensors_to_device(batch, device, concat=False)
+    assert isinstance(out, Batch)
+    assert torch.equal(out.states[1], torch.ones(2))
 
 
 def test_move_invalid_batch_type():

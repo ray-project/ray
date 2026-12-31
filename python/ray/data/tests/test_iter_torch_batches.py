@@ -1,11 +1,16 @@
 import sys
-from typing import Dict
+from typing import Dict, NamedTuple
 
 import numpy as np
 import pytest
 import torch
 
 import ray
+
+
+class Batch(NamedTuple):
+    states: torch.Tensor
+    actions: torch.Tensor
 
 
 @pytest.fixture
@@ -48,6 +53,7 @@ def _check_pinned_structure(original, result):
         pytest.param(lambda: torch.ones(2), id="tensor"),
         pytest.param(lambda: [torch.ones(2), torch.zeros(2)], id="list"),
         pytest.param(lambda: (torch.ones(2), torch.zeros(2)), id="tuple"),
+        pytest.param(lambda: Batch(torch.ones(2), torch.zeros(2)), id="namedtuple"),
         pytest.param(
             lambda: [[torch.ones(2)], [torch.zeros(2), torch.ones(2)]],
             id="nested_list",

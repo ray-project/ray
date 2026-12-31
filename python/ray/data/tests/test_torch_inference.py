@@ -1,6 +1,6 @@
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -30,6 +30,11 @@ class MyInferenceActor(TorchInference):
 
     def process_on_device(self, input_batch, collated_tensors, collated_other):
         return {"y": collated_tensors["x"] * self.scale}
+
+
+class Step(NamedTuple):
+    state: torch.Tensor
+    action: torch.Tensor
 
 
 class PlainCallableActor:
@@ -98,6 +103,7 @@ def test_default_finalize_converts_recursively():
         "flat": torch.zeros(2),
         "chunks": [torch.zeros(2), torch.ones(2)],
         "nested": {"inner": (torch.arange(3),)},
+        "step": Step(state=torch.ones(2), action=torch.zeros(1)),
     }
     out = actor.finalize({}, nested_output, None)
     assert isinstance(out["flat"], np.ndarray)
@@ -106,6 +112,8 @@ def test_default_finalize_converts_recursively():
     assert np.array_equal(out["chunks"][1], np.ones(2))
     assert isinstance(out["nested"]["inner"], tuple)
     assert np.array_equal(out["nested"]["inner"][0], np.arange(3))
+    assert isinstance(out["step"], Step)
+    assert np.array_equal(out["step"].state, np.ones(2))
 
 
 @pytest.mark.parametrize(
