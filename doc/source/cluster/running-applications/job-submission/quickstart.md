@@ -70,7 +70,7 @@ To tell the Ray Jobs CLI how to find your Ray Cluster, pass the Ray dashboard ad
 $ export RAY_API_SERVER_ADDRESS="http://127.0.0.1:8265"
 ```
 
-Alternatively, you can also pass the `--address=http://127.0.0.1:8265` flag explicitly to each Ray Jobs CLI command, or prepend each command with `RAY_API_SERVER_ADDRESS=http://127.0.0.1:8265`.
+Alternatively, you can also pass the `--address=http://127.0.0.1:8265` flag explicitly to each Ray Jobs CLI command, or prepend each command with `RAY_API_SERVER_ADDRESS=http://127.0.0.1:8265`. The environment variables only supply a default: an address passed with `--address` (or the SDK's `address` argument) takes precedence over `RAY_API_SERVER_ADDRESS`, which in turn takes precedence over `RAY_ADDRESS`. Leave `--address` unset, empty, or `auto` to use the environment.
 
 Additionally, if you wish to pass headers per HTTP request to the Cluster, use the `RAY_JOB_HEADERS` environment variable. This environment variable must be in JSON form.
 
