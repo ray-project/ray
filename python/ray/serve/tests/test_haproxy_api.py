@@ -2582,6 +2582,120 @@ async def test_stop(haproxy_api_cleanup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_error", [OSError, RuntimeError])
+async def test_stop_continues_after_cleanup_errors(
+    tmp_path, monkeypatch, caplog, current_error
+):
+    api = _make_api(tmp_path, {})
+    current, remaining, failing = [
+        mock.Mock(returncode=None, wait=mock.AsyncMock()) for _ in range(3)
+    ]
+    api._proc = current
+    # stop() pops from the end, so the failing worker is processed first.
+    api._old_procs = [remaining, failing]
+    current.wait.side_effect = current_error("current worker wait failed")
+    failing.wait.side_effect = OSError("old worker wait failed")
+    monkeypatch.setattr(haproxy.logger, "handlers", [caplog.handler])
+
+    await api.stop()
+
+    assert api._proc is None
+    assert not api._old_procs
+    for proc in (current, failing, remaining):
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_awaited_once_with()
+    assert (
+        haproxy.logger.name,
+        logging.ERROR,
+        "Error during HAProxy shutdown: current worker wait failed",
+    ) in caplog.record_tuples
+    assert (
+        haproxy.logger.name,
+        logging.WARNING,
+        "Error killing old HAProxy process: old worker wait failed",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["current", "old"])
+async def test_stop_propagates_cancellation(tmp_path, worker):
+    api = _make_api(tmp_path, {})
+    proc = mock.Mock(
+        returncode=None, wait=mock.AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    if worker == "current":
+        api._proc = proc
+    else:
+        api._old_procs = [proc]
+
+    with pytest.raises(asyncio.CancelledError):
+        await api.stop()
+
+    assert api._proc is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pause_at",
+    ["_wait_for_hap_availability", "_save_server_state", "_start_and_wait_for_haproxy"],
+)
+async def test_stop_during_graceful_reload(tmp_path, pause_at):
+    api = _make_api(tmp_path, {})
+    api.cfg.enable_hap_optimization = True
+    draining, old, new = [
+        mock.Mock(pid=pid, returncode=None, wait=mock.AsyncMock())
+        for pid in (111, 222, 333)
+    ]
+    api._old_procs = [draining]
+    api._proc = old
+    api._is_our_haproxy = mock.Mock(return_value=True)
+    api._soft_stop_old_procs = mock.Mock()
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    def check_not_installed():
+        # The reload must reap its own spawn before stop takes over.
+        assert api._proc is old
+
+    new.kill.side_effect = check_not_installed
+
+    async def pause(*args):
+        paused.set()
+        await resume.wait()
+        return new
+
+    api._wait_for_hap_availability = mock.AsyncMock()
+    api._save_server_state = mock.AsyncMock()
+    api._start_and_wait_for_haproxy = mock.AsyncMock(return_value=new)
+    getattr(api, pause_at).side_effect = pause
+
+    reload_task = asyncio.create_task(api._graceful_reload())
+    await asyncio.wait_for(paused.wait(), timeout=5)
+    # set() queues the reload. stop() runs before the reload resumes.
+    resume.set()
+    await api.stop()
+    await asyncio.wait_for(reload_task, timeout=5)
+
+    assert api._proc is None
+    assert not api._old_procs
+    # Neither a queued reload nor another stop can take ownership again.
+    await api.reload()
+    await api.stop()
+    for proc in (draining, old):
+        proc.kill.assert_called_once()
+        proc.wait.assert_awaited_once()
+    api._soft_stop_old_procs.assert_not_called()
+    if pause_at == "_start_and_wait_for_haproxy":
+        api._start_and_wait_for_haproxy.assert_awaited_once()
+        new.kill.assert_called_once()
+        new.wait.assert_awaited_once()
+    else:
+        api._start_and_wait_for_haproxy.assert_not_awaited()
+    if pause_at == "_wait_for_hap_availability":
+        api._save_server_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_stop_kills_haproxy_process(haproxy_api_cleanup):
     """Test that stop() properly kills the HAProxy subprocess."""
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -3626,6 +3740,42 @@ def _bare_haproxy_manager():
     return cls.__new__(cls)
 
 
+@pytest.mark.asyncio
+async def test_shutdown_cancels_pending_coalesced_reload(tmp_path, monkeypatch):
+    manager = _bare_haproxy_manager()
+    manager._node_id = "node"
+    manager.event_loop = asyncio.get_running_loop()
+    manager._haproxy = _make_api(tmp_path, {})
+    manager._exporter_server = None
+    manager._metrics_collector = None
+    manager._coalesce_task = None
+    manager._coalesce_armed_at = None
+    manager._update_haproxy_backends = mock.AsyncMock()
+    sleeping = asyncio.Event()
+
+    async def wait_for_window(_):
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(haproxy, "RAY_SERVE_HAPROXY_BROADCAST_COALESCE_S", 1)
+    monkeypatch.setattr(asyncio, "sleep", wait_for_window)
+    manager.update_fallback_targets({})
+    task = manager._coalesce_task
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        await manager.shutdown()
+        assert task.cancelled()
+        # A late long-poll broadcast must not re-arm the timer.
+        manager.update_fallback_targets({})
+        assert manager._coalesce_task is None
+        assert not manager._update_pending
+        assert manager._coalesce_armed_at is None
+        manager._update_haproxy_backends.assert_not_awaited()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize(
     "applied_version",
     [
@@ -3696,7 +3846,6 @@ async def test_serving_waits_for_update_received_during_reload(monkeypatch):
     manager._grpc_options = mock.Mock(port=0, grpc_servicer_functions=[])
     manager._http_fallback_target = None
     manager._grpc_fallback_target = None
-    manager._reload_lock = asyncio.Lock()
     manager._haproxy_start_task = asyncio.create_task(asyncio.sleep(0))
     manager._update_pending = False
     manager._coalesce_task = None
@@ -3714,7 +3863,7 @@ async def test_serving_waits_for_update_received_during_reload(monkeypatch):
         reload_started[reload_index].set()
         await finish_reload[reload_index].wait()
 
-    manager._haproxy = mock.Mock()
+    manager._haproxy = mock.Mock(stopping=False)
     manager._haproxy.reload = mock.AsyncMock(side_effect=reload_haproxy)
     manager._haproxy.get_all_stats = mock.AsyncMock(return_value={})
 
@@ -3763,7 +3912,7 @@ async def test_applied_target_groups_advance_only_after_reload():
     manager._applied_target_groups_version = None
     manager._http_fallback_target = None
     manager._grpc_fallback_target = None
-    manager._haproxy = mock.Mock()
+    manager._haproxy = mock.Mock(stopping=False)
     manager._reload_haproxy = mock.AsyncMock()
 
     await manager._update_haproxy_backends()

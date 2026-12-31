@@ -1111,8 +1111,9 @@ class HAProxyApi(ProxyApi):
         self.grpc_fallback_server: Optional[ServerConfig] = None
         self.grpc_fallback_backend: Optional[BackendConfig] = None
         self.config_file_path = config_file_path
-        # Lock to prevent concurrent config modifications
-        self._config_lock = asyncio.Lock()
+        # Serialize config generation and process ownership changes, including stop().
+        self._reload_lock = asyncio.Lock()
+        self._stopping = asyncio.Event()
         self._proc: Optional[asyncio.subprocess.Process] = None
         # Track old processes from graceful reloads that may still be draining
         self._old_procs: List[asyncio.subprocess.Process] = []
@@ -1357,6 +1358,21 @@ class HAProxyApi(ProxyApi):
         """Check if the HAProxy process is still running."""
         return self._proc is not None and self._proc.returncode is None
 
+    @property
+    def stopping(self) -> bool:
+        """True once shutdown has been requested, including while stop waits."""
+        return self._stopping.is_set()
+
+    async def _kill_and_wait(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                # The worker may have exited between the check and the signal.
+                pass
+            await proc.wait()
+        self._retire_log_files(proc)
+
     async def _start_and_wait_for_haproxy(
         self,
         *extra_args: str,
@@ -1417,18 +1433,31 @@ class HAProxyApi(ProxyApi):
         with open(self.cfg.server_state_file, "w", opener=_private_opener) as f:
             f.write(server_state)
 
-    async def _graceful_reload(self) -> None:
+    async def _graceful_reload(
+        self, *, pass_health_checks: Optional[bool] = None
+    ) -> None:
         """Perform a graceful reload of HAProxy by starting a new process with -sf."""
-        try:
+        async with self._reload_lock:
+            if self.stopping:
+                return
+
+            if pass_health_checks is not None:
+                self.cfg.pass_health_checks = pass_health_checks
+            self._generate_config_file_internal()
+
             old_proc = self._proc
             # _graceful_reload only runs with a live proc; None would already
             # crash below, so assert to narrow rather than change behavior.
             assert old_proc is not None
             await self._wait_for_hap_availability(old_proc)
+            if self.stopping:
+                return
 
             # Save server state if optimization is enabled
             if self.cfg.enable_hap_optimization:
                 await self._save_server_state()
+                if self.stopping:
+                    return
 
             # Start new HAProxy process with -sf flag to gracefully take over from old process
             # Use -x socket transfer for seamless reloads if optimization is enabled
@@ -1447,11 +1476,14 @@ class HAProxyApi(ProxyApi):
             if self.cfg.enable_hap_optimization:
                 reload_args.extend(["-x", self.cfg.socket_path])
 
-            self._proc = await self._start_and_wait_for_haproxy(*reload_args)
+            new_proc = await self._start_and_wait_for_haproxy(*reload_args)
+            if self.stopping:
+                await self._kill_and_wait(new_proc)
+                return
+            self._proc = new_proc
 
             # Track for shutdown cleanup; pruned at the next reload.
-            if old_proc is not None:
-                self._old_procs.append(old_proc)
+            self._old_procs.append(old_proc)
 
             # `-sf` only re-signals stranded workers on the next reload, and
             # there is none after the final one. Re-send SIGUSR1 directly so a
@@ -1462,9 +1494,6 @@ class HAProxyApi(ProxyApi):
             logger.info(
                 "Successfully performed graceful HAProxy reload with process restart."
             )
-        except Exception as e:
-            logger.error(f"HAProxy graceful reload failed: {e}")
-            raise
 
     async def _wait_for_hap_availability(
         self,
@@ -1474,6 +1503,8 @@ class HAProxyApi(ProxyApi):
         start_time = time.time()
 
         while time.time() - start_time < timeout_s:
+            if self.stopping:
+                return
             if proc.returncode is not None:
                 # Both streams were redirected to files at spawn; tail them.
                 stderr_text = _tail_file(proc._stderr_path)  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
@@ -1491,7 +1522,12 @@ class HAProxyApi(ProxyApi):
             if await self._get_running_pid() == proc.pid:
                 return
 
-            await asyncio.sleep(0.5)
+            # Wake up promptly on shutdown, even if the socket never becomes ready.
+            try:
+                await asyncio.wait_for(self._stopping.wait(), timeout=0.5)
+                return
+            except asyncio.TimeoutError:
+                pass
 
         raise RuntimeError(
             f"HAProxy (pid={proc.pid}) did not take over the admin socket within "
@@ -1769,7 +1805,9 @@ class HAProxyApi(ProxyApi):
         configuration and that the parent retains control of the subprocess handle.
         """
         try:
-            async with self._config_lock:
+            async with self._reload_lock:
+                if self.stopping:
+                    return
                 # Set initial reload ID if header injection is enabled and ID is not set
                 if self.cfg.inject_process_id_header and self.cfg.reload_id is None:
                     self.cfg.reload_id = f"initial-{int(time.time() * 1000)}"
@@ -1777,8 +1815,12 @@ class HAProxyApi(ProxyApi):
                 self._generate_config_file_internal()
                 logger.info("Successfully generated HAProxy config file.")
 
-            self._proc = await self._start_and_wait_for_haproxy()
-            logger.info("HAProxy started successfully.")
+                proc = await self._start_and_wait_for_haproxy()
+                if self.stopping:
+                    await self._kill_and_wait(proc)
+                    return
+                self._proc = proc
+                logger.info("HAProxy started successfully.")
         except Exception as e:
             logger.error(f"Failed to initialize and start HAProxy configuration: {e}")
             raise
@@ -1892,37 +1934,29 @@ class HAProxyApi(ProxyApi):
         return backend_stats
 
     async def stop(self) -> None:
-        proc = self._proc
-        if proc is None:
-            logger.info("HAProxy process not running, skipping shutdown.")
-            return
-
-        try:
-            # Kill the current process
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-                self._proc = None
-
-            # Also kill any old processes from graceful reloads that might still be running
-            for old_proc in self._old_procs:
+        """Prevent further starts and reloads and reap all HAProxy workers."""
+        # Signal before waiting for the lock so an in-flight start or reload
+        # reaps its new worker instead of installing it.
+        self._stopping.set()
+        async with self._reload_lock:
+            if self._proc is not None:
                 try:
-                    if old_proc.returncode is None:
-                        old_proc.kill()
-                        await old_proc.wait()
-                        logger.info(f"Killed old HAProxy process (PID: {old_proc.pid})")
+                    await self._kill_and_wait(self._proc)
+                except Exception as e:
+                    logger.error(f"Error during HAProxy shutdown: {e}")
+                finally:
+                    self._proc = None
+
+            while self._old_procs:
+                try:
+                    await self._kill_and_wait(self._old_procs.pop())
                 except Exception as e:
                     logger.warning(f"Error killing old HAProxy process: {e}")
 
-            self._old_procs.clear()
-
             logger.info("Stopped HAProxy process.")
-        except RuntimeError as e:
-            logger.error(f"Error during HAProxy shutdown: {e}")
 
     async def reload(self) -> None:
         try:
-            self._generate_config_file_internal()
             await self._graceful_reload()
         except Exception as e:
             raise RuntimeError(f"Failed to update and reload HAProxy: {e}")
@@ -1935,14 +1969,7 @@ class HAProxyApi(ProxyApi):
     async def disable(self) -> None:
         """Force haproxy health checks to fail."""
         try:
-            # Disable health checks (set to fail)
-            self.cfg.pass_health_checks = False
-
-            # Regenerate the config file with the deny rule
-            self._generate_config_file_internal()
-
-            # Perform a graceful reload to apply changes
-            await self._graceful_reload()
+            await self._graceful_reload(pass_health_checks=False)
             logger.info("Successfully disabled health checks.")
         except Exception as e:
             logger.error(f"Failed to disable health checks: {e}")
@@ -1951,11 +1978,7 @@ class HAProxyApi(ProxyApi):
     async def enable(self) -> None:
         """Force haproxy health checks to pass."""
         try:
-            self.cfg.pass_health_checks = True
-
-            self._generate_config_file_internal()
-            # Perform a graceful reload to apply changes
-            await self._graceful_reload()
+            await self._graceful_reload(pass_health_checks=True)
             logger.info("Successfully enabled health checks.")
         except Exception as e:
             logger.error(f"Failed to disable health checks: {e}")
@@ -2143,10 +2166,6 @@ class HAProxyManager(ProxyActorInterface):
         self._http_fallback_target: Optional[Target] = None
         self._grpc_fallback_target: Optional[Target] = None
 
-        # Lock to serialize HAProxy reloads and prevent concurrent reload operations
-        # which can cause race conditions with SO_REUSEPORT
-        self._reload_lock = asyncio.Lock()
-
         # Coalescing state: each broadcast sets _update_pending=True and
         # (re)arms _coalesce_task, which sleeps one window then applies.
         # _coalesce_armed_at is the monotonic time of the first broadcast
@@ -2272,7 +2291,15 @@ class HAProxyManager(ProxyActorInterface):
                 extra={"log_to_stderr": False},
             )
 
+            # Let stop() drain the reload lock before cancelling the task.
+            # It may itself be waiting for a newly spawned worker to be ready.
             await self._haproxy.stop()
+            if self._coalesce_task is not None:
+                self._coalesce_task.cancel()
+                await asyncio.gather(self._coalesce_task, return_exceptions=True)
+                self._coalesce_task = None
+            self._update_pending = False
+            self._coalesce_armed_at = None
 
             logger.info(
                 f"Successfully stopped HAProxy process on node {self._node_id}.",
@@ -2424,18 +2451,14 @@ class HAProxyManager(ProxyActorInterface):
                 f"Start to drain the HAProxy on node {self._node_id}.",
                 extra={"log_to_stderr": False},
             )
-            # Use the reload lock to serialize with other HAProxy reload operations
-            async with self._reload_lock:
-                await self._haproxy.disable()
+            await self._haproxy.disable()
             self._draining_start_time = time.time()
         if (not draining) and self._is_draining():
             logger.info(
                 f"Stop draining the HAProxy on node {self._node_id}.",
                 extra={"log_to_stderr": False},
             )
-            # Use the reload lock to serialize with other HAProxy reload operations
-            async with self._reload_lock:
-                await self._haproxy.enable()
+            await self._haproxy.enable()
             self._draining_start_time = None
 
     async def is_drained(self, _after: Optional[Any] = None) -> bool:
@@ -2547,10 +2570,8 @@ class HAProxyManager(ProxyActorInterface):
     async def _reload_haproxy(self) -> None:
         # To avoid dropping updates from a long poll, we wait until HAProxy
         # is up and running before attempting to generate config and reload.
-        # Use lock to serialize reloads and prevent race conditions with SO_REUSEPORT
-        async with self._reload_lock:
-            await self._haproxy_start_task
-            await self._haproxy.reload()
+        await self._haproxy_start_task
+        await self._haproxy.reload()
 
     async def _update_haproxy_backends(self) -> None:
         # Preserve the exact target groups installed by this reload.
@@ -2586,6 +2607,8 @@ class HAProxyManager(ProxyActorInterface):
         self._haproxy.set_grpc_fallback_server(grpc_fallback_server)
 
         await self._reload_haproxy()
+        if self._haproxy.stopping:
+            return
         self._applied_target_groups = target_groups
         self._applied_target_groups_version = target_groups_version
 
@@ -2619,6 +2642,8 @@ class HAProxyManager(ProxyActorInterface):
         the coalesce delay (each broadcast applies immediately) but still
         runs through the same task, so update latency is always recorded.
         """
+        if self._haproxy.stopping:
+            return
         self._update_pending = True
         if self._coalesce_armed_at is None:
             self._coalesce_armed_at = time.monotonic()
@@ -2636,12 +2661,14 @@ class HAProxyManager(ProxyActorInterface):
         while self._update_pending:
             if RAY_SERVE_HAPROXY_BROADCAST_COALESCE_S > 0:
                 await asyncio.sleep(RAY_SERVE_HAPROXY_BROADCAST_COALESCE_S)
+            if self._haproxy.stopping:
+                return
             self._update_pending = False
             armed_at = self._coalesce_armed_at
             self._coalesce_armed_at = None
             try:
                 await self._update_haproxy_backends()
-                if armed_at is not None:
+                if armed_at is not None and not self._haproxy.stopping:
                     self._haproxy_update_latency.observe(time.monotonic() - armed_at)
                 consecutive_failures = 0
             except Exception:
