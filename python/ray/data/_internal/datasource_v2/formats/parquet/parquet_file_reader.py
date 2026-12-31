@@ -48,9 +48,6 @@ from ray.data._internal.datasource_v2.common.synthesized_columns import (
     INCLUDE_PATHS_COLUMN_NAME,
     PathColumn,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
-    _column_leaves,
-)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _fragments_from_row_group_ids,
     _with_io_retry,
@@ -60,6 +57,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_estimator imp
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
+    _column_leaves,
     _get_safe_batch_size_for_nested_types,
     _needs_nested_type_fallback,
     _resolve_leaf_column_indices,
