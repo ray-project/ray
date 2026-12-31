@@ -443,10 +443,11 @@ class StagedCheckpoint:
                 bundle_config_path, os.path.join(self.staging_path, "config.json")
             )
 
-        for net_file in ("resolv.conf", "hosts"):
-            net_file_path = os.path.join(root_dir, net_file)
-            if os.path.isfile(net_file_path):
-                shutil.copy2(net_file_path, os.path.join(self.staging_path, net_file))
+        # The sandbox's writes to /etc/hosts are in its memory, which the
+        # checkpoint image holds, so the bundle's hosts file isn't saved.
+        resolv_conf = os.path.join(root_dir, "resolv.conf")
+        if os.path.isfile(resolv_conf):
+            shutil.copy2(resolv_conf, os.path.join(self.staging_path, "resolv.conf"))
 
     def write_manifest(self, manifest: Dict[str, Any]) -> None:
         """Write the bundle manifest to manifest.json inside staging."""
@@ -461,7 +462,7 @@ class StagedCheckpoint:
         and environment secrets even on shared cross-node filesystems.
         """
         paths_to_harden = [self.staging_path, self.state_dir]
-        for top_file in ("manifest.json", "config.json", "resolv.conf", "hosts"):
+        for top_file in ("manifest.json", "config.json", "resolv.conf"):
             p = os.path.join(self.staging_path, top_file)
             if os.path.isfile(p):
                 paths_to_harden.append(p)

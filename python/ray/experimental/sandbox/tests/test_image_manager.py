@@ -1193,8 +1193,9 @@ def test_create_oci_spec_makes_a_readonly_base_spec_writable(tmp_path):
 
 
 def test_oci_spec_docker_parity_hosts_and_tmp(tmp_path):
-    """/etc/hosts is a per-sandbox read-write bind (localhost must resolve),
-    and /tmp stays on the rootfs, seeded into the image at build time."""
+    """/etc/hosts is a per-sandbox writable bind (localhost must resolve)
+    whose writes stay in the sandbox, and /tmp stays on the rootfs, seeded
+    into the image at build time."""
     mgr = _StubImageManager(tmp_path)
     hosts = tmp_path / "hosts"
     hosts.write_text("127.0.0.1\tlocalhost\n")
@@ -1207,6 +1208,14 @@ def test_oci_spec_docker_parity_hosts_and_tmp(tmp_path):
     mounts = {m["destination"]: m for m in spec["mounts"]}
     assert mounts["/etc/hosts"]["source"] == str(hosts)
     assert "rw" in mounts["/etc/hosts"]["options"]
+    # A mount hint for the file: runsc keeps the sandbox's writes in an
+    # overlay in its memory instead of writing them to the file.
+    hint = {
+        key.rsplit(".", 1)[1]: value
+        for key, value in spec["annotations"].items()
+        if key.startswith("dev.gvisor.spec.mount.")
+    }
+    assert hint == {"source": str(hosts), "type": "bind", "share": "container"}
     # /tmp is plain rootfs, on the same device as the rest: no tmpfs mount.
     assert "/tmp" not in mounts
     # Nothing is seeded on the host: the image carries /tmp already.

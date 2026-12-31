@@ -31,6 +31,10 @@ _OCI_CAPABILITY_SETS = ("bounding", "effective", "permitted")
 
 _RESOLV_CONF = "/etc/resolv.conf"
 _ETC_HOSTS = "/etc/hosts"
+# gVisor mount hint for the /etc/hosts bind mount. share=container says no one
+# outside the sandbox uses the file, so runsc gives the mount an overlay in the
+# sandbox's memory and the sandbox's writes never reach the file on the node.
+_ETC_HOSTS_MOUNT_HINT = "dev.gvisor.spec.mount.ray-etc-hosts"
 
 
 # get_default_oci_spec's result per runsc binary (path, mtime): every sandbox
@@ -233,9 +237,10 @@ class BaseImageManager(ABC):
                 spec's empty network namespace.
             resolv_conf_source: Optional file to bind-mount read-only at
                 /etc/resolv.conf.
-            hosts_source: Optional file to bind-mount read-write at
-                /etc/hosts (a per-sandbox copy, like the one container
-                engines inject).
+            hosts_source: Optional file to mount at /etc/hosts (a
+                per-sandbox copy, like the one container engines inject).
+                The sandbox can write to it, but its writes stay in the
+                sandbox's memory and never change the file.
             base_spec: Optional base OCI spec dict to modify instead of generating a default.
             root_path: Host directory for ``root.path``. The rootfs itself
                 comes from the gVisor annotations (the cached EROFS image);
@@ -460,9 +465,10 @@ class ImageManager(BaseImageManager):
                 spec's empty network namespace.
             resolv_conf_source: Optional file to bind-mount read-only at
                 /etc/resolv.conf.
-            hosts_source: Optional file to bind-mount read-write at
-                /etc/hosts (a per-sandbox copy, like the one container
-                engines inject).
+            hosts_source: Optional file to mount at /etc/hosts (a
+                per-sandbox copy, like the one container engines inject).
+                The sandbox can write to it, but its writes stay in the
+                sandbox's memory and never change the file.
             base_spec: Optional base OCI spec dict to modify instead of generating a default.
             root_path: Host directory for ``root.path``. The rootfs itself
                 comes from the gVisor annotations (the cached EROFS image);
@@ -570,8 +576,11 @@ class ImageManager(BaseImageManager):
             )
             existing_dests.add(_RESOLV_CONF)
 
-        # Read-write like the file container engines inject; the source
-        # is always a per-sandbox copy, never the node's own file.
+        # Writable like the file container engines inject; the source is
+        # always a per-sandbox copy, never the node's own file. The mount
+        # hint keeps the sandbox's writes in an overlay in its memory, which
+        # its memory limit caps, so they can't grow the file on the node's
+        # disk or change its owner or mode.
         if hosts_source and _ETC_HOSTS not in existing_dests:
             mounts.append(
                 {
@@ -582,6 +591,10 @@ class ImageManager(BaseImageManager):
                 }
             )
             existing_dests.add(_ETC_HOSTS)
+            annotations = spec.setdefault("annotations", {})
+            annotations[f"{_ETC_HOSTS_MOUNT_HINT}.source"] = hosts_source
+            annotations[f"{_ETC_HOSTS_MOUNT_HINT}.type"] = "bind"
+            annotations[f"{_ETC_HOSTS_MOUNT_HINT}.share"] = "container"
 
         spec["mounts"] = mounts
 

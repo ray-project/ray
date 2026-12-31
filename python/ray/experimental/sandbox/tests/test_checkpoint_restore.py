@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -992,15 +993,14 @@ class TestCheckpointRestore(unittest.TestCase):
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f)
 
-        # A real checkpoint holds the source's config.json, resolv.conf and
-        # hosts. The bundle is generated again from the restored config, so
-        # overrides apply; only the guest-writable hosts file is kept.
+        # A real checkpoint holds the source's config.json and resolv.conf.
+        # The bundle is generated again from the restored config, so
+        # overrides apply. The sandbox's writes to /etc/hosts come back with
+        # its memory, not from a file in the checkpoint.
         with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
             json.dump({"root": {"path": "/old/path/rootfs"}, "mounts": []}, f)
         with open(os.path.join(ckpt_dir, "resolv.conf"), "w") as f:
             f.write("nameserver 8.8.8.8\n")
-        with open(os.path.join(ckpt_dir, "hosts"), "w") as f:
-            f.write("127.0.0.1\tlocalhost\n10.0.0.5\tadded-by-guest\n")
 
         def sample_transform(spec):
             return spec
@@ -1033,8 +1033,9 @@ class TestCheckpointRestore(unittest.TestCase):
         assert prep["_oci_spec_transform_fn"] is sample_transform
         assert meta["egress_allowlist"] == ["198.51.100.0/24"]
         assert meta["owner_file"] is not None
-        with open(os.path.join(meta["root_dir"], "hosts")) as f:
-            assert "added-by-guest" in f.read()
+        assert not os.path.exists(os.path.join(meta["root_dir"], "hosts"))
+        # Only this user reaches the restored sandbox's bundle.
+        assert stat.S_IMODE(os.stat(meta["root_dir"]).st_mode) == 0o700
         # Launched with the same wrapping as a created network="public" sandbox.
         (launch,) = self._launch_commands(mock_popen)
         assert "nft -f" in launch
@@ -1042,6 +1043,25 @@ class TestCheckpointRestore(unittest.TestCase):
             f" restore --pid-file {meta['root_dir']}/sandbox.pid --bundle {meta['root_dir']}"
             in launch
         )
+
+    def test_restore_refuses_a_checkpoint_from_an_earlier_version(self):
+        """Earlier versions saved the bundle's hosts file with a checkpoint
+        and mounted it from the node, which gVisor won't restore as the
+        sandbox-local mount that /etc/hosts is now."""
+        ckpt_dir = os.path.join(self.temp_dir, "ckpt_earlier")
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(
+                {"image": "busybox:latest", "config": {"image": "busybox:latest"}}, f
+            )
+        with open(os.path.join(ckpt_dir, "hosts"), "w") as f:
+            f.write("127.0.0.1\tlocalhost\n")
+        with (
+            patch.object(self.backend._image_manager, "pull_image") as mock_pull,
+            pytest.raises(SandboxError, match="earlier Ray version"),
+        ):
+            self.backend.restore_sandbox(ckpt_dir)
+        mock_pull.assert_not_called()
 
     def test_copy_fs_tree_preserves_symlinks_without_following(self):
         src_dir = os.path.join(self.temp_dir, "symlink_src")
