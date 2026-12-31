@@ -963,22 +963,23 @@ class _MapWorker:
             ctx.actor_init_max_retries if ctx.actor_init_retry_on_errors else 0
         )
         # -1 means infinite retries
-        last_exception = None
         attempt = 0
-        while max_retries < 0 or attempt <= max_retries:
+        while True:
             try:
                 self._map_transformer.init()
                 return  # Success
             except Exception as e:
-                last_exception = e
                 logger.debug(
                     f"Failed to initialize UDF on attempt {attempt + 1} "
                     f"(max_retries={'infinite' if max_retries < 0 else max_retries}): {e}",
                     exc_info=True,
                 )
                 attempt += 1
-        # All retries exhausted
-        raise last_exception
+                # Raise here rather than keep `e` past this block. Its traceback holds
+                # the failed UDF, so a half-loaded model would still be in memory during
+                # the retry.
+                if 0 <= max_retries < attempt:
+                    raise
 
     def get_location(self) -> NodeIdStr:
         return ray.get_runtime_context().get_node_id()
