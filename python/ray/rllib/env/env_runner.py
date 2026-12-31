@@ -89,9 +89,15 @@ class EnvRunner(FaultAwareApply, metaclass=abc.ABCMeta):
         # whether it's an eval worker.
         self._seed: Optional[int] = None
         if self.config.seed is not None:
+            # Vector envs seed their i-th sub-env with `seed + i`. Leave a gap between
+            # workers, so that no two training sub-envs get the same seed. Evaluation
+            # has no gap, so seeded evaluations keep running the same episodes.
+            seeds_per_worker = (
+                1 if self.config.in_evaluation else self.config.num_envs_per_env_runner
+            )
             self._seed = int(
                 self.config.seed
-                + (self.worker_index or 0)
+                + (self.worker_index or 0) * seeds_per_worker
                 # Eval workers get a +1M seed.
                 + (1e6 * self.config.in_evaluation)
             )
