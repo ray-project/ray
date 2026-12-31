@@ -2918,6 +2918,72 @@ class TestReconciler:
         assert instances["i-stopping"].status == Instance.RAY_STOPPING
         assert instances["i-vanished-stop"].status == Instance.TERMINATING
 
+    @staticmethod
+    @mock.patch("time.time_ns")
+    def test_allocation_failed_events_include_instance_type(mock_time_ns, setup):
+        instance_manager, instance_storage, subscriber, cloud_resource_monitor = setup
+        mock_time_ns.return_value = 10 * s_to_ns
+
+        TestReconciler._add_instances(
+            instance_storage,
+            [
+                create_instance(
+                    "launch-err",
+                    status=Instance.REQUESTED,
+                    instance_type="type-a",
+                    launch_request_id="l-err",
+                    status_times=[(Instance.REQUESTED, 9 * s_to_ns)],
+                ),
+                create_instance(
+                    "stuck-retry",
+                    status=Instance.REQUESTED,
+                    instance_type="type-b",
+                    launch_request_id="l-stuck",
+                    status_times=[
+                        (Instance.REQUESTED, 1 * s_to_ns),
+                        (Instance.REQUESTED, 2 * s_to_ns),
+                    ],
+                ),
+            ],
+        )
+
+        Reconciler.reconcile(
+            instance_manager=instance_manager,
+            scheduler=MockScheduler(),
+            cloud_provider=MagicMock(),
+            cloud_resource_monitor=cloud_resource_monitor,
+            ray_cluster_resource_state=ClusterResourceState(),
+            non_terminated_cloud_instances={},
+            cloud_provider_errors=[
+                LaunchNodeError(
+                    request_id="l-err",
+                    count=1,
+                    node_type="type-a",
+                    timestamp_ns=9 * s_to_ns,
+                )
+            ],
+            ray_install_errors=[],
+            autoscaling_config=MockAutoscalingConfig(
+                configs={
+                    "instance_reconcile_config": InstanceReconcileConfig(
+                        request_status_timeout_s=5,
+                        max_num_retry_request_to_allocate=1,
+                    ),
+                    "max_concurrent_launches": 0,
+                }
+            ),
+        )
+
+        failed_events = [
+            e
+            for e in subscriber.events
+            if e.new_instance_status == Instance.ALLOCATION_FAILED
+        ]
+        assert {(e.instance_id, e.instance_type) for e in failed_events} == {
+            ("launch-err", "type-a"),
+            ("stuck-retry", "type-b"),
+        }
+
 
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):

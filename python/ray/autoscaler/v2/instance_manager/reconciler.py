@@ -630,6 +630,7 @@ class Reconciler:
                 return IMInstanceUpdateEvent(
                     instance_id=im_instance.instance_id,
                     new_instance_status=IMInstance.ALLOCATION_FAILED,
+                    instance_type=im_instance.instance_type,
                     details=(
                         f"failed allocation for launch request {lid}: "
                         "sibling worker in multi-worker replica entered teardown"
@@ -640,6 +641,7 @@ class Reconciler:
                 return IMInstanceUpdateEvent(
                     instance_id=im_instance.instance_id,
                     new_instance_status=IMInstance.ALLOCATION_FAILED,
+                    instance_type=im_instance.instance_type,
                     details=(
                         f"failed surplus allocation for launch request {lid}: "
                         "claimed multi-worker replica is already full"
@@ -687,6 +689,7 @@ class Reconciler:
             return IMInstanceUpdateEvent(
                 instance_id=im_instance.instance_id,
                 new_instance_status=IMInstance.ALLOCATION_FAILED,
+                instance_type=im_instance.instance_type,
                 details=f"launch failed with {str(launch_error)}",
             )
         # No update.
@@ -1560,6 +1563,7 @@ class Reconciler:
                     im_updates[inst.instance_id] = IMInstanceUpdateEvent(
                         instance_id=inst.instance_id,
                         new_instance_status=IMInstance.ALLOCATION_FAILED,
+                        instance_type=inst.instance_type,
                         details=(
                             "failed to allocate multi-worker replica for "
                             f"launch request {lid} after "
@@ -2298,6 +2302,7 @@ class Reconciler:
                 updates[instance.instance_id] = IMInstanceUpdateEvent(
                     instance_id=instance.instance_id,
                     new_instance_status=IMInstance.ALLOCATION_FAILED,
+                    instance_type=instance.instance_type,
                     details=(
                         f"failed allocation for launch request "
                         f"{instance.launch_request_id}: sibling worker in "
@@ -2489,6 +2494,7 @@ class Reconciler:
             return IMInstanceUpdateEvent(
                 instance_id=instance.instance_id,
                 new_instance_status=IMInstance.ALLOCATION_FAILED,
+                instance_type=instance.instance_type,
                 details=(
                     "failed to allocate cloud instance after "
                     f"{num_requests} attempts > "
