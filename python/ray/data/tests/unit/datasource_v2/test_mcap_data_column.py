@@ -27,17 +27,22 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
     MCAPSelection,
     TimeRange,
 )
-from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
+from ray.data._internal.untrusted_unpickling import (
+    forbid_untrusted_unpickling,
+    guard_iterator,
+)
 from ray.data.tests.unit.datasource_v2.mcap_testing import (
     BASE_TIME,
     STEP,
     SeekLog,
+    as_read_task,
     chunks_read,
     infer_schema,
     list_manifests,
     mixed_encoding_messages,
     read_all,
     round_robin_messages,
+    scanner_for,
     summary_of,
     without_summary_records,
     write_corrupt_chunk,
@@ -739,22 +744,40 @@ def test_json_past_the_sample_with_a_clashing_type_fails_where_combined(tmp_path
         concat([tables[paths[0]], tables[paths[-1]]], promote_types=True)
 
 
+def _mixed_json_messages() -> List[Dict]:
+    """One topic whose ``seq`` is a number in one message and a string in the next."""
+    return round_robin_messages(1, topics=("/a",)) + [
+        {"topic": "/a", "data": {"seq": "one"}, "log_time": BASE_TIME + STEP}
+    ]
+
+
+def test_mixed_json_types_in_the_sampled_chunk_fail_planning(tmp_path):
+    path = os.path.join(tmp_path, "mixed.mcap")
+    # A large chunk size puts both messages in the chunk planning types.
+    write_mcap(path, _mixed_json_messages(), chunk_size=1024)
+
+    # Planning infers the schema with unpickling forbidden.
+    with pytest.raises(ValueError, match="no common Arrow type") as exc_info:
+        with forbid_untrusted_unpickling():
+            infer([path])
+
+    assert path in str(exc_info.value)
+    assert "arrow_pickled_object" not in str(exc_info.value)
+
+
 def test_mixed_json_types_in_one_task_are_refused(tmp_path):
-    """JSON values Arrow cannot type together fall back to pickled objects, which
-    the reader refuses. Read tasks run with unpickling forbidden, so mirror that.
+    """Planning types only the first chunk, which has one message; the read task
+    holds both and refuses them.
     """
     path = os.path.join(tmp_path, "mixed.mcap")
-    write_mcap(
-        path,
-        round_robin_messages(1, topics=("/a",))
-        + [{"topic": "/a", "data": {"seq": "one"}, "log_time": BASE_TIME + STEP}],
-    )
+    write_mcap(path, _mixed_json_messages())
     datasource = MCAPDatasourceV2([path])
 
-    with forbid_untrusted_unpickling(), pytest.raises(
-        ValueError, match="arrow_pickled_object"
-    ):
-        read_all(datasource, list_manifests(datasource)[0])
+    reader = scanner_for(datasource).create_reader()
+    read_task = as_read_task(list_manifests(datasource)[0])
+
+    with pytest.raises(ValueError, match="of one block have no common Arrow type"):
+        list(guard_iterator(lambda: reader.read(read_task)))
 
 
 if __name__ == "__main__":

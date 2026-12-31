@@ -20,7 +20,8 @@ that only some of the first chunk's messages have, or a number that is an int in
 one and a float in another, is planned as the blocks hold it. A field that first
 appears in a later chunk or file is not, and ``Dataset.schema()`` then differs
 from those blocks. A payload that does not decode is left out; the read task
-that owns it reports the error.
+that owns it reports the error. Values with no common Arrow type fail planning,
+since the read task that holds them would be refused.
 """
 
 import itertools
@@ -45,13 +46,13 @@ import pyarrow as pa
 from ray.data._internal.datasource_v2.formats.mcap.mcap_io import buffered, read_chunk
 from ray.data._internal.datasource_v2.formats.mcap.mcap_message_rows import (
     decode_payload,
+    json_values_array,
 )
 from ray.data._internal.datasource_v2.formats.mcap.mcap_options import MCAPSelection
 from ray.data._internal.datasource_v2.formats.mcap.mcap_summary import (
     parse_listed_summary,
     read_summaries,
 )
-from ray.data._internal.tensor_extensions.arrow import convert_to_pyarrow_array
 from ray.data.context import DataContext
 from ray.util.debug import log_once
 
@@ -252,7 +253,7 @@ class _FileInspector:
                     ((summary.channels[m.channel_id], m.data) for m in messages), path
                 )
                 if values:
-                    return _value_type(values)
+                    return _value_type(values, path)
         return None
 
     def _selected_messages(
@@ -322,7 +323,7 @@ class _FileInspector:
                 if channel is not None and self._accepts(channel, schemas):
                     sampled.append((channel, record.data))
         values = _decoded_values(sampled, path)
-        return _DataSignature(value_type=_value_type(values) if values else None)
+        return _DataSignature(value_type=_value_type(values, path) if values else None)
 
     def _accepts(self, channel: "Channel", schemas: Dict[int, "Schema"]) -> bool:
         """Whether the selection keeps ``channel``, judged with its schema record."""
@@ -397,6 +398,6 @@ def _decoded_values(
     return values
 
 
-def _value_type(values: List[Any]) -> pa.DataType:
+def _value_type(values: List[Any], path: str) -> pa.DataType:
     """The Arrow type a read task gives ``values`` (see the module docstring)."""
-    return convert_to_pyarrow_array(values, "data").type
+    return json_values_array(values, f"sampled from {path}").type
