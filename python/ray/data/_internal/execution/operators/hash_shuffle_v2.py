@@ -1,18 +1,41 @@
 from typing import Dict, Iterable, List
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
-from ray.data._internal.arrow_ops.transform_pyarrow import hash_partition
+from ray.data._internal.arrow_ops.transform_pyarrow import hash_partition, take_table
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     PartitionFn,
     ReduceFn,
 )
 
 
-def _make_hash_partition_fn(key_columns: List[str], num_partitions: int) -> PartitionFn:
-    """Return a partition function that hash-partitions by key_columns."""
+def _drop_null_key_rows(block: pa.Table, key_columns: List[str]) -> pa.Table:
+    """Drop rows with a null in any key column. NaN is a value, not a null."""
+    keep = None
+    for name in key_columns:
+        column = block.column(name)
+        if column.null_count:
+            valid = pc.is_valid(column)
+            keep = valid if keep is None else pc.and_(keep, valid)
+    if keep is None:
+        return block
+    return take_table(block, np.flatnonzero(keep.to_numpy()))
+
+
+def _make_hash_partition_fn(
+    key_columns: List[str], num_partitions: int, *, drop_null_keys: bool = False
+) -> PartitionFn:
+    """Return a partition function that hash-partitions by key_columns.
+
+    With ``drop_null_keys``, rows with a null in any key column are left out of
+    every partition.
+    """
 
     def _partition(block: pa.Table) -> Dict[int, pa.Table]:
+        if drop_null_keys:
+            block = _drop_null_key_rows(block, key_columns)
         return hash_partition(
             block, hash_cols=key_columns, num_partitions=num_partitions
         )

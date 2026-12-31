@@ -159,6 +159,20 @@ def plan_count_op(logical_op, physical_children, data_context):
 _JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER = 4
 
 
+# Null keys never match, so a side whose unmatched rows are discarded can drop
+# them before the shuffle instead of sending them all to one reducer.
+_JOIN_TYPES_KEEPING_UNMATCHED_LEFT = (
+    JoinType.LEFT_OUTER,
+    JoinType.LEFT_ANTI,
+    JoinType.FULL_OUTER,
+)
+_JOIN_TYPES_KEEPING_UNMATCHED_RIGHT = (
+    JoinType.RIGHT_OUTER,
+    JoinType.RIGHT_ANTI,
+    JoinType.FULL_OUTER,
+)
+
+
 def _join_output_partitioning(
     join_type: JoinType,
     left_keys: List[str],
@@ -209,7 +223,11 @@ def _plan_join_shuffle_v2(
         physical_children[0],
         data_context,
         num_partitions=num_partitions,
-        partition_fn=_make_hash_partition_fn(left_keys, num_partitions),
+        partition_fn=_make_hash_partition_fn(
+            left_keys,
+            num_partitions,
+            drop_null_keys=join_type not in _JOIN_TYPES_KEEPING_UNMATCHED_LEFT,
+        ),
         name=(
             f"{prefix}JoinShuffleMapLeft(keys={tuple(left_keys)}, "
             f"parts={num_partitions})"
@@ -219,7 +237,11 @@ def _plan_join_shuffle_v2(
         physical_children[1],
         data_context,
         num_partitions=num_partitions,
-        partition_fn=_make_hash_partition_fn(right_keys, num_partitions),
+        partition_fn=_make_hash_partition_fn(
+            right_keys,
+            num_partitions,
+            drop_null_keys=join_type not in _JOIN_TYPES_KEEPING_UNMATCHED_RIGHT,
+        ),
         name=(
             f"{prefix}JoinShuffleMapRight(keys={tuple(right_keys)}, "
             f"parts={num_partitions})"
