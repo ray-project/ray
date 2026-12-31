@@ -1,4 +1,6 @@
 import hashlib
+import os
+import stat
 import sys
 from getpass import getuser
 from unittest.mock import patch
@@ -10,6 +12,7 @@ from ray.autoscaler._private.command_runner import (
     _OUTPUT_START_MARKER,
     DockerCommandRunner,
     SSHCommandRunner,
+    SSHOptions,
     _strip_output_markers,
     _with_environment_variables,
 )
@@ -128,6 +131,116 @@ def test_ssh_command_runner():
     process_runner.assert_has_call("1.2.3.4", exact=expected)
 
 
+def _ssh_runner_with_control_path(control_path):
+    process_runner = MockProcessRunner()
+    provider = MockProvider()
+    provider.create_node({}, {}, 1)
+    cmd_runner = SSHCommandRunner(
+        log_prefix="prefix",
+        node_id="0",
+        provider=provider,
+        auth_config=auth_config,
+        cluster_name="cluster",
+        process_runner=process_runner,
+        use_internal_ip=False,
+    )
+    cmd_runner.ssh_control_path = control_path
+    cmd_runner.ssh_options = SSHOptions(cmd_runner.ssh_private_key, control_path)
+    return cmd_runner, process_runner
+
+
+def _layout_fresh(user_dir, control_dir):
+    pass
+
+
+def _layout_user_dir_umask_default(user_dir, control_dir):
+    os.mkdir(user_dir)
+    os.chmod(user_dir, 0o775)
+
+
+def _layout_user_dir_world_writable(user_dir, control_dir):
+    os.mkdir(user_dir)
+    os.chmod(user_dir, 0o777)
+
+
+def _layout_control_dir_world_writable(user_dir, control_dir):
+    os.mkdir(user_dir, 0o700)
+    os.mkdir(control_dir)
+    os.chmod(control_dir, 0o777)
+
+
+def _layout_user_dir_symlink(user_dir, control_dir):
+    target = user_dir + "_target"
+    os.mkdir(target, 0o700)
+    os.symlink(target, user_dir)
+
+
+def _layout_control_dir_symlink(user_dir, control_dir):
+    os.mkdir(user_dir, 0o700)
+    target = user_dir + "_target"
+    os.mkdir(target, 0o700)
+    os.symlink(target, control_dir)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        _layout_fresh,
+        _layout_user_dir_umask_default,
+        _layout_user_dir_world_writable,
+    ],
+)
+def test_ssh_control_path_shared_when_private(tmp_path, layout):
+    user_dir = str(tmp_path / "ray_ssh_user")
+    control_dir = os.path.join(user_dir, "cluster")
+    layout(user_dir, control_dir)
+    cmd_runner, process_runner = _ssh_runner_with_control_path(control_dir)
+
+    cmd_runner.run("true")
+
+    command = process_runner.calls[0]
+    assert "ControlMaster=auto" in command
+    assert f"ControlPath={control_dir}/%C" in command
+    assert "ControlPersist=10s" in command
+    for path in (user_dir, control_dir):
+        st = os.lstat(path)
+        assert stat.S_ISDIR(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o700
+
+
+@pytest.mark.parametrize(
+    "layout,foreign_owner",
+    [
+        (_layout_control_dir_world_writable, False),
+        (_layout_user_dir_symlink, False),
+        (_layout_control_dir_symlink, False),
+        (_layout_fresh, True),
+    ],
+)
+def test_ssh_control_path_not_shared_when_unsafe(
+    tmp_path, monkeypatch, layout, foreign_owner
+):
+    user_dir = str(tmp_path / "ray_ssh_user")
+    control_dir = os.path.join(user_dir, "cluster")
+    layout(user_dir, control_dir)
+    cmd_runner, process_runner = _ssh_runner_with_control_path(control_dir)
+    if foreign_owner:
+        uid = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+
+    cmd_runner.run("true")
+    cmd_runner.run_rsync_up("/local", "/remote")
+
+    ssh_command = " ".join(process_runner.calls[0])
+    rsync_rsh = process_runner.calls[1][process_runner.calls[1].index("--rsh") + 1]
+    for command in (ssh_command, rsync_rsh):
+        assert "ControlMaster=no" in command
+        assert "ControlPath=none" in command
+        assert "ControlPersist" not in command
+        assert control_dir not in command
+    assert cmd_runner.ssh_control_path is None
+
+
 def test_ssh_command_runner_uses_node_id_as_proxy_target():
     process_runner = MockProcessRunner()
     provider = MockProvider()
@@ -158,16 +271,12 @@ def test_ssh_command_runner_uses_node_id_as_proxy_target():
         use_internal_ip=False,
     )
 
-    with patch(
-        "ray.autoscaler._private.command_runner.os.makedirs"
-    ) as make_control_path:
+    with patch.object(
+        SSHCommandRunner, "_ensure_ssh_control_path"
+    ) as ensure_control_path:
         cmd_runner.run("true")
 
-    make_control_path.assert_called_once_with(
-        cmd_runner.ssh_control_path,
-        mode=0o700,
-        exist_ok=True,
-    )
+    ensure_control_path.assert_called_once_with()
 
     command = process_runner.calls[0]
 

@@ -1,8 +1,81 @@
+import os
+import stat
 import sys
 
 import pytest
 
-from ray.autoscaler._private.util import prepare_config, with_envs, with_head_node_ip
+from ray.autoscaler._private.util import (
+    ensure_private_dir,
+    prepare_config,
+    with_envs,
+    with_head_node_ip,
+)
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="ensure_private_dir is POSIX only."
+)
+
+
+@posix_only
+def test_ensure_private_dir_creates_0700_dir(tmp_path):
+    path = str(tmp_path / "private")
+
+    assert ensure_private_dir(path)
+
+    st = os.lstat(path)
+    assert stat.S_ISDIR(st.st_mode)
+    assert stat.S_IMODE(st.st_mode) == 0o700
+    assert ensure_private_dir(path)
+
+
+def _make_dir_with_mode(path, mode):
+    os.mkdir(path)
+    os.chmod(path, mode)
+
+
+def _make_symlink_to_private_dir(path, mode):
+    os.mkdir(path + "_target", mode)
+    os.symlink(path + "_target", path)
+
+
+def _make_file(path, mode):
+    with open(path, "w"):
+        pass
+    os.chmod(path, mode)
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "make_path,mode",
+    [
+        (_make_dir_with_mode, 0o777),
+        (_make_dir_with_mode, 0o750),
+        (_make_dir_with_mode, 0o701),
+        (_make_symlink_to_private_dir, 0o700),
+        (_make_file, 0o600),
+    ],
+)
+def test_ensure_private_dir_rejects_unsafe_path(tmp_path, make_path, mode):
+    path = str(tmp_path / "private")
+    make_path(path, mode)
+
+    assert not ensure_private_dir(path)
+
+
+@posix_only
+def test_ensure_private_dir_rejects_other_owner(tmp_path, monkeypatch):
+    path = str(tmp_path / "private")
+    os.mkdir(path, 0o700)
+    uid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+
+    assert not ensure_private_dir(path)
+
+
+@posix_only
+def test_ensure_private_dir_raises_when_parent_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        ensure_private_dir(str(tmp_path / "missing" / "private"))
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import threading
 from dataclasses import dataclass
@@ -87,6 +88,38 @@ def base32hex(data: bytes) -> str:
     GCP label value constraints (<= 63 chars, lowercase, no padding).
     """
     return base64.b32hexencode(data).decode("ascii").lower().rstrip("=")
+
+
+def ensure_private_dir(path: str) -> bool:
+    """Create a directory that only the current user can use, or check one.
+
+    Creates the last component of ``path`` with mode 0700 if it doesn't
+    exist; its parent must exist. Then checks that ``path`` is a real
+    directory (not a symlink), owned by the current user, with no group or
+    other permission bits. A directory that fails the check may hold files
+    another user planted, so callers must not use it.
+
+    POSIX only.
+
+    Args:
+        path: The directory to create or check.
+
+    Returns:
+        True if ``path`` passes the check, False otherwise.
+
+    Raises:
+        OSError: If ``path`` can't be created or inspected.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.geteuid()
+        and stat.S_IMODE(st.st_mode) & 0o077 == 0
+    )
 
 
 def is_placement_group_resource(resource_name: str) -> bool:
