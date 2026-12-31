@@ -635,6 +635,7 @@ ray_cc_binary(
         "//src/ray/util:raii",
         "//src/ray/util:stream_redirection",
         "//src/ray/util:stream_redirection_options",
+        "//src/ray/util:windows_utf8",
         "@com_github_gflags_gflags//:gflags",
     ],
 )

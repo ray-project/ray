@@ -62,6 +62,7 @@
 #include "ray/util/stream_redirection.h"
 #include "ray/util/stream_redirection_options.h"
 #include "ray/util/subreaper.h"
+#include "ray/util/windows_utf8.h"
 #include "scheduling/cluster_lease_manager.h"
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -187,6 +188,10 @@ absl::flat_hash_map<std::string, std::string> parse_node_labels(
 }
 
 int main(int argc, char *argv[]) {
+  // On Windows, argv arrives in the ANSI code page, which corrupts non-ASCII paths
+  // such as the Python executable in the worker and agent commands. Use UTF-8 instead.
+  ray::Utf8CommandLineArgs utf8_args;
+  utf8_args.ReplaceArgv(&argc, &argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
 
   if (!FLAGS_stdout_filepath.empty()) {
