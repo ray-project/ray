@@ -26,6 +26,8 @@ default_logger = logging.getLogger(__name__)
 # computed, so any path containing one is not a real path on the driver
 # and must not be opened during hash computation.
 _ENV_VAR_PATTERN = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*")
+_CONSTRAINT_PATTERN = re.compile(r"^(?:-c\s*|--constraint(?:\s+|=))(.+)$")
+_REQUIREMENT_PATTERN = re.compile(r"^(?:-r\s*|--requirement(?:\s+|=))(.+)$")
 
 
 def _parse_requirements_file(file_path: str) -> List[str]:
@@ -40,8 +42,53 @@ def _parse_requirements_file(file_path: str) -> List[str]:
     return packages
 
 
+def _constraint_paths_from_options(options: List[str]) -> List[str]:
+    """Extract constraint paths from pip's argument list, including split flags."""
+    paths = []
+    args = iter(options)
+    for arg in args:
+        if arg in ("-c", "--constraint"):
+            paths.append(next(args, ""))
+        elif match := _CONSTRAINT_PATTERN.match(arg):
+            paths.append(match[1])
+    return paths
+
+
+def _get_constraint_contents(paths: List[str]) -> List[List[str]]:
+    """Read local constraints and their includes without fetching remote files."""
+    contents = []
+    seen = set()
+    # Push in reverse so pop() visits files in declaration order.
+    pending = list(reversed(paths))
+    while pending:
+        path = pending.pop()
+        if not path or _ENV_VAR_PATTERN.search(path) or "://" in path:
+            continue
+        try:
+            path = os.path.abspath(path)
+        except (OSError, ValueError):
+            continue
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            lines = _parse_requirements_file(path)
+        except (OSError, UnicodeError):
+            # The file may only be readable by pip on the worker.
+            continue
+        contents.append(lines)
+        for line in reversed(lines):
+            match = _CONSTRAINT_PATTERN.match(line) or _REQUIREMENT_PATTERN.match(line)
+            if match:
+                pending.append(os.path.join(os.path.dirname(path), match[1]))
+    return contents
+
+
 def _get_pip_hash(pip_dict: Dict) -> str:
     pip_dict_copy = pip_dict.copy()
+    constraint_paths = _constraint_paths_from_options(
+        pip_dict.get("pip_install_options", [])
+    )
     # Using a list as a stack for iterative processing to handle nested requirements.
     # Each item is a tuple (package_spec, parent_dir), where parent_dir is the directory
     # of the file that contained this package spec (None for top-level packages)
@@ -63,6 +110,8 @@ def _get_pip_hash(pip_dict: Dict) -> str:
             if file_path.startswith("="):
                 file_path = file_path[1:].lstrip()
         else:
+            if match := _CONSTRAINT_PATTERN.match(pkg):
+                constraint_paths.append(os.path.join(parent_dir or "", match[1]))
             expanded_packages.append(pkg)
             continue
 
@@ -99,6 +148,12 @@ def _get_pip_hash(pip_dict: Dict) -> str:
                 [(p, file_dir) for p in reversed(packages_from_file)]
             )
     pip_dict_copy["packages"] = expanded_packages
+    # Constraints limit versions without requesting installation. Keep their
+    # contents separate from requirements and preserve existing keys without them.
+    constraints = _get_constraint_contents(constraint_paths)
+    if constraints:
+        pip_dict_copy["constraints"] = constraints
+
     serialized_pip_spec = json.dumps(pip_dict_copy, sort_keys=True)
     hash_val = hashlib.sha1(serialized_pip_spec.encode("utf-8")).hexdigest()
     return hash_val
