@@ -826,8 +826,16 @@ class TestDeploymentBroadcastResponseTimeout:
         router_loop_in_thread.call_soon_threadsafe(release.set)
         assert sorted(await response.results_async(timeout_s=10)) == ["r1", "r2"]
 
-    def test_results_after_results_async_timeout(self, router_loop_in_thread):
-        """A timed out `results_async()` leaves the broadcast for `results()`."""
+    @pytest.mark.parametrize("timeout_s", [0, 0.01])
+    @pytest.mark.parametrize("router_on_caller_loop", [False, True])
+    def test_results_after_results_async_timeout(
+        self, router_loop_in_thread, router_on_caller_loop: bool, timeout_s: float
+    ):
+        """A timed out `results_async()` leaves the broadcast for `results()`.
+
+        With `router_on_caller_loop`, `results_async()` runs on the router's
+        loop (`CurrentLoopRouter`), otherwise on a loop of its own.
+        """
         from ray.serve.handle import DeploymentBroadcastResponse
 
         release = asyncio.run_coroutine_threadsafe(
@@ -839,12 +847,27 @@ class TestDeploymentBroadcastResponseTimeout:
 
         async def time_out():
             with pytest.raises(TimeoutError):
-                await response.results_async(timeout_s=0.01)
+                await response.results_async(timeout_s=timeout_s)
 
-        asyncio.run(time_out())
+        if router_on_caller_loop:
+            asyncio.run_coroutine_threadsafe(time_out(), router_loop_in_thread).result()
+        else:
+            asyncio.run(time_out())
 
         router_loop_in_thread.call_soon_threadsafe(release.set)
         assert sorted(response.results(timeout_s=10)) == ["r1", "r2"]
+
+    def test_results_after_zero_timeout_local_testing(self):
+        """`results_async(timeout_s=0)` times out before the broadcast starts."""
+        from ray.serve.handle import DeploymentBroadcastResponse
+
+        async def broadcast() -> List[ReplicaResult]:
+            return [FakeBroadcastReplicaResult("r1")]
+
+        response = DeploymentBroadcastResponse(broadcast(), loop=None)
+        with pytest.raises(TimeoutError):
+            asyncio.run(response.results_async(timeout_s=0))
+        assert response.results(timeout_s=10) == ["r1"]
 
     async def test_cancelling_caller_cancels_broadcast(self):
         from ray.serve.handle import DeploymentBroadcastResponse

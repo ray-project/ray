@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import inspect
 import logging
 import time
 import warnings
@@ -856,8 +857,8 @@ class DeploymentBroadcastResponse:
         # Cached future so the single-use coroutine is only scheduled once.
         # A retry after timeout reuses this future instead of re-scheduling.
         self._scheduled_future: Optional[concurrent.futures.Future] = None
-        # Task running the coroutine on the caller's loop, for when there's no
-        # separate router loop to schedule it on. Cached for the same reason.
+        # Task running the coroutine on the caller's loop in local testing mode,
+        # where there's no router loop to schedule it on.
         self._scheduled_task: Optional[asyncio.Future] = None
 
     def _ensure_scheduled(self) -> concurrent.futures.Future:
@@ -874,14 +875,27 @@ class DeploymentBroadcastResponse:
 
         Must be called from a running event loop.
         """
-        if self._loop is not None and asyncio.get_running_loop() is not self._loop:
-            # The router runs its event loop on another thread.
+        if self._loop is not None:
+            # Schedule on the router's loop even when it's this loop, so that
+            # `results()` waits on the same future.
             return asyncio.wrap_future(self._ensure_scheduled())
-        # The router runs on the caller's loop, or there is no router loop
-        # (local testing mode): run the coroutine as a task on this loop.
-        if self._scheduled_task is None:
-            self._scheduled_task = asyncio.ensure_future(self._coro)
-        return self._scheduled_task
+        # Local testing mode: run the coroutine as a task on this loop.
+        task = self._scheduled_task
+        if (
+            task is not None
+            and task.cancelled()
+            and inspect.getcoroutinestate(self._coro) == inspect.CORO_CREATED
+        ):
+            # Cancelled before it ran, e.g. because its loop shut down.
+            task = None
+        if task is None:
+            task = self._scheduled_task = asyncio.ensure_future(self._await_coro())
+        return task
+
+    async def _await_coro(self) -> List[ReplicaResult]:
+        # Cancelling a task before it runs closes its coroutine. Wrapping
+        # `self._coro` leaves it unstarted, so it can still be run later.
+        return await self._coro
 
     def _fetch_replica_results_sync(
         self, timeout_s: Optional[float] = None
@@ -895,15 +909,23 @@ class DeploymentBroadcastResponse:
                     cached_future: concurrent.futures.Future = (
                         concurrent.futures.Future()
                     )
-                    tmp_loop = asyncio.new_event_loop()
-                    try:
-                        cached_future.set_result(
-                            tmp_loop.run_until_complete(self._coro)
-                        )
-                    except Exception as e:
-                        cached_future.set_exception(e)
-                    finally:
-                        tmp_loop.close()
+                    task = self._scheduled_task
+                    if task is not None and task.done() and not task.cancelled():
+                        # `results_async()` already ran the broadcast.
+                        if task.exception() is not None:
+                            cached_future.set_exception(task.exception())
+                        else:
+                            cached_future.set_result(task.result())
+                    else:
+                        tmp_loop = asyncio.new_event_loop()
+                        try:
+                            cached_future.set_result(
+                                tmp_loop.run_until_complete(self._coro)
+                            )
+                        except Exception as e:
+                            cached_future.set_exception(e)
+                        finally:
+                            tmp_loop.close()
                     self._scheduled_future = cached_future
                 self._replica_results = self._scheduled_future.result(timeout=timeout_s)
             else:
