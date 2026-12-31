@@ -482,10 +482,10 @@ class OperatorSizer:
            where it still fits, so held ops do not trade nodes every tick.
         4. Each tops up what it still lacks on the least contended nodes
            (``ClusterStateSnapshot.contention_by_node``), spread over the
-           nodes that are equally contended. Ops that start earlier keep off
-           this room, so if it filled a few nodes, those nodes would be the
-           emptiest when the op starts, and most of its actors would land on
-           them.
+           nodes that are equally contended, in proportion to their room. Ops
+           that start earlier keep off this room, so if it filled a few nodes,
+           those nodes would be the emptiest when the op starts, and most of its
+           actors would land on them.
 
         Steps 2-4 go scarcest op first (``ClusterStateSnapshot.ordered_ops``),
         so an op with few nodes to choose from claims them before an op that
