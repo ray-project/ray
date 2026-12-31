@@ -458,10 +458,13 @@ class LogMonitor:
                     else:
                         lines_to_publish.append(next_line)
                 except Exception:
+                    try:
+                        position = file_info.file_handle.tell()
+                    except Exception:
+                        position = "unknown"
                     logger.error(
                         f"Error: Reading file: {file_info.filename}, "
-                        f"position: {file_info.file_info.file_handle.tell()} "
-                        "failed."
+                        f"position: {position} failed."
                     )
                     raise
 
