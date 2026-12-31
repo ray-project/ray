@@ -269,16 +269,18 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
         date. It compares the same, and only a literal of the column's type
         lets PyArrow skip Parquet row groups by their statistics.
 
-        An integer compared with a decimal column becomes a ``Decimal``.
-        PyArrow can't bind an int64 literal to a decimal column (it raises
-        "Precision is not great enough"), while Ray's row filter compares them.
+        An integer compared with a decimal column or expression becomes a
+        ``Decimal``. PyArrow can't bind an int64 literal to a decimal operand
+        (it raises "Precision is not great enough"), while Ray's row filter
+        compares them.
         """
         side, other = side._unalias(), other._unalias()
-        if isinstance(side, LiteralExpr) and isinstance(other, ColumnExpr):
+        if isinstance(side, LiteralExpr):
             value = side.value
             other_type = other.get_type(self._schema)
             if (
-                isinstance(value, datetime.datetime)
+                isinstance(other, ColumnExpr)
+                and isinstance(value, datetime.datetime)
                 and value.tzinfo is None
                 and value == datetime.datetime.combine(value.date(), datetime.time())
                 and other_type is not None
@@ -551,10 +553,10 @@ class Expr(ABC):
                 arithmetic computes the same values as Ray Data does on a
                 block, and a date column compared with a midnight
                 ``datetime`` gets a date literal, which Parquet statistics can
-                skip row groups by. An int compared with a decimal column
-                becomes a ``Decimal``, and float64 ``is_in`` values against a
-                float32 column become float32, so both compare as Ray Data
-                does on a block. Without it, PyArrow's own rules apply:
+                skip row groups by. An int compared with a decimal column or
+                expression becomes a ``Decimal``, and float64 ``is_in`` values
+                against a float32 column become float32, so both compare as Ray
+                Data does on a block. Without it, PyArrow's own rules apply:
                 integer ``/`` truncates and a number takes the column's width.
 
         Returns:

@@ -2700,20 +2700,23 @@ def test_read_parquet_with_filter_selectivity(
     assert ds.schema().base_schema == table.schema
 
 
-@pytest.mark.parametrize("case", ["decimal_ge_int", "float32_is_in"])
+@pytest.mark.parametrize(
+    "case", ["decimal_ge_int", "decimal_add_gt_int", "float32_is_in"]
+)
 def test_read_parquet_filter_literal_of_another_type(
     ray_start_regular_shared, tmp_path, case
 ):
     """A pushed filter keeps the rows Ray's own filter keeps.
 
-    PyArrow can't bind an int to a decimal column. For ``is_in([0.1])`` on a
-    float32 column, its statistics check skips the row group whose minimum
-    is 0.1.
+    PyArrow can't bind an int to a decimal column or decimal arithmetic
+    result. For ``is_in([0.1])`` on a float32 column, its statistics check
+    skips the row group whose minimum is 0.1.
     """
     from ray.data.expressions import col
 
     predicate = {
         "decimal_ge_int": col("price") >= 1,
+        "decimal_add_gt_int": col("price") + 1 > 2,
         "float32_is_in": col("f32").is_in([0.1]),
     }[case]
     table = pa.table(
