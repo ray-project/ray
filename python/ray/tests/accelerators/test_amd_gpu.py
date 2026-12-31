@@ -1,5 +1,6 @@
 import os
 import sys
+import types
 from unittest.mock import patch
 
 import pytest
@@ -35,6 +36,25 @@ def test_visible_amd_gpu_type_bad_device_id():
         return_value=["0x640f", "0x640f", "0x640f", "0x640f"],
     ):
         assert AMDGPUAcceleratorManager.get_current_node_accelerator_type() is None
+
+
+def test_get_amd_device_ids_shuts_down_smi(monkeypatch):
+    calls = []
+    fake_pyamdsmi = types.ModuleType("ray._private.thirdparty.pyamdsmi")
+    fake_pyamdsmi.smi_initialize = lambda: calls.append("initialize")
+    fake_pyamdsmi.smi_get_device_count = lambda: 1
+    fake_pyamdsmi.smi_get_device_id = lambda i: 0x74A1
+    fake_pyamdsmi.smi_shutdown = lambda: calls.append("shutdown")
+
+    import ray._private.thirdparty as thirdparty
+
+    monkeypatch.setitem(
+        sys.modules, "ray._private.thirdparty.pyamdsmi", fake_pyamdsmi
+    )
+    monkeypatch.setattr(thirdparty, "pyamdsmi", fake_pyamdsmi, raising=False)
+
+    assert AMDGPUAcceleratorManager._get_amd_device_ids() == ["0x74a1"]
+    assert calls == ["initialize", "shutdown"]
 
 
 def test_get_current_process_visible_accelerator_ids(monkeypatch):
