@@ -1,0 +1,80 @@
+---
+myst:
+  html_meta:
+    description: "Run SQL SELECT queries over Ray Data Datasets with ray.data.sql, and see which SQL it supports and where its results differ from DuckDB's."
+---
+
+(querying-data-with-sql)=
+
+# Querying data with SQL
+
+{func}`ray.data.sql` runs a SQL `SELECT` statement over Datasets and returns the result as a Dataset. It translates the query into Dataset operations such as {meth}`~ray.data.Dataset.filter`, {meth}`~ray.data.Dataset.with_columns`, {meth}`~ray.data.Dataset.sort` and {meth}`~ray.data.Dataset.limit`, so the query runs lazily and streams like any other Ray Data pipeline. Ray Data's optimizer treats these operations the same way it treats the ones you write by hand, so it can push a filter or a column selection into the read.
+
+:::{note}
+`ray.data.sql` is experimental, and supports a subset of SQL. It needs the `sqlglot` package, which parses the query: `pip install sqlglot`.
+:::
+
+## Run a query
+
+Pass the query and a mapping from each table name in the query to the Dataset it reads:
+
+```{testcode}
+import ray
+
+users = ray.data.from_items(
+    [
+        {"name": "Alice", "age": 31, "city": "Paris"},
+        {"name": "Bob", "age": 25, "city": "Oslo"},
+        {"name": "Carol", "age": 47, "city": "Paris"},
+    ]
+)
+
+ds = ray.data.sql(
+    "SELECT name, age FROM users WHERE city = 'Paris' ORDER BY age DESC LIMIT 1",
+    {"users": users},
+)
+print(ds.take_all())
+```
+
+```{testoutput}
+[{'name': 'Carol', 'age': 47}]
+```
+
+`ray.data.sql` parses the query as DuckDB SQL. It checks table and column names when you call it, if Ray Data knows the input's schema without running it. Otherwise, a misspelled column fails when the query runs.
+
+To place `*` next to other columns, as in `SELECT *, age + 1 AS next_age`, `ray.data.sql` needs the table's column names when you call it. If Ray Data doesn't know them without running the table, `ray.data.sql` runs it until its first row to find them.
+
+## Supported SQL
+
+A query reads one table and can use the following clauses:
+
+- `SELECT` with columns, `*`, `<table>.*`, expressions, and `AS` aliases. A computed column without an alias takes the expression's SQL text as its name, such as `UPPER(name)`.
+- `FROM` with one table, optionally aliased as in `FROM users AS u`.
+- `WHERE`.
+- `ORDER BY` with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`. A key can be an output column name, a position in the `SELECT` list, or an expression over the table's columns.
+- `LIMIT` with an integer.
+
+Expressions can use the following operators and functions:
+
+| Kind | Supported |
+|---|---|
+| Arithmetic | `+`, `-`, `*`, `/`, `//`, `%`, `^`, unary `-` |
+| Comparison | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` with a list of literals, `IS [NOT] NULL` |
+| Logic | `AND`, `OR`, `NOT` |
+| Strings | `\|\|`, `LIKE`, `ILIKE`, `UPPER`, `LOWER`, `LENGTH`, `TRIM`, `LTRIM`, `RTRIM`, `SUBSTRING`, `REPLACE` |
+| Math | `ABS`, `CEIL`, `FLOOR`, `POWER`, `LN`, `EXP` |
+| Dates and times | `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `EXTRACT` of those parts |
+| Types | `CAST` to `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `VARCHAR`, `DATE` or `TIMESTAMP`, and `DATE '...'` or `TIMESTAMP '...'` literals |
+
+Anything else, such as `GROUP BY`, joins, subqueries, `WITH`, `UNION`, `DISTINCT`, `OFFSET`, window functions, `CASE`, `COALESCE`, and a function applied only to constants, such as `UPPER('x')`, raises `NotImplementedError` that names the unsupported part of the query.
+
+## Differences from DuckDB
+
+`ray.data.sql` follows DuckDB's semantics where Ray Data's operations allow it, including SQL's handling of nulls: a comparison with a null is null, `WHERE` drops rows where the condition is null, and `NOT IN` is null for a null input. Results differ from DuckDB's in these cases:
+
+- Table and column names are case-sensitive, quoted or not.
+- `//` and `%` round toward negative infinity, as in Python. DuckDB rounds toward zero, so `-7 // 2` is `-4` here and `-3` in DuckDB.
+- Dividing an integer by zero raises an error instead of returning null.
+- `CAST` of a float with a fractional part to an integer type raises an error instead of rounding.
+- A number with a decimal point, such as `1.5`, is a 64-bit float rather than a `DECIMAL`.
+- `WHERE` and expressions in `ORDER BY` can't refer to an alias from the `SELECT` list. A bare alias as an `ORDER BY` key works.
