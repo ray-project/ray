@@ -629,8 +629,7 @@ def softmax(
         The softmax over x.
     """
     epsilon = epsilon or SMALL_NUMBER
-    # x_exp = np.maximum(np.exp(x), SMALL_NUMBER)
-    x_exp = np.exp(x)
-    # return x_exp /
-    #   np.maximum(np.sum(x_exp, axis, keepdims=True), SMALL_NUMBER)
+    # Subtract the max before exponentiating so that `np.exp` can't overflow (or
+    # underflow to all zeros).
+    x_exp = np.exp(x - np.max(x, axis, keepdims=True))
     return np.maximum(x_exp / np.sum(x_exp, axis, keepdims=True), epsilon)
