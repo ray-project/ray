@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import sys
+from dataclasses import asdict
 from typing import Dict, List, Optional, Union
 
 import pytest
@@ -34,6 +35,7 @@ from ray.serve.schema import (
     ServeApplicationSchema,
     ServeDeploySchema,
     ServeInstanceDetails,
+    ServeStatus,
     TracingConfig,
     _deployment_info_to_schema,
 )
@@ -1773,6 +1775,14 @@ class TestTracingConfig:
         assert controller_config.enabled is True
         assert controller_config.exporter_import_path == "my.mod:exp"
         assert controller_config.sampling_ratio == 0.5
+
+
+class TestServeStatus:
+    def test_default_target_capacity_is_none(self):
+        status = ServeStatus()
+        assert status.target_capacity is None
+        serialized = json.loads(json.dumps(asdict(status)))
+        assert serialized["target_capacity"] is None
 
 
 if __name__ == "__main__":
