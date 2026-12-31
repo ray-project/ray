@@ -137,7 +137,7 @@ def test_random_shuffle_v2_reads_local_and_remote_files(
 # ``concurrency`` keeps the map from being fused into the shuffle.
 @pytest.mark.parametrize("concurrency", [None, 2])
 def test_seeded_random_shuffle_does_not_order_later_operators(
-    ray_start_regular_shared_2_cpus, disk_shuffle_v2, concurrency
+    ray_start_10_cpus, disk_shuffle_v2, concurrency
 ):
     """A later operator's output doesn't wait for that operator's first task."""
     shuffled = ray.data.range(20, override_num_blocks=2).random_shuffle(seed=0)
@@ -163,7 +163,7 @@ def test_seeded_random_shuffle_does_not_order_later_operators(
 
 @pytest.mark.parametrize("concurrency", [None, 2])
 def test_zip_orders_operators_after_seeded_random_shuffle(
-    ray_start_regular_shared_2_cpus, disk_shuffle_v2, concurrency
+    ray_start_10_cpus, disk_shuffle_v2, concurrency
 ):
     ds = ray.data.range(20, override_num_blocks=2)
     shuffled = ds.random_shuffle(seed=0)
