@@ -102,14 +102,6 @@ def _validate_deprecated_map_args(
     return is_multi_agent, schema, input_compress_columns
 
 
-def _get_terminated_column(batch: Dict[str, Any], schema: Dict) -> Optional[str]:
-    """Returns the column with the `terminated` flags (or old `gym` done flags)."""
-    for key in (Columns.TERMINATEDS, "dones", "done"):
-        if schema.get(key) in batch:
-            return schema[key]
-    return None
-
-
 @PublicAPI(stability="alpha")
 class OfflinePreLearner:
     """Maps raw ingested data to episodes and runs the Learner pipeline.
@@ -348,7 +340,15 @@ class OfflinePreLearner:
             kwargs, self.config
         )
 
-        terminated_column = _get_terminated_column(batch, schema)
+        # Old `gym` data has one `done` flag instead of `terminated` and `truncated`.
+        terminated_column = next(
+            (
+                schema[key]
+                for key in (Columns.TERMINATEDS, "dones", "done")
+                if schema.get(key) in batch
+            ),
+            None,
+        )
         if terminated_column is None:
             raise ValueError(
                 "The offline data has no column that tells whether an episode "
@@ -456,7 +456,6 @@ class OfflinePreLearner:
 
         # Set `input_compress_columns` to an empty `list` if `None`.
         input_compress_columns = input_compress_columns or []
-        terminated_column = _get_terminated_column(batch, schema)
 
         # TODO (simon): Check, if needed. It could possibly happen that a batch contains
         #   data from different episodes. Merging and resplitting the batch would then
@@ -532,10 +531,9 @@ class OfflinePreLearner:
                 ):
                     terminated = batch[schema[Columns.TERMINATEDS]][i][-1]
                     truncated = False
-                elif terminated_column is not None:
-                    terminated = batch[terminated_column][i][-1]
-                    # The batch ends before the episode does.
-                    truncated = not terminated
+                elif "done" in batch:
+                    terminated = batch["done"][i][-1]
+                    truncated = False
                 # Otherwise, if no `terminated`, nor `truncated` nor `done`
                 # is given, we consider the episode as terminated.
                 else:

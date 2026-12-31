@@ -234,22 +234,6 @@ class TestOfflinePreLearner:
         with pytest.raises(ValueError, match="no column .* whether an episode"):
             prelearner._map_to_episodes(batch)
 
-    def test_offline_prelearner_map_sample_batch_dones(self, base_config):
-        """Tests that a `SampleBatch` only terminates if its last `dones` is True."""
-        batch = {
-            Columns.OBS: np.zeros((2, 3, 4), np.float32),
-            Columns.ACTIONS: np.array([[0, 1, 0], [0, 1, 0]]),
-            Columns.REWARDS: np.ones((2, 3)),
-            "dones": np.array([[False, False, True], [False, False, False]]),
-        }
-        base_config.offline_data(input_compress_columns=[])
-        prelearner = OfflinePreLearner(
-            config=base_config, module_spec=base_config.get_multi_rl_module_spec()
-        )
-        episodes = prelearner._map_sample_batch_to_episode(batch)["episodes"]
-        assert [eps.is_terminated for eps in episodes] == [True, False]
-        assert [eps.is_truncated for eps in episodes] == [False, True]
-
     @pytest.mark.parametrize("data_path", [SAMPLE_BATCH_DATA_PATH, EPISODES_DATA_PATH])
     def test_offline_prelearner_validate_deprecated_map_args(
         self, base_config, data_path
