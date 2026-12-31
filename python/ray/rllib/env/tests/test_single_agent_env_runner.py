@@ -4,6 +4,7 @@ from unittest.mock import patch
 import gymnasium as gym
 from gymnasium.envs.classic_control.cartpole import CartPoleVectorEnv
 from gymnasium.envs.mujoco.swimmer_v4 import SwimmerEnv
+from gymnasium.vector import AutoresetMode
 
 import ray
 from ray import tune
@@ -455,6 +456,26 @@ class TestSingleAgentEnvRunner(unittest.TestCase):
         )
         env_runner = SingleAgentEnvRunner(config=config)
         assert env_runner.env.env._sutton_barto_reward is True
+
+    @patch(target="ray.rllib.env.single_agent_env_runner.logger")
+    def test_vector_entry_point_autoreset_mode(self, mock_logger):
+        """Tests whether vector envs that reset in the same step cause a warning."""
+        for mode in AutoresetMode:
+            mock_logger.reset_mock()
+            config = (
+                AlgorithmConfig()
+                .environment(
+                    lambda cfg: gym.vector.SyncVectorEnv(
+                        [lambda: gym.make("CartPole-v1")] * cfg["num_envs"],
+                        autoreset_mode=mode,
+                    )
+                )
+                .env_runners(gym_env_vectorize_mode="vector_entry_point")
+            )
+            SingleAgentEnvRunner(config=config)
+            self.assertEqual(
+                mock_logger.warning.call_count, int(mode == AutoresetMode.SAME_STEP)
+            )
 
 
 if __name__ == "__main__":
