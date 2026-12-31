@@ -8,7 +8,10 @@ from typing_extensions import override
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
-from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.file_scanner import (
+    FileScanner,
+    _project_schema,
+)
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
@@ -87,14 +90,7 @@ class ArrowFileScanner(
         survive a zero-column scan; that stub is an execution-layer detail
         and is deliberately not reflected in this logical schema.
         """
-        if self.columns is None:
-            return self.schema
-        fields = []
-        for name in self.columns:
-            idx = self.schema.get_field_index(name)
-            assert idx >= 0, f"Column {name} not found in schema"
-            fields.append(self.schema.field(idx))
-        return pa.schema(fields)
+        return _project_schema(self.schema, self.columns)
 
     @override
     def push_filters(
