@@ -296,6 +296,8 @@ class PathPartitionParser:
         if dir_path is None:
             return {}
         partitions: Dict[str, str] = self._parser_fn(dir_path)
+        if not partitions:
+            return partitions
 
         for field, data_type in self._scheme.field_types.items():
             if field not in partitions:
