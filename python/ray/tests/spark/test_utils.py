@@ -273,5 +273,10 @@ def test_is_port_bindable_rejects_ipv6_loopback_only_listener():
     assert _is_port_bindable("2001:db8::1", occupied_port)
 
 
+def test_is_port_bindable_returns_false_on_socket_creation_error():
+    with patch("socket.socket", side_effect=OSError("Address family not supported")):
+        assert not _is_port_bindable("2001:db8::1", 9478)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

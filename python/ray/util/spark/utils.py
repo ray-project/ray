@@ -124,11 +124,11 @@ def _is_port_bindable(host: str, port: int) -> bool:
 
     family = socket.AF_INET6 if is_ipv6(host) else socket.AF_INET
     bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
-    with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
-        try:
+    try:
+        with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
             sock.bind((bind_host, port))
-        except OSError:
-            return False
+    except OSError:
+        return False
     return True
 
 
