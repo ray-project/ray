@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple, Type
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray.data._internal.arrow_ops.transform_pyarrow import combine_chunks
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.hash_shuffle import (
     HashShufflingOperatorBase,
@@ -44,10 +45,16 @@ _JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP = {
     JoinType.INNER: "inner",
     JoinType.LEFT_OUTER: "left",
     JoinType.RIGHT_OUTER: "right",
-    JoinType.FULL_OUTER: "full",
+    # The right rows without a match are appended in ``_join_tables_iter``.
+    JoinType.FULL_OUTER: "left",
     JoinType.LEFT_SEMI: "semi",
     JoinType.LEFT_ANTI: "anti",
 }
+
+# Rows per batch streamed out of Polars. If unset, the batches, and so the output
+# blocks, depend on the size of its thread pool. Below Polars' own 100,000 rows, since
+# a batch is copied once and wide rows would make that copy large.
+_JOIN_BATCH_NUM_ROWS = 25_000
 
 
 logger = logging.getLogger(__name__)
@@ -494,6 +501,9 @@ def _join_tables_iter(
     preexisting_cols = set(left_df.collect_schema().names()) | set(
         right_df.collect_schema().names()
     )
+    # Ray retries a lost reduce task and skips the blocks its consumer already has,
+    # so every run must yield the same blocks. Polars keeps no order by default, and
+    # before 2.0 only ``right_left`` fixes the order of a right join.
     joined = left_df.join(
         right_df,
         how=_JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP[target_join_type],
@@ -501,7 +511,34 @@ def _join_tables_iter(
         right_on=right_on,
         suffix=right_suffix,
         coalesce=True,
+        maintain_order=(
+            "right_left" if join_type is JoinType.RIGHT_OUTER else "left_right"
+        ),
     )
+    if join_type is JoinType.FULL_OUTER:
+        # TODO: use Polars' full join once Ray Data requires Polars 2.0. Before
+        # that, no ``maintain_order`` fixes the order of a full join.
+        left_schema, right_schema = left_df.collect_schema(), right_df.collect_schema()
+        left_names, right_names = left_schema.names(), right_schema.names()
+        right_renames = {n: n + right_suffix for n in right_names if n in left_names}
+        right_renames.update(zip(right_on, left_on))
+        right_only = right_df.join(
+            left_df,
+            how="anti",
+            left_on=right_on,
+            right_on=left_on,
+            maintain_order="left",
+        ).select(pl.col(n).alias(right_renames.get(n, n)) for n in right_names)
+        for left_key, right_key in zip(left_key_col_names, right_key_col_names):
+            types = left_schema[left_key], right_schema[right_key]
+            # No integer type holds both, and ``concat`` would round them to floats.
+            if pl.UInt64 in types and any(t.is_signed_integer() for t in types):
+                raise ValueError(
+                    f"A full outer join can't combine the keys {left_key!r} "
+                    f"({types[0]}) and {right_key!r} ({types[1]}). Cast them to one "
+                    "type first."
+                )
+        joined = pl.concat([joined, right_only], how="diagonal_relaxed")
 
     if join_type not in (JoinType.FULL_OUTER, JoinType.RIGHT_OUTER):
         # Inner/left: drop coalesced-away right keys if Polars still emits
@@ -547,9 +584,14 @@ def _join_tables_iter(
             deferred_r = deferred_r.rename_columns(arrow_renames)
 
     has_output = False
-    for batch in joined.collect_batches(engine="streaming"):
+    for batch in joined.collect_batches(
+        chunk_size=_JOIN_BATCH_NUM_ROWS, engine="streaming"
+    ):
         has_output = True
-        yield _postprocess(batch.to_arrow(), deferred_l, deferred_r)
+        # Output blocks are cut by ``nbytes``, which counts the padding of every chunk
+        # and slice. Copy each column into one array, so equal batches have equal sizes.
+        batch = combine_chunks(batch.to_arrow(), copy=True)
+        yield _postprocess(batch, deferred_l, deferred_r)
 
     # Streaming collect can return no batches for a 0-row join. Yield a
     # schema-carrying empty table so downstream joins don't see a 0-column
