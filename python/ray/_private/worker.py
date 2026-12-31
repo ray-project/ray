@@ -876,6 +876,9 @@ class Worker:
                 ) = self.get_serialization_context().serialize_rdt_objects(
                     value, tensor_transport
                 )
+                if not tensors:
+                    # There is nothing to transfer, so store a regular object.
+                    tensor_transport = None
             else:
                 serialized_value = self.get_serialization_context().serialize(value)
         except TypeError as e:

@@ -635,6 +635,18 @@ def test_fetch_rdt_object_to_driver(ray_start_regular):
     assert result[2] == 7
 
 
+def test_put_without_tensors(ray_start_regular):
+    @ray.remote
+    class PutActor:
+        def put(self, value):
+            return ray.get(ray.put(value, _tensor_transport="nixl"))
+
+    # Each ref is freed when the method returns, which must not crash the actor.
+    actor = PutActor.remote()
+    assert ray.get(actor.put.remote(3)) == 3
+    assert ray.get(actor.put.remote({3})) == {3}
+
+
 def test_invalid_tensor_transport(ray_start_regular):
     with pytest.raises(ValueError, match="Invalid tensor transport"):
 
