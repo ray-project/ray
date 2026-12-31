@@ -153,6 +153,9 @@ class FakeTaskManager : public FakeTaskManagerInterface {
                            const rpc::Address &actor_addr,
                            bool is_application_error) override {
     num_tasks_complete++;
+    if (on_complete_pending_task) {
+      on_complete_pending_task();
+    }
   }
 
   bool RetryTaskIfPossible(const TaskID &task_id,
@@ -217,6 +220,8 @@ class FakeTaskManager : public FakeTaskManagerInterface {
   int num_task_retries_attempted = 0;
   int num_fail_pending_task_calls = 0;
   int num_generator_failed_and_resubmitted = 0;
+  // Runs inside CompletePendingTask, e.g. to cancel the task while it is being completed.
+  std::function<void()> on_complete_pending_task;
 };
 
 class FakeRayletClientForTest : public rpc::FakeRayletClient {
@@ -696,6 +701,59 @@ TEST_F(NormalTaskSubmitterTest, TestCancellationWhileHandlingTaskFailure) {
   // and FailPendingTask is not called.
   ASSERT_TRUE(raylet_client->ReplyGetWorkerFailureCause());
   ASSERT_EQ(task_manager->num_fail_pending_task_calls, 0);
+}
+
+TEST_F(NormalTaskSubmitterTest, TestCancellationWhileCompletingTask) {
+  // Regression test: a cancellation that arrives after the worker replied, while the
+  // reply is being handled, failed the task, so completing it crashed with
+  // "Tried to complete task that was not pending". Tasks that fail right away, e.g.
+  // because an argument is a failed task's error, hit this when cancelled.
+  auto submitter =
+      CreateNormalTaskSubmitter(std::make_shared<StaticLeaseRequestRateLimiter>(1));
+
+  TaskSpecification task = BuildEmptyTaskSpec();
+  submitter.SubmitTask(task);
+  ASSERT_TRUE(raylet_client->GrantWorkerLease("localhost", 1234, local_node_id));
+  task_manager->on_complete_pending_task = [&]() {
+    submitter.CancelTask(task, /*force_kill=*/false, /*recursive=*/false);
+  };
+  ASSERT_TRUE(worker_client->ReplyPushTask());
+
+  ASSERT_EQ(task_manager->num_tasks_complete, 1);
+  ASSERT_EQ(task_manager->num_fail_pending_task_calls, 0);
+  ASSERT_EQ(raylet_client->num_cancel_local_task_requested, 0);
+  // The cancellation is not left in progress.
+  task_manager->on_complete_pending_task = nullptr;
+  submitter.CancelTask(task, /*force_kill=*/false, /*recursive=*/false);
+  ASSERT_EQ(task_manager->num_fail_pending_task_calls, 1);
+}
+
+TEST_F(NormalTaskSubmitterTest, TestCancelQueuedTaskWithInlinedDependencies) {
+  // Regression test: cancellation looked for a queued task under the scheduling key
+  // computed from its spec. That key includes the dependencies passed by reference,
+  // which change when they are inlined, possibly while the cancellation waits for the
+  // submitter's lock. Missing the task, cancellation failed it but left it queued, so
+  // it still ran, and completing it crashed with "Tried to complete task that was not
+  // pending".
+  auto submitter =
+      CreateNormalTaskSubmitter(std::make_shared<StaticLeaseRequestRateLimiter>(1));
+  TaskSpecification task = BuildEmptyTaskSpec();
+  ObjectID obj1 = ObjectID::FromRandom();
+  task.GetMutableMessage().add_args()->mutable_object_ref()->set_object_id(obj1.Binary());
+  // The spec as a cancellation saw it before the dependency was inlined.
+  TaskSpecification task_before_inlining(rpc::TaskSpec(task.GetMessage()));
+  submitter.SubmitTask(task);
+  auto data = GenerateRandomObject();
+  store->Put(*data, obj1, /*has_reference=*/true);
+  WaitForObjectIdInMemoryStore(*store, obj1);
+  ASSERT_EQ(task_manager->num_inlined_dependencies, 1);
+
+  submitter.CancelTask(task_before_inlining, /*force_kill=*/false, /*recursive=*/false);
+  ASSERT_EQ(task_manager->num_fail_pending_task_calls, 1);
+  // The task left its queue, so a granted worker does not run it.
+  raylet_client->GrantWorkerLease("localhost", 1234, local_node_id);
+  ASSERT_EQ(worker_client->callbacks.size(), 0);
+  ASSERT_EQ(task_manager->num_tasks_complete, 0);
 }
 
 TEST_F(NormalTaskSubmitterTest, TestHandleUnschedulableTask) {
