@@ -127,28 +127,32 @@ class RunningStat:
                 )
             )
 
-        # Store old mean for Welford's sum of squares update.
-        old_mean = np.copy(self.mean_array)
         self.num_pushes += 1
         # Also increase the delta counter since the last merge.
         self.num_pushes_delta += 1
 
         if self.num_pushes == 1:
             self.mean_array[...] = x
-            self.mean_delta_array[...] = x
             # sum_sq_diff_array remains 0 for the first element
         else:
             # Welford's update for mean
-            delta = x - old_mean
+            delta = x - self.mean_array
             self.mean_array[...] += delta / self.num_pushes
-            # Update the mean delta.
-            self.mean_delta_array[...] += delta / self.num_pushes
-
             # Welford's update for sum of squared differences (S)
             # S_k = S_{k-1} + (x_k - M_k)(x_k - M_{k-1}).
             self.sum_sq_diff_array[...] += delta * (x - self.mean_array)
-            # Update the mean sum of squares.
-            self.sum_sq_diff_delta_array[...] += delta * (x - self.mean_array)
+
+        if self.num_pushes_delta == 1:
+            self.mean_delta_array[...] = x
+            self.sum_sq_diff_delta_array[...] = 0
+        else:
+            # Maintain an independent Welford accumulator over only the delta
+            # samples pushed since the last merge/reset.
+            delta_for_delta = x - self.mean_delta_array
+            self.mean_delta_array[...] += delta_for_delta / self.num_pushes_delta
+            self.sum_sq_diff_delta_array[...] += delta_for_delta * (
+                x - self.mean_delta_array
+            )
 
     def update(self, other: "RunningStat") -> None:
         """Update this `RunningStat` instance by another one.
