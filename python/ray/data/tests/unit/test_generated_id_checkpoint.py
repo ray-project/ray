@@ -11,6 +11,7 @@ from ray.data.checkpoint.checkpoint_filter import _add_file_key_columns
 from ray.data.checkpoint.generated_id import (
     _COMPACTED_CHECKPOINT_SCHEMA,
     FILE_NAME_FIELD,
+    FRAGMENT_FIELD,
     GENERATED_ID_COLUMN_TYPE,
     PATH_PREFIX_FIELD,
     GeneratedIdCheckpoint,
@@ -19,6 +20,7 @@ from ray.data.checkpoint.generated_id import (
     _compact_file_ids,
     _drop_committed_rows,
     _partial_mask_lookup,
+    _row_group_indices,
 )
 
 PATH = "bucket/dir/a.parquet"
@@ -251,6 +253,209 @@ def test_drop_committed_rows_uses_each_row_groups_mask():
     assert kept.equals(expected)
 
 
+def test_drop_committed_rows_uses_row_ids_in_a_single_group_slice():
+    """A slice can start partway through a row group and end past its mask."""
+    ids = _build_generated_ids(PATH, 1, NUM_ROW_GROUPS, 8, 0, 8)
+    table = pa.table({"generated_id": ids, "value": range(8)}).slice(2, 5)
+    masks = {f"{PATH}#rg1": np.array([True, False, False, True, True])}
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([0, 3, 4]))
+
+
+def test_drop_committed_rows_in_sliced_mixed_chunks():
+    """The same local dictionary codes can mean different files across chunks."""
+    other = "other/a.parquet"
+    first = pa.concat_tables(
+        [_rows(PATH, 0, [3, 0, 1]), _rows(PATH, 1, [0, 1, 2])]
+    ).combine_chunks()
+    second = pa.concat_tables(
+        [_rows(other, 0, [1, 0]), _rows(other, 1, [1, 2, 3])]
+    ).combine_chunks()
+    table = pa.concat_tables([first, first.slice(0, 0), second]).slice(1, 9)
+    masks = {
+        f"{PATH}#rg0": np.array([False, True]),
+        f"{PATH}#rg1": np.array([True, False, True]),
+        f"{other}#rg0": np.array([True, False]),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.combine_chunks().equals(table.take([0, 3, 5, 7, 8]))
+
+
+@pytest.mark.parametrize(
+    "masks, expected_positions",
+    [
+        pytest.param(
+            {
+                f"{PATH}#rg0": np.ones(ROW_GROUP_SIZE, dtype=bool),
+                f"{PATH}#rg1": np.array([True, False, True, False]),
+            },
+            [2, 4, 6, 9, 10],
+            id="mixed_commit_states",
+        ),
+        pytest.param(
+            {f"{PATH}#rg1": np.array([], dtype=bool)}, range(11), id="empty_mask"
+        ),
+        pytest.param(
+            {
+                f"{PATH}#rg{g}": np.ones(ROW_GROUP_SIZE, dtype=bool)
+                for g in range(NUM_ROW_GROUPS)
+            },
+            [],
+            id="all_committed",
+        ),
+    ],
+)
+def test_drop_committed_rows_with_repeated_groups_across_chunks(
+    masks, expected_positions
+):
+    # Group 1 has different dictionary codes in each chunk. Its row 1 occurs
+    # twice, so use distinct payloads to check that both copies stay in order.
+    first = _ids(PATH, [(0, [0, 1]), (1, [1, 0]), (2, [0])]).combine_chunks()
+    second = _ids(PATH, [(1, [2, 3]), (0, [2, 3]), (2, [1]), (1, [1])]).combine_chunks()
+    ids = pa.chunked_array([first, first.slice(0, 0), second])
+    table = pa.table({"generated_id": ids, "value": range(len(ids))})
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    expected = table.take(pa.array(expected_positions, type=pa.int64()))
+    assert kept.combine_chunks().equals(expected)
+
+
+def test_drop_committed_rows_in_interleaved_chunk_preserves_order():
+    """Sorting by file and row group must not reorder the surviving rows."""
+    other = "bucket/dir/b.parquet"
+    table = pa.concat_tables(
+        [
+            _rows(PATH, 1, [2, 0]),
+            _rows(other, 1, [2, 0]),
+            _rows(PATH, 0, [1, 2]),
+            _rows(PATH, 1, [3, -1, 2]),
+            _rows(other, 1, [3, 2]),
+        ]
+    ).combine_chunks()
+    masks = {
+        f"{PATH}#rg1": np.array([False, False, True]),
+        f"{other}#rg1": np.array([True, False, False, True]),
+        f"{PATH}#rg0": np.array([], dtype=bool),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([1, 2, 4, 5, 6, 7, 10]))
+
+
+def test_row_group_indices_keep_slices_when_group_numbers_restart():
+    ids = pa.concat_arrays(
+        [
+            _build_generated_ids(path, group, 2, 4, 0, 4)
+            for path in (PATH, "bucket/dir/b.parquet")
+            for group in range(2)
+        ]
+    )
+
+    runs = _row_group_indices(
+        ids.field(PATH_PREFIX_FIELD),
+        ids.field(FILE_NAME_FIELD),
+        ids.field(FRAGMENT_FIELD),
+    )
+
+    assert list(runs) == [slice(i, i + 4) for i in range(0, 16, 4)]
+
+
+def test_drop_committed_rows_distinguishes_directories_in_one_chunk():
+    """File names and row group numbers can repeat across directories."""
+    other = "other/a.parquet"
+    table = pa.concat_tables(
+        [_rows(PATH, 1, [0, 1]), _rows(other, 0, [0, 1]), _rows(other, 1, [0, 1])]
+    ).combine_chunks()
+    masks = {
+        f"{PATH}#rg1": np.array([True, False]),
+        f"{other}#rg1": np.array([False, True]),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([1, 2, 3, 4]))
+
+
+def test_drop_committed_rows_plain_fields_and_many_interleaved_runs():
+    """Regrouping short runs must scatter the decisions back in input order."""
+    ids = pa.array(_ids(PATH, [(0, [0, 1]), (1, [0, 1])]).to_pylist() * 64)
+    table = pa.table({"generated_id": ids, "value": np.arange(len(ids))})
+    masks = {
+        f"{PATH}#rg0": np.array([True, False]),
+        f"{PATH}#rg1": np.array([False, True]),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([i for i in range(len(ids)) if i % 4 in (1, 2)]))
+
+
+def test_drop_committed_rows_drops_single_row_from_mixed_dictionary():
+    ids = _ids(PATH, [(0, [0]), (1, [0])]).combine_chunks()
+    table = pa.table({"generated_id": ids}).slice(1, 1)
+
+    kept = _drop_committed_rows(
+        table, "generated_id", {f"{PATH}#rg1": np.array([True])}
+    )
+
+    assert kept.equals(table.slice(0, 0))
+
+
+def test_drop_committed_rows_rejects_null_struct_with_valid_children():
+    original = _build_generated_ids(PATH, 0, 1, 2, 0, 2)
+    ids = pa.StructArray.from_arrays(
+        [original.field(f.name) for f in original.type],
+        fields=list(original.type),
+        mask=pa.array([False, True]),
+    )
+    table = pa.table({"generated_id": ids})
+
+    with pytest.raises(ValueError, match="Generated ID.*null"):
+        _drop_committed_rows(
+            table, "generated_id", {f"{PATH}#rg0": np.array([False, True])}
+        )
+
+
+@pytest.mark.parametrize(
+    "field, values",
+    [
+        pytest.param(
+            FILE_NAME_FIELD,
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, None], type=pa.int32()), ["a.parquet"]
+            ),
+            id="null_index",
+        ),
+        pytest.param(
+            FILE_NAME_FIELD,
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int32()), ["a.parquet", None]
+            ),
+            id="null_dictionary_value",
+        ),
+        pytest.param("row_id", pa.array([0, None], type=pa.int32()), id="null_row_id"),
+    ],
+)
+def test_drop_committed_rows_rejects_null_fields(field, values):
+    original = _build_generated_ids(PATH, 0, 1, 2, 0, 2)
+    ids = pa.StructArray.from_arrays(
+        [values if f.name == field else original.field(f.name) for f in original.type],
+        fields=list(original.type),
+    )
+    table = pa.table({"generated_id": ids})
+
+    with pytest.raises(ValueError, match="Generated ID.*null"):
+        _drop_committed_rows(
+            table, "generated_id", {f"{PATH}#rg0": np.array([False, True])}
+        )
+
+
 def test_drop_committed_rows_keeps_rows_outside_the_mask():
     """Rows past the end of a mask, or with a negative row_id, are kept: a
     bad id must never drop a row that isn't committed."""
@@ -265,8 +470,14 @@ def test_drop_committed_rows_keeps_rows_outside_the_mask():
 
 @pytest.mark.parametrize(
     "masks",
-    [{}, {"bucket/dir/other.parquet#rg0": np.ones(ROW_GROUP_SIZE, dtype=bool)}],
-    ids=["no_masks", "other_row_group"],
+    [
+        pytest.param({}, id="no_masks"),
+        pytest.param(
+            {"bucket/dir/other.parquet#rg0": np.ones(ROW_GROUP_SIZE, dtype=bool)},
+            id="other_row_group",
+        ),
+        pytest.param({f"{PATH}#rg0": np.array([], dtype=bool)}, id="empty_mask"),
+    ],
 )
 def test_drop_committed_rows_without_a_matching_mask_keeps_everything(masks):
     table = _rows(PATH, 0, [0, 1, 2, 3])
