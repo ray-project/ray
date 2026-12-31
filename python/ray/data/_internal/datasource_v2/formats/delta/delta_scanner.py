@@ -136,4 +136,4 @@ class DeltaScanner(ParquetScanner):
     def _create_partition_pruner(self) -> Optional[FilePruner]:
         if self.partitioning is None or self.partition_predicate is None:
             return None
-        return DeltaPartitionPruner(self.partition_predicate, self.schema)
+        return DeltaPartitionPruner(self.partition_predicate)

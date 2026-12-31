@@ -95,27 +95,51 @@ def select_files(add_actions: pa.Table, partition_filters: List[Any]) -> pa.Tabl
     Returns:
         The selected rows of ``add_actions``.
     """
-    from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
-        ADD_ACTION_PARTITION_PREFIX,
+    if add_actions.num_rows == 0:
+        return add_actions
+    schema = _partition_values(add_actions).schema
+    return filter_by_partition_values(
+        add_actions, partition_filters_to_expr(partition_filters, schema)
     )
+
+
+def filter_by_partition_values(add_actions: pa.Table, predicate: "Expr") -> pa.Table:
+    """The ``add`` actions of the files whose partition values pass ``predicate``.
+
+    Args:
+        add_actions: ``DeltaTable.get_add_actions(flatten=True)``.
+        predicate: A boolean expression over partition columns only. It has
+            one value per file, so a file where it's null holds no matching
+            row and is left out, as one where it's false is.
+
+    Returns:
+        The rows of ``add_actions`` where ``predicate`` is true.
+    """
     from ray.data._internal.planner.plan_expression.expression_evaluator import (
         eval_expr,
     )
 
     if add_actions.num_rows == 0:
         return add_actions
+    # ``Table.filter`` drops the rows whose mask is null, such as a null
+    # partition compared with ``=``.
+    return add_actions.filter(eval_expr(predicate, _partition_values(add_actions)))
+
+
+def _partition_values(add_actions: pa.Table) -> pa.Table:
+    """Each file's typed partition values, under the partition columns' names."""
+    from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
+        ADD_ACTION_PARTITION_PREFIX,
+    )
+
     prefix = ADD_ACTION_PARTITION_PREFIX
-    partition_values = pa.table(
+    return pa.table(
         {
             name[len(prefix) :]: add_actions[name]
             for name in add_actions.column_names
             if name.startswith(prefix)
         }
     )
-    expr = partition_filters_to_expr(partition_filters, partition_values.schema)
-    # ``Table.filter`` drops the rows whose mask is null, such as a null
-    # partition compared with ``=``.
-    return add_actions.filter(eval_expr(expr, partition_values))
 
 
 def _condition(field: pa.Field, op: str, value: Any) -> "Expr":

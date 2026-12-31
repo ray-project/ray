@@ -40,9 +40,6 @@ from typing_extensions import override
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
 )
-from ray.data._internal.datasource_v2.common.partitioning_utils import (
-    _evaluate_path_predicate,
-)
 from ray.data._internal.datasource_v2.formats.delta.delta_file_pruning import (
     statistics_keep_mask,
 )
@@ -50,6 +47,7 @@ from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
     add_known_file_sizes,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_partition_filters import (
+    filter_by_partition_values,
     select_files,
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
@@ -300,39 +298,23 @@ class DeltaPartitionPruner(FilePruner):
     """Leaves out files whose partition values in the log fail a predicate.
 
     Its ``should_include`` keeps every file: a path doesn't carry the values.
-    The Delta indexers call ``should_include_values`` instead.
+    The Delta indexers call ``filter_add_actions`` instead.
     """
 
-    def __init__(self, predicate: "Expr", schema: Optional[pa.Schema]):
+    def __init__(self, predicate: "Expr"):
         """Create the pruner.
 
         Args:
             predicate: The pushed-down predicate on partition columns.
-            schema: The table schema, which gives the partition columns' types.
         """
         self.predicate = predicate
-        self.schema = schema
 
     def should_include(self, path: str) -> bool:
         return True
 
-    def should_include_values(self, values: Mapping[str, Any], path: str) -> bool:
-        """Whether a file with these partition values may hold matching rows.
-
-        Args:
-            values: The file's partition values, as ``partition_values_as_strings``
-                gives them.
-            path: The file's path, for error messages.
-
-        Returns:
-            ``False`` only if the predicate is false for these values.
-        """
-        return (
-            _evaluate_path_predicate(
-                self.predicate, dict(values), self.schema, path=path
-            )
-            is not False
-        )
+    def filter_add_actions(self, add_actions: pa.Table) -> pa.Table:
+        """The ``add`` actions of the files that may hold matching rows."""
+        return filter_by_partition_values(add_actions, self.predicate)
 
 
 class _DeltaLogListing:
@@ -394,9 +376,9 @@ class _DeltaLogListing:
         files in one order however its log is checkpointed
         (``preserve_order=True`` reads them in that order). Empty files are
         skipped and ``pruners`` applied, as the directory listing does; a
-        ``DeltaPartitionPruner`` gets each file's partition values from the
-        log. ``done_read_unit_ids`` are the read units a resumed job finished;
-        see ``_check_done_files_are_in_the_log``.
+        ``DeltaPartitionPruner`` filters the ``add`` actions in one pass, before
+        any per-file work. ``done_read_unit_ids`` are the read units a resumed
+        job finished; see ``_check_done_files_are_in_the_log``.
         """
         add_actions = self._snapshot.add_actions()
         if done_read_unit_ids:
@@ -414,6 +396,9 @@ class _DeltaLogListing:
             num_files,
             predicate,
         )
+        for pruner in pruners:
+            if isinstance(pruner, DeltaPartitionPruner):
+                add_actions = pruner.filter_add_actions(add_actions)
         file_paths = [
             resolve_data_file_path(path)
             for path in add_actions[ADD_ACTION_PATH_COLUMN].to_pylist()
@@ -487,7 +472,7 @@ class _DeltaLogListing:
             if info.size == 0:
                 logger.warning(f"Skipping empty data file: {info.path!r}")
                 continue
-            if not all(self._pruner_includes(pruner, info.path) for pruner in pruners):
+            if not all(pruner.should_include(info.path) for pruner in pruners):
                 continue
             yield info
 
@@ -498,13 +483,6 @@ class _DeltaLogListing:
 
         ``file_paths`` are the ``add_actions`` paths, resolved.
         """
-
-    def _pruner_includes(self, pruner: FilePruner, path: str) -> bool:
-        if isinstance(pruner, DeltaPartitionPruner):
-            return pruner.should_include_values(
-                self._partition_values_by_path[path], path
-            )
-        return pruner.should_include(path)
 
     def list_files(
         self,

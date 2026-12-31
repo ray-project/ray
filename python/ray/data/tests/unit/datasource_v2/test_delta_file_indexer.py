@@ -175,16 +175,27 @@ def test_partition_values_as_strings_cast_back_exactly(logged):
         (col("grp") == "a b", ["a b"]),
         (col("grp").is_null(), [None]),
         (col("grp") == HIVE_DEFAULT_PARTITION, [HIVE_DEFAULT_PARTITION]),
+        # Null for the null partition, whose rows ``filter()`` would drop.
+        (col("grp") != "a b", [HIVE_DEFAULT_PARTITION]),
     ],
-    ids=["equal", "is_null", "literal_null_string"],
+    ids=["equal", "is_null", "literal_null_string", "null_result"],
 )
 def test_partition_pruner_uses_the_log_values(partitioned_table, predicate, expected):
     indexer = _indexer(partitioned_table)
-    pruner = DeltaPartitionPruner(predicate, schema=pa.schema([("grp", pa.string())]))
 
-    paths = _listed_paths(indexer, pruners=[pruner])
+    paths = _listed_paths(indexer, pruners=[DeltaPartitionPruner(predicate)])
 
     assert [indexer._partition_values_by_path[p]["grp"] for p in paths] == expected
+    # Only the kept files' values are turned into strings.
+    assert list(indexer._partition_values_by_path) == paths
+
+
+def test_partition_pruner_on_a_table_without_files():
+    add_actions = pa.table({"path": pa.array([], pa.string())})
+
+    kept = DeltaPartitionPruner(col("num") > 1).filter_add_actions(add_actions)
+
+    assert kept.num_rows == 0
 
 
 def test_lists_sizes_from_the_log(partitioned_table):
