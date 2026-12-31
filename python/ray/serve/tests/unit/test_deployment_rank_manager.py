@@ -1191,13 +1191,19 @@ class TestDeploymentRankManagerErrorHandling:
         rank_manager = DeploymentRankManager(fail_on_rank_error=False)
         replica1 = MockDeploymentReplica("replica_1")
 
-        # Set up stale rank (replica not in active list)
-        rank_manager.assign_rank("replica_1", "node_1")
+        rank_manager.assign_rank("stale_node", "node_0")
         rank_manager.assign_rank("stale_replica", "node_1")
+        rank_manager.assign_rank("replica_1", "node_1")
 
-        # Should return empty list instead of raising
         result = rank_manager.check_rank_consistency_and_reassign_minimally([replica1])
-        assert result == []
+        assert result == [replica1]
+        assert rank_manager.get_replica_ranks_mapping() == {
+            "replica_1": ReplicaRank(rank=0, node_rank=0, local_rank=0)
+        }
+        assert rank_manager.check_rank_consistency_and_reassign_minimally([]) == []
+        assert rank_manager.get_replica_ranks_mapping() == {}
+        assert not rank_manager._local_rank_managers
+        assert not rank_manager._node_rank_manager.get_ranks_mapping()
 
     def test_check_rank_consistency_with_duplicate_ranks_error_handling(self):
         """Test check_rank_consistency with duplicate ranks and fail_on_rank_error=False."""

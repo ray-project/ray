@@ -5746,6 +5746,106 @@ def test_dump_replica_states_for_testing(mock_deployment_state_manager):
         dsm._dump_replica_states_for_testing(TEST_DEPLOYMENT_ID_2)
 
 
+@pytest.mark.parametrize("stale_scheduler", [False, True])
+@pytest.mark.parametrize("stale_rank", [False, True])
+def test_downscale_with_stale_entries(
+    mock_deployment_state_manager, stale_scheduler, stale_rank
+):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm = create_dsm()
+    info, _ = deployment_info(version="1", num_replicas=2)
+    dsm.deploy(TEST_DEPLOYMENT_ID, info)
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    dsm.update()
+    for replica in ds._replicas.get():
+        replica._actor.set_ready()
+    dsm.update()
+
+    scheduler = ds._deployment_scheduler
+    ghost = ReplicaID("ghost", TEST_DEPLOYMENT_ID)
+    if stale_scheduler:
+        scheduler._pending_replicas[TEST_DEPLOYMENT_ID][
+            ReplicaID("pending", TEST_DEPLOYMENT_ID)
+        ] = Mock()
+        scheduler._launching_replicas[TEST_DEPLOYMENT_ID][
+            ReplicaID("launching", TEST_DEPLOYMENT_ID)
+        ] = Mock()
+        scheduler.on_replica_running(ghost, "worker")
+        scheduler.on_replica_recovering(ReplicaID("recovering", TEST_DEPLOYMENT_ID))
+    if stale_rank:
+        ds._rank_manager.assign_rank(ghost.unique_id, "worker")
+
+    info, _ = deployment_info(version="1", num_replicas=1)
+    dsm.deploy(TEST_DEPLOYMENT_ID, info)
+    dsm.update()
+    running = ds._replicas.get([ReplicaState.RUNNING])
+    assert len(running) == 1
+    assert set(scheduler._running_replicas[TEST_DEPLOYMENT_ID]) == {
+        running[0].replica_id
+    }
+    assert not scheduler._recovering_replicas[TEST_DEPLOYMENT_ID]
+    assert not scheduler._pending_replicas[TEST_DEPLOYMENT_ID]
+    assert not scheduler._launching_replicas[TEST_DEPLOYMENT_ID]
+    (stopping,) = ds._replicas.get([ReplicaState.STOPPING])
+    assert ds._rank_manager.has_replica_rank(stopping.replica_id.unique_id)
+    stopping._actor.set_done_stopping()
+    if stale_rank and ds_mod.RAY_SERVE_FAIL_ON_RANK_ERROR:
+        # Strict mode reports the stale rank after the downscale completes.
+        with pytest.raises(RuntimeError, match="Rank system is in an invalid state"):
+            for _ in range(4):
+                dsm.update()
+        assert ds._replicas.get() == running
+        assert ds._rank_manager.has_replica_rank(ghost.unique_id)
+        return
+    for _ in range(4):
+        dsm.update()
+    assert ds._replicas.get() == running
+    assert set(ds._get_replica_ranks_mapping()) == {running[0].replica_id.unique_id}
+
+
+def test_stop_failure_keeps_batch_tracked(mock_deployment_state_manager):
+    create_dsm, timer, _, _ = mock_deployment_state_manager
+    dsm = create_dsm()
+    info, _ = deployment_info(version="1", num_replicas=3)
+    dsm.deploy(TEST_DEPLOYMENT_ID, info)
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    dsm.update()
+    for replica in ds._replicas.get():
+        replica._actor.set_ready()
+    dsm.update()
+    first, second, survivor = ds._replicas.get([ReplicaState.RUNNING])
+    with patch.object(first, "stop", side_effect=RuntimeError("stop failed")):
+        ds.stop_replicas([first.replica_id, second.replica_id])
+
+    assert ds._replicas.get([ReplicaState.STOPPING]) == [first, second]
+    assert second._actor.stopped
+    assert set(ds._deployment_scheduler._running_replicas[TEST_DEPLOYMENT_ID]) == {
+        survivor.replica_id
+    }
+    second._actor.set_done_stopping()
+    with patch.object(first, "check_stopped", side_effect=RuntimeError("poll failed")):
+        ds._check_and_update_transitioning_replicas()
+    assert ds._replicas.get([ReplicaState.STOPPING]) == [first]
+    assert ds._rank_manager.has_replica_rank(first.replica_id.unique_id)
+    assert not ds._rank_manager.has_replica_rank(second.replica_id.unique_id)
+
+    with patch.object(
+        first._actor, "check_stopped", side_effect=RuntimeError("poll failed")
+    ):
+        timer.advance(first._actor.graceful_shutdown_timeout_s - 0.1)
+        ds._check_and_update_transitioning_replicas()
+        assert first._actor.force_stopped_counter == 0
+        timer.advance(0.2)
+        ds._check_and_update_transitioning_replicas()
+        assert first._actor.force_stopped_counter == 1
+    assert ds._replicas.get([ReplicaState.STOPPING]) == [first]
+    assert ds._rank_manager.has_replica_rank(first.replica_id.unique_id)
+    first._actor.set_done_stopping()
+    ds._check_and_update_transitioning_replicas()
+    assert ds._replicas.get() == [survivor]
+    assert not ds._rank_manager.has_replica_rank(first.replica_id.unique_id)
+
+
 def test_stop_one_running_replica_for_testing(mock_deployment_state_manager):
     create_dsm, _, _, _ = mock_deployment_state_manager
     dsm = create_dsm()
@@ -10074,7 +10174,7 @@ class TestScaleDeploymentGangReplicas:
 
     def test_gang_downscale_stops_complete_gangs(self, mock_deployment_state_manager):
         """Downscaling a gang deployment stops complete gangs and recovers to healthy."""
-        create_dsm, _, _, _ = mock_deployment_state_manager
+        create_dsm, timer, _, _ = mock_deployment_state_manager
         dsm: DeploymentStateManager = create_dsm(
             create_placement_group_fn_override=lambda *args, **kwargs: Mock(),
         )
@@ -10125,6 +10225,27 @@ class TestScaleDeploymentGangReplicas:
         running_gang_ids = {r.gang_context.gang_id for r in running}
         assert len(running_gang_ids) == 1
         assert stopping_gang_ids != running_gang_ids
+
+        # A transient poll failure must not lose the gang or kill a peer.
+        with patch.object(
+            stopping[0], "check_ready_to_stop", side_effect=RuntimeError("poll failed")
+        ):
+            dsm.update()
+        assert ds._replicas.get([ReplicaState.STOPPING]) == stopping
+        assert all(not replica._actor.killed for replica in stopping)
+
+        # A persistent actor poll failure must not block the gang past its deadline.
+        with patch.object(
+            stopping[0]._actor, "check_stopped", side_effect=RuntimeError("poll failed")
+        ):
+            dsm.update()
+            assert all(not replica._actor.killed for replica in stopping)
+            timer.advance(stopping[0]._actor.graceful_shutdown_timeout_s + 0.1)
+            dsm.update()
+            assert all(
+                replica._actor.force_stopped_counter == 1 for replica in stopping
+            )
+            assert ds._replicas.get([ReplicaState.STOPPING]) == stopping
 
         # Complete stopping and verify recovery to HEALTHY
         for replica in ds._replicas.get([ReplicaState.STOPPING]):
@@ -12126,7 +12247,7 @@ def rank_gate_dsm(mock_deployment_state_manager, monkeypatch):
 
 
 class TestRankConsistencyMembershipGate:
-    """The rank-consistency pass runs only when replica membership changes."""
+    """Check ranks when membership changes or the rank count disagrees."""
 
     def test_skips_while_membership_unchanged(self, rank_gate_dsm):
         dsm, _, rank_manager, _ = rank_gate_dsm
@@ -12134,6 +12255,43 @@ class TestRankConsistencyMembershipGate:
         for _ in range(5):
             dsm.update()
         assert rank_manager.consistency_calls == after_startup
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_detects_stale_rank_with_unchanged_membership(self, rank_gate_dsm, strict):
+        dsm, _, rank_manager, _ = rank_gate_dsm
+        rank_manager._fail_on_rank_error = strict
+        before = rank_manager.consistency_calls
+        rank_manager.assign_rank("ghost", "worker")
+        if strict:
+            with pytest.raises(
+                RuntimeError, match="Rank system is in an invalid state"
+            ):
+                dsm.update()
+            assert rank_manager.has_replica_rank("ghost")
+        else:
+            dsm.update()
+            assert not rank_manager.has_replica_rank("ghost")
+            dsm.update()
+        assert rank_manager.consistency_calls == before + 1
+
+    def test_releases_last_stale_rank_at_zero_replicas(
+        self, mock_deployment_state_manager
+    ):
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm = create_dsm()
+        info, _ = deployment_info(num_replicas=0, version="1")
+        dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        dsm.update()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replicas.get() == []
+
+        ds._rank_manager = ds_mod.DeploymentRankManager(fail_on_rank_error=False)
+        ds._maybe_check_rank_consistency()
+        ds._rank_manager.assign_rank("ghost", "worker")
+        ds._maybe_check_rank_consistency()
+        assert ds._rank_manager.num_ranked_replicas() == 0
+        assert ds._get_replica_ranks_mapping() == {}
 
     def test_reruns_when_a_replica_leaves(self, rank_gate_dsm):
         dsm, ds, rank_manager, timer = rank_gate_dsm
