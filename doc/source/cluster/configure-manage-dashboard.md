@@ -323,7 +323,6 @@ If you have followed the instructions above to set up everything, run the connec
 ##### Getting an error that says `RAY_GRAFANA_HOST` is not setup
 If you have set up Grafana, check that:
 * You've included the protocol in the URL (e.g., `http://your-grafana-url.com` instead of `your-grafana-url.com`).
-* The URL doesn't have a trailing slash (e.g., `http://your-grafana-url.com` instead of `http://your-grafana-url.com/`).
 
 ##### Certificate Authority (CA error)
 You may see a CA error if your Grafana instance is hosted behind HTTPS. Contact the Grafana service owner to properly enable HTTPS traffic.

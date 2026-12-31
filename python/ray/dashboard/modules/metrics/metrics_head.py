@@ -96,7 +96,9 @@ class PrometheusQueryError(Exception):
 class MetricsHead(SubprocessModule):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.grafana_host = os.environ.get(GRAFANA_HOST_ENV_VAR, DEFAULT_GRAFANA_HOST)
+        self.grafana_host = os.environ.get(
+            GRAFANA_HOST_ENV_VAR, DEFAULT_GRAFANA_HOST
+        ).rstrip("/")
         self.prometheus_host = os.environ.get(
             PROMETHEUS_HOST_ENV_VAR, DEFAULT_PROMETHEUS_HOST
         )
@@ -149,7 +151,7 @@ class MetricsHead(SubprocessModule):
 
         grafana_iframe_host = os.environ.get(
             GRAFANA_IFRAME_HOST_ENV_VAR, self.grafana_host
-        )
+        ).rstrip("/")
         path = f"{self.grafana_host}/{GRAFANA_HEALTHCHECK_PATH}"
         try:
             async with self.http_session.get(path) as resp:
