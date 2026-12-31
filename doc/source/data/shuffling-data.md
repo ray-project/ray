@@ -218,6 +218,29 @@ By default, key-based repartitioning uses {ref}`shuffle v2 <shuffle-v2>`, which 
 The previous {ref}`hash-shuffle <hash-shuffle>` implementation, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated and will be removed in Ray 2.64.
 :::
 
+#### Shuffle rows before you load large files
+
+If your rows reference files, such as images, shuffle the rows before you load the files. The shuffle then writes only the file paths to disk, not the decoded data. The following example shuffles a table of image URLs, then downloads the images:
+
+```{testcode}
+import pyarrow.fs
+
+import ray
+from ray.data.expressions import download
+
+ds = ray.data.read_parquet("s3://anonymous@ray-example-data/imagenet/metadata_file.parquet")
+ds = ds.random_shuffle()
+ds = ds.with_column(
+    "bytes",
+    download(
+        "image_url",
+        filesystem=pyarrow.fs.S3FileSystem(anonymous=True, region="us-west-2"),
+    ),
+)
+```
+
+This order works best when each row has its own file. If many rows share a large file, such as the frames of a video, tasks open many files and read a small part of each. In that case, measure both orders.
+
 (optimizing_shuffles)=
 (advanced-optimizing-shuffles)=
 
