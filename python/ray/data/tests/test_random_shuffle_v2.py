@@ -140,7 +140,7 @@ def test_seeded_random_shuffle_does_not_order_later_operators(
     """A later operator's output doesn't wait for that operator's first task."""
     shuffled = ray.data.range(20, override_num_blocks=2).random_shuffle(seed=0)
     first_id = shuffled.take_all()[0]["id"]
-    signal = SignalActor.remote()
+    signal = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
 
     def hold_first_block(batch):
         if first_id in batch["id"]:
@@ -149,16 +149,12 @@ def test_seeded_random_shuffle_does_not_order_later_operators(
 
     # ``concurrency`` keeps the map from being fused into the shuffle.
     ds = shuffled.map_batches(hold_first_block, batch_size=None, concurrency=2)
-    blocks = (
-        ray.get(ref)["id"].to_pylist()
-        for bundle in ds.iter_internal_ref_bundles()
-        for ref in bundle.block_refs
-    )
-    ids = next(blocks)
+    batches = iter(ds.iter_batches(batch_size=None, prefetch_batches=0))
+    ids = list(next(batches)["id"])
     assert first_id not in ids
     ray.get(signal.send.remote())
-    for block in blocks:
-        ids += block
+    for batch in batches:
+        ids += list(batch["id"])
     assert sorted(ids) == list(range(20))
 
 
