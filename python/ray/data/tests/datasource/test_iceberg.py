@@ -4252,9 +4252,7 @@ class TestIcebergDatasourceV2:
         assert residuals and all(residuals) == free
 
     @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-    def test_scan_limit_precedes_dataset_filter(
-        self, ray_start_regular_shared, datasource_v2, clean_table
-    ):
+    def test_scan_limit_precedes_dataset_filter(self, datasource_v2, clean_table):
         _, table = clean_table
         # A single file makes the first row deterministic.
         _append_files(table, [{"col_a": 0, "col_c": 1}, {"col_a": 1, "col_c": 1}])

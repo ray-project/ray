@@ -46,6 +46,7 @@ def test_sparse_arrow_ipc_filter(predicate, expected):
         writer.write_table(table)
 
     result = _make_block_filter(predicate, SCHEMA)(sink.getvalue().to_pybytes())
+    assert isinstance(result, pa.Table)
     assert result.to_pydict() == {"k": expected}
 
 
