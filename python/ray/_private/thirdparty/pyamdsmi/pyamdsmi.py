@@ -171,6 +171,22 @@ def smi_get_device_memory_total(dev, type="VRAM"):
         return -1
 
 
+def smi_get_device_vram_type(dev):
+    """Return the raw amdsmi_vram_type_t value for GPU dev, or -1 on error.
+
+    The raw int is returned on purpose: some amdsmi Python bindings do not
+    have an AmdSmiVramType member for every value the library reports (for
+    example DDR5 on integrated GPUs), so constructing the enum can raise
+    ValueError on exactly the devices callers want to identify.
+    """
+    try:
+        vram_type = amdsmi.amdsmi_get_gpu_vram_info(_handles[dev])["vram_type"]
+        return int(vram_type)
+    except Exception as e:
+        logging.debug("smi_get_device_vram_type(%d) failed: %s", dev, e)
+        return -1
+
+
 def smi_get_device_memory_reserved_pages(dev):
     """Return reserved/bad memory pages info for GPU dev, or -1 if unsupported."""
     try:

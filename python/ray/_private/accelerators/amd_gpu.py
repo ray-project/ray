@@ -30,6 +30,16 @@ amd_product_dict = {
 }
 
 
+# amdsmi_vram_type_t values for memory that only discrete GPUs have.
+# Integrated GPUs carve their frame buffer out of system DDR, so their
+# vram_type is a DDR value (or unknown), never HBM or GDDR. Compare the
+# raw int: some amdsmi Python bindings lack an AmdSmiVramType member for
+# values the library reports (e.g. DDR5 = 13), so building the enum can
+# raise ValueError on the integrated device itself.
+# HBM=1, HBM2=2, HBM2E=3, HBM3=4, HBM3E=5, HBM4=6, GDDR1..GDDR7=17..23.
+DISCRETE_VRAM_TYPES = frozenset({1, 2, 3, 4, 5, 6, 17, 18, 19, 20, 21, 22, 23})
+
+
 class AMDGPUAcceleratorManager(AcceleratorManager):
     """AMD GPU accelerators."""
 
@@ -68,30 +78,44 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
 
     @staticmethod
     def get_current_node_num_accelerators() -> int:
-        import ray._private.thirdparty.pyamdsmi as pyamdsmi
+        devices = AMDGPUAcceleratorManager._get_amd_devices()
+        if not devices:
+            return 0
 
-        num_gpus = 0
+        discrete = [d for d in devices if d[1] in DISCRETE_VRAM_TYPES]
+        if discrete and len(discrete) < len(devices):
+            # A discrete GPU is present, so the remaining devices are
+            # integrated GPUs sharing system memory. Do not count them as
+            # GPU resources, or num_gpus tasks can land on the iGPU.
+            # When no discrete GPU is detected (APU-only node such as
+            # MI300A or Strix Halo, or vram_type is unavailable), every
+            # device keeps counting, as before.
+            logger.info(
+                "Excluding %d integrated AMD GPU(s) from the GPU resource "
+                "count because %d discrete AMD GPU(s) are present. Set "
+                "HIP_VISIBLE_DEVICES explicitly to override device "
+                "selection.",
+                len(devices) - len(discrete),
+                len(discrete),
+            )
+            return len(discrete)
 
-        try:
-            pyamdsmi.smi_initialize()
-            num_gpus = pyamdsmi.smi_get_device_count()
-        except Exception:
-            pass
-        finally:
-            try:
-                pyamdsmi.smi_shutdown()
-            except Exception:
-                pass
-
-        return num_gpus
+        return len(devices)
 
     @staticmethod
     def get_current_node_accelerator_type() -> Optional[str]:
         try:
-            device_ids = AMDGPUAcceleratorManager._get_amd_device_ids()
-            if device_ids is None:
+            devices = AMDGPUAcceleratorManager._get_amd_devices()
+            if not devices:
                 return None
-            return AMDGPUAcceleratorManager._gpu_name_to_accelerator_type(device_ids[0])
+            # Prefer a discrete GPU: device_ids[0] can be the integrated
+            # GPU on boards that enumerate it first.
+            for device_id, vram_type in devices:
+                if vram_type in DISCRETE_VRAM_TYPES:
+                    return AMDGPUAcceleratorManager._gpu_name_to_accelerator_type(
+                        device_id
+                    )
+            return AMDGPUAcceleratorManager._gpu_name_to_accelerator_type(devices[0][0])
         except Exception:
             return None
 
@@ -123,31 +147,39 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
         ] = ",".join([str(i) for i in visible_amd_devices])
 
     @staticmethod
-    def _get_amd_device_ids() -> List[str]:
-        """Get the list of GPUs IDs
+    def _get_amd_devices() -> Optional[List[Tuple[str, int]]]:
+        """Get (device_id, vram_type) for each AMD GPU on the node.
+
         Example:
             On a node with 2x MI210 GPUs
-            pyamdsmi library python bindings
-            return: ['0x740f', '0x740f']
-        Returns:
-            A list of strings containing GPU IDs
+            return: [('0x740f', 3), ('0x740f', 3)]
+        vram_type is the raw amdsmi_vram_type_t int, or -1 when it cannot
+        be read. Returns None when the devices cannot be enumerated.
         """
         import ray._private.thirdparty.pyamdsmi as pyamdsmi
 
-        device_ids = []
+        devices = []
         try:
             pyamdsmi.smi_initialize()
             num_devices = pyamdsmi.smi_get_device_count()
             for i in range(num_devices):
                 did = pyamdsmi.smi_get_device_id(i)
                 if did >= 0:
-                    device_ids.append(hex(did))
+                    devices.append((hex(did), pyamdsmi.smi_get_device_vram_type(i)))
         except Exception:
             return None
         finally:
             try:
-                pyamdsmi.pyamdsmi_shutdown()
+                pyamdsmi.smi_shutdown()
             except Exception:
                 pass
 
-        return device_ids
+        return devices
+
+    @staticmethod
+    def _get_amd_device_ids() -> Optional[List[str]]:
+        """Get the list of GPU device IDs, e.g. ['0x740f', '0x740f']."""
+        devices = AMDGPUAcceleratorManager._get_amd_devices()
+        if devices is None:
+            return None
+        return [device_id for device_id, _ in devices]
