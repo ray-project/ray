@@ -562,6 +562,31 @@ class TestDeploymentActorContainer:
         assert c.get_wrapper("v1", "actor_b") is None
         assert c.get_wrapper("v2", "actor_a") is w3
 
+    def test_pop_wrapper(self):
+        dep_id = DeploymentID(name="test", app_name="app")
+        c = DeploymentActorContainer(dep_id)
+        w1 = _mock_deployment_actor_wrapper(dep_id, "v1", "actor_a")
+        w2 = _mock_deployment_actor_wrapper(dep_id, "v1", "actor_b")
+        w3 = _mock_deployment_actor_wrapper(dep_id, "v2", "actor_a")
+
+        c.add(DeploymentActorState.STARTING, w1)
+        c.add(DeploymentActorState.STARTING, w2)
+        c.add(DeploymentActorState.STARTING, w3)
+
+        assert c.pop_wrapper("v1", "missing") is None
+        assert c.pop_wrapper("v1", "actor_a") is w1
+        assert c.pop_wrapper("v1", "actor_a") is None
+        assert c.get_wrapper("v1", "actor_a") is None
+        assert c.get_wrapper("v1", "actor_b") is w2
+        # Same logical name on another code_version is unaffected.
+        assert c.get_wrapper("v2", "actor_a") is w3
+        assert c.count(code_version="v1", states=[DeploymentActorState.STARTING]) == 1
+
+        assert c.pop_wrapper("v1", "actor_b") is w2
+        assert c.pop_wrapper("v2", "actor_a") is w3
+        assert c.is_empty()
+        assert DeploymentActorState.STARTING not in c._actors_by_state
+
     def test_get_code_versions(self):
         dep_id = DeploymentID(name="test", app_name="app")
         c = DeploymentActorContainer(dep_id)
@@ -3678,6 +3703,585 @@ class TestDeploymentActors:
         )
         counter_wrapper = ds._deployment_actors.get_wrapper("1", "counter")
         assert counter_wrapper is not None
+
+    def test_deployment_actor_non_terminal_failure_keeps_starting_sibling(
+        self, mock_deployment_state_manager
+    ):
+        """Non-terminal failure kills only the failed actor; STARTING siblings stay tracked."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=3,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        counter_w = _get_deployment_actor_wrapper(ds, "1", "counter")
+        cache_w1 = _get_deployment_actor_wrapper(ds, "1", "cache")
+
+        # cache fails on attempt 1/3 while counter is still STARTING.
+        cache_w1.set_failed_to_start("transient cache error")
+        dsm.update()
+
+        assert cache_w1.killed
+        assert cache_w1.kill_count == 1
+        assert ds._deployment_actors.get_wrapper("1", "cache") is None
+        # counter remains owned in STARTING and was NOT killed.
+        assert not counter_w.killed
+        assert counter_w.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "counter") is counter_w
+        assert (
+            ds._deployment_actors.count("1", states=[DeploymentActorState.STARTING])
+            == 1
+        )
+
+        # Next tick recreates only cache; counter is preserved without recreation.
+        dsm.update()
+        cache_w2 = _get_deployment_actor_wrapper(ds, "1", "cache")
+        assert cache_w2 is not cache_w1
+        assert ds._deployment_actors.get_wrapper("1", "counter") is counter_w
+
+        # Both become ready -> replicas start and deployment converges to HEALTHY.
+        counter_w.set_ready()
+        cache_w2.set_ready()
+        dsm.update()
+        check_counts(ds, total=1, by_state=[(ReplicaState.STARTING, 1, None)])
+        ds._replicas.get()[0]._actor.set_ready()
+        dsm.update()
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert not counter_w.killed
+        assert not cache_w2.killed
+
+    def test_deployment_actor_terminal_failure_kills_starting_siblings_preserves_running(
+        self, mock_deployment_state_manager
+    ):
+        """Terminal failure kills STARTING siblings once, preserves RUNNING until delete."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        configs = [
+            DeploymentActorConfig(
+                name="ready_actor",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+            DeploymentActorConfig(
+                name="slow_actor",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+            DeploymentActorConfig(
+                name="bad_actor",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+        ]
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=configs,
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        ready_w = _get_deployment_actor_wrapper(ds, "1", "ready_actor")
+        slow_w = _get_deployment_actor_wrapper(ds, "1", "slow_actor")
+        bad_w = _get_deployment_actor_wrapper(ds, "1", "bad_actor")
+
+        ready_w.set_ready()
+        bad_w.set_failed_to_start("terminal boom")
+        dsm.update()
+
+        assert ds.deployment_actor_terminally_failed()
+        assert ds.curr_status_info.status == DeploymentStatus.DEPLOY_FAILED
+        # Failed actor and still-STARTING sibling are both killed once and untracked.
+        assert bad_w.kill_count == 1
+        assert slow_w.kill_count == 1
+        assert ds._deployment_actors.get_wrapper("1", "bad_actor") is None
+        assert ds._deployment_actors.get_wrapper("1", "slow_actor") is None
+        # Already-RUNNING sibling is preserved and remains tracked.
+        assert ready_w.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "ready_actor") is ready_w
+        assert (
+            ds._deployment_actors.count("1", states=[DeploymentActorState.RUNNING]) == 1
+        )
+
+        # Repeated ticks while terminally failed must not double-kill any actor.
+        for _ in range(3):
+            dsm.update()
+        assert bad_w.kill_count == 1
+        assert slow_w.kill_count == 1
+        assert ready_w.kill_count == 0
+
+        # Deleting the deployment kills the remaining RUNNING actor once and completes.
+        ds.delete()
+        for _ in range(5):
+            dsm.update()
+            if TEST_DEPLOYMENT_ID not in dsm.get_deployment_ids():
+                break
+        assert TEST_DEPLOYMENT_ID not in dsm.get_deployment_ids()
+        assert ready_w.kill_count == 1
+        assert slow_w.kill_count == 1
+        assert bad_w.kill_count == 1
+
+    def test_deployment_actor_delete_during_retry_kills_starting_sibling(
+        self, mock_deployment_state_manager
+    ):
+        """Deleting mid-retry cleans up still-STARTING siblings without double-killing."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=3,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        counter_w = _get_deployment_actor_wrapper(ds, "1", "counter")
+        cache_w = _get_deployment_actor_wrapper(ds, "1", "cache")
+
+        cache_w.set_failed_to_start("transient error")
+        dsm.update()
+        assert cache_w.kill_count == 1
+        assert counter_w.kill_count == 0
+
+        ds.delete()
+        for _ in range(5):
+            dsm.update()
+            if TEST_DEPLOYMENT_ID not in dsm.get_deployment_ids():
+                break
+        assert TEST_DEPLOYMENT_ID not in dsm.get_deployment_ids()
+        assert counter_w.kill_count == 1
+        assert cache_w.kill_count == 1
+
+    def test_deployment_actor_recovering_sibling_preserved_on_failure(
+        self, mock_deployment_state_manager
+    ):
+        """RECOVERING sibling stays tracked across retry/terminal failure until delete."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=2,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        _get_deployment_actor_wrapper(ds, "1", "counter").set_ready()
+        _get_deployment_actor_wrapper(ds, "1", "cache").set_ready()
+        dsm.update()
+        ds._replicas.get()[0]._actor.set_ready()
+        dsm.update()
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+        dsm.save_checkpoint()
+        with patch("ray.get_actor") as mock_get_actor:
+            mock_get_actor.return_value = MagicMock()
+            new_dsm = create_dsm([ds._replicas.get()[0].replica_id.to_full_id_str()])
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        counter_rec = _get_deployment_actor_wrapper(new_ds, "1", "counter")
+        cache_rec = _get_deployment_actor_wrapper(new_ds, "1", "cache")
+
+        # cache fails during recovery while counter is still RECOVERING (attempt 1/2).
+        cache_rec.set_failed_to_start("cache died during restart")
+        new_dsm.update()
+        assert cache_rec.kill_count == 1
+        assert counter_rec.kill_count == 0
+        assert new_ds._deployment_actors.get_wrapper("1", "counter") is counter_rec
+
+        # Retry attempt 2/2 fails terminally while counter is still RECOVERING.
+        new_dsm.update()
+        cache_retry = _get_deployment_actor_wrapper(new_ds, "1", "cache")
+        cache_retry.set_failed_to_start("cache still broken")
+        new_dsm.update()
+        assert new_ds.deployment_actor_terminally_failed()
+        assert cache_retry.kill_count == 1
+        # RECOVERING pre-restart sibling is not killed prematurely while replicas exist.
+        assert counter_rec.kill_count == 0
+        assert new_ds._deployment_actors.get_wrapper("1", "counter") is counter_rec
+
+        # Deleting the deployment cleans up the RECOVERING sibling once.
+        new_ds.delete()
+        for _ in range(10):
+            new_dsm.update()
+            if TEST_DEPLOYMENT_ID not in new_dsm.get_deployment_ids():
+                break
+            for r in new_ds._replicas.get():
+                r._actor.set_done_stopping()
+        assert TEST_DEPLOYMENT_ID not in new_dsm.get_deployment_ids()
+        assert counter_rec.kill_count == 1
+
+    def test_deployment_actor_start_sync_terminal_failure_cleans_starting_sibling(
+        self, mock_deployment_state_manager
+    ):
+        """If start_deployment_actors hits terminal failure synchronously, STARTING siblings are killed."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        orig_start = MockDeploymentActorWrapper.start
+        started_wrappers = {}
+
+        def fail_cache_start(self, deployment_runtime_env=None):
+            if self.actor_logical_name == "cache":
+                return False, "sync start boom"
+            started_wrappers[self.actor_logical_name] = self
+            return orig_start(self, deployment_runtime_env)
+
+        with patch.object(MockDeploymentActorWrapper, "start", fail_cache_start):
+            dsm.update()
+
+        assert ds.deployment_actor_terminally_failed()
+        assert ds.curr_status_info.status == DeploymentStatus.DEPLOY_FAILED
+        assert ds._deployment_actors.is_empty()
+        assert started_wrappers["counter"].kill_count == 1
+
+    def test_deployment_actor_multiple_failures_same_tick_preserve_retry_budget(
+        self, mock_deployment_state_manager
+    ):
+        """Multiple readiness failures in one tick consume only 1 retry budget per tick."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=2,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        counter_w = _get_deployment_actor_wrapper(ds, "1", "counter")
+        cache_w = _get_deployment_actor_wrapper(ds, "1", "cache")
+        counter_w.set_failed_to_start("counter boom")
+        cache_w.set_failed_to_start("cache boom")
+
+        # Tick 1: only first failing actor is handled & counted (1/2, non-terminal).
+        dsm.update()
+        assert ds._deployment_actor_retry_counter == 1
+        assert not ds.deployment_actor_terminally_failed()
+        assert counter_w.kill_count == 1
+        assert cache_w.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "counter") is None
+        assert ds._deployment_actors.get_wrapper("1", "cache") is cache_w
+
+        # Tick 2: counter is recreated, cache fails -> reaches 2/2 (terminal) and
+        # cleans up the newly STARTING counter sibling.
+        dsm.update()
+        assert ds._deployment_actor_retry_counter == 2
+        assert ds.deployment_actor_terminally_failed()
+        assert cache_w.kill_count == 1
+        assert ds._deployment_actors.is_empty()
+
+    def test_deployment_actor_kill_exception_retains_ownership_and_cleans_others(
+        self, mock_deployment_state_manager
+    ):
+        """An unexpected kill() error keeps that wrapper tracked while still killing siblings."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        configs = [
+            DeploymentActorConfig(
+                name="slow_a",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+            DeploymentActorConfig(
+                name="slow_b",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+            DeploymentActorConfig(
+                name="bad_actor",
+                actor_class="ray.serve.tests.test_deployment_actors:SharedCounter",
+                init_kwargs={"start": 0},
+            ),
+        ]
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=configs,
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        slow_a = _get_deployment_actor_wrapper(ds, "1", "slow_a")
+        slow_b = _get_deployment_actor_wrapper(ds, "1", "slow_b")
+        bad_w = _get_deployment_actor_wrapper(ds, "1", "bad_actor")
+
+        # Simulate transient GCS error on slow_a.kill() on first attempt.
+        fail_once = {"should_fail": True}
+        orig_kill = slow_a.kill
+
+        def flaky_kill():
+            if fail_once["should_fail"]:
+                fail_once["should_fail"] = False
+                raise RuntimeError("transient kill error")
+            orig_kill()
+
+        slow_a.kill = flaky_kill
+        bad_w.set_failed_to_start("terminal boom")
+
+        dsm.update()
+        assert ds.deployment_actor_terminally_failed()
+        assert bad_w.kill_count == 1
+        # slow_b was still killed despite slow_a.kill() raising.
+        assert slow_b.kill_count == 1
+        assert ds._deployment_actors.get_wrapper("1", "slow_b") is None
+        # slow_a stayed tracked because its kill failed.
+        assert slow_a.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "slow_a") is slow_a
+
+        # Next tick retries killing slow_a and removes it without double-killing slow_b.
+        dsm.update()
+        assert slow_a.kill_count == 1
+        assert slow_b.kill_count == 1
+        assert bad_w.kill_count == 1
+        assert ds._deployment_actors.is_empty()
+
+    def test_deployment_actor_non_terminal_kill_exception_does_not_double_count_retry(
+        self, mock_deployment_state_manager
+    ):
+        """Retrying kill() on a failed actor must not re-consume startup retry budget."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config(),
+            max_constructor_retry_count=2,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        w1 = _get_deployment_actor_wrapper(ds, "1", "counter")
+        fail_once = {"should_fail": True}
+        orig_kill = w1.kill
+
+        def flaky_kill():
+            if fail_once["should_fail"]:
+                fail_once["should_fail"] = False
+                raise RuntimeError("transient kill error")
+            orig_kill()
+
+        w1.kill = flaky_kill
+        w1.set_failed_to_start("first attempt boom")
+
+        # Tick 1: failure recorded once (1/2); kill() raises so w1 stays tracked.
+        dsm.update()
+        assert ds._deployment_actor_retry_counter == 1
+        assert not ds.deployment_actor_terminally_failed()
+        assert w1.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "counter") is w1
+
+        # Tick 2: cleanup retry kills & untracks w1 WITHOUT incrementing retry counter.
+        dsm.update()
+        assert ds._deployment_actor_retry_counter == 1
+        assert not ds.deployment_actor_terminally_failed()
+        assert w1.kill_count == 1
+        assert ds._deployment_actors.get_wrapper("1", "counter") is None
+
+        # Tick 3: fresh replacement actor is created and succeeds -> HEALTHY.
+        dsm.update()
+        w2 = _get_deployment_actor_wrapper(ds, "1", "counter")
+        assert w2 is not w1
+        w2.set_ready()
+        dsm.update()
+        ds._replicas.get()[0]._actor.set_ready()
+        dsm.update()
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._deployment_actor_retry_counter == 0
+
+    def test_deployment_actor_delete_during_pending_cleanup_retains_failed_kill(
+        self, mock_deployment_state_manager
+    ):
+        """Deletion during pending cleanup isolates kill() errors and retries cleanly."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=2,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        counter_w = _get_deployment_actor_wrapper(ds, "1", "counter")
+        cache_w = _get_deployment_actor_wrapper(ds, "1", "cache")
+
+        failures_left = {"count": 2}
+        orig_kill = counter_w.kill
+
+        def flaky_kill():
+            if failures_left["count"] > 0:
+                failures_left["count"] -= 1
+                raise RuntimeError("transient kill error")
+            orig_kill()
+
+        counter_w.kill = flaky_kill
+        counter_w.set_failed_to_start("counter boom")
+
+        # Tick 1: counter fails (1/2) and its first kill raises -> enters pending cleanup.
+        dsm.update()
+        assert counter_w.kill_count == 0
+        assert ("1", "counter") in ds._deployment_actors_pending_cleanup
+        assert ds._deployment_actors.get_wrapper("1", "counter") is counter_w
+        assert ds._deployment_actors.get_wrapper("1", "cache") is cache_w
+
+        # Delete while counter is pending cleanup; its kill raises once more,
+        # but sibling cache is still killed & untracked, and counter stays tracked.
+        ds.delete()
+        dsm.update()
+        assert cache_w.kill_count == 1
+        assert ds._deployment_actors.get_wrapper("1", "cache") is None
+        assert counter_w.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "counter") is counter_w
+        assert ("1", "counter") in ds._deployment_actors_pending_cleanup
+        assert TEST_DEPLOYMENT_ID in dsm.get_deployment_ids()
+
+        # Next tick succeeds in killing counter and completes deployment deletion.
+        dsm.update()
+        assert counter_w.kill_count == 1
+        assert cache_w.kill_count == 1
+        assert ds._deployment_actors.is_empty()
+        assert not ds._deployment_actors_pending_cleanup
+        assert TEST_DEPLOYMENT_ID not in dsm.get_deployment_ids()
+
+    def test_deployment_actor_zero_replica_recovering_cleaned_on_delete(
+        self, mock_deployment_state_manager
+    ):
+        """With 0 replicas, RECOVERING sibling stays tracked on terminal failure and is killed on delete."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info, _ = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        dsm.update()
+        dsm.save_checkpoint()
+
+        # Simulate controller restart before any replica was created.
+        with patch("ray.get_actor") as mock_get_actor:
+            mock_get_actor.return_value = MagicMock()
+            new_dsm = create_dsm([])
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        assert new_ds._replicas.count() == 0
+
+        counter_rec = _get_deployment_actor_wrapper(new_ds, "1", "counter")
+        cache_rec = _get_deployment_actor_wrapper(new_ds, "1", "cache")
+        cache_rec.set_failed_to_start("cache died")
+
+        new_dsm.update()
+        assert new_ds.deployment_actor_terminally_failed()
+        assert cache_rec.kill_count == 1
+        assert counter_rec.kill_count == 0
+        assert new_ds._deployment_actors.get_wrapper("1", "counter") is counter_rec
+
+        new_ds.delete()
+        for _ in range(5):
+            new_dsm.update()
+            if TEST_DEPLOYMENT_ID not in new_dsm.get_deployment_ids():
+                break
+        assert TEST_DEPLOYMENT_ID not in new_dsm.get_deployment_ids()
+        assert counter_rec.kill_count == 1
+
+    def test_deployment_actor_version_upgrade_partial_failure_isolates_v1_and_rolls_back(
+        self, mock_deployment_state_manager
+    ):
+        """v2 terminal actor failure kills v2 STARTING sibling without touching v1 actors."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+
+        dsm: DeploymentStateManager = create_dsm()
+        info_v1, v1 = deployment_info(
+            version="1",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_v1)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        v1_counter = _get_deployment_actor_wrapper(ds, "1", "counter")
+        v1_cache = _get_deployment_actor_wrapper(ds, "1", "cache")
+        v1_counter.set_ready()
+        v1_cache.set_ready()
+        dsm.update()
+        ds._replicas.get()[0]._actor.set_ready()
+        dsm.update()
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+        # Upgrade to v2 with 2 actors; v2 cache fails terminally while v2 counter is STARTING.
+        info_v2, _ = deployment_info(
+            version="2",
+            num_replicas=1,
+            deployment_actors=_deployment_actors_config_two(),
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_v2)
+        dsm.update()
+        v2_counter = _get_deployment_actor_wrapper(ds, "2", "counter")
+        v2_cache = _get_deployment_actor_wrapper(ds, "2", "cache")
+        v2_cache.set_failed_to_start("v2 cache boom")
+        dsm.update()
+
+        assert ds.deployment_actor_terminally_failed()
+        assert v2_cache.kill_count == 1
+        assert v2_counter.kill_count == 1
+        assert ds._deployment_actors.count(code_version="2") == 0
+        # v1 actors remain intact.
+        assert v1_counter.kill_count == 0
+        assert v1_cache.kill_count == 0
+        assert ds._deployment_actors.get_wrapper("1", "counter") is v1_counter
+        assert ds._deployment_actors.get_wrapper("1", "cache") is v1_cache
+
+        # Rollback to v1 recovers to HEALTHY with v1 actors untouched.
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_v1)
+        for _ in range(5):
+            dsm.update()
+            for r in ds._replicas.get(states=[ReplicaState.STARTING]):
+                r._actor.set_ready()
+            for r in ds._replicas.get(states=[ReplicaState.STOPPING]):
+                r._actor.set_done_stopping()
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert v1_counter.kill_count == 0
+        assert v1_cache.kill_count == 0
+        check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v1)])
 
     def test_deployment_actor_recovery_from_checkpoint(
         self, mock_deployment_state_manager

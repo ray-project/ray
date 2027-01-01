@@ -453,6 +453,7 @@ class MockDeploymentActorWrapper:
         self._start_error_msg: Optional[str] = None
         self._check_ready_error_msg: Optional[str] = None
         self.killed = False
+        self.kill_count = 0
         self.pending_killed = False
         self._start_fail_count = 0
         self._start_fail_msg = None
@@ -508,6 +509,7 @@ class MockDeploymentActorWrapper:
 
     def kill(self) -> None:
         self.killed = True
+        self.kill_count += 1
 
 
 # Gang PG names passed to `MockReplicaActorWrapper.remove_gang_placement_group`.

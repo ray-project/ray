@@ -1719,6 +1719,108 @@ def test_partial_actor_creation_failure(serve_instance):
     )
 
 
+def test_partial_actor_failure_cleans_up_starting_sibling(serve_instance):
+    """Terminal failure of one actor must kill still-STARTING sibling detached actors."""
+    entered_signal = SignalActor.remote()
+    release_signal = SignalActor.remote()
+    app_name = "da_starting_sibling_cleanup"
+    prefix = f"{SERVE_DEPLOYMENT_ACTOR_PREFIX}{app_name}::DepStartingSibling::"
+
+    def _non_dead_actors() -> list:
+        return [
+            a
+            for a in list_actors(filters=[("state", "!=", "DEAD")])
+            if a.get("name", "").startswith(prefix)
+        ]
+
+    try:
+
+        @ray.remote
+        class SignalBlockedActor:
+            def __init__(self, entered_sig, release_sig):
+                ray.get(entered_sig.send.remote())
+                ray.get(release_sig.wait.remote())
+
+        @ray.remote
+        class WaitThenFailActor:
+            def __init__(self, entered_sig):
+                ray.get(entered_sig.wait.remote())
+                raise RuntimeError("Deployment actor init failed after sibling entered")
+
+        @serve.deployment(
+            name="DepStartingSibling",
+            num_replicas=1,
+            max_constructor_retry_count=1,
+            ray_actor_options={"num_cpus": 0.1},
+            deployment_actors=[
+                DeploymentActorConfig(
+                    name="slow_sibling",
+                    actor_class=SignalBlockedActor,
+                    init_kwargs={
+                        "entered_sig": entered_signal,
+                        "release_sig": release_signal,
+                    },
+                ),
+                DeploymentActorConfig(
+                    name="bad_sibling",
+                    actor_class=WaitThenFailActor,
+                    init_kwargs={"entered_sig": entered_signal},
+                ),
+            ],
+        )
+        class MyDeployment:
+            def __call__(self):
+                return "ok"
+
+        serve._run(
+            MyDeployment.bind(),
+            name=app_name,
+            route_prefix="/da_starting_sibling_cleanup",
+            _blocking=False,
+        )
+
+        # Wait until slow_sibling has actually entered __init__ (and bad_sibling is
+        # unblocked to fail), confirming slow_sibling was instantiated as a live actor.
+        ray.get(entered_signal.wait.remote())
+
+        wait_for_condition(
+            lambda: (
+                (st := serve.status().applications.get(app_name)) is not None
+                and st.status == ApplicationStatus.DEPLOY_FAILED
+            ),
+            timeout=60,
+        )
+
+        # Release the signal so slow_sibling would finish __init__ if still alive.
+        ray.get(release_signal.send.remote())
+
+        # Still-STARTING sibling must be killed upon terminal failure (no non-DEAD
+        # actors left for this deployment even before serve.delete()).
+        wait_for_condition(lambda: len(_non_dead_actors()) == 0, timeout=30)
+
+        # Confirm the actor does not later become ALIVE after deletion either.
+        serve.delete(app_name, _blocking=True)
+        assert app_name not in serve.status().applications
+        time.sleep(0.5)
+        assert len(_non_dead_actors()) == 0
+        assert (
+            len(_get_deployment_actor_names_for_app(app_name, "DepStartingSibling"))
+            == 0
+        )
+    finally:
+        for sig in (entered_signal, release_signal):
+            try:
+                ray.get(sig.send.remote())
+            except Exception:
+                pass
+        try:
+            serve.delete(app_name, _blocking=True)
+        except Exception:
+            pass
+        ray.kill(entered_signal)
+        ray.kill(release_signal)
+
+
 def test_deployment_actors_outlive_replicas_during_deletion(serve_instance):
     """Deployment actors remain alive while replicas are still stopping.
 

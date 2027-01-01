@@ -560,6 +560,20 @@ class DeploymentActorContainer:
         existing = self._actors_index.get((code_version, name))
         return existing[1].wrapper if existing is not None else None
 
+    def pop_wrapper(
+        self, code_version: str, name: str
+    ) -> Optional[DeploymentActorWrapper]:
+        """Remove and return wrapper by (code_version, name), or None if not found."""
+        existing = self._actors_index.pop((code_version, name), None)
+        if existing is None:
+            return None
+        state, entry = existing
+        bucket = self._actors_by_state[state]
+        bucket.remove(entry)
+        if not bucket:
+            del self._actors_by_state[state]
+        return entry.wrapper
+
     def get_code_versions(self) -> Set[str]:
         """Return the set of code versions currently in the container."""
         return {entry.code_version for _, entry in self._actors_index.values()}
@@ -3445,6 +3459,9 @@ class DeploymentState:
 
         # Deployment-scoped actor lifecycle (per deployment)
         self._deployment_actors = DeploymentActorContainer(self._id)
+        # Keys (code_version, actor_logical_name) whose startup failure was already
+        # counted but whose kill() raised an unexpected error and must be retried.
+        self._deployment_actors_pending_cleanup: Set[Tuple[str, str]] = set()
 
         replica_lifecycle_metric_tag_keys = (
             ("deployment", "replica", "application")
@@ -6791,6 +6808,10 @@ class DeploymentState:
             return True
 
         code_ver = version.code_version
+        if self.deployment_actor_terminally_failed():
+            self._stop_starting_deployment_actors(code_ver)
+            return False
+
         ready_count = self._deployment_actors.count(
             code_ver, states=[DeploymentActorState.RUNNING]
         )
@@ -6814,6 +6835,10 @@ class DeploymentState:
 
         not_ready_wrappers = []
         for wrapper in pending_wrappers:
+            actor_key = (code_ver, wrapper.actor_logical_name)
+            if actor_key in self._deployment_actors_pending_cleanup:
+                self._stop_and_remove_deployment_actor(wrapper)
+                return False
             ready, error_msg = wrapper.check_ready()
             if error_msg is not None:
                 logger.warning(
@@ -6821,13 +6846,12 @@ class DeploymentState:
                     f"failed to become ready: {error_msg}"
                 )
                 self.record_deployment_actor_startup_failure(error_msg)
-                self._deployment_actors.pop(
-                    code_ver,
-                    states=[
-                        DeploymentActorState.STARTING,
-                        DeploymentActorState.RECOVERING,
-                    ],
-                )
+                if not self._stop_and_remove_deployment_actor(wrapper):
+                    self._deployment_actors_pending_cleanup.add(actor_key)
+                if self.deployment_actor_terminally_failed():
+                    self._stop_starting_deployment_actors(
+                        code_ver, exclude_name=wrapper.actor_logical_name
+                    )
                 return False
             if ready:
                 self._deployment_actors.add(DeploymentActorState.RUNNING, wrapper)
@@ -6884,18 +6908,55 @@ class DeploymentState:
         if self._target_state.version is None:
             return
 
-        wrappers_to_stop: List[DeploymentActorWrapper] = []
         for code_version in self._orphaned_deployment_actor_code_versions():
-            entries = self._deployment_actors.pop(
+            for wrapper in self._deployment_actors.get(
                 code_version=code_version,
                 states=[
                     DeploymentActorState.RUNNING,
                     DeploymentActorState.STARTING,
                     DeploymentActorState.RECOVERING,
                 ],
+            ):
+                self._stop_and_remove_deployment_actor(wrapper)
+
+    def _stop_and_remove_deployment_actor(
+        self, wrapper: DeploymentActorWrapper
+    ) -> bool:
+        """Kill and untrack a single deployment actor, keeping ownership on error."""
+        try:
+            self._stop_deployment_actor_wrappers([wrapper])
+        except Exception:
+            logger.exception(
+                f"Failed to stop deployment actor '{wrapper.actor_logical_name}' "
+                f"for {self._id} code_version={wrapper.code_version}; "
+                "keeping it tracked for cleanup retry."
             )
-            wrappers_to_stop.extend(entry.wrapper for _, entry in entries)
-        self._stop_deployment_actor_wrappers(wrappers_to_stop)
+            return False
+        self._deployment_actors.pop_wrapper(
+            wrapper.code_version, wrapper.actor_logical_name
+        )
+        self._deployment_actors_pending_cleanup.discard(
+            (wrapper.code_version, wrapper.actor_logical_name)
+        )
+        return True
+
+    def _stop_starting_deployment_actors(
+        self, code_version: str, *, exclude_name: Optional[str] = None
+    ) -> None:
+        """Kill and untrack all STARTING deployment actors for ``code_version``.
+
+        Intentionally preserves RUNNING and RECOVERING actors (pre-restart actors
+        may still serve existing replicas); they remain tracked in
+        ``self._deployment_actors`` and are cleaned up on deletion or version
+        change by ``stop_deployment_actors_if_needed``.
+        """
+        for wrapper in self._deployment_actors.get(
+            code_version=code_version,
+            states=[DeploymentActorState.STARTING],
+        ):
+            if exclude_name is not None and wrapper.actor_logical_name == exclude_name:
+                continue
+            self._stop_and_remove_deployment_actor(wrapper)
 
     def _stop_deployment_actor_wrappers(
         self, wrappers: List[DeploymentActorWrapper]
