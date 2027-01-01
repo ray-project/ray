@@ -392,5 +392,115 @@ async def test_multiplexed_model_id_index_is_cleared(mixins, cancel):
         await asyncio.gather(*routing_tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_blocked_head_does_not_retain_finished_requests(cancel):
+    """A slow first request must not pin an unbounded tail of request arguments."""
+    release = asyncio.Event()
+    head = fake_pending_request()
+    head.metadata.multiplexed_model_id = "model"
+
+    class Router(RequestRouter):
+        async def choose_replicas(self, candidate_replicas, pending_request=None):
+            if pending_request is head:
+                await release.wait()
+            return [candidate_replicas]
+
+    router = Router(
+        deployment_id=DeploymentID(name="TEST_DEPLOYMENT"),
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        self_actor_handle=None,
+        use_replica_queue_len_cache=True,
+    )
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    if not cancel:
+        router.update_replicas([replica])
+    first = asyncio.create_task(router._choose_replica_for_request(head))
+    try:
+        await asyncio.sleep(0)
+        for _ in range(3):
+            request = fake_pending_request()
+            request.metadata.multiplexed_model_id = "model"
+            if cancel:
+                # No replicas yet. Cancellations also accumulate in the routing queue.
+                task = asyncio.create_task(router._choose_replica_for_request(request))
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert (
+                    await asyncio.wait_for(
+                        router._choose_replica_for_request(request), timeout=2
+                    )
+                    == replica
+                )
+
+        assert not first.done()
+        assert router.num_pending_requests == 1
+        assert len(router._pending_requests_by_model_id["model"]) == 1
+        if cancel:
+            assert len(router._pending_requests_to_route) == 1
+            router.update_replicas([replica])
+        release.set()
+        assert await asyncio.wait_for(first, timeout=2) == replica
+    finally:
+        release.set()
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_fifo_retry_drops_previous_routing_task():
+    """The next attempt can start before the first selector finishes cleanup."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    first = fake_pending_request()
+    original = first.future
+
+    class Router(FIFOMixin, RequestRouter):
+        async def choose_replicas(self, candidate_replicas, pending_request=None):
+            if pending_request.future is original:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await release.wait()
+            return [candidate_replicas]
+
+    router = Router(
+        deployment_id=DeploymentID(name="TEST_DEPLOYMENT"),
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        self_actor_handle=None,
+        use_replica_queue_len_cache=True,
+    )
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    router.update_replicas([replica])
+    task = asyncio.create_task(router._choose_replica_for_request(first))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # The second selector assigns a replica to the first request via FIFO.
+        second = router._choose_replica_for_request(fake_pending_request())
+        assert await asyncio.wait_for(second, timeout=2) == replica
+        assert await asyncio.wait_for(task, timeout=2) == replica
+
+        # Start the retry before allowing the original selector to finish.
+        retry = asyncio.create_task(
+            router._choose_replica_for_request(first, is_retry=True)
+        )
+        asyncio.get_running_loop().call_soon(release.set)
+        assert await asyncio.wait_for(retry, timeout=2) == replica
+        assert first.future is not original
+        assert not router._routing_task_by_pending_request_future
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
