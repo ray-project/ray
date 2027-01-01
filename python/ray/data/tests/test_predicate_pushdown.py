@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 from dataclasses import replace
+from datetime import date
 from typing import Any, List
 
 import lance
@@ -399,30 +400,82 @@ def test_derived_predicate_rewrite_keeps_rows(
         assert sorted(row["id"] for row in rows) == sorted(expected), expr
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 @pytest.mark.parametrize(
     "predicate",
-    [(col("x") + 1) >= 901, col("s").str.starts_with("s9")],
-    ids=["shifted", "prefix"],
+    [
+        pytest.param((col("x") + 1) >= 901, id="shifted"),
+        pytest.param(col("s").str.starts_with("s9"), id="prefix"),
+        pytest.param(col("d").dt.year() == 1970, id="year_eq"),
+        pytest.param(col("d").dt.year() < 1968, id="year_lt"),
+        pytest.param(col("d").dt.year() >= 1970, id="year_ge"),
+    ],
 )
 def test_derived_predicate_skips_row_groups(
-    ray_start_regular_shared, tmp_path, monkeypatch, predicate
+    ray_start_regular_shared, tmp_path, datasource_v2, predicate
 ):
-    """Listing skips row groups on a shifted comparison or a prefix match."""
-    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    """Each derived predicate lets listing skip four of the five row groups."""
     x = list(range(1000))
     pq.write_table(
-        pa.table({"column0": x, "column1": [f"s{value:03d}" for value in x]}),
+        pa.table(
+            {
+                "column0": x,
+                "column1": [f"s{value:03d}" for value in x],
+                # Only the first group reaches 1967 and the last reaches 1970.
+                "column2": pa.array([v - 800 for v in x], pa.date32()),
+            }
+        ),
         tmp_path / "data.parquet",
         row_group_size=200,
     )
     # Renamed before the filter, as Ray's TPC-H benchmark does with every table.
     ds = (
         ray.data.read_parquet(str(tmp_path))
-        .rename_columns({"column0": "x", "column1": "s"})
+        .rename_columns({"column0": "x", "column1": "s", "column2": "d"})
         .filter(expr=predicate)
     )
 
     assert _num_listed_pieces(ds) == 1
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(col("d").dt.year() == 2024, id="eq"),
+        pytest.param(col("d").dt.year() >= 2024, id="ge"),
+        pytest.param(col("d").dt.year() > 2023, id="gt"),
+        pytest.param(col("d").dt.year() <= 2023, id="le"),
+        pytest.param(col("d").dt.year() < 2024, id="lt"),
+        pytest.param(~(col("d").dt.year() == 2024), id="not_eq"),
+        pytest.param(~(col("d").dt.year() >= 2024), id="not_ge"),
+    ],
+)
+def test_year_comparison_extreme_dates(
+    ray_start_regular_shared, tmp_path, datasource_v2, expr
+):
+    """Arrow's year can wrap to 2023 or 2024 on either side of Python's date range."""
+    dates = pa.array(
+        [
+            23955890,
+            23956255,
+            -23917174,
+            -23916809,
+            None,
+            date(2023, 12, 31),
+            date(2024, 1, 1),
+            date(2025, 1, 1),
+        ],
+        pa.date32(),
+    )
+    table = pa.table({"id": range(len(dates)), "d": dates})
+    pq.write_table(table, tmp_path / "data.parquet", row_group_size=2)
+    expected = table.filter(eval_expr(expr=expr, block=table))["id"].to_pylist()
+    # Keep dates outside Python's supported range in Arrow.
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=expr).select_columns(["id"])
+    assert ds.count() == len(expected)
+    assert sorted(row["id"] for row in ds.limit(len(expected)).take_all()) == expected
+    assert sorted(row["id"] for row in ds.take_all()) == expected
 
 
 _COMPARISONS = {
