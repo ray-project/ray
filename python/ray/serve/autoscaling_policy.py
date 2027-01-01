@@ -24,7 +24,7 @@ from ray.util.annotations import PublicAPI
 logger = logging.getLogger(SERVE_LOGGER_NAME)
 
 # Tolerance for delay elapsed-time comparisons.  Subtracting two large
-# time.time() values (or test fake clocks derived from tick counters) can
+# clock values (or test fake clocks derived from tick counters) can
 # drift slightly below the true elapsed interval in IEEE 754 (e.g. 400.0s
 # configured delay may compare as 399.9999999999999 >= 400.0).
 _DELAY_ELAPSED_EPS_S = 1e-6
@@ -75,11 +75,13 @@ def _apply_delay_logic(
 
     """Apply delay logic to the desired number of replicas.
 
-    Uses wall-clock timestamps to measure delay instead of counting iterations,
-    so the effective delay matches the configured delay_s regardless of how long
-    each control loop iteration takes.
+    Uses monotonic-clock timestamps to measure delay instead of counting
+    iterations, so the effective delay matches the configured delay_s regardless
+    of how long each control loop iteration takes. The monotonic clock is not
+    affected by system clock changes (e.g. NTP corrections), which would
+    otherwise stretch or cut a pending delay.
     """
-    now = _now if _now is not None else time.time()
+    now = _now if _now is not None else time.monotonic()
     decision_num_replicas = curr_target_num_replicas
     # decision_counter encodes direction: >0 means upscale, <0 means downscale.
     # We keep it for backward-compatible state transitions but the actual delay
@@ -101,7 +103,7 @@ def _apply_delay_logic(
         if decision_timestamp is None:
             decision_timestamp = now
 
-        # Only actually scale the replicas if enough wall-clock time has
+        # Only actually scale the replicas if enough time has
         # elapsed since the first consecutive scale-up decision.
         if now - decision_timestamp + _DELAY_ELAPSED_EPS_S >= config.upscale_delay_s:
             decision_counter = 0
@@ -133,7 +135,7 @@ def _apply_delay_logic(
         if decision_timestamp is None:
             decision_timestamp = now
 
-        # Only actually scale the replicas if enough wall-clock time has
+        # Only actually scale the replicas if enough time has
         # elapsed since the first consecutive scale-down decision.
         if now - decision_timestamp + _DELAY_ELAPSED_EPS_S >= delay_s:
             decision_counter = 0
