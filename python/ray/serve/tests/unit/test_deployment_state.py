@@ -84,6 +84,7 @@ from ray.serve._private.test_utils import (
     MockTimer,
     dead_replicas_context,
     replica_rank_context,
+    shutting_down_replicas_context,
     uninitialized_replicas_context,
 )
 from ray.serve._private.utils import (
@@ -5155,6 +5156,71 @@ class TestActorReplicaWrapper:
             assert wrapper.check_stopped()
             kill.assert_called_once_with(handle, no_restart=True)
             remove_pg.assert_called_once_with(wrapper._placement_group)
+
+    def test_check_ready_returns_shutting_down_with_recovered_metadata(self):
+        """A recovered replica reporting is_shutting_down=True populates its
+        metadata (version, rank, gang_context) and returns SHUTTING_DOWN
+        without killing the actor."""
+        v1 = deployment_version("1")
+        v2 = deployment_version("2")
+        rank = ReplicaRank(rank=0, node_rank=0, local_rank=0)
+        gang_ctx = GangContext(
+            gang_id="gang-1",
+            rank=0,
+            world_size=2,
+            member_replica_ids=["r0", "r1"],
+            pg_name="SERVE_GANG_PG_test_gang-1",
+        )
+        wrapper = ActorReplicaWrapper(
+            version=v2,
+            replica_id=ReplicaID("r0", deployment_id=TEST_DEPLOYMENT_ID),
+        )
+        wrapper._actor_handle = Mock()
+        wrapper._allocated_obj_ref = Mock()
+        wrapper._was_initialized_obj_ref = Mock()
+
+        alloc_info = (
+            1234,
+            "actor-id",
+            "worker-id",
+            "node-id",
+            "127.0.0.1",
+            "inst",
+            "/tmp/log",
+        )
+        metadata = (
+            v1.deployment_config,
+            v1,
+            0.1,
+            8001,
+            None,
+            None,
+            None,
+            rank,
+            None,
+            [],
+            False,
+            gang_ctx,
+            {"k": "v"},
+            True,  # is_shutting_down
+        )
+        init_ref = Mock()
+        wrapper._actor_handle.initialize_and_get_metadata.remote.return_value = init_ref
+
+        with patch.object(
+            ds_mod, "check_obj_ref_ready_nowait", return_value=True
+        ), patch("ray.get", side_effect=[alloc_info, True, metadata]), patch(
+            "ray.kill"
+        ) as kill:
+            status, err = wrapper.check_ready()
+
+        assert status == ReplicaStartupStatus.SHUTTING_DOWN
+        assert err is None
+        assert wrapper.version == v1
+        assert wrapper.rank == rank
+        assert wrapper.gang_context == gang_ctx
+        assert wrapper.unrecoverable is False
+        kill.assert_not_called()
 
     def test_default_value(self):
         actor_replica = ActorReplicaWrapper(
@@ -10679,6 +10745,366 @@ class TestGangRollingUpdate:
             self._depart(ds, r)
         ds._reclaim_empty_gang_placement_groups()
         assert len(REMOVED_GANG_PG_NAMES) == 1
+
+    def test_recover_shutting_down_gang_preserves_barrier_and_never_resurrects(
+        self, mock_deployment_state_manager
+    ):
+        """Controller restart while a gang is draining under #67172 must recover
+        both members into STOPPING (never RUNNING), keep the quiesced member
+        alive until its draining sibling finishes, and release ranks + gang PG."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds = self._deploy_gang(mock_deployment_state_manager, 2, 2)
+        orig_replicas = ds._replicas.get(states=[ReplicaState.RUNNING])
+        orig_by_id = {r.replica_id: r for r in orig_replicas}
+        pg_name = orig_replicas[0].gang_context.pg_name
+        v1 = orig_replicas[0].version
+        dsm.save_checkpoint()
+
+        # Both members were already shutting down when the controller restarted.
+        shutting_down_replicas_context.update(orig_by_id.keys())
+        new_dsm = create_dsm(
+            [rid.to_full_id_str() for rid in orig_by_id],
+            create_placement_group_fn_override=MockPlacementGroup,
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        recovering = new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        assert len(recovering) == 2
+        for r in recovering:
+            orig = orig_by_id[r.replica_id]
+            r._actor._gang_context = orig.gang_context
+            r._actor.version_to_be_fetched_from_actor = v1
+            r._actor.set_ready()
+
+        REMOVED_GANG_PG_NAMES.clear()
+        new_dsm.update()
+
+        # Neither member may ever enter RUNNING; failure counter stays 0.
+        assert new_ds._replicas.get(states=[ReplicaState.RUNNING]) == []
+        assert new_ds._replica_failure_count == 0
+        stopping = new_ds._replicas.get(states=[ReplicaState.STOPPING])
+        assert {r.replica_id for r in stopping} == set(orig_by_id.keys())
+        assert all(r._actor.stopped for r in stopping)
+        assert not any(r._actor.killed for r in stopping)
+        assert all(
+            new_ds._rank_manager.has_replica_rank(r.replica_id.unique_id)
+            for r in stopping
+        )
+
+        # Rank 1 (quiesced) finishes immediately, but rank 0 is still draining.
+        quiesced, draining = stopping
+        quiesced._actor.set_done_stopping()
+        new_dsm.update()
+        assert not quiesced._actor.killed
+        assert not draining._actor.killed
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # Once rank 0 finishes draining, both are killed together and PG freed.
+        draining._actor.set_done_stopping()
+        new_dsm.update()
+        assert quiesced._actor.killed
+        assert draining._actor.killed
+        assert REMOVED_GANG_PG_NAMES == [pg_name]
+        for rid in orig_by_id:
+            assert not new_ds._rank_manager.has_replica_rank(rid.unique_id)
+
+        # Fresh replacement gang starts and converges to HEALTHY.
+        self._finish_starting(new_ds)
+        new_dsm.update()
+        check_counts(new_ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v1)])
+        assert new_ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+    def test_recover_shutting_down_gang_staggered_recovery_holds_barrier(
+        self, mock_deployment_state_manager
+    ):
+        """If the quiesced member recovers on an earlier tick than its draining
+        sibling, the gang barrier must wait for the RECOVERING sibling before
+        killing the quiesced member or freeing the gang PG."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds = self._deploy_gang(mock_deployment_state_manager, 2, 2)
+        orig_replicas = ds._replicas.get(states=[ReplicaState.RUNNING])
+        orig_by_id = {r.replica_id: r for r in orig_replicas}
+        pg_name = orig_replicas[0].gang_context.pg_name
+        v1 = orig_replicas[0].version
+        dsm.save_checkpoint()
+
+        shutting_down_replicas_context.update(orig_by_id.keys())
+        new_dsm = create_dsm(
+            [rid.to_full_id_str() for rid in orig_by_id],
+            create_placement_group_fn_override=MockPlacementGroup,
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        r_quiesced, r_draining = new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        r_quiesced._actor._gang_context = orig_by_id[r_quiesced.replica_id].gang_context
+        r_quiesced._actor.version_to_be_fetched_from_actor = v1
+        r_quiesced._actor.set_ready()
+        # Quiesced actor's graceful shutdown already finished.
+        r_quiesced._actor.set_done_stopping()
+
+        REMOVED_GANG_PG_NAMES.clear()
+        new_dsm.update()
+
+        # Tick 1: r_quiesced is in STOPPING with done_stopping=True, while
+        # r_draining is still RECOVERING. Barrier MUST hold r_quiesced alive!
+        assert not r_quiesced._actor.killed
+        assert new_ds._replicas.get_by_id(r_quiesced.replica_id) is r_quiesced
+        assert new_ds._replicas.get_by_id(r_draining.replica_id) is r_draining
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # Tick 2: r_draining finishes recovery as SHUTTING_DOWN (still draining).
+        r_draining._actor._gang_context = orig_by_id[r_draining.replica_id].gang_context
+        r_draining._actor.version_to_be_fetched_from_actor = v1
+        r_draining._actor.set_ready()
+        new_dsm.update()
+
+        assert not r_quiesced._actor.killed
+        assert not r_draining._actor.killed
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # Tick 3: r_draining finishes draining -> both killed together.
+        r_draining._actor.set_done_stopping()
+        new_dsm.update()
+        assert r_quiesced._actor.killed
+        assert r_draining._actor.killed
+        assert REMOVED_GANG_PG_NAMES == [pg_name]
+
+    @pytest.mark.parametrize("live_recovers_first", [True, False])
+    def test_recover_partial_shutdown_delivery_stops_live_sibling_gracefully(
+        self, mock_deployment_state_manager, live_recovers_first
+    ):
+        """If the previous controller crashed after delivering shutdown to only
+        one gang member, the live sibling must be gracefully stopped regardless
+        of recovery order, and the barrier must wait for it to drain."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds = self._deploy_gang(mock_deployment_state_manager, 2, 2)
+        orig_replicas = ds._replicas.get(states=[ReplicaState.RUNNING])
+        orig_by_id = {r.replica_id: r for r in orig_replicas}
+        pg_name = orig_replicas[0].gang_context.pg_name
+        v1 = orig_replicas[0].version
+        dsm.save_checkpoint()
+
+        # Only the first replica received perform_graceful_shutdown before crash.
+        quiesced_id, live_id = list(orig_by_id.keys())
+        shutting_down_replicas_context.add(quiesced_id)
+
+        new_dsm = create_dsm(
+            [quiesced_id.to_full_id_str(), live_id.to_full_id_str()],
+            create_placement_group_fn_override=MockPlacementGroup,
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        by_id = {
+            r.replica_id: r
+            for r in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        }
+        r_quiesced = by_id[quiesced_id]
+        r_live = by_id[live_id]
+        r_quiesced._actor._gang_context = orig_by_id[quiesced_id].gang_context
+        r_quiesced._actor.version_to_be_fetched_from_actor = v1
+        r_live._actor._gang_context = orig_by_id[live_id].gang_context
+        r_live._actor.version_to_be_fetched_from_actor = v1
+
+        REMOVED_GANG_PG_NAMES.clear()
+        if live_recovers_first:
+            r_live._actor.set_ready()
+            new_dsm.update()
+            assert r_live in new_ds._replicas.get(states=[ReplicaState.RUNNING])
+
+            r_quiesced._actor.set_ready()
+            r_quiesced._actor.set_done_stopping()
+            new_dsm.update()
+        else:
+            r_quiesced._actor.set_ready()
+            r_quiesced._actor.set_done_stopping()
+            new_dsm.update()
+            assert not r_quiesced._actor.killed
+
+            r_live._actor.set_ready()
+            new_dsm.update()
+
+        # Both must now be in STOPPING (graceful, not force-killed), and barrier
+        # holds r_quiesced until r_live finishes draining.
+        assert new_ds._replicas.get(states=[ReplicaState.RUNNING]) == []
+        stopping = new_ds._replicas.get(states=[ReplicaState.STOPPING])
+        assert {r.replica_id for r in stopping} == {quiesced_id, live_id}
+        assert r_live._actor.stopped
+        assert r_live._actor.force_stopped_counter == 0
+        assert not r_quiesced._actor.killed
+        assert not r_live._actor.killed
+
+        r_live._actor.set_done_stopping()
+        new_dsm.update()
+        assert r_quiesced._actor.killed
+        assert r_live._actor.killed
+        assert REMOVED_GANG_PG_NAMES == [pg_name]
+
+    @pytest.mark.parametrize("same_tick_slow_first", [False, True])
+    def test_recover_slow_draining_gang_sibling_stops_gracefully(
+        self, mock_deployment_state_manager, same_tick_slow_first
+    ):
+        """A slow-recovering sibling of a draining gang (> SLOW_STARTUP_WARNING_S)
+        must be transitioned to graceful STOPPING (regardless of iteration order)
+        and keep its quiesced sibling alive at the barrier until it finishes."""
+        create_dsm, timer, _, _ = mock_deployment_state_manager
+        dsm, ds = self._deploy_gang(mock_deployment_state_manager, 2, 2)
+        orig_replicas = ds._replicas.get(states=[ReplicaState.RUNNING])
+        orig_by_id = {r.replica_id: r for r in orig_replicas}
+        pg_name = orig_replicas[0].gang_context.pg_name
+        v1 = orig_replicas[0].version
+        dsm.save_checkpoint()
+
+        shutting_down_replicas_context.update(orig_by_id.keys())
+        new_dsm = create_dsm(
+            [rid.to_full_id_str() for rid in orig_by_id],
+            create_placement_group_fn_override=MockPlacementGroup,
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        recovering = new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        if same_tick_slow_first:
+            # First replica in container is slow; second recovers SHUTTING_DOWN
+            # in the exact same tick past SLOW_STARTUP_WARNING_S.
+            r_slow, r_quiesced = recovering
+            timer.advance(35)
+            r_quiesced._actor._gang_context = orig_by_id[
+                r_quiesced.replica_id
+            ].gang_context
+            r_quiesced._actor.version_to_be_fetched_from_actor = v1
+            r_quiesced._actor.set_ready()
+            r_quiesced._actor.set_done_stopping()
+            REMOVED_GANG_PG_NAMES.clear()
+            new_dsm.update()
+        else:
+            r_quiesced, r_slow = recovering
+            r_quiesced._actor._gang_context = orig_by_id[
+                r_quiesced.replica_id
+            ].gang_context
+            r_quiesced._actor.version_to_be_fetched_from_actor = v1
+            r_quiesced._actor.set_ready()
+            r_quiesced._actor.set_done_stopping()
+            REMOVED_GANG_PG_NAMES.clear()
+            new_dsm.update()
+
+            # Advance past SLOW_STARTUP_WARNING_S (30s) while r_slow is RECOVERING.
+            timer.advance(35)
+            new_dsm.update()
+
+        # r_slow is moved to STOPPING gracefully (NOT force-killed immediately),
+        # AND r_quiesced remains alive at the barrier until r_slow finishes!
+        assert r_slow._actor.stopped
+        assert r_slow._actor.force_stopped_counter == 0
+        assert not r_slow._actor.killed
+        assert not r_quiesced._actor.killed
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # Once r_slow finishes draining, both are killed together and PG freed.
+        r_slow._actor.set_done_stopping()
+        new_dsm.update()
+        assert r_slow._actor.killed
+        assert r_quiesced._actor.killed
+        assert REMOVED_GANG_PG_NAMES == [pg_name]
+
+    def test_recover_shutting_down_non_gang_replica(
+        self, mock_deployment_state_manager
+    ):
+        """A non-gang replica that was shutting down when the controller
+        restarted must resume in STOPPING without entering RUNNING, bumping
+        failure counters, or leaking its rank."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm = create_dsm()
+        info1, v1 = deployment_info(version="1", num_replicas=1)
+        dsm.deploy(TEST_DEPLOYMENT_ID, info1)
+        dsm.save_checkpoint()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        dsm.update()
+        r0 = ds._replicas.get(states=[ReplicaState.STARTING])[0]
+        r0._actor.set_ready()
+        dsm.update()
+        check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v1)])
+
+        shutting_down_replicas_context.add(r0.replica_id)
+        new_dsm = create_dsm([r0.replica_id.to_full_id_str()])
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+        rec = new_ds._replicas.get(states=[ReplicaState.RECOVERING])[0]
+        rec._actor.version_to_be_fetched_from_actor = v1
+        rec._actor.set_ready()
+        new_dsm.update()
+
+        assert new_ds._replicas.get(states=[ReplicaState.RUNNING]) == []
+        assert new_ds._replica_failure_count == 0
+        stopping = new_ds._replicas.get(states=[ReplicaState.STOPPING])
+        assert len(stopping) == 1
+        assert stopping[0].replica_id == r0.replica_id
+        assert not stopping[0]._actor.killed
+        assert new_ds._rank_manager.has_replica_rank(r0.replica_id.unique_id)
+
+        stopping[0]._actor.set_done_stopping()
+        new_dsm.update()
+        assert stopping[0]._actor.killed
+        assert not new_ds._rank_manager.has_replica_rank(r0.replica_id.unique_id)
+
+        # Fresh replacement replica starts and becomes RUNNING.
+        starting = new_ds._replicas.get(states=[ReplicaState.STARTING])
+        assert len(starting) == 1
+        assert starting[0].replica_id != r0.replica_id
+        starting[0]._actor.set_ready()
+        new_dsm.update()
+        check_counts(new_ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v1)])
+
+    def test_recover_shutting_down_gang_across_multiple_controller_restarts(
+        self, mock_deployment_state_manager
+    ):
+        """Repeated controller restarts while a gang is draining remain
+        idempotent: members stay in STOPPING, never resurrect, and cleanly
+        release ranks and PG once draining finishes."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds = self._deploy_gang(mock_deployment_state_manager, 2, 2)
+        orig_replicas = ds._replicas.get(states=[ReplicaState.RUNNING])
+        orig_by_id = {r.replica_id: r for r in orig_replicas}
+        pg_name = orig_replicas[0].gang_context.pg_name
+        v1 = orig_replicas[0].version
+        dsm.save_checkpoint()
+
+        shutting_down_replicas_context.update(orig_by_id.keys())
+        actor_names = [rid.to_full_id_str() for rid in orig_by_id]
+
+        # Restart #1: both recover into STOPPING, still draining.
+        dsm2 = create_dsm(
+            actor_names, create_placement_group_fn_override=MockPlacementGroup
+        )
+        ds2 = dsm2._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        for r in ds2._replicas.get(states=[ReplicaState.RECOVERING]):
+            r._actor._gang_context = orig_by_id[r.replica_id].gang_context
+            r._actor.version_to_be_fetched_from_actor = v1
+            r._actor.set_ready()
+        dsm2.update()
+        assert ds2._replicas.get(states=[ReplicaState.RUNNING]) == []
+        assert len(ds2._replicas.get(states=[ReplicaState.STOPPING])) == 2
+
+        # Restart #2 while still draining: both again recover into STOPPING.
+        dsm3 = create_dsm(
+            actor_names, create_placement_group_fn_override=MockPlacementGroup
+        )
+        ds3 = dsm3._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        for r in ds3._replicas.get(states=[ReplicaState.RECOVERING]):
+            r._actor._gang_context = orig_by_id[r.replica_id].gang_context
+            r._actor.version_to_be_fetched_from_actor = v1
+            r._actor.set_ready()
+        REMOVED_GANG_PG_NAMES.clear()
+        dsm3.update()
+        assert ds3._replicas.get(states=[ReplicaState.RUNNING]) == []
+        stopping = ds3._replicas.get(states=[ReplicaState.STOPPING])
+        assert len(stopping) == 2
+
+        for r in stopping:
+            r._actor.set_done_stopping()
+        dsm3.update()
+        assert all(r._actor.killed for r in stopping)
+        assert REMOVED_GANG_PG_NAMES == [pg_name]
+        for rid in orig_by_id:
+            assert not ds3._rank_manager.has_replica_rank(rid.unique_id)
 
     def test_stop_gang_atomically(self, mock_deployment_state_manager):
         """Stops one complete gang per wave, never partially tearing down a gang."""

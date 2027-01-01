@@ -574,6 +574,7 @@ class ReplicaStartupStatus(Enum):
     PENDING_INITIALIZATION = 2
     SUCCEEDED = 3
     FAILED = 4
+    SHUTTING_DOWN = 5
 
 
 class ReplicaHealthCheckResponse(Enum):
@@ -1778,6 +1779,7 @@ class ActorReplicaWrapper:
 
             return ReplicaStartupStatus.PENDING_INITIALIZATION, None
 
+        is_shutting_down = False
         # Check whether replica initialization has completed.
         replica_ready = check_obj_ref_ready_nowait(self._ready_obj_ref)  # type: ignore[arg-type]
         # In case of deployment constructor failure, ray.get will help to
@@ -1810,6 +1812,7 @@ class ActorReplicaWrapper:
                         self._has_user_routing_stats_method,
                         self._gang_context,
                         self._replica_metadata,
+                        is_shutting_down,
                     ) = ray.get(self._ready_obj_ref)
             except RayTaskError as e:
                 logger.exception(
@@ -1824,6 +1827,9 @@ class ActorReplicaWrapper:
                     f"Exception in {self._replica_id}, the replica will be stopped."
                 )
                 return ReplicaStartupStatus.FAILED, repr(e)
+
+        if is_shutting_down:
+            return ReplicaStartupStatus.SHUTTING_DOWN, None
 
         return ReplicaStartupStatus.SUCCEEDED, None
 
@@ -5167,6 +5173,66 @@ class DeploymentState:
 
         return False, any_replicas_recovering
 
+    def _recover_replica_bookkeeping(
+        self, replica: DeploymentReplica, *, require_rank: bool = False
+    ) -> None:
+        """Restore rank and gang membership bookkeeping for a recovered replica."""
+        replica_id = replica.replica_id.unique_id
+        if not self._rank_manager.has_replica_rank(replica_id) and (
+            not require_rank or replica.rank is not None
+        ):
+            # Cross-language replicas can reach SUCCEEDED with
+            # actor_node_id/rank unset (they skip the Python
+            # allocation ray.get that sets node_id), so cast to
+            # preserve the prior pass-through behavior rather than
+            # asserting -- an assert here would abort the loop.
+            self._rank_manager.recover_rank(
+                replica_id,
+                cast(str, replica.actor_node_id),
+                cast(ReplicaRank, replica.rank),
+            )
+        # Register recovered gang replicas in the incremental
+        # bookkeeping (newly created gang replicas are already
+        # registered in _add_upscale_gang_replicas).
+        if replica.gang_context is not None:
+            self._register_gang_replica(replica.replica_id, replica.gang_context)
+
+    def _reconcile_draining_gang_siblings(self) -> None:
+        """Gracefully stop live siblings of any gang already in STOPPING.
+
+        If a controller crashed after delivering graceful shutdown to only some
+        members of a gang, recovered siblings that never received the shutdown
+        RPC can land in RUNNING (or transition to UPDATING / PENDING_MIGRATION).
+        Move them into STOPPING so the gang drains and exits atomically.
+        """
+        stopping_gang_member_ids: Set[ReplicaID] = set()
+        for replica in self._replicas.get(states=[ReplicaState.STOPPING]):
+            if replica.gang_context is not None:
+                for member_uid in replica.gang_context.member_replica_ids:
+                    stopping_gang_member_ids.add(
+                        ReplicaID(member_uid, deployment_id=self._id)
+                    )
+        if not stopping_gang_member_ids:
+            return
+
+        live_states = [
+            ReplicaState.RUNNING,
+            ReplicaState.UPDATING,
+            ReplicaState.PENDING_MIGRATION,
+        ]
+        siblings_to_stop = [
+            replica.replica_id
+            for replica in self._replicas.get(states=live_states)
+            if replica.replica_id in stopping_gang_member_ids
+        ]
+        for sibling in self._replicas.remove(siblings_to_stop):
+            logger.info(
+                f"Gracefully stopping {sibling.replica_id} because a gang "
+                f"sibling is already shutting down "
+                f"(gang_id={sibling.gang_context.gang_id if sibling.gang_context else None})."
+            )
+            self._stop_replica(sibling, graceful_stop=True)
+
     def _check_startup_replicas(
         self, original_state: ReplicaState, stop_on_slow: bool = False
     ) -> List[Tuple[DeploymentReplica, ReplicaStartupStatus]]:
@@ -5182,41 +5248,21 @@ class DeploymentState:
             The list of replicas considered slow, along with their startup status.
         """
         slow_replicas: List[Tuple[DeploymentReplica, ReplicaStartupStatus]] = []
+        slow_to_stop: List[DeploymentReplica] = []
         failed_gang_ids: Set[str] = set()
+        stopping_gang_member_ids: Set[ReplicaID] = set()
+        if original_state == ReplicaState.RECOVERING and stop_on_slow:
+            for r in self._replicas.get(states=[ReplicaState.STOPPING]):
+                if r.gang_context is not None:
+                    for member_uid in r.gang_context.member_replica_ids:
+                        stopping_gang_member_ids.add(
+                            ReplicaID(member_uid, deployment_id=self._id)
+                        )
         for replica in self._replicas.pop(states=[original_state]):
             start_status, error_msg = replica.check_started()
             if start_status == ReplicaStartupStatus.SUCCEEDED:
                 if original_state == ReplicaState.RECOVERING:
-                    # If the previous state was RECOVERING, that mean the replica
-                    # crashed and is now starting up again. We need to recover the rank
-                    # from the replica actor. The invariant is that the rank is assigned
-                    # during startup and before the replica is added to the replicas
-                    # data structure with RUNNING state.
-                    # Skip if the rank is already assigned (e.g., health-check failure
-                    # put the replica into RECOVERING without a controller crash, so the
-                    # rank was never released).
-                    replica_id = replica.replica_id.unique_id
-                    if not self._rank_manager.has_replica_rank(replica_id):
-                        # Cross-language replicas can reach SUCCEEDED with
-                        # actor_node_id/rank unset (they skip the Python
-                        # allocation ray.get that sets node_id), so cast to
-                        # preserve the prior pass-through behavior rather than
-                        # asserting -- an assert here would abort the loop.
-                        self._rank_manager.recover_rank(
-                            replica_id,
-                            cast(str, replica.actor_node_id),
-                            cast(ReplicaRank, replica.rank),
-                        )
-                # Register recovered gang replicas in the incremental
-                # bookkeeping (newly created gang replicas are already
-                # registered in _add_upscale_gang_replicas).
-                if (
-                    original_state == ReplicaState.RECOVERING
-                    and replica.gang_context is not None
-                ):
-                    self._register_gang_replica(
-                        replica.replica_id, replica.gang_context
-                    )
+                    self._recover_replica_bookkeeping(replica)
                 # This replica should be now be added to handle's replica
                 # set.
                 self._replicas.add(ReplicaState.RUNNING, replica)
@@ -5272,6 +5318,21 @@ class DeploymentState:
                 elif original_state == ReplicaState.UPDATING:
                     self._record_reconfigure_latency(replica)
 
+            elif start_status == ReplicaStartupStatus.SHUTTING_DOWN:
+                # The replica was already shutting down when the controller
+                # restarted (e.g., draining or waiting at the gang drain
+                # barrier). Restore its rank and gang bookkeeping, then resume
+                # graceful shutdown in STOPPING without ever placing it in
+                # RUNNING or counting a startup failure.
+                if original_state == ReplicaState.RECOVERING:
+                    self._recover_replica_bookkeeping(replica, require_rank=True)
+                self._stop_replica(replica, graceful_stop=True)
+                if replica.gang_context is not None:
+                    for member_uid in replica.gang_context.member_replica_ids:
+                        stopping_gang_member_ids.add(
+                            ReplicaID(member_uid, deployment_id=self._id)
+                        )
+
             elif start_status == ReplicaStartupStatus.FAILED:
                 # Replica reconfigure (deploy / upgrade) failed.
                 # When `check_ready()` flagged the replica as unrecoverable
@@ -5314,9 +5375,19 @@ class DeploymentState:
                 # Does it make sense to stop replicas in PENDING_ALLOCATION
                 # state?
                 if is_slow and stop_on_slow:
-                    self._stop_replica(replica, graceful_stop=False)
+                    # Defer stopping until after the loop so any SHUTTING_DOWN
+                    # gang member processed later in the same tick populates
+                    # `stopping_gang_member_ids` first.
+                    slow_to_stop.append(replica)
                 else:
                     self._replicas.add(original_state, replica)
+
+        for replica in slow_to_stop:
+            # If this slow-recovering replica is a known sibling of a gang
+            # already in STOPPING, stop it gracefully so a long drain
+            # (> SLOW_STARTUP_WARNING_S) isn't cut short.
+            graceful_stop = replica.replica_id in stopping_gang_member_ids
+            self._stop_replica(replica, graceful_stop=graceful_stop)
 
         # If any gang member failed during startup, stop all other members of
         # that gang so partial gangs never exist.
@@ -6220,16 +6291,56 @@ class DeploymentState:
 
             self._prev_startup_warning = time.time()
 
+        self._reconcile_draining_gang_siblings()
+
         stopping_replicas = self._replicas.pop(states=[ReplicaState.STOPPING])
-        if self._is_gang_deployment:
-            # Failed recovery can leave a replica without gang metadata. Let its
-            # existing force-stop path clean it up independently.
-            ready_to_stop = [r for r in stopping_replicas if r.gang_context is None]
+        if self._is_gang_deployment or any(
+            r.gang_context is not None for r in stopping_replicas
+        ):
+            recovering_ids = {
+                r.replica_id
+                for r in self._replicas.get(states=[ReplicaState.RECOVERING])
+            }
             gang_replicas = [r for r in stopping_replicas if r.gang_context is not None]
-            for gang in self._group_replicas_by_gang_id(gang_replicas).values():
+            gang_by_id = self._group_replicas_by_gang_id(gang_replicas)
+            # Map any context-less stopping replica (e.g., timed out in
+            # RECOVERING) into its gang if a sibling in STOPPING has
+            # gang_context, so the barrier still holds the quiesced sibling
+            # until the slow member drains.
+            gang_id_by_member_id: Dict[ReplicaID, str] = {}
+            for gang_id, gang in gang_by_id.items():
+                gang_ctx = gang[0].gang_context
+                assert gang_ctx is not None
+                for member_uid in gang_ctx.member_replica_ids:
+                    gang_id_by_member_id[
+                        ReplicaID(member_uid, deployment_id=self._id)
+                    ] = gang_id
+
+            # Failed recovery without any gang sibling leaves a replica without
+            # gang metadata; let its existing force-stop path clean it up.
+            ready_to_stop: List[DeploymentReplica] = []
+            for r in stopping_replicas:
+                if r.gang_context is not None:
+                    continue
+                matched_gang_id = gang_id_by_member_id.get(r.replica_id)
+                if matched_gang_id is not None:
+                    gang_by_id[matched_gang_id].append(r)
+                else:
+                    ready_to_stop.append(r)
+
+            for gang in gang_by_id.values():
                 # Keep every actor alive until all stopping members have drained
-                # or exhausted their grace periods. Kill them in the same tick.
-                if all(replica.check_ready_to_stop() for replica in gang):
+                # or exhausted their grace periods (and no sibling is still
+                # recovering). Kill them in the same tick.
+                gang_ctx = gang[0].gang_context
+                assert gang_ctx is not None
+                has_recovering_sibling = any(
+                    ReplicaID(member_uid, deployment_id=self._id) in recovering_ids
+                    for member_uid in gang_ctx.member_replica_ids
+                )
+                if not has_recovering_sibling and all(
+                    replica.check_ready_to_stop() for replica in gang
+                ):
                     ready_to_stop.extend(gang)
                 else:
                     for replica in gang:

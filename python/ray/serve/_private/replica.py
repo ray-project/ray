@@ -356,6 +356,7 @@ ReplicaMetadata = Tuple[
     bool,  # has_user_routing_stats_method
     Optional[GangContext],  # gang_context
     Dict[str, Any],  # replica_metadata
+    bool,  # is_shutting_down
 ]
 
 
@@ -1273,6 +1274,9 @@ class Replica:
         self._semaphore.release()
         return True, self.get_num_ongoing_requests()
 
+    def _is_shutting_down(self) -> bool:
+        return self._shutting_down or self._quiescing
+
     def get_metadata(self) -> ReplicaMetadata:
         current_rank = ray.serve.context._get_internal_replica_context().rank
         # Extract route patterns from ASGI app if available
@@ -1302,6 +1306,7 @@ class Replica:
             has_user_routing_stats_method,
             self._gang_context,
             self._replica_metadata,
+            self._is_shutting_down(),
         )
 
     def get_dynamically_created_handles(self) -> Set[DeploymentID]:
@@ -1926,8 +1931,23 @@ class Replica:
 
             # A new replica should not be considered healthy until it passes
             # an initial health check. If an initial health check fails,
-            # consider it an initialization failure.
-            await self.check_health()
+            # consider it an initialization failure. During controller recovery
+            # (`deployment_config is None`), if shutdown started concurrently,
+            # skip/absorb the health check failure so metadata recovery can
+            # still report `is_shutting_down=True` and resume graceful shutdown.
+            def is_recovering_shutdown() -> bool:
+                return (
+                    deployment_config is None
+                    and self._user_callable_initialized
+                    and self._is_shutting_down()
+                )
+
+            if not is_recovering_shutdown():
+                try:
+                    await self.check_health()
+                except Exception:
+                    if not is_recovering_shutdown():
+                        raise
         except Exception:
             raise RuntimeError(traceback.format_exc()) from None
         finally:
@@ -2199,6 +2219,8 @@ class Replica:
         once, so a second pass would skip it and report a clean shutdown while
         the first is still inside `__del__`.
         """
+        self._shutting_down = True
+        self._healthy = False
         if self._graceful_shutdown_task is None:
             self._graceful_shutdown_task = self._event_loop.create_task(
                 self._perform_graceful_shutdown()
@@ -2209,6 +2231,7 @@ class Replica:
 
     async def _perform_graceful_shutdown(self):
         self._shutting_down = True
+        self._healthy = False
 
         # Shutdown budget, mirroring the controller's force-kill deadline (see
         # `DeploymentReplica.stop`). Each step below consumes from it; once
@@ -2299,6 +2322,9 @@ class Replica:
         )
 
     async def check_health(self):
+        if self._is_shutting_down():
+            self._healthy = False
+            raise RuntimeError("Replica is shutting down.")
         try:
             # Runs the user-defined check_health on the user code loop if defined.
             # Otherwise, if the background watchdog has detected the user loop is
@@ -2308,11 +2334,15 @@ class Replica:
             f = self._user_callable_wrapper.call_user_health_check()
             if f is not None:
                 await f
-            self._healthy = True
         except Exception as e:
             logger.warning("Replica health check failed.")
             self._healthy = False
             raise e from None
+
+        if self._is_shutting_down():
+            self._healthy = False
+            raise RuntimeError("Replica is shutting down.")
+        self._healthy = True
 
     async def record_routing_stats(self) -> Dict[str, Any]:
         try:
@@ -3527,13 +3557,20 @@ class ReplicaActor:
     ) -> ReplicaMetadata:
         """Handles initializing the replica.
 
-        Returns: 5-tuple containing
-            1. DeploymentConfig of the replica
-            2. DeploymentVersion of the replica
-            3. Initialization duration in seconds
-            4. Port
-            5. FastAPI `docs_path`, if relevant (i.e. this is an ingress deployment integrated with FastAPI).
+        Returns: 14-tuple containing replica metadata including shutdown status.
         """
+        # During controller recovery (`deployment_config is None`), an already
+        # initialized replica that is shutting down or quiescing (e.g., waiting
+        # at the gang drain barrier) must return its metadata without running
+        # health checks so the controller can recover its gang context / version
+        # and resume graceful shutdown in STOPPING.
+        if (
+            deployment_config is None
+            and self._replica_impl._user_callable_initialized
+            and self._replica_impl._is_shutting_down()
+        ):
+            return self._replica_impl.get_metadata()
+
         # Unused `_after` argument is for scheduling: passing an ObjectRef
         # allows delaying this call until after the `_after` call has returned.
         await self._replica_impl.initialize(deployment_config, rank, gang_context)
