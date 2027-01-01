@@ -21,6 +21,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 impo
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.util import unify_schemas_with_validation
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 
 def test_schema_reads_bound_submissions_and_preserve_order(monkeypatch):
@@ -134,6 +135,34 @@ def test_schema_inference_empty_paths_does_not_read():
         pytest.fail("Empty input must not open a file")
 
     assert infer_schema_from_files([], read_schema, format_name="test") == pa.schema([])
+
+
+@pytest.mark.parametrize(
+    "format_name,datasource_class,write_table,extension",
+    [
+        pytest.param(
+            "parquet", ParquetDatasourceV2, pq.write_table, "parquet", id="parquet"
+        ),
+        pytest.param("orc", OrcDatasourceV2, orc.write_table, "orc", id="orc"),
+    ],
+)
+def test_infer_schema_unifies_across_batches(
+    tmp_path, format_name, datasource_class, write_table, extension
+):
+    paths = []
+    for i in range(_SCHEMA_READ_BATCH_SIZE + 1):
+        path = tmp_path / f"f{i:03d}.{extension}"
+        table = (
+            pa.table({"id": [i], "late": ["value"]})
+            if i == _SCHEMA_READ_BATCH_SIZE
+            else pa.table({"id": [i]})
+        )
+        write_table(table, path)
+        paths.append(path)
+
+    schema = datasource_class([str(tmp_path)]).infer_schema(manifest_of(*paths))
+
+    assert schema.names == ["id", "late"]
 
 
 @pytest.mark.parametrize(

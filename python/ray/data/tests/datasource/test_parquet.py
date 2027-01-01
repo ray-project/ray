@@ -281,23 +281,6 @@ def test_write_parquet_partition_cols(
         assert row1_dict["d"] == row2_dict["d"]
 
 
-def test_include_paths(
-    ray_start_regular_shared, tmp_path, target_max_block_size_infinite_or_default
-):
-    path = os.path.join(tmp_path, "test.parquet")
-    table = pa.Table.from_pydict({"animals": ["cat", "dog"]})
-    pq.write_table(table, path)
-
-    ds = ray.data.read_parquet(path, include_paths=True)
-
-    # Verify that the path column is present in the schema
-    schema_names = ds.schema().names
-    assert "path" in schema_names, f"'path' column not found in schema: {schema_names}"
-
-    paths = [row["path"] for row in ds.take_all()]
-    assert paths == [path, path]
-
-
 def test_include_paths_with_column_projection(
     ray_start_regular_shared,
     tmp_path,

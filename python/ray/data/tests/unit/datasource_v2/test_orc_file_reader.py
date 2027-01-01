@@ -31,6 +31,7 @@ from ray.data._internal.logical.operators.read_operator import ListFiles, ReadFi
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 
 def _write_orc(path: Path, table: pa.Table, **kwargs) -> None:
@@ -38,11 +39,31 @@ def _write_orc(path: Path, table: pa.Table, **kwargs) -> None:
         orc.write_table(table, sink, **kwargs)
 
 
-def _manifest(*paths: Path) -> FileManifest:
-    return FileManifest.construct_manifest(
-        paths=[str(path) for path in paths],
-        sizes=[path.stat().st_size for path in paths],
-        chunk_metadatas=[None] * len(paths),
+def _write_hive_file(tmp_path: Path, parts: str, table: pa.Table) -> Path:
+    directory = tmp_path / parts
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "data.orc"
+    _write_orc(path, table)
+    return path
+
+
+def _hive_scanner(
+    schema: pa.Schema,
+    base_dir: str | Path | None = None,
+    *,
+    field_names: list[str] | None = None,
+    field_types: dict[str, type] | None = None,
+    **kwargs,
+) -> OrcScanner:
+    return OrcScanner(
+        schema=schema,
+        partitioning=Partitioning(
+            PartitionStyle.HIVE,
+            base_dir=None if base_dir is None else str(base_dir),
+            field_names=field_names,
+            field_types=field_types,
+        ),
+        **kwargs,
     )
 
 
@@ -52,7 +73,7 @@ def test_orc_reader_yields_batches(tmp_path):
     _write_orc(path, expected)
 
     scanner = OrcScanner(schema=expected.schema, batch_size=2)
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
 
     assert scanner.read_schema() == expected.schema
     assert [batch.num_rows for batch in batches] == [2, 2, 1]
@@ -68,7 +89,7 @@ def test_orc_reader_reads_duplicated_path_once_per_row(tmp_path):
     _write_orc(path, expected)
 
     result = pa.concat_tables(
-        OrcScanner(schema=expected.schema).create_reader().read(_manifest(path, path))
+        OrcScanner(schema=expected.schema).create_reader().read(manifest_of(path, path))
     )
 
     assert result.column("id").to_pylist() == list(range(100)) * 2
@@ -83,7 +104,7 @@ def test_orc_reader_reads_multiple_stripes(tmp_path):
     batches = list(
         OrcScanner(schema=expected.schema, batch_size=4096)
         .create_reader()
-        .read(_manifest(path))
+        .read(manifest_of(path))
     )
 
     assert len(batches) > 1
@@ -105,7 +126,9 @@ def test_orc_reader_aligns_explicit_schema_across_files(tmp_path):
     )
 
     batches = list(
-        OrcScanner(schema=schema).create_reader().read(_manifest(left_path, right_path))
+        OrcScanner(schema=schema)
+        .create_reader()
+        .read(manifest_of(left_path, right_path))
     )
     result = pa.concat_tables(batches)
 
@@ -125,7 +148,7 @@ def test_orc_reader_projection_filter_and_limit(tmp_path):
         col("id") >= 1
     )
     scanner = scanner.prune_columns(["label"]).push_limit(2)
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
 
     assert residual is None
     assert scanner.read_schema().names == ["label"]
@@ -138,7 +161,7 @@ def test_orc_reader_empty_projection_preserves_rows(tmp_path):
     _write_orc(path, table)
 
     scanner = OrcScanner(schema=table.schema, batch_size=2).prune_columns([])
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
 
     assert scanner.read_schema().names == []
     assert sum(batch.num_rows for batch in batches) == 3
@@ -152,25 +175,18 @@ def test_orc_reader_empty_projection_preserves_rows(tmp_path):
     "columns", [None, ["year", "id"]], ids=["no_projection", "projection"]
 )
 def test_orc_reader_synthesizes_partition_and_path(tmp_path, columns):
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
-    _write_orc(path, pa.table({"id": [1, 2]}))
+    path = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [1, 2]}))
     # The datasource passes the final schema, including synthesized columns.
     schema = pa.schema(
         [("id", pa.int64()), ("path", pa.string()), ("year", pa.string())]
     )
 
-    scanner = OrcScanner(
-        schema=schema,
-        partitioning=Partitioning(
-            PartitionStyle.HIVE, base_dir=str(tmp_path), field_names=["year"]
-        ),
-        synthesized_columns=(PathColumn(),),
+    scanner = _hive_scanner(
+        schema, tmp_path, field_names=["year"], synthesized_columns=(PathColumn(),)
     )
     if columns is not None:
         scanner = scanner.prune_columns(columns)
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
 
     assert result.schema.names == scanner.read_schema().names
     assert result.column("year").to_pylist() == ["2024", "2024"]
@@ -194,7 +210,7 @@ def test_orc_reader_reports_corrupt_file_path(tmp_path):
         list(
             OrcScanner(schema=pa.schema([("id", pa.int64())]))
             .create_reader()
-            .read(_manifest(path))
+            .read(manifest_of(path))
         )
 
     assert str(path) in str(exc.value)
@@ -206,7 +222,7 @@ def test_orc_reader_empty_file_yields_no_batches(tmp_path):
     _write_orc(path, table)
 
     assert (
-        list(OrcScanner(schema=table.schema).create_reader().read(_manifest(path)))
+        list(OrcScanner(schema=table.schema).create_reader().read(manifest_of(path)))
         == []
     )
 
@@ -225,7 +241,7 @@ def test_orc_reader_nested_struct(tmp_path):
     _write_orc(path, expected)
 
     batches = list(
-        OrcScanner(schema=expected.schema).create_reader().read(_manifest(path))
+        OrcScanner(schema=expected.schema).create_reader().read(manifest_of(path))
     )
 
     assert pa.concat_tables(batches).equals(expected)
@@ -239,7 +255,7 @@ def test_orc_reader_projects_synthesized_path(tmp_path):
         schema=schema, synthesized_columns=(PathColumn(),)
     ).prune_columns(["path"])
 
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
 
     assert scanner.read_schema().names == ["path"]
     assert pa.concat_tables(batches).to_pylist() == [
@@ -254,7 +270,7 @@ def test_orc_reader_adds_synthesized_path_missing_from_schema(tmp_path):
     _write_orc(path, table)
     scanner = OrcScanner(schema=table.schema, synthesized_columns=(PathColumn(),))
 
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
 
     assert scanner.read_schema().names == ["id", "path"]
     assert result.schema.names == scanner.read_schema().names
@@ -288,7 +304,7 @@ def test_orc_reader_uses_synthesized_type_when_replacing_file_column(tmp_path):
     _write_orc(path, table)
 
     scanner = OrcScanner(schema=table.schema, synthesized_columns=(PathColumn(),))
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
     result = pa.concat_tables(batches)
 
     assert scanner.read_schema().field("path").type == pa.string()
@@ -307,26 +323,22 @@ def test_orc_partition_projection_preserves_mixed_file_values(
     tmp_path, field_names, reverse, root_has_year, columns
 ):
     root_path = tmp_path / "root.orc"
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    partition_path = partition_dir / "data.orc"
     root: dict[str, list[int] | list[str]] = {"id": [1]}
     if root_has_year:
         root["year"] = ["from-file"]
     _write_orc(root_path, pa.table(root))
-    _write_orc(partition_path, pa.table({"id": [3]}))
+    partition_path = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [3]}))
     paths = [root_path, partition_path]
     if reverse:
         paths.reverse()
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.string())]),
-        partitioning=Partitioning(
-            PartitionStyle.HIVE, base_dir=str(tmp_path), field_names=field_names
-        ),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string())]),
+        tmp_path,
+        field_names=field_names,
     )
     if columns is not None:
         scanner = scanner.prune_columns(columns)
-    batches = list(scanner.create_reader().read(_manifest(*paths)))
+    batches = list(scanner.create_reader().read(manifest_of(*paths)))
     assert sum(batch.num_rows for batch in batches) == 2
     result = pa.concat_tables(batches)
     if columns == []:
@@ -345,20 +357,12 @@ def test_orc_partition_projection_preserves_mixed_file_values(
 def test_orc_partition_file_columns_are_replaced_before_projection(
     tmp_path, field_names, columns, file_year
 ):
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
     table = pa.table({"id": [1], "year": pa.array([file_year], type=pa.string())})
-    _write_orc(path, table)
-    scanner = OrcScanner(
-        schema=table.schema,
-        partitioning=Partitioning(
-            PartitionStyle.HIVE, base_dir=str(tmp_path), field_names=field_names
-        ),
-    )
+    path = _write_hive_file(tmp_path, "year=2024", table)
+    scanner = _hive_scanner(table.schema, tmp_path, field_names=field_names)
     if columns is not None:
         scanner = scanner.prune_columns(columns)
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
     assert result.column_names == scanner.read_schema().names
     assert result.column("id").to_pylist() == [1]
     if columns != ["id"]:
@@ -369,23 +373,19 @@ def test_orc_partitioned_schema_keeps_null_values_and_typed_partition(tmp_path):
     first_dir = tmp_path / "year=2023"
     first_dir.mkdir()
     root_path = first_dir / "data.orc"
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
     _write_orc(
         root_path, pa.table({"id": [1], "value": pa.array([None], type=pa.string())})
     )
-    _write_orc(path, pa.table({"id": [2], "value": ["two"]}))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("value", pa.string()), ("year", pa.int64())]
-        ),
-        partitioning=Partitioning(
-            PartitionStyle.HIVE, base_dir=str(tmp_path), field_types={"year": int}
-        ),
+    path = _write_hive_file(
+        tmp_path, "year=2024", pa.table({"id": [2], "value": ["two"]})
+    )
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("value", pa.string()), ("year", pa.int64())]),
+        tmp_path,
+        field_types={"year": int},
     ).prune_columns(["year", "value", "id"])
     result = pa.concat_tables(
-        list(scanner.create_reader().read(_manifest(root_path, path)))
+        list(scanner.create_reader().read(manifest_of(root_path, path)))
     )
     assert result.schema == scanner.read_schema()
     assert result.to_pylist() == [
@@ -395,9 +395,8 @@ def test_orc_partitioned_schema_keeps_null_values_and_typed_partition(tmp_path):
 
 
 def test_orc_partition_filters_support_listing_and_manifest_pruning():
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.string())]),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string())]), field_names=["year"]
     )
     partition_predicate = col("year") == "2024"
     predicate = col("id") > 1
@@ -428,20 +427,14 @@ def test_orc_planned_partition_filters_preserve_root_rows(
     tmp_path, root_has_year, reverse, predicate, with_root_year, without_root_year
 ):
     root = tmp_path / "root.orc"
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    partitioned = directory / "data.orc"
     data: dict[str, list[int] | list[str]] = {"id": [1]}
     if root_has_year:
         data["year"] = ["from-file"]
     _write_orc(root, pa.table(data))
-    _write_orc(partitioned, pa.table({"id": [3]}))
+    partitioned = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [3]}))
     paths = [partitioned, root] if reverse else [root, partitioned]
     schema = pa.schema([("id", pa.int64()), ("year", pa.string())])
-    scanner = OrcScanner(
-        schema=schema,
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
-    )
+    scanner = _hive_scanner(schema, field_names=["year"])
     listing = ListFiles(
         paths=[str(tmp_path)],
         source_paths=[str(tmp_path)],
@@ -464,7 +457,7 @@ def test_orc_planned_partition_filters_preserve_root_rows(
     assert pruner is not None
     kept_paths = [path for path in paths if pruner.should_include(str(path))]
     assert root in kept_paths
-    manifest = scanner.prune_input_split(_manifest(*paths))
+    manifest = scanner.prune_input_split(manifest_of(*paths))
     assert manifest.paths.tolist() == [str(path) for path in kept_paths]
     scanner = scanner.prune_columns(["id"]).push_limit(2)
     batches = list(scanner.create_reader().read(manifest))
@@ -503,9 +496,9 @@ def test_orc_planned_partition_filters_preserve_root_rows(
     ],
 )
 def test_orc_partition_pruner_preserves_missing_predicate_keys(predicate, expected):
-    scanner = OrcScanner(
-        schema=pa.schema([("year", pa.string()), ("month", pa.string())]),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year", "month"]),
+    scanner = _hive_scanner(
+        pa.schema([("year", pa.string()), ("month", pa.string())]),
+        field_names=["year", "month"],
     ).prune_partitions(predicate)
     paths = [
         "year=2023/month=01/data.orc",
@@ -539,22 +532,18 @@ def test_orc_partition_pruner_preserves_missing_predicate_keys(predicate, expect
 def test_orc_missing_partition_keys_are_filtered_by_reader(
     tmp_path, orc_read_requests, year, predicate, expected
 ):
-    directory = tmp_path / f"year={year}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1, 2], "month": ["01", "02"]}))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("year", pa.string()), ("month", pa.string())]
-        ),
-        partitioning=Partitioning(PartitionStyle.HIVE),
+    path = _write_hive_file(
+        tmp_path, f"year={year}", pa.table({"id": [1, 2], "month": ["01", "02"]})
+    )
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string()), ("month", pa.string())])
     ).prune_partitions(predicate)
     pruner = derive_list_files_pushdown(scanner).partition_pruner
     assert pruner is not None
     # Direct scanner/reader coverage; this setup does not model read_orc planning.
     # Missing keys keep the file, leaving the reader to apply the full predicate.
     assert pruner.should_include(str(path))
-    manifest = scanner.prune_input_split(_manifest(path))
+    manifest = scanner.prune_input_split(manifest_of(path))
     assert len(manifest) == 1
     batches = list(scanner.prune_columns(["id"]).create_reader().read(manifest))
     assert [row["id"] for batch in batches for row in batch.to_pylist()] == expected
@@ -579,30 +568,26 @@ def test_orc_missing_partition_keys_are_filtered_by_reader(
 def test_orc_partial_partition_pruning_defers_type_conversion(
     tmp_path, year_type, field_types, path_value, year_predicate
 ):
-    directory = tmp_path / f"year={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1, 2], "month": ["01", "02"]}))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("year", year_type), ("month", pa.string())]
-        ),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_types=field_types),
+    path = _write_hive_file(
+        tmp_path, f"year={path_value}", pa.table({"id": [1, 2], "month": ["01", "02"]})
+    )
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", year_type), ("month", pa.string())]),
+        field_types=field_types,
     ).prune_partitions(year_predicate & (col("month") == "01"))
     pruner = derive_list_files_pushdown(scanner).partition_pruner
     assert pruner is not None
     assert pruner.should_include(str(path))
-    manifest = scanner.prune_input_split(_manifest(path))
+    manifest = scanner.prune_input_split(manifest_of(path))
     assert len(manifest) == 1
     batches = list(scanner.prune_columns(["id"]).create_reader().read(manifest))
     assert [row for batch in batches for row in batch.to_pylist()] == [{"id": 1}]
 
 
 def test_orc_partial_partition_pruning_defers_unknown_logical_types():
-    scanner = OrcScanner(
-        schema=pa.schema([("month", pa.string())]),
-        partitioning=Partitioning(PartitionStyle.HIVE),
-    ).prune_partitions((col("year") == "2024") & (col("month") == "01"))
+    scanner = _hive_scanner(pa.schema([("month", pa.string())])).prune_partitions(
+        (col("year") == "2024") & (col("month") == "01")
+    )
     pruner = scanner.pushed_partition_pruner()
     assert pruner is not None
     assert pruner.should_include("year=2023/data.orc")
@@ -675,9 +660,6 @@ def orc_read_requests(monkeypatch):
 def test_partitioned_orc_decodes_only_required_columns(
     tmp_path, orc_read_requests, stored_partition, columns
 ):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
     payload: list[str] = ["large" * 1024] * 2
     data: dict[str, list[int] | list[str]] = {
         "id": [1, 2],
@@ -685,14 +667,11 @@ def test_partitioned_orc_decodes_only_required_columns(
     }
     if stored_partition:
         data["year"] = ["2024", "2024"]
-    _write_orc(path, pa.table(data))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("payload", pa.string()), ("year", pa.string())]
-        ),
-        partitioning=Partitioning(PartitionStyle.HIVE),
+    path = _write_hive_file(tmp_path, "year=2024", pa.table(data))
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("payload", pa.string()), ("year", pa.string())])
     ).prune_columns(columns)
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
     assert sum(batch.num_rows for batch in batches) == 2
     assert orc_read_requests["stripes"] == []
     assert orc_read_requests["scans"][0]["columns"] == [
@@ -713,9 +692,6 @@ def test_partitioned_orc_decodes_only_required_columns(
 def test_partitioned_orc_prunes_files_before_reading(
     tmp_path, orc_read_requests, stored_partition
 ):
-    directory = tmp_path / "year=2023"
-    directory.mkdir()
-    path = directory / "data.orc"
     payload: list[str] = ["large" * 1024] * 2
     data: dict[str, list[int] | list[str]] = {
         "id": [1, 2],
@@ -723,14 +699,14 @@ def test_partitioned_orc_prunes_files_before_reading(
     }
     if stored_partition:
         data["year"] = ["wrong", "wrong"]
-    _write_orc(path, pa.table(data))
-    scanner = OrcScanner(
-        schema=pa.schema(
+    path = _write_hive_file(tmp_path, "year=2023", pa.table(data))
+    scanner = _hive_scanner(
+        pa.schema(
             [("id", pa.int64()), ("payload", pa.string()), ("year", pa.string())]
         ),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+        field_names=["year"],
     ).prune_partitions(col("year") == "2024")
-    manifest = scanner.prune_input_split(_manifest(path))
+    manifest = scanner.prune_input_split(manifest_of(path))
     assert len(manifest) == 0
     assert list(scanner.create_reader().read(manifest)) == []
     assert orc_read_requests["datasets"] == []
@@ -738,50 +714,64 @@ def test_partitioned_orc_prunes_files_before_reading(
     assert orc_read_requests["stripes"] == []
 
 
-@pytest.mark.parametrize("predicate", [col("id") > 100, col("year") == "2025"])
-@pytest.mark.parametrize("file_year", ["wrong", None])
+@pytest.mark.parametrize(
+    "predicate",
+    [col("id") > 100, col("year") == "2025"],
+    ids=["id_gt_100", "year_eq_2025"],
+)
+@pytest.mark.parametrize(
+    "file_year", ["wrong", None], ids=["stored_year_wrong", "stored_year_null"]
+)
 def test_orc_filters_use_path_values_instead_of_stored_partition_values(
     tmp_path, predicate, file_year
 ):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(
-        path,
+    path = _write_hive_file(
+        tmp_path,
+        "year=2024",
         pa.table({"id": [1], "year": pa.array([file_year], type=pa.string())}),
     )
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.string())]),
-        predicate=predicate,
-        partitioning=Partitioning(PartitionStyle.HIVE),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string())]), predicate=predicate
     ).prune_columns(["id"])
-    assert list(scanner.create_reader().read(_manifest(path))) == []
+    assert list(scanner.create_reader().read(manifest_of(path))) == []
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [col("id") > 100, col("year") == "2025"],
+    ids=["id_gt_100", "year_eq_2025"],
+)
+def test_orc_filters_use_all_path_partition_keys(tmp_path, predicate):
+    path = _write_hive_file(
+        tmp_path, "year=2024/month=01", pa.table({"id": [1], "month": ["wrong"]})
+    )
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string()), ("month", pa.string())]),
+        predicate=predicate,
+    ).prune_columns(["id"])
+    assert list(scanner.create_reader().read(manifest_of(path))) == []
 
 
 @pytest.mark.parametrize("stored_partition", [False, True])
 def test_orc_predicate_columns_survive_projection_until_filtering(
     tmp_path, orc_read_requests, stored_partition
 ):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
     data: dict[str, list[int] | list[str] | pa.Array] = {
         "id": [1, 2, 3],
         "payload": ["unused"] * 3,
     }
     if stored_partition:
         data["year"] = pa.array(["2024", None, "2024"], type=pa.string())
-    _write_orc(path, pa.table(data))
-    scanner = OrcScanner(
-        schema=pa.schema(
+    path = _write_hive_file(tmp_path, "year=2024", pa.table(data))
+    scanner = _hive_scanner(
+        pa.schema(
             [("id", pa.int64()), ("payload", pa.string()), ("year", pa.string())]
         ),
         predicate=col("id") > 1,
         batch_size=1,
         limit=1,
-        partitioning=Partitioning(PartitionStyle.HIVE),
     ).prune_columns(["year"])
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
     assert result.to_pylist() == [{"year": "2024"}]
     assert all(request["filter"] is not None for request in orc_read_requests["scans"])
     assert orc_read_requests["stripes"] == []
@@ -811,36 +801,29 @@ def test_orc_partition_predicates_preserve_mixed_root_files(
     without_root_year,
 ):
     root = tmp_path / "root.orc"
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    partitioned = directory / "data.orc"
     data: dict[str, list[int] | list[str]] = {"id": [1]}
     if root_has_year:
         data["year"] = ["from-file"]
     _write_orc(root, pa.table(data))
-    _write_orc(partitioned, pa.table({"id": [3]}))
+    partitioned = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [3]}))
     paths = [partitioned, root] if reverse else [root, partitioned]
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.string())]),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string())]),
+        field_names=field_names,
         predicate=predicate,
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=field_names),
     ).prune_columns(["id"])
-    batches = list(scanner.create_reader().read(_manifest(*paths)))
+    batches = list(scanner.create_reader().read(manifest_of(*paths)))
     ids = sorted(row["id"] for batch in batches for row in batch.to_pylist())
     assert ids == (with_root_year if root_has_year else without_root_year)
 
 
 def test_orc_partition_pruning_uses_output_types(tmp_path, orc_read_requests):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1, 2]}))
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.int64())]),
+    path = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [1, 2]}))
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.int64())]),
         predicate=col("year") > 2023,
-        partitioning=Partitioning(PartitionStyle.HIVE),
     ).prune_columns(["year"])
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
     assert result.to_pylist() == [{"year": 2024}, {"year": 2024}]
     assert orc_read_requests["scans"][0]["columns"] == []
 
@@ -857,16 +840,12 @@ def test_orc_partition_pruning_uses_output_types(tmp_path, orc_read_requests):
 def test_orc_typed_partition_pruning_matches_reader(
     tmp_path, logical_type, path_value, field_types, expected, columns
 ):
-    directory = tmp_path / f"year={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1, 2]}))
+    path = _write_hive_file(tmp_path, f"year={path_value}", pa.table({"id": [1, 2]}))
     scanner = (
-        OrcScanner(
-            schema=pa.schema([("id", pa.int64()), ("year", logical_type)]),
-            partitioning=Partitioning(
-                PartitionStyle.HIVE, field_names=["year"], field_types=field_types
-            ),
+        _hive_scanner(
+            pa.schema([("id", pa.int64()), ("year", logical_type)]),
+            field_names=["year"],
+            field_types=field_types,
         )
         .prune_partitions(col("year") == expected)
         .prune_columns(columns)
@@ -875,7 +854,7 @@ def test_orc_typed_partition_pruning_matches_reader(
     assert pruner is not None
     assert pruner.should_include(str(path))
     assert not pruner.should_include(str(tmp_path / "year=0" / "data.orc"))
-    manifest = scanner.prune_input_split(_manifest(path))
+    manifest = scanner.prune_input_split(manifest_of(path))
     result = pa.concat_tables(list(scanner.create_reader().read(manifest)))
     assert result.to_pylist() == (
         [{"id": 1}, {"id": 2}] if columns == ["id"] else [{"year": expected}] * 2
@@ -884,48 +863,12 @@ def test_orc_typed_partition_pruning_matches_reader(
         assert result.schema.field("year").type == logical_type
 
 
-def test_orc_partition_predicate_does_not_cast_unused_fields(tmp_path):
-    directory = tmp_path / "year=invalid" / "country=US"
-    directory.mkdir(parents=True)
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1]}))
-    scanner = (
-        OrcScanner(
-            schema=pa.schema(
-                [("id", pa.int64()), ("year", pa.int32()), ("country", pa.string())]
-            ),
-            partitioning=Partitioning(
-                PartitionStyle.HIVE, field_names=["year", "country"]
-            ),
-        )
-        .prune_partitions(col("country") == "US")
-        .prune_columns(["id"])
-    )
-    pruner = scanner.pushed_partition_pruner()
-    assert pruner is not None and pruner.should_include(str(path))
-    assert pa.concat_tables(
-        list(scanner.create_reader().read(scanner.prune_input_split(_manifest(path))))
-    ).to_pylist() == [{"id": 1}]
-    explicit = OrcScanner(
-        schema=scanner.schema,
-        partitioning=Partitioning(PartitionStyle.HIVE, field_types={"year": int}),
-    ).prune_partitions(col("country") == "US")
-    explicit_pruner = explicit.pushed_partition_pruner()
-    assert explicit_pruner is not None
-    with pytest.raises(ValueError):
-        explicit_pruner.should_include(str(path))
-
-
 @pytest.mark.parametrize("value", ["invalid", "2147483648"])
 @pytest.mark.parametrize("stage", ["listing", "manifest", "reader_filter", "output"])
 def test_orc_partition_cast_errors_remain_visible(tmp_path, value, stage):
-    directory = tmp_path / f"year={value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1]}))
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.int32())]),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+    path = _write_hive_file(tmp_path, f"year={value}", pa.table({"id": [1]}))
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.int32())]), field_names=["year"]
     )
     if stage != "output":
         scanner = scanner.prune_partitions(col("year") > 0).prune_columns(["id"])
@@ -935,9 +878,9 @@ def test_orc_partition_cast_errors_remain_visible(tmp_path, value, stage):
             assert pruner is not None
             pruner.should_include(str(path))
         elif stage == "manifest":
-            scanner.prune_input_split(_manifest(path))
+            scanner.prune_input_split(manifest_of(path))
         else:
-            list(scanner.create_reader().read(_manifest(path)))
+            list(scanner.create_reader().read(manifest_of(path)))
 
 
 @pytest.mark.parametrize("field_names", [None, ["key"]])
@@ -1055,11 +998,9 @@ def test_orc_stored_partition_uses_logical_values_before_filter(
     expected,
     field_type,
 ):
-    directory = tmp_path / f"key={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(
-        path,
+    path = _write_hive_file(
+        tmp_path,
+        f"key={path_value}",
         pa.table(
             {
                 "id": [1, 2, 3],
@@ -1067,14 +1008,11 @@ def test_orc_stored_partition_uses_logical_values_before_filter(
             }
         ),
     )
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("key", logical_type)]),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("key", logical_type)]),
+        field_names=field_names,
+        field_types={"key": field_type},
         batch_size=1,
-        partitioning=Partitioning(
-            PartitionStyle.HIVE,
-            field_names=field_names,
-            field_types={"key": field_type},
-        ),
     )
     if operation in {"filter", "filter_only", "empty"}:
         scanner, residual = scanner.push_filters(
@@ -1087,7 +1025,7 @@ def test_orc_stored_partition_uses_logical_values_before_filter(
         scanner = scanner.prune_columns(["id"]).push_limit(2)
     elif operation == "empty":
         scanner = scanner.prune_columns([])
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
     assert sum(batch.num_rows for batch in batches) == (
         2 if operation == "filter_only" else 3
     )
@@ -1113,11 +1051,9 @@ def test_orc_stored_partition_without_schema_uses_path_strings(
     path_value,
     stored_value,
 ):
-    directory = tmp_path / f"key={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(
-        path,
+    path = _write_hive_file(
+        tmp_path,
+        f"key={path_value}",
         pa.table(
             {"id": [1, 2], "key": pa.array([stored_value, None], type=physical_type)}
         ),
@@ -1128,7 +1064,7 @@ def test_orc_stored_partition_without_schema_uses_path_strings(
         partitioning=Partitioning(PartitionStyle.HIVE),
         predicate=(col("key") == path_value) | (col("id") < 0),
     )
-    result = pa.concat_tables(list(reader.read(_manifest(path))))
+    result = pa.concat_tables(list(reader.read(manifest_of(path))))
     assert result.num_rows == 2
     if columns != ["id"]:
         assert result.column("key").type == pa.string()
@@ -1150,20 +1086,17 @@ def test_orc_logical_partition_values_do_not_depend_on_physical_values(
     path_value,
     stored_value,
 ):
-    directory = tmp_path / f"key={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(
-        path, pa.table({"id": [1], "key": pa.array([stored_value], type=physical_type)})
+    path = _write_hive_file(
+        tmp_path,
+        f"key={path_value}",
+        pa.table({"id": [1], "key": pa.array([stored_value], type=physical_type)}),
     )
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("key", pa.string())]),
-        predicate=predicate,
-        partitioning=Partitioning(PartitionStyle.HIVE),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("key", pa.string())]), predicate=predicate
     )
     rows = [
         row
-        for batch in scanner.create_reader().read(_manifest(path))
+        for batch in scanner.create_reader().read(manifest_of(path))
         for row in batch.to_pylist()
     ]
     assert rows == ([{"id": 1, "key": path_value}] if predicate is None else [])
@@ -1177,47 +1110,24 @@ def test_orc_invalid_logical_partition_cast_fails_for_returned_rows(
     path_value,
     logical_type,
 ):
-    directory = tmp_path / f"key={path_value}"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1], "key": [path_value]}))
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("key", logical_type)]),
-        predicate=col("id") > 0,
-        partitioning=Partitioning(PartitionStyle.HIVE),
+    path = _write_hive_file(
+        tmp_path, f"key={path_value}", pa.table({"id": [1], "key": [path_value]})
+    )
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("key", logical_type)]), predicate=col("id") > 0
     ).prune_columns(["key"])
     with pytest.raises(pa.ArrowInvalid):
-        list(scanner.create_reader().read(_manifest(path)))
+        list(scanner.create_reader().read(manifest_of(path)))
 
 
 def test_orc_partition_predicate_type_errors_are_not_pruned(tmp_path):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1]}))
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.string())]),
+    path = _write_hive_file(tmp_path, "year=2024", pa.table({"id": [1]}))
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string())]),
         predicate=col("year") > 2023,
-        partitioning=Partitioning(PartitionStyle.HIVE),
     )
     with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
-        list(scanner.create_reader().read(_manifest(path)))
-
-
-@pytest.mark.parametrize("predicate", [col("id") > 100, col("year") == "2025"])
-def test_orc_filters_use_all_path_partition_keys(tmp_path, predicate):
-    directory = tmp_path / "year=2024" / "month=01"
-    directory.mkdir(parents=True)
-    path = directory / "data.orc"
-    _write_orc(path, pa.table({"id": [1], "month": ["wrong"]}))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("year", pa.string()), ("month", pa.string())]
-        ),
-        predicate=predicate,
-        partitioning=Partitioning(PartitionStyle.HIVE),
-    ).prune_columns(["id"])
-    assert list(scanner.create_reader().read(_manifest(path))) == []
+        list(scanner.create_reader().read(manifest_of(path)))
 
 
 @pytest.mark.parametrize("stored_partition", [False, True])
@@ -1227,46 +1137,16 @@ def test_orc_filters_use_all_path_partition_keys(tmp_path, predicate):
 def test_orc_missing_predicate_column_is_null_filled(
     tmp_path, stored_partition, predicate, expected
 ):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
     data: dict[str, list[int] | list[str]] = {"id": [1]}
     if stored_partition:
         data["year"] = ["2024"]
-    _write_orc(path, pa.table(data))
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("year", pa.string()), ("extra", pa.string())]
-        ),
+    path = _write_hive_file(tmp_path, "year=2024", pa.table(data))
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string()), ("extra", pa.string())]),
         predicate=predicate,
-        partitioning=Partitioning(PartitionStyle.HIVE),
     ).prune_columns(["id"])
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
     assert [row["id"] for batch in batches for row in batch.to_pylist()] == expected
-
-
-@pytest.mark.parametrize("mixed_or", [False, True])
-def test_orc_synthesized_path_filters_stay_residual(mixed_or):
-    scanner = OrcScanner(
-        schema=pa.schema([("id", pa.int64())]),
-        partitioning=Partitioning(PartitionStyle.HIVE),
-        synthesized_columns=(PathColumn(),),
-    )
-    path_predicate = col("path") == "file.orc"
-    predicate = (
-        path_predicate | (col("id") > 1)
-        if mixed_or
-        else path_predicate & (col("id") > 1)
-    )
-    pushed, residual = scanner.push_filters(predicate)
-    assert residual is not None
-    if mixed_or:
-        assert pushed is scanner
-        assert residual.structurally_equals(predicate)
-    else:
-        assert pushed.predicate is not None
-        assert pushed.predicate.structurally_equals(col("id") > 1)
-        assert residual.structurally_equals(path_predicate)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
@@ -1275,22 +1155,15 @@ def test_orc_synthesized_path_filters_stay_residual(mixed_or):
 def test_orc_nullable_partition_column_uses_path_values_across_batches(
     tmp_path, batch_size, values, columns
 ):
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
     table = pa.table({"id": [1, 2], "year": pa.array(values, type=pa.string())})
-    _write_orc(path, table)
+    path = _write_hive_file(tmp_path, "year=2024", table)
     assert orc.ORCFile(str(path)).nstripes == 1
     expected = table.set_column(1, "year", pa.array(["2024", "2024"]))
 
-    scanner = OrcScanner(
-        schema=table.schema,
-        batch_size=batch_size,
-        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
-    )
+    scanner = _hive_scanner(table.schema, tmp_path, batch_size=batch_size)
     if columns is not None:
         scanner = scanner.prune_columns(columns)
-    batches = list(scanner.create_reader().read(_manifest(path)))
+    batches = list(scanner.create_reader().read(manifest_of(path)))
     assert all(batch.num_rows <= batch_size for batch in batches)
     assert sum(batch.num_rows for batch in batches) == expected.num_rows
     if columns == []:
@@ -1304,21 +1177,17 @@ def test_orc_nullable_partition_column_uses_path_values_across_batches(
 
 
 def test_orc_nullable_partition_column_aligns_missing_schema_fields(tmp_path):
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
-    _write_orc(
-        path,
+    path = _write_hive_file(
+        tmp_path,
+        "year=2024",
         pa.table({"id": [1, 2], "year": pa.array(["2024", None], type=pa.string())}),
     )
-    scanner = OrcScanner(
-        schema=pa.schema(
-            [("id", pa.int64()), ("year", pa.string()), ("extra", pa.string())]
-        ),
+    scanner = _hive_scanner(
+        pa.schema([("id", pa.int64()), ("year", pa.string()), ("extra", pa.string())]),
+        tmp_path,
         batch_size=1,
-        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
     )
-    result = pa.concat_tables(list(scanner.create_reader().read(_manifest(path))))
+    result = pa.concat_tables(list(scanner.create_reader().read(manifest_of(path))))
     assert result.schema == scanner.read_schema()
     assert result.to_pylist() == [
         {"id": 1, "year": "2024", "extra": None},
@@ -1327,18 +1196,12 @@ def test_orc_nullable_partition_column_aligns_missing_schema_fields(tmp_path):
 
 
 def test_orc_partitioned_empty_file_with_stored_partition_column(tmp_path):
-    partition_dir = tmp_path / "year=2024"
-    partition_dir.mkdir()
-    path = partition_dir / "data.orc"
     table = pa.table(
         {"id": pa.array([], type=pa.int64()), "year": pa.array([], type=pa.string())}
     )
-    _write_orc(path, table)
-    scanner = OrcScanner(
-        schema=table.schema,
-        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
-    )
-    assert list(scanner.create_reader().read(_manifest(path))) == []
+    path = _write_hive_file(tmp_path, "year=2024", table)
+    scanner = _hive_scanner(table.schema, tmp_path)
+    assert list(scanner.create_reader().read(manifest_of(path))) == []
 
 
 @pytest.mark.parametrize("kind", ["narrow", "wide", "nested"])
@@ -1363,13 +1226,13 @@ def test_orc_reader_batch_sizing_feedback(
     scanner = OrcScanner(schema=table.schema, target_block_size=128)
     reader = scanner.create_reader()
 
-    first = list(reader.read(_manifest(path)))
+    first = list(reader.read(manifest_of(path)))
     assert first[0].num_rows == initial_size
     last = first[-1]
     expected_size = max(math.ceil(128 / (last.nbytes / last.num_rows)), 1)
     assert expected_size != initial_size
     assert reader._sampled_batch_size == expected_size
-    second = list(reader.read(_manifest(path)))
+    second = list(reader.read(manifest_of(path)))
     estimate.assert_called_once()
 
     assert [request["batch_size"] for request in orc_read_requests["scans"]] == [
@@ -1384,7 +1247,7 @@ def test_orc_reader_batch_sizing_feedback(
     assert len(orc_read_requests["datasets"]) == 2
 
     # A different reader starts with its own initial estimate.
-    fresh = list(scanner.create_reader().read(_manifest(path)))
+    fresh = list(scanner.create_reader().read(manifest_of(path)))
     assert pa.concat_tables(fresh).equals(table)
     assert orc_read_requests["scans"][-1]["batch_size"] == initial_size
     assert estimate.call_count == 2
@@ -1406,7 +1269,7 @@ def test_orc_reader_batch_sizing_explicit_and_disabled(
     ).create_reader()
     expected_size = batch_size if batch_size is not None else _ARROW_DEFAULT_BATCH_SIZE
     for _ in range(2):
-        batches = list(reader.read(_manifest(path)))
+        batches = list(reader.read(manifest_of(path)))
         assert pa.concat_tables(batches).equals(table)
         assert all(batch.num_rows <= expected_size for batch in batches)
     assert [request["batch_size"] for request in orc_read_requests["scans"]] == [
@@ -1440,13 +1303,13 @@ def test_orc_reader_batch_sizing_ignores_invalid_observation(
     )
     reader._on_batch_read(invalid)
     assert reader._sampled_batch_size is None
-    first = list(reader.read(_manifest(path)))
+    first = list(reader.read(manifest_of(path)))
     expected_size = math.ceil(16 / (first[0].nbytes / first[0].num_rows))
     assert expected_size != 1
     assert reader._sampled_batch_size == expected_size
     reader._on_batch_read(invalid)
     assert reader._sampled_batch_size == expected_size
-    second = list(reader.read(_manifest(path)))
+    second = list(reader.read(manifest_of(path)))
     assert orc_read_requests["scans"][-1]["batch_size"] == expected_size
     assert second[0].num_rows == expected_size
     assert pa.concat_tables(second).equals(table)
@@ -1463,8 +1326,8 @@ def test_orc_reader_batch_sizing_has_no_default_row_cap(tmp_path, orc_read_reque
     reader = OrcScanner(
         schema=small.schema, target_block_size=_ARROW_DEFAULT_BATCH_SIZE
     ).create_reader()
-    list(reader.read(_manifest(small_path)))
-    batches = list(reader.read(_manifest(large_path)))
+    list(reader.read(manifest_of(small_path)))
+    batches = list(reader.read(manifest_of(large_path)))
     assert orc_read_requests["scans"][-1]["batch_size"] > _ARROW_DEFAULT_BATCH_SIZE
     assert batches[0].num_rows > _ARROW_DEFAULT_BATCH_SIZE
     assert pa.concat_tables(batches).equals(large)
@@ -1480,7 +1343,7 @@ def test_orc_reader_batch_sizing_single_scan_is_fixed(tmp_path, orc_read_request
     )
     _write_orc(path, table)
     reader = OrcScanner(schema=table.schema, target_block_size=65536).create_reader()
-    batches = list(reader.read(_manifest(path)))
+    batches = list(reader.read(manifest_of(path)))
     initial_size = orc_read_requests["scans"][0]["batch_size"]
     assert 1 < initial_size < _ARROW_DEFAULT_BATCH_SIZE
     assert len(batches) > 1
@@ -1508,7 +1371,7 @@ def test_orc_reader_batch_sizing_fragments_are_fixed(
     for path, table in zip(paths, tables):
         _write_orc(path, table)
     reader = OrcScanner(schema=tables[0].schema, target_block_size=128).create_reader()
-    batches = list(reader.read(_manifest(*paths)))
+    batches = list(reader.read(manifest_of(*paths)))
     result = pa.concat_tables(batches)
     expected = pa.concat_tables(tables)
     if preserve_order:
@@ -1543,7 +1406,7 @@ def test_orc_reader_initial_estimate_is_cached(
         schema=table.schema, target_block_size=65536, predicate=col("payload") == ""
     ).create_reader()
     for _ in range(2):
-        assert list(reader.read(_manifest(path))) == []
+        assert list(reader.read(manifest_of(path))) == []
     estimate.assert_called_once()
     expected = 16 if available else _ARROW_DEFAULT_BATCH_SIZE
     assert [request["batch_size"] for request in orc_read_requests["scans"]] == [
@@ -1567,27 +1430,24 @@ def test_orc_reader_overrides_do_not_open_estimation_metadata(
     reader = OrcScanner(
         schema=table.schema, batch_size=batch_size, target_block_size=target
     ).create_reader()
-    assert pa.concat_tables(list(reader.read(_manifest(path)))).equals(table)
+    assert pa.concat_tables(list(reader.read(manifest_of(path)))).equals(table)
     estimate.assert_not_called()
 
 
 def test_orc_reader_initial_estimate_excludes_replaced_columns(
     tmp_path, orc_read_requests
 ):
-    directory = tmp_path / "year=2024"
-    directory.mkdir()
-    path = directory / "data.orc"
     table = pa.table(
         {"id": range(256), "year": ["x" * 4096] * 256, "path": ["y" * 4096] * 256}
     )
-    _write_orc(path, table)
-    reader = OrcScanner(
-        schema=table.schema,
+    path = _write_hive_file(tmp_path, "year=2024", table)
+    reader = _hive_scanner(
+        table.schema,
+        tmp_path,
         target_block_size=65536,
-        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
         synthesized_columns=(PathColumn(),),
     ).create_reader()
-    result = pa.concat_tables(list(reader.read(_manifest(path))))
+    result = pa.concat_tables(list(reader.read(manifest_of(path))))
     assert orc_read_requests["scans"][0]["batch_size"] == 256
     assert result.column("year").to_pylist() == ["2024"] * 256
     assert result.column("path").to_pylist() == [str(path)] * 256
@@ -1609,7 +1469,7 @@ def test_orc_reader_early_stop_releases_estimation_input(tmp_path, monkeypatch, 
     reader = OrcScanner(
         schema=table.schema, target_block_size=65536, limit=limit
     ).create_reader()
-    batches = reader.read(_manifest(path))
+    batches = reader.read(manifest_of(path))
     assert isinstance(batches, GeneratorType)
     try:
         first = next(batches)
@@ -1630,7 +1490,7 @@ def test_orc_reader_batch_sizing_retry_keeps_scan_parameters(
     _write_orc(warm_path, warm)
     _write_orc(path, table)
     reader = OrcScanner(schema=table.schema, target_block_size=128).create_reader()
-    list(reader.read(_manifest(warm_path)))
+    list(reader.read(manifest_of(warm_path)))
     observed_sizes = []
     original_iter = reader._iter_fragment_tables
     monkeypatch.setattr(DataContext.get_current(), "retried_io_errors", ["transient"])
@@ -1645,7 +1505,7 @@ def test_orc_reader_batch_sizing_retry_keeps_scan_parameters(
                 raise OSError("transient ORC read failure")
 
     monkeypatch.setattr(reader, "_iter_fragment_tables", flaky_iter)
-    batches = list(reader.read(_manifest(path)))
+    batches = list(reader.read(manifest_of(path)))
     assert len(observed_sizes) == 2
     retry_sleep.assert_called_once()
     assert observed_sizes[0] == observed_sizes[1] > 1
@@ -1664,7 +1524,7 @@ def test_orc_reader_local_width_changes_keep_scan_fixed(tmp_path, orc_read_reque
     )
     target = 65536
     reader = OrcScanner(schema=table.schema, target_block_size=target).create_reader()
-    batches = list(reader.read(_manifest(path)))
+    batches = list(reader.read(manifest_of(path)))
     assert [request["batch_size"] for request in orc_read_requests["scans"]] == [32]
     assert all(batch.num_rows == 32 for batch in batches)
     assert batches[0].nbytes > target

@@ -11,12 +11,11 @@ import copy
 import dataclasses
 import datetime
 import json
-import logging
 import math
 import os
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Iterator, cast
+from typing import cast
 
 import fsspec
 import numpy as np
@@ -113,26 +112,6 @@ def test_partition_string_concatenation_matches_native_filter(
     limited = read().select_columns(["id"]).limit(1).take_all()
     assert len(limited) == 1
     assert limited[0] in expected
-
-
-@pytest.mark.parametrize("merge_schema", [False, True])
-@pytest.mark.parametrize("explicit_type", [False, True])
-def test_partition_conversion_error_includes_file_path(
-    tmp_path, restore_ctx, merge_schema, explicit_type
-):
-    path = tmp_path / "year=invalid" / "data.parquet"
-    path.parent.mkdir()
-    _write(path, pa.table({"id": [1], "year": [2024]}))
-    restore_ctx.use_datasource_v2 = True
-    partitioning = Partitioning(
-        PartitionStyle.HIVE, field_types={"year": int} if explicit_type else {}
-    )
-    error_type = ValueError if explicit_type else pa.ArrowInvalid
-    with pytest.raises(error_type, match="year=invalid") as error:
-        ray.data.read_parquet(
-            str(path), partitioning=partitioning, merge_schema=merge_schema
-        ).filter(expr=col("year") == 2024).take_all()
-    assert str(path) in str(error.value)
 
 
 @pytest.fixture
@@ -466,24 +445,6 @@ def test_read_parquet_v2_list_files_workers_follow_listing_blocks(
     else:
         assert not isinstance(list_files_op, ExperimentalActorPoolMapOperator)
         assert list_files_op.get_max_concurrency_limit() is None
-
-
-@pytest.mark.parametrize("as_list", [False, True])
-def test_read_parquet_list_files_keeps_caller_source_paths(
-    tmp_path, restore_ctx, as_list
-):
-    # Lineage tracking reads ``ListFiles.source_paths``. ``paths`` holds the
-    # resolved paths, which lose the URI scheme.
-    _write(tmp_path / "data.parquet", pa.table({"a": [1, 2, 3]}))
-    uri = f"file://{tmp_path}"
-
-    restore_ctx.use_datasource_v2 = True
-    ds = ray.data.read_parquet([uri] if as_list else uri)
-
-    list_files_op = ds._logical_plan.dag.input_dependencies[0]
-    assert isinstance(list_files_op, ListFiles)
-    assert list_files_op.paths == [str(tmp_path)]
-    assert list_files_op.source_paths == [uri]
 
 
 def test_read_parquet_tracks_tensor_columns_for_predicate_pushdown(
@@ -1666,73 +1627,6 @@ def test_min_max_pushdown_declines(tmp_path, datasource_v2, aggregate):
         aggregate(ray.data.read_parquet(str(path))).take_all()
 
 
-def test_merge_schema_discovers_column_after_default_sample(tmp_path, restore_ctx):
-    from ray.data.expressions import col
-
-    for i in range(17):
-        if i == 16:
-            table = pa.table({"id": [i], "new_feature": ["latest"]})
-            table = table.cast(
-                pa.schema(
-                    [
-                        pa.field("id", pa.int64()),
-                        pa.field("new_feature", pa.string(), nullable=False),
-                    ]
-                )
-            )
-        else:
-            table = pa.table({"id": [i]})
-        _write(tmp_path / f"f{i:02d}.parquet", table)
-
-    restore_ctx.use_datasource_v2 = True
-    bounded = ray.data.read_parquet(str(tmp_path))
-    merged = ray.data.read_parquet(str(tmp_path), merge_schema=True)
-
-    assert "new_feature" not in bounded.schema().names
-    assert "new_feature" in merged.schema().names
-    list_files = merged._logical_plan.dag.input_dependencies[0]
-    assert isinstance(list_files, ListFiles)
-    assert list_files.prelisted_file_infos is not None
-    assert sum(len(block) for block in list_files.prelisted_file_infos) == 17
-
-    rows = sorted(merged.take_all(), key=lambda row: row["id"])
-    assert all(row["new_feature"] is None for row in rows[:16])
-    assert rows[16]["new_feature"] == "latest"
-    assert merged.filter(expr=col("new_feature") == "latest").select_columns(
-        ["id", "new_feature"]
-    ).take_all() == [{"id": 16, "new_feature": "latest"}]
-
-
-def test_merge_schema_warns_for_large_candidate_set(
-    tmp_path, restore_ctx, monkeypatch, caplog
-):
-    import importlib
-
-    first = tmp_path / "a.parquet"
-    second = tmp_path / "b.parquet"
-    _write(first, pa.table({"id": [1]}))
-    _write(second, pa.table({"id": [2]}))
-
-    restore_ctx.use_datasource_v2 = True
-    read_api = importlib.import_module("ray.data.read_api")
-    monkeypatch.setattr(read_api, "_FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT", 1)
-    # Ray's logger hierarchy can stop propagation before caplog's root handler.
-    monkeypatch.setattr(read_api.logger, "handlers", [caplog.handler])
-    monkeypatch.setattr(read_api.logger, "propagate", False)
-
-    with caplog.at_level(logging.WARNING, logger="ray.data.read_api"):
-        ray.data.read_parquet([str(first), str(second)], merge_schema=True)
-
-    messages = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "ray.data.read_api"
-        and "candidate files" in record.getMessage()
-    ]
-    assert len(messages) == 1
-    assert "2 candidate files" in messages[0]
-
-
 def test_merge_schema_null_fills_nested_struct_field(tmp_path, restore_ctx):
     old_schema = pa.schema(
         [
@@ -1889,20 +1783,6 @@ def test_read_parquet_v2_fallback_preserves_int96_timestamp_coercion(
     assert len(rows) == 2
     assert rows[-1]["nested"] == {"x": 1}
     assert rows[-1]["timestamp"] == timestamp
-
-
-def test_merge_schema_fails_on_incompatible_file_outside_sample(tmp_path, restore_ctx):
-    for i in range(16):
-        _write(tmp_path / f"f{i:02d}.parquet", pa.table({"id": [i]}))
-    _write(
-        tmp_path / "f16.parquet",
-        pa.table({"id": pa.array([["bad"]], type=pa.list_(pa.string()))}),
-    )
-
-    restore_ctx.use_datasource_v2 = True
-    assert ray.data.read_parquet(str(tmp_path)).schema().names == ["id"]
-    with pytest.raises(pa.ArrowTypeError, match="f16.parquet"):
-        ray.data.read_parquet(str(tmp_path), merge_schema=True)
 
 
 def test_merge_schema_prelisted_chunks_preserve_arrow_buffers(
@@ -2184,20 +2064,6 @@ def test_merge_schema_applies_initial_path_filters(tmp_path, restore_ctx):
     assert [row["id"] for row in ds.take_all()] == [1]
 
 
-def test_merge_schema_partition_filtered_count(tmp_path, restore_ctx):
-    from ray.data.expressions import col
-
-    for year, count in (("2024", 2), ("2025", 3)):
-        part = tmp_path / f"year={year}"
-        part.mkdir()
-        _write(part / "data.parquet", pa.table({"id": list(range(count))}))
-
-    restore_ctx.use_datasource_v2 = True
-    ds = ray.data.read_parquet(str(tmp_path), merge_schema=True)
-    assert ds.count() == 5
-    assert ds.filter(expr=col("year") == "2025").count() == 3
-
-
 def test_merge_schema_rejects_schema_override_and_v1(tmp_path, restore_ctx):
     path = tmp_path / "a.parquet"
     _write(path, pa.table({"id": [1]}))
@@ -2227,189 +2093,6 @@ def _write_typed_partition_files(root, style: PartitionStyle, arrow_type=pa.int6
         )
         paths.append(str(path))
     return paths
-
-
-# The style decides how a path is parsed and the type what its value is cast
-# to; the two are independent, so each style runs with one of the types.
-@pytest.mark.parametrize(
-    "style, arrow_type",
-    [(PartitionStyle.HIVE, pa.int32()), (PartitionStyle.DIRECTORY, pa.int64())],
-    ids=["hive-int32", "directory-int64"],
-)
-def test_partition_predicate_matches_memory_logical_schema(
-    tmp_path, restore_ctx, style, arrow_type
-):
-    restore_ctx.use_datasource_v2 = True
-    paths = _write_typed_partition_files(tmp_path, style, arrow_type)
-    partitioning = Partitioning(style, base_dir=str(tmp_path), field_names=["year"])
-
-    def read():
-        return ray.data.read_parquet(
-            paths, partitioning=partitioning, override_num_blocks=2
-        )
-
-    source_schema = read().schema()
-    assert source_schema is not None
-    schema = source_schema.base_schema
-    assert isinstance(schema, pa.Schema)
-    assert schema.field("year").type == arrow_type
-    # The rows the files hold, in the read's logical schema: what an in-memory
-    # dataset of the same data would filter.
-    table = pa.Table.from_pylist(
-        [{"id": i, "year": 2023 if i < 4 else 2024} for i in range(8)], schema=schema
-    )
-
-    expected = [{"id": i, "year": 2024} for i in [4, 5, 6, 7]]
-    for expr in [col("year") == 2024, col("year") > 2023]:
-        memory_rows = sorted(
-            _native_filter(table, expr).to_pylist(), key=lambda row: row["id"]
-        )
-        file_rows = sorted(
-            read().filter(expr=expr).take_all(), key=lambda row: row["id"]
-        )
-        assert memory_rows == expected, expr
-        assert file_rows == expected, expr
-    assert partitioning.field_types == {}
-
-
-# Both files fall in the schema sample, so path order can only change which
-# file a listing limit reaches first: only ``limit`` runs in both orders. The
-# bare partition predicate with an ``id`` projection is
-# ``test_partition_logical_type_prunes_before_worker_read[True-False]``, and a
-# predicate that prunes every file is
-# ``test_partition_logical_type_count_and_empty_projection``.
-@pytest.mark.parametrize(
-    "operation, expected_ids, reverse_paths",
-    [
-        ("and", [6, 7], False),
-        ("or", [0, 4, 5, 6, 7], False),
-        ("limit", [4, 5], False),
-        ("limit", [4, 5], True),
-    ],
-)
-def test_partition_logical_type_with_projection_filters_and_limit(
-    tmp_path, restore_ctx, operation, expected_ids, reverse_paths
-):
-    restore_ctx.use_datasource_v2 = True
-    paths = _write_typed_partition_files(tmp_path, PartitionStyle.HIVE)
-    # Exercise multiple manifest rows for each file.
-    for path in paths:
-        table = pq.read_table(path, partitioning=None)
-        pq.write_table(table, path, row_group_size=2)
-    if reverse_paths:
-        paths.reverse()
-    ds = ray.data.read_parquet(
-        paths,
-        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
-        override_num_blocks=2,
-    )
-    predicate = col("year") == 2024
-    if operation == "and":
-        predicate = predicate & (col("id") > 5)
-    elif operation == "or":
-        predicate = predicate | (col("id") == 0)
-    ds = ds.filter(expr=predicate).select_columns(["id"])
-    if operation == "limit":
-        # Limit's row choice is unordered; require the right count and partition.
-        rows = ds.limit(2).take_all()
-        assert len(rows) == 2
-        assert all(row["id"] in [4, 5, 6, 7] for row in rows)
-    else:
-        assert sorted(row["id"] for row in ds.take_all()) == expected_ids
-
-
-def test_partition_logical_type_count_and_empty_projection(tmp_path, restore_ctx):
-    restore_ctx.use_datasource_v2 = True
-    paths = _write_typed_partition_files(tmp_path, PartitionStyle.HIVE)
-
-    def read():
-        return ray.data.read_parquet(
-            paths, partitioning=Partitioning(PartitionStyle.HIVE), override_num_blocks=2
-        )
-
-    # ``count()`` already projects to no columns, so ``select_columns([])``
-    # before it would run the same plan again.
-    assert read().filter(expr=col("year") == 2024).count() == 4
-    assert read().filter(expr=col("year") == 2025).select_columns([]).count() == 0
-
-
-# Listing pruning drops a file wherever it sits, so path order only matters to
-# the unpruned case, where ``limit(2)`` decides how far the read goes.
-@pytest.mark.parametrize(
-    "listing_pruning, reverse_paths", [(True, False), (False, False), (False, True)]
-)
-def test_partition_logical_type_prunes_before_worker_read(
-    tmp_path, restore_ctx, monkeypatch, listing_pruning, reverse_paths
-):
-    restore_ctx.use_datasource_v2 = True
-    root = tmp_path / "input"
-    paths = _write_typed_partition_files(root, PartitionStyle.HIVE)
-    matching_path = paths[1]
-    if reverse_paths:
-        paths.reverse()
-    trace_path = str(tmp_path / "worker-reads.jsonl")
-    original_create_scanner = ParquetDatasourceV2.create_scanner
-
-    @dataclass(frozen=True)
-    class RecordingScanner(ParquetScanner):
-        def pushed_partition_pruner(self):
-            return super().pushed_partition_pruner() if listing_pruning else None
-
-        def create_reader(self) -> ParquetFileReader:
-            reader = super().create_reader()
-            original_read = reader.read
-
-            def traced_read(input_split: FileManifest) -> Iterator[pa.Table]:
-                import inspect
-
-                with open(trace_path, "a", encoding="utf-8") as trace:
-                    trace.write(
-                        json.dumps(
-                            {
-                                "paths": input_split.paths.tolist(),
-                                "pid": os.getpid(),
-                                "source": str(
-                                    Path(inspect.getfile(ParquetFileReader)).resolve()
-                                ),
-                            }
-                        )
-                        + "\n"
-                    )
-                yield from original_read(input_split)
-
-            reader.read = traced_read
-            return reader
-
-    def create_scanner(datasource, schema, filesystem=None, **options):
-        scanner = original_create_scanner(datasource, schema, filesystem, **options)
-        return RecordingScanner(
-            **{field.name: getattr(scanner, field.name) for field in fields(scanner)}
-        )
-
-    monkeypatch.setattr(ParquetDatasourceV2, "create_scanner", create_scanner)
-    ds = (
-        ray.data.read_parquet(
-            paths, partitioning=Partitioning(PartitionStyle.HIVE), override_num_blocks=2
-        )
-        .filter(expr=col("year") == 2024)
-        .select_columns(["id"])
-    )
-    if not listing_pruning:
-        ds = ds.limit(2)
-    rows = ds.take_all()
-    assert len(rows) == (4 if listing_pruning else 2)
-    assert all(row["id"] in [4, 5, 6, 7] for row in rows)
-    with open(trace_path, encoding="utf-8") as trace:
-        records = [json.loads(line) for line in trace]
-    assert records
-    assert {path for record in records for path in record["paths"]} == {matching_path}
-    assert all(record["pid"] != os.getpid() for record in records)
-    assert all(
-        record["source"].endswith(
-            "python/ray/data/_internal/datasource_v2/formats/parquet/parquet_file_reader.py"
-        )
-        for record in records
-    )
 
 
 @pytest.mark.parametrize("change", ["type", "value"])

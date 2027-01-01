@@ -891,6 +891,20 @@ py_test(
 )
 
 py_test(
+    name = "test_file_format_contract",
+    size = "large",
+    srcs = ["tests/datasource/test_file_format_contract.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_turbopuffer_datasink",
     size = "small",
     srcs = ["tests/datasource/test_turbopuffer_datasink.py"],

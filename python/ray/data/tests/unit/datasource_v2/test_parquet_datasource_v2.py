@@ -20,9 +20,6 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
 from ray.data._internal.datasource_v2.common.online_bin_packer import (
     OnlineBinPacker,
 )
-from ray.data._internal.datasource_v2.common.schema_inference import (
-    _SCHEMA_READ_BATCH_SIZE,
-)
 from ray.data._internal.datasource_v2.common.synthesized_columns import RowHashColumn
 from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
     ChunkedFile,
@@ -56,27 +53,6 @@ from ray.data._internal.util import unify_schemas_with_validation
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
-
-
-def test_read_pruning_does_not_depend_on_listing_hook(tmp_path):
-    class NoListingPruner(ParquetScanner):
-        def pushed_partition_pruner(self):
-            return None
-
-    scanner = NoListingPruner(
-        schema=pa.schema([("id", pa.int64()), ("year", pa.int64())]),
-        partitioning=Partitioning(PartitionStyle.HIVE),
-    ).prune_partitions(col("year") == 2024)
-    paths = [
-        str(tmp_path / "root.parquet"),
-        str(tmp_path / "year=2024" / "data.parquet"),
-        str(tmp_path / "year=2023" / "data.parquet"),
-    ]
-    manifest = FileManifest.construct_manifest(
-        paths=paths, sizes=[1] * 3, chunk_metadatas=[None] * 3
-    )
-    assert scanner.pushed_partition_pruner() is None
-    assert scanner.prune_input_split(manifest).paths.tolist() == paths[:2]
 
 
 def test_reader_partition_conversion_error_has_path_and_cause(tmp_path):
@@ -167,68 +143,58 @@ def test_infer_schema_unpartitioned(tmp_path):
     assert schema.field("b").type == pa.string()
 
 
-def test_infer_schema_preserves_unifier_nullability_for_missing_field(tmp_path):
+@pytest.mark.parametrize(
+    "first_schema,second_schema,first_rows,second_rows",
+    [
+        pytest.param(
+            pa.schema([pa.field("id", pa.int64(), nullable=False)]),
+            pa.schema(
+                [
+                    pa.field("id", pa.int64(), nullable=False),
+                    pa.field("late", pa.string(), nullable=False),
+                ]
+            ),
+            [{"id": 1}],
+            [{"id": 2, "late": "value"}],
+            id="missing_field",
+        ),
+        pytest.param(
+            pa.schema(
+                [
+                    pa.field(
+                        "nested",
+                        pa.struct([pa.field("a", pa.int64(), nullable=False)]),
+                        nullable=False,
+                    )
+                ]
+            ),
+            pa.schema(
+                [
+                    pa.field(
+                        "nested",
+                        pa.struct(
+                            [
+                                pa.field("a", pa.int64(), nullable=False),
+                                pa.field("late", pa.string(), nullable=False),
+                            ]
+                        ),
+                        nullable=False,
+                    )
+                ]
+            ),
+            [{"nested": {"a": 1}}],
+            [{"nested": {"a": 2, "late": "value"}}],
+            id="missing_struct_child",
+        ),
+    ],
+)
+def test_infer_schema_preserves_unifier_nullability(
+    tmp_path, first_schema, second_schema, first_rows, second_rows
+):
     first = str(tmp_path / "first.parquet")
     second = str(tmp_path / "second.parquet")
-    first_schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
-    second_schema = pa.schema(
-        [
-            pa.field("id", pa.int64(), nullable=False),
-            pa.field("late", pa.string(), nullable=False),
-        ]
-    )
-    _write_parquet(first, pa.Table.from_arrays([pa.array([1])], schema=first_schema))
-    _write_parquet(
-        second,
-        pa.Table.from_arrays(
-            [pa.array([2]), pa.array(["value"])], schema=second_schema
-        ),
-    )
-
-    datasource = ParquetDatasourceV2([str(tmp_path)])
-    schema = datasource.infer_schema(_manifest_of([first, second]))
-
-    expected = unify_schemas_with_validation(
-        [pq.read_schema(first), pq.read_schema(second)]
-    )
-    assert schema == expected
-
-
-def test_infer_schema_preserves_unifier_nullability_for_missing_struct_child(tmp_path):
-    first = str(tmp_path / "first.parquet")
-    second = str(tmp_path / "second.parquet")
-    first_schema = pa.schema(
-        [
-            pa.field(
-                "nested",
-                pa.struct([pa.field("a", pa.int64(), nullable=False)]),
-                nullable=False,
-            )
-        ]
-    )
-    second_schema = pa.schema(
-        [
-            pa.field(
-                "nested",
-                pa.struct(
-                    [
-                        pa.field("a", pa.int64(), nullable=False),
-                        pa.field("late", pa.string(), nullable=False),
-                    ]
-                ),
-                nullable=False,
-            )
-        ]
-    )
-    _write_parquet(
-        first, pa.Table.from_pylist([{"nested": {"a": 1}}], schema=first_schema)
-    )
-    _write_parquet(
-        second,
-        pa.Table.from_pylist(
-            [{"nested": {"a": 2, "late": "value"}}], schema=second_schema
-        ),
-    )
+    _write_parquet(first, pa.Table.from_pylist(first_rows, schema=first_schema))
+    _write_parquet(second, pa.Table.from_pylist(second_rows, schema=second_schema))
 
     datasource = ParquetDatasourceV2([str(tmp_path)])
     schema = datasource.infer_schema(_manifest_of([first, second]))
@@ -253,23 +219,6 @@ def test_infer_schema_promotes_null_field_to_struct(tmp_path):
 
     assert pa.types.is_struct(schema.field("nested").type)
     assert schema.field("nested").type.field("a").type == pa.int64()
-
-
-def test_infer_schema_unifies_across_footer_batches(tmp_path):
-    paths = []
-    for i in range(_SCHEMA_READ_BATCH_SIZE + 1):
-        path = str(tmp_path / f"f{i:03d}.parquet")
-        if i == _SCHEMA_READ_BATCH_SIZE:
-            table = pa.table({"a": [i], "late": ["value"]})
-        else:
-            table = pa.table({"a": [i]})
-        _write_parquet(path, table)
-        paths.append(path)
-
-    datasource = ParquetDatasourceV2([str(tmp_path)])
-    schema = datasource.infer_schema(_manifest_of(paths))
-
-    assert schema.names == ["a", "late"]
 
 
 def test_infer_schema_hive_partitioned(tmp_path):
@@ -476,15 +425,35 @@ def test_tensor_reader_preserves_projected_partition_values(tmp_path, filtered):
     ]
 
 
-def test_infer_schema_with_include_paths(tmp_path):
+@pytest.mark.parametrize(
+    "table,options,synthesized_name",
+    [
+        pytest.param(
+            {"a": [1, 2]}, {"include_paths": True}, "path", id="include_paths"
+        ),
+        pytest.param(
+            {"a": [1, 2]}, {"include_row_hash": True}, "row_hash", id="include_row_hash"
+        ),
+        pytest.param(
+            {"val": [1, 2], "row_hash": [10, 20]},
+            {"include_row_hash": True},
+            "row_hash",
+            id="row_hash_existing_column",
+        ),
+    ],
+)
+def test_infer_schema_with_synthesized_column(
+    tmp_path, table, options, synthesized_name
+):
     file_path = tmp_path / "data.parquet"
-    _write_parquet(str(file_path), pa.table({"a": [1, 2]}))
+    _write_parquet(str(file_path), pa.table(table))
 
-    datasource = ParquetDatasourceV2([str(file_path)], include_paths=True)
+    datasource = ParquetDatasourceV2([str(file_path)], **options)
     schema = datasource.infer_schema(_manifest_of([str(file_path)]))
 
-    assert "path" in schema.names
-    assert schema.field("path").type == pa.string()
+    assert synthesized_name in schema.names
+    expected_type = pa.string() if synthesized_name == "path" else pa.uint64()
+    assert schema.field(synthesized_name).type == expected_type
 
 
 def test_infer_schema_returns_empty_schema_on_empty_manifest(tmp_path):
@@ -494,16 +463,28 @@ def test_infer_schema_returns_empty_schema_on_empty_manifest(tmp_path):
     assert schema.names == []
 
 
-def test_create_scanner_returns_parquet_scanner(tmp_path):
+@pytest.mark.parametrize(
+    "options,expected_synthesized",
+    [
+        pytest.param({}, (), id="default"),
+        pytest.param(
+            {"include_row_hash": True}, (RowHashColumn(),), id="include_row_hash"
+        ),
+    ],
+)
+def test_create_scanner_returns_parquet_scanner(
+    tmp_path, options, expected_synthesized
+):
     file_path = tmp_path / "data.parquet"
     _write_parquet(str(file_path), pa.table({"a": [1]}))
 
-    datasource = ParquetDatasourceV2([str(file_path)])
+    datasource = ParquetDatasourceV2([str(file_path)], **options)
     schema = datasource.infer_schema(_manifest_of([str(file_path)]))
     scanner = datasource.create_scanner(schema)
 
     assert isinstance(scanner, ParquetScanner)
     assert scanner.schema == schema
+    assert scanner.synthesized_columns == expected_synthesized
 
 
 @pytest.mark.parametrize("cap,expected_workers", [(2, 2), (4, 3), (0, None)])
@@ -611,40 +592,6 @@ def test_default_file_extensions_filters_for_parquet(tmp_path):
     datasource = ParquetDatasourceV2([str(tmp_path)])
 
     assert datasource.file_extensions == ["parquet"]
-
-
-def test_infer_schema_with_include_row_hash(tmp_path):
-    file_path = tmp_path / "data.parquet"
-    _write_parquet(str(file_path), pa.table({"a": [1, 2]}))
-
-    datasource = ParquetDatasourceV2([str(file_path)], include_row_hash=True)
-    schema = datasource.infer_schema(_manifest_of([str(file_path)]))
-
-    assert "row_hash" in schema.names
-    assert schema.field("row_hash").type == pa.uint64()
-
-
-def test_infer_schema_with_include_row_hash_existing_column_promoted_to_uint64(
-    tmp_path,
-):
-    file_path = tmp_path / "data.parquet"
-    _write_parquet(str(file_path), pa.table({"val": [1, 2], "row_hash": [10, 20]}))
-
-    datasource = ParquetDatasourceV2([str(file_path)], include_row_hash=True)
-    schema = datasource.infer_schema(_manifest_of([str(file_path)]))
-
-    assert schema.field("row_hash").type == pa.uint64()
-
-
-def test_create_scanner_propagates_include_row_hash(tmp_path):
-    file_path = tmp_path / "data.parquet"
-    _write_parquet(str(file_path), pa.table({"a": [1]}))
-
-    datasource = ParquetDatasourceV2([str(file_path)], include_row_hash=True)
-    schema = datasource.infer_schema(_manifest_of([str(file_path)]))
-    scanner = datasource.create_scanner(schema)
-
-    assert scanner.synthesized_columns == (RowHashColumn(),)
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -766,32 +713,20 @@ def test_datasource_uses_footer_indexer(tmp_path):
     assert isinstance(datasource._get_file_indexer(), FooterFileIndexer)
 
 
-def test_footer_indexer_skip_paths_excludes_listed_file(tmp_path):
-    """``skip_paths`` must reach ``FooterFileIndexer`` or excluded files are read."""
+@pytest.mark.parametrize(
+    "skip_existing", [True, False], ids=["listed_file", "missing_path"]
+)
+def test_footer_indexer_skip_paths(tmp_path, skip_existing):
+    """``skip_paths`` reaches ``FooterFileIndexer``, and a missing skip-only path is fine."""
     keep = tmp_path / "keep.parquet"
-    skip = tmp_path / "skip.parquet"
     _write_parquet(str(keep), pa.table({"a": [1]}))
-    _write_parquet(str(skip), pa.table({"a": [2]}))
+    if skip_existing:
+        skip = tmp_path / "skip.parquet"
+        _write_parquet(str(skip), pa.table({"a": [2]}))
+    else:
+        skip = tmp_path / "gone.parquet"
 
     datasource = ParquetDatasourceV2([str(keep), str(skip)], skip_paths=[str(skip)])
-    indexer = datasource._get_file_indexer()
-    assert isinstance(indexer, FooterFileIndexer)
-
-    infos = list(
-        indexer.list_file_infos(
-            pa.array(datasource.paths), filesystem=datasource.filesystem
-        )
-    )
-    assert [info.path for info in infos] == [datasource.paths[0]]
-
-
-def test_footer_indexer_skip_paths_ignores_missing_named_path(tmp_path):
-    """A skip-only missing path must not fail listing on the footer indexer."""
-    keep = tmp_path / "keep.parquet"
-    missing = str(tmp_path / "gone.parquet")
-    _write_parquet(str(keep), pa.table({"a": [1]}))
-
-    datasource = ParquetDatasourceV2([str(keep), missing], skip_paths=[missing])
     indexer = datasource._get_file_indexer()
     assert isinstance(indexer, FooterFileIndexer)
 
