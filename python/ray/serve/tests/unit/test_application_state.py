@@ -1,3 +1,4 @@
+import importlib
 import math
 import sys
 import time
@@ -48,6 +49,7 @@ from ray.serve._private.utils import get_random_string
 from ray.serve._private.version import DeploymentVersion
 from ray.serve.config import (
     AutoscalingConfig,
+    AutoscalingPolicy,
     DeploymentActorConfig,
     GangSchedulingConfig,
     RequestRouterConfig,
@@ -2516,6 +2518,175 @@ class TestOverrideDeploymentInfo:
         # Must round-trip without EOFError.
         assert actor_cfg.get_actor_class().__name__ == "_ReapplyActor"
         assert updated_infos["A"].deployment_config.num_replicas == 2
+
+
+RUNTIME_ENV_ONLY_MODULE = "module_only_in_app_runtime_env"
+
+
+@pytest.fixture
+def runtime_env_only_classes(tmp_path):
+    """A custom policy and router pickled where their module can be imported.
+
+    By the time the test body runs the module can't be imported anymore. This is
+    what the controller sees when a module exists only in the app's runtime_env.
+    """
+    (tmp_path / f"{RUNTIME_ENV_ONLY_MODULE}.py").write_text(
+        "def custom_policy(ctx):\n"
+        "    return 3, {}\n"
+        "\n"
+        "class CustomRouter:\n"
+        "    pass\n"
+    )
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.syspath_prepend(str(tmp_path))
+        policy = AutoscalingPolicy(
+            policy_function=f"{RUNTIME_ENV_ONLY_MODULE}:custom_policy"
+        )
+        router_config = RequestRouterConfig(
+            request_router_class=f"{RUNTIME_ENV_ONLY_MODULE}:CustomRouter"
+        )
+    sys.modules.pop(RUNTIME_ENV_ONLY_MODULE, None)
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(RUNTIME_ENV_ONLY_MODULE)
+    return policy, router_config
+
+
+class TestOverrideKeepsPickledClasses:
+    """Overriding options must not import a custom policy or router again.
+
+    The controller runs outside the app's runtime_env, so it can only use what the
+    build task already pickled.
+    """
+
+    @staticmethod
+    def _override(deployment, code_config=None, policy_defs=None, router_classes=None):
+        # Code-defined configs reach the controller through a proto.
+        code_config = DeploymentConfig.from_proto_bytes(
+            (code_config or DeploymentConfig()).to_proto_bytes()
+        )
+        info = DeploymentInfo(
+            route_prefix="/",
+            version="123",
+            deployment_config=code_config,
+            replica_config=ReplicaConfig.create(lambda x: x),
+            start_time_ms=0,
+            deployer_job_id="",
+        )
+        config = ServeApplicationSchema(
+            name="default",
+            import_path="test.import.path",
+            deployments=[{"name": "A", **deployment}],
+        )
+        return override_deployment_info(
+            {"A": info}, config, policy_defs, router_classes
+        )["A"]
+
+    @staticmethod
+    def _check_custom_policy(info):
+        policy = info.deployment_config.autoscaling_config.policy
+        assert policy.policy_function == f"{RUNTIME_ENV_ONLY_MODULE}:custom_policy"
+        assert policy.get_policy()(None) == (3, {})
+
+    @pytest.mark.parametrize("num_replicas", [{}, {"num_replicas": "auto"}])
+    def test_policy_in_config(self, runtime_env_only_classes, num_replicas):
+        policy, _ = runtime_env_only_classes
+        deployment = {
+            **num_replicas,
+            "autoscaling_config": {
+                "max_replicas": 7,
+                "policy": {
+                    "policy_function": policy.policy_function,
+                    "policy_kwargs": {"a": 1},
+                },
+            },
+        }
+        policy_defs = {"A": policy.get_serialized_policy_def()}
+
+        info = self._override(deployment, policy_defs=policy_defs)
+        self._check_custom_policy(info)
+        autoscaling_config = info.deployment_config.autoscaling_config
+        assert autoscaling_config.max_replicas == 7
+        assert autoscaling_config.policy.policy_kwargs == {"a": 1}
+
+        # Applying the same config again must not look like a change.
+        info_again = self._override(deployment, policy_defs=policy_defs)
+        assert not info.config_changed(info_again)
+        assert info.deployment_config == info_again.deployment_config
+
+    @pytest.mark.parametrize(
+        "deployment", [{"user_config": {"a": 1}}, {"num_replicas": "auto"}]
+    )
+    def test_policy_in_code(self, runtime_env_only_classes, deployment):
+        policy, _ = runtime_env_only_classes
+        code_config = DeploymentConfig(
+            autoscaling_config=AutoscalingConfig(max_replicas=7, policy=policy)
+        )
+
+        info = self._override(deployment, code_config)
+        self._check_custom_policy(info)
+        assert info.deployment_config.autoscaling_config.max_replicas == 7
+
+    def test_auto_with_empty_config_keeps_policy_in_code(
+        self, runtime_env_only_classes
+    ):
+        """An empty `autoscaling_config` doesn't override the one in code."""
+        policy, _ = runtime_env_only_classes
+        info = self._override(
+            {"num_replicas": "auto", "autoscaling_config": {}},
+            DeploymentConfig(
+                autoscaling_config=AutoscalingConfig(max_replicas=7, policy=policy)
+            ),
+            # The build task pickles the default policy for this config.
+            policy_defs={"A": AutoscalingPolicy().get_serialized_policy_def()},
+        )
+        self._check_custom_policy(info)
+        assert info.deployment_config.autoscaling_config.max_replicas == 7
+
+    @pytest.mark.parametrize("num_replicas", [{}, {"num_replicas": "auto"}])
+    def test_config_without_policy_drops_policy_in_code(
+        self, runtime_env_only_classes, num_replicas
+    ):
+        """An `autoscaling_config` override replaces the one in code as a whole."""
+        policy, _ = runtime_env_only_classes
+        code_config = DeploymentConfig(
+            autoscaling_config=AutoscalingConfig(upscale_delay_s=7, policy=policy)
+        )
+        # The build task pickles the default policy if the config doesn't name one.
+        policy_defs = {"A": AutoscalingPolicy().get_serialized_policy_def()}
+
+        info = self._override(
+            {**num_replicas, "autoscaling_config": {"max_replicas": 5}},
+            code_config,
+            policy_defs=policy_defs,
+        )
+        autoscaling_config = info.deployment_config.autoscaling_config
+        assert autoscaling_config.max_replicas == 5
+        assert autoscaling_config.upscale_delay_s == AutoscalingConfig().upscale_delay_s
+        assert autoscaling_config.policy.is_default_policy_function()
+
+    def test_router_in_config(self, runtime_env_only_classes):
+        _, router_config = runtime_env_only_classes
+        info = self._override(
+            {
+                "request_router_config": {
+                    "request_router_class": router_config.request_router_class
+                }
+            },
+            router_classes={"A": router_config.get_serialized_request_router_cls()},
+        )
+        router = info.deployment_config.request_router_config
+        assert router == router_config
+        assert router.get_request_router_class().__name__ == "CustomRouter"
+
+    def test_router_in_code(self, runtime_env_only_classes):
+        _, router_config = runtime_env_only_classes
+        info = self._override(
+            {"user_config": {"a": 1}},
+            DeploymentConfig(request_router_config=router_config),
+        )
+        router = info.deployment_config.request_router_config
+        assert router == router_config
+        assert router.get_request_router_class().__name__ == "CustomRouter"
 
 
 @patch(
@@ -5478,6 +5649,51 @@ class TestConfigOverridesFromBuild:
         app_state.apply_app_config(self.SPARSE, None, None, deployment_time=2.0)
         assert self._num_replicas(app_state) == 1
         assert "runtime_env" not in self._actor_options(app_state)
+
+    @pytest.mark.parametrize("num_replicas", [{}, {"num_replicas": "auto"}])
+    def test_swapping_custom_policies_starts_new_build(
+        self, check_obj_ref_ready_nowait, mocked_application_state_manager, num_replicas
+    ):
+        """The finished build's policies are only valid for their own deployments."""
+
+        def config(first, second):
+            # Only the names differ between the configs, not the policies.
+            return ServeApplicationSchema(
+                name="test_app",
+                import_path="fa.ke",
+                route_prefix="/",
+                deployments=[
+                    {
+                        "name": name,
+                        **num_replicas,
+                        "autoscaling_config": {
+                            "policy": {"policy_function": f"missing_mod:{function}"}
+                        },
+                    }
+                    for name, function in [(first, "x"), (second, "y")]
+                ],
+            )
+
+        built = [
+            {**deployment_params("a", "/"), "serialized_autoscaling_policy_def": b"x"},
+            {**deployment_params("b"), "serialized_autoscaling_policy_def": b"y"},
+        ]
+        app_state_manager, _, _ = mocked_application_state_manager
+        app_state_manager.apply_app_configs([config("a", "b")])
+        app_state = app_state_manager._application_states["test_app"]
+        check_obj_ref_ready_nowait.return_value = True
+        with patch("ray.get", Mock(return_value=(None, built, None))):
+            app_state.update()
+        assert app_state._target_state.build is not None
+        assert app_state._build_app_task_info.finished
+
+        # The same config again reuses the build.
+        app_state.apply_app_config(config("a", "b"), None, None, deployment_time=1.0)
+        assert app_state._build_app_task_info.finished
+
+        app_state.apply_app_config(config("b", "a"), None, None, deployment_time=2.0)
+        assert not app_state._build_app_task_info.finished
+        assert app_state.status == ApplicationStatus.DEPLOYING
 
     def test_sparse_rollback_after_controller_restart(
         self, check_obj_ref_ready_nowait, mocked_application_state_manager

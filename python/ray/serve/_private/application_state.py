@@ -1960,6 +1960,22 @@ def override_deployment_info(
         original_options = info.deployment_config.model_dump()
         original_options["user_configured_option_names"].update(set(options))
 
+        config_autoscaling_config = options.get("autoscaling_config")
+        if (
+            config_autoscaling_config
+            and config_autoscaling_config.get("policy")
+            and deployment_to_serialized_autoscaling_policy_def
+            and deployment_name in deployment_to_serialized_autoscaling_policy_def
+        ):
+            # By setting the serialized policy def, AutoscalingConfig constructor will not
+            # try to import the policy from the string import path
+            config_autoscaling_config[
+                "policy"
+            ] = AutoscalingPolicy.from_serialized_policy_def(
+                config_autoscaling_config["policy"],
+                deployment_to_serialized_autoscaling_policy_def[deployment_name],
+            )
+
         # Override `max_ongoing_requests` and `autoscaling_config` if
         # `num_replicas="auto"`
         if options.get("num_replicas") == "auto":
@@ -1975,17 +1991,6 @@ def override_deployment_info(
             if autoscaling_config:
                 new_config.update(autoscaling_config)
 
-            if (
-                deployment_to_serialized_autoscaling_policy_def
-                and deployment_name in deployment_to_serialized_autoscaling_policy_def
-            ):
-                # By setting the serialized policy def, AutoscalingConfig constructor will not
-                # try to import the policy from the string import path
-                policy_obj = AutoscalingPolicy.from_serialized_policy_def(
-                    new_config["policy"],
-                    deployment_to_serialized_autoscaling_policy_def[deployment_name],
-                )
-                new_config["policy"] = policy_obj
             options["autoscaling_config"] = AutoscalingConfig(**new_config)
 
             ServeUsageTag.AUTO_NUM_REPLICAS_USED.record("1")
@@ -2108,6 +2113,12 @@ def override_deployment_info(
                             actor_cfg["_serialized_actor_class"] = serialized_actors[
                                 actor_name
                             ]
+
+        # The pickled policy and request router are PrivateAttrs too, and rebuilding
+        # these configs from a dict would import the user's class again. Carry over
+        # the original objects unless the config overrides them.
+        for option in ("autoscaling_config", "request_router_config"):
+            original_options[option] = getattr(info.deployment_config, option)
 
         # Override deployment config options
         options.pop("name", None)
