@@ -16,9 +16,11 @@ Starting with Ray 2.53+, the `WorkerId` label is no longer exported by default d
 
 You can restore or adjust label behavior using the environment variable `RAY_metric_cardinality_level`:
 
-- `legacy`: Preserve all labels. (This was the default behavior before Ray 2.53.)
+- `legacy`: Preserve all labels, except on `ray_grpc_client_network_latency_ms`. (This was the default behavior before Ray 2.53.)
 - `recommended`: Drop high-cardinality labels. Ray internally determines specific labels; currently this includes only `WorkerId`. (This is the default behavior since Ray 2.53.)
 - `low`: Same as `recommended`, but also drops the Name label for tasks and actors.
+
+At every level, Ray aggregates `ray_grpc_client_network_latency_ms` across the processes on each node and drops its `WorkerId` and `Component` labels. Ray also drops its `DestinationNodeIp` label by default. To keep `DestinationNodeIp`, set the environment variable `RAY_reduce_node_level_metric_cardinality=0` on each node before you start Ray. Each node then reports a separate series for every node it calls, so the total number of series grows quadratically with cluster size.
 :::
 
 :::{note}

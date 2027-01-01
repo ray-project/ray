@@ -811,7 +811,8 @@ NODE_HARDWARE_UTILIZATION_PANELS = [
         title="Node RPC Network Latency",
         description="P50 and P99 network latency of Ray's gRPC calls from each node to servers on other nodes, over a 5 minute window. "
         "Network latency is the client's round trip time minus the time the server reports spending on the request, "
-        "so it covers the network and gRPC transport but not Ray's request handling.",
+        "so it covers the network and gRPC transport but not Ray's request handling. "
+        "The metric uses a quadratic bucketing scheme, and the reported values are rough estimates.",
         unit="ms",
         targets=[
             Target(

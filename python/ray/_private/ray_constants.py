@@ -770,6 +770,14 @@ RAY_METRIC_CARDINALITY_LEVEL = os.environ.get(
     "RAY_metric_cardinality_level", "recommended"
 )
 
+# Whether to drop the DestinationNodeIp label from node-level aggregated metrics (see
+# NODE_LEVEL_AGGREGATED_METRICS in metric_cardinality.py). If False, each node reports
+# one series per destination node, so the number of series in the cluster grows
+# quadratically with the number of nodes. Applies at every metric cardinality level.
+RAY_REDUCE_NODE_LEVEL_METRIC_CARDINALITY = env_bool(
+    "RAY_reduce_node_level_metric_cardinality", True
+)
+
 # Whether enable OpenTelemetry as the metrics collection backend. The default is
 # using OpenCensus.
 RAY_ENABLE_OPEN_TELEMETRY = env_bool("RAY_enable_open_telemetry", True)
