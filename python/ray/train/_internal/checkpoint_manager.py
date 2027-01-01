@@ -69,6 +69,10 @@ class _CheckpointManager:
         # even if it's not in the top K checkpoints, based on score.
         self._latest_checkpoint_result: Optional[_TrainingResult] = None
 
+        # PBT may replace the latest restore result with a donor checkpoint.
+        # Track the last completed save registration independently.
+        self._last_registered_checkpoint_result: Optional[_TrainingResult] = None
+
         # Checkpoints with missing `checkpoint_score_attribute`, to allow only
         # reporting this issue once.
         self._checkpoints_missing_score_logged: Set[Checkpoint] = set()
@@ -86,7 +90,7 @@ class _CheckpointManager:
     def checkpoint_config(self):
         return self._checkpoint_config
 
-    def register_checkpoint(self, checkpoint_result: _TrainingResult):
+    def register_checkpoint(self, checkpoint_result: _TrainingResult) -> bool:
         """Register new checkpoint and add to bookkeeping.
 
         This method will register a new checkpoint and add it to the internal
@@ -97,7 +101,38 @@ class _CheckpointManager:
         Args:
             checkpoint_result: Tracked training result containing the checkpoint
                 and associated metrics to add to bookkeeping.
+
+        Returns:
+            True if a checkpoint was registered, or False if this is a repeat
+            save of the last registered checkpoint.
         """
+        if not hasattr(self, "_last_registered_checkpoint_result"):
+            # Managers restored from earlier versions lack this field. The
+            # latest result is usable only if it was actually registered.
+            latest = self._latest_checkpoint_result
+            self._last_registered_checkpoint_result = (
+                latest if latest in self._checkpoint_results else None
+            )
+
+        previous = self._last_registered_checkpoint_result
+        checkpoint = checkpoint_result.checkpoint
+        previous_uuid = (
+            getattr(previous.checkpoint, "_uuid", None)
+            if previous is not None
+            else None
+        )
+        checkpoint_uuid = getattr(checkpoint, "_uuid", None)
+        if (
+            previous_uuid is not None
+            and checkpoint_uuid is not None
+            and previous_uuid == checkpoint_uuid
+        ):
+            # Multiple SAVE calls can return the same FunctionTrainable
+            # report. Its checkpoint UUID survives serialization, whereas a
+            # newly persisted checkpoint receives a fresh UUID. Re-registering
+            # the report could delete its still-tracked directory.
+            return False
+
         score_attr = self._checkpoint_config.checkpoint_score_attribute
         if ray_constants.env_bool(TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE, False):
             # The score attribute can be a nested key such as "a/b", so look it
@@ -142,11 +177,14 @@ class _CheckpointManager:
                 if checkpoint_result not in results_to_delete
             ]
 
-            for checkpoint_result in results_to_delete:
-                checkpoint = checkpoint_result.checkpoint
+            for result_to_delete in results_to_delete:
+                checkpoint = result_to_delete.checkpoint
                 logger.debug("Deleting checkpoint: %s", checkpoint)
                 self._checkpoints_missing_score_logged.discard(checkpoint)
                 _delete_fs_path(fs=checkpoint.filesystem, fs_path=checkpoint.path)
+
+        self._last_registered_checkpoint_result = checkpoint_result
+        return True
 
     def _get_checkpoint_score(
         self, checkpoint: _TrainingResult
