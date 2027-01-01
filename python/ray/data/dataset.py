@@ -2606,6 +2606,10 @@ class Dataset:
                 object. If an integer is provided, it defaults to fully deterministic
                 behavior (same shuffle order across executions). If None, the shuffle
                 is non-deterministic. See :class:`RandomSeedConfig` for more details on seed behavior.
+                The seed fixes the order of the shuffled rows, but operations after the
+                shuffle, and ``iter_batches`` with ``prefetch_batches`` above 1, can still
+                output them in any order. To keep the order there too, set
+                ``DataContext.execution_options.preserve_order`` to ``True``.
             num_blocks: This parameter is deprecated. It was previously intended to
                 specify the number of output blocks in the shuffled dataset, but is no
                 longer supported. To control the number of output blocks, use

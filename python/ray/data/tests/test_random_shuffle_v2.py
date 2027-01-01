@@ -1,9 +1,11 @@
+import time
 from collections import Counter
 
 import pyarrow as pa
 import pytest
 
 import ray
+from ray._common.test_utils import SignalActor
 from ray.data._internal.execution.operators.base_physical_operator import (
     AllToAllOperator,
 )
@@ -130,6 +132,52 @@ def test_random_shuffle_v2_reads_local_and_remote_files(
 
     assert sorted(row["id"] for row in rows) == list(range(2000))
     assert len({row["node"] for row in rows}) == 2
+
+
+# ``concurrency`` keeps the map from being fused into the shuffle.
+@pytest.mark.parametrize("concurrency", [None, 2])
+def test_seeded_random_shuffle_does_not_order_later_operators(
+    ray_start_10_cpus, disk_shuffle_v2, concurrency
+):
+    """A later operator's output doesn't wait for that operator's first task."""
+    shuffled = ray.data.range(20, override_num_blocks=2).random_shuffle(seed=0)
+    first_id = shuffled.take_all()[0]["id"]
+    signal = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def hold_first_block(batch):
+        if first_id in batch["id"]:
+            ray.get(signal.wait.remote(), timeout=30)
+        return batch
+
+    ds = shuffled.map_batches(
+        hold_first_block, batch_size=None, concurrency=concurrency
+    )
+    batches = iter(ds.iter_batches(batch_size=None, prefetch_batches=0))
+    ids = list(next(batches)["id"])
+    assert first_id not in ids
+    ray.get(signal.send.remote())
+    for batch in batches:
+        ids += list(batch["id"])
+    assert sorted(ids) == list(range(20))
+
+
+@pytest.mark.parametrize("concurrency", [None, 2])
+def test_zip_orders_operators_after_seeded_random_shuffle(
+    ray_start_10_cpus, disk_shuffle_v2, concurrency
+):
+    ds = ray.data.range(20, override_num_blocks=2)
+    shuffled = ds.random_shuffle(seed=0)
+    expected = [row["id"] for row in shuffled.take_all()]
+
+    def delay_first_block(batch):
+        time.sleep(expected[0] in batch["id"])
+        return batch
+
+    later = shuffled.map_batches(
+        delay_first_block, batch_size=None, concurrency=concurrency
+    )
+    rows = ds.zip(later).take_all()
+    assert [(row["id"], row["id_1"]) for row in rows] == list(enumerate(expected))
 
 
 def test_random_shuffle_planner_routes_to_disk_shuffle_v2(

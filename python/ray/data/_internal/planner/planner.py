@@ -50,6 +50,7 @@ from ray.data._internal.logical.operators import (
     ListFiles,
     Mix,
     Project,
+    RandomShuffle,
     Read,
     ReadFiles,
     ShuffleBatches,
@@ -463,6 +464,11 @@ class Planner:
         """
         op_map: Dict[PhysicalOperator, LogicalOperator] = {}
 
+        if _is_seeded_disk_shuffle(logical_op, data_context):
+            # Keep the order up to and including the shuffle, not after it.
+            data_context = data_context.copy()
+            data_context.execution_options.preserve_order = True
+
         # Plan the input dependencies first.
         physical_children = []
         for child in logical_op.input_dependencies:
@@ -657,6 +663,22 @@ class Planner:
             )
 
         return _all_paths_contain_checkpoint_filter(logical_plan.dag)
+
+
+def _is_seeded_disk_shuffle(op: LogicalOperator, data_context: DataContext) -> bool:
+    """Whether ``op`` only repeats its output if its input blocks arrive in order.
+
+    The disk shuffle v2 map seeds each block by its map task index, which follows
+    input arrival order.
+    """
+    return (
+        isinstance(op, RandomShuffle)
+        and op.seed_config is not None
+        and op.seed_config.seed is not None
+        and data_context.shuffle_strategy
+        in (ShuffleStrategy.SHUFFLE_V2, ShuffleStrategy.GPU_SHUFFLE)
+        and data_context.use_disk_based_hash_shuffle
+    )
 
 
 def find_plan_fn(

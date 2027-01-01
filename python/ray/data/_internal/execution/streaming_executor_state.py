@@ -3,6 +3,7 @@
 This is split out from streaming_executor.py to facilitate better unit testing.
 """
 
+import copy
 import dataclasses
 import logging
 import threading
@@ -711,8 +712,13 @@ def build_streaming_topology(
         # Create state.
         op_state = OpState(op, inqueues, index=len(topology))
         topology[op] = op_state
+        op_options = options
+        if op.data_context.execution_options.preserve_order:
+            # The planner can ask for order in only a part of the plan.
+            op_options = copy.copy(options)
+            op_options.preserve_order = True
         op.start(
-            options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
+            op_options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
         return op_state
 
