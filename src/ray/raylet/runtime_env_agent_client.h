@@ -102,6 +102,15 @@ class RuntimeEnvAgentClient {
     DeleteRuntimeEnvIfPossible(serialized_runtime_env, std::move(callback), "raylet");
   }
 
+  /// Asks the agent to remove the container of a worker that missed its registration
+  /// timeout, if the worker was started in one. Doesn't wait for the removal. The
+  /// client automatically retries on network errors.
+  /// \param[in] worker_id The worker whose container to remove.
+  /// \param[in] serialized_runtime_env The runtime environment the worker was started
+  /// with, serialized in JSON as from `RuntimeEnv::Serialize` method.
+  virtual void RemoveWorkerContainer(const WorkerID &worker_id,
+                                     const std::string &serialized_runtime_env) = 0;
+
   // NOTE: The service has another method `GetRuntimeEnvsInfo` but nobody in raylet uses
   // it.
 };
