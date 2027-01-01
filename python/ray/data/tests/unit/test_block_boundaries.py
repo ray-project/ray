@@ -76,6 +76,10 @@ def test_groupby_map_groups_get_block_boundaries_with_nan():
         (pa.array([1, 1, None, None]), [0, 2, 4]),
         # NaN and null are distinct groups
         (pa.array([1.0, float("nan"), float("nan"), None]), [0, 1, 3, 4]),
+        # an all-null column is a single group (null type has no value kernel)
+        (pa.array([None, None, None]), [0, 3]),
+        # integer nulls stay integers (not promoted to float64)
+        (pa.array([1, None, None], type=pa.int64()), [0, 1, 3]),
         # variable-width
         (pa.array(["a", "a", "b", "c", "c"]), [0, 2, 3, 5]),
         (pa.array([b"a", b"a", b"b"]), [0, 2, 3]),
@@ -92,6 +96,29 @@ def test_arrow_group_boundaries_multiple_keys():
     table = pa.table({"k1": [1, 1, 1, 2, 2], "k2": ["a", "a", "b", "a", "a"]})
     acc = ArrowBlockAccessor(table)
     assert list(acc._get_group_boundaries_sorted(["k1", "k2"])) == [0, 2, 3, 5]
+
+
+def test_arrow_group_boundaries_multiple_keys_with_nulls():
+    # Nulls in a secondary key sort last within their primary-key group.
+    table = pa.table(
+        {
+            "k1": ["a", "a", "a", "b", "b"],
+            "k2": [1, None, None, 2, 2],
+        }
+    )
+    acc = ArrowBlockAccessor(table)
+    assert list(acc._get_group_boundaries_sorted(["k1", "k2"])) == [0, 1, 3, 5]
+
+
+def test_arrow_group_boundaries_multi_chunk_column():
+    # A multi-chunk key column must be combined before slicing, because
+    # ``slice(0, ...)`` and ``slice(1, ...)`` produce ChunkedArrays with
+    # different chunk layouts, which element-wise compute functions reject.
+    table = pa.table(
+        {"k": pa.chunked_array([pa.array([1, 1, 2]), pa.array([2, 3, 3])])}
+    )
+    acc = ArrowBlockAccessor(table)
+    assert list(acc._get_group_boundaries_sorted(["k"])) == [0, 2, 4, 6]
 
 
 def test_arrow_group_boundaries_edge_cases():
