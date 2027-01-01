@@ -1451,6 +1451,24 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         gid = group or login_gid
         return uid if gid is None else f"{uid}:{gid}"
 
+    def assign_config(self, sandbox_id: str, config: SandboxConfig) -> None:
+        """Hand a booted sandbox to a create that boots the same way.
+
+        A warm pool boots sandboxes before the creates they serve, with its
+        profile's env. The sandbox's stored config becomes the create's, so
+        ``get_config``, checkpoints, and commands all see one config. The
+        sandbox's OCI spec holds only the env it booted with, so each command
+        gets the create's env passed in.
+
+        Args:
+            sandbox_id: The booted sandbox.
+            config: The create's config, whose boot-time fields match the
+                sandbox's and whose env has the boot's env under its own.
+        """
+        meta = self._get_metadata_or_raise(sandbox_id)
+        meta["config"] = config
+        meta["assigned_env"] = dict(config.env or {})
+
     def exec_command(
         self,
         sandbox_id: str,
@@ -1468,6 +1486,11 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             raise ValueError("max_output_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
+        # A sandbox booted before its create (see assign_config) runs every
+        # command with the create's env. The command's own env wins.
+        assigned_env = meta.get("assigned_env")
+        if assigned_env:
+            env = {**assigned_env, **(env or {})}
 
         exec_env = {}
         if env:
