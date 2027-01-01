@@ -14,6 +14,7 @@ myst:
 Debugging Applications <debug-apps/index>
 cli-sdk
 configure-logging
+task-resource-usage
 profiling
 jax-tpu-profiling
 add-app-metrics
@@ -27,6 +28,7 @@ The guides include:
 * {ref}`observability-debug-apps`
 * {ref}`observability-programmatic`
 * {ref}`configure-logging`
+* {ref}`task-resource-usage`
 * {ref}`profiling`
 * {ref}`jax-tpu-profiling`
 * {ref}`application-level-metrics`

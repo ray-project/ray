@@ -147,6 +147,8 @@ ray::Actor(CreateCounter).SetResource("CPU", 2.0).SetResource("GPU", 1.0).Remote
 :::
 ::::
 
+To choose `num_cpus` and `memory` for a task from measurements, see {ref}`task-resource-usage`.
+
 Task and actor resource requirements affect Ray's scheduling concurrency. The sum of the logical resource requirements of all concurrently executing tasks and actors on a node can't exceed the node's total logical resources. You can use this property to {ref}`limit the number of concurrently running tasks or actors to avoid issues such as OOM <core-patterns-limit-running-tasks>`.
 
 (fractional-resource-requirements)=

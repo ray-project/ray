@@ -17,10 +17,12 @@
 #include <string>
 #include <vector>
 
+#include "absl/time/time.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/task/task_spec.h"
 #include "ray/common/test_utils.h"
+#include "ray/core_worker/task_execution/task_resource_usage_tracker.h"
 #include "ray/core_worker_rpc_client/core_worker_client_interface.h"
 #include "ray/observability/fake_ray_event_recorder.h"
 #include "ray/util/time.h"
@@ -145,7 +147,8 @@ class TaskReceiverTest : public ::testing::Test {
         ray_task_event_recorder_,
         execute_task,
         *actor_task_execution_arg_waiter_,
-        /* initialize_thread_callback= */ []() { return []() { return; }; });
+        /* initialize_thread_callback= */ []() { return []() { return; }; },
+        /*resource_usage_tracker=*/nullptr);
   }
 
   Status FakeExecuteTask(
@@ -176,6 +179,47 @@ class TaskReceiverTest : public ::testing::Test {
   ray::observability::FakeRayEventRecorder ray_task_event_recorder_;
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
 };
+
+TEST_F(TaskReceiverTest, TestReportsResourceUsageOfNormalTasksOnly) {
+  ProcessUsage usage;
+  TaskResourceUsageTracker tracker([&usage] { return usage; });
+  bool did_run = false;
+  auto receiver = std::make_unique<TaskReceiver>(
+      task_execution_service_,
+      task_event_buffer_,
+      ray_task_event_recorder_,
+      [&](auto &&...) {
+        usage.time += absl::Milliseconds(100);
+        usage.cpu += absl::Milliseconds(200);
+        tracker.Sample();
+        did_run = true;
+        return Status::OK();
+      },
+      *actor_task_execution_arg_waiter_,
+      /*initialize_thread_callback=*/[]() { return []() {}; },
+      &tracker);
+  auto reply_callback = [](Status, std::function<void()>, std::function<void()>) {};
+
+  rpc::PushTaskRequest normal_task;
+  normal_task.mutable_task_spec()->set_type(TaskType::NORMAL_TASK);
+  normal_task.mutable_task_spec()->set_task_id(
+      TaskID::FromRandom(JobID::FromInt(1)).Binary());
+  rpc::PushTaskReply normal_reply;
+  receiver->QueueTaskForExecution(normal_task, &normal_reply, reply_callback);
+  receiver->ExecuteQueuedNormalTasks();
+  ASSERT_TRUE(did_run);
+  EXPECT_DOUBLE_EQ(normal_reply.resource_usage().avg_cpu_cores(), 2);
+
+  did_run = false;
+  const ActorID actor_id = ActorID::Of(JobID::FromInt(0), TaskID::Nil(), 0);
+  auto actor_task = CreatePushTaskRequestHelper(
+      actor_id, 0, WorkerID::FromRandom(), TaskID::Nil(), current_sys_time_ms());
+  rpc::PushTaskReply actor_reply;
+  receiver->QueueTaskForExecution(actor_task, &actor_reply, reply_callback);
+  task_execution_service_.poll();
+  ASSERT_TRUE(did_run);
+  EXPECT_FALSE(actor_reply.has_resource_usage());
+}
 
 TEST_F(TaskReceiverTest, TestNewTaskFromDifferentWorker) {
   TaskID current_task_id = TaskID::Nil();

@@ -213,6 +213,16 @@ cc_proto_library(
 )
 
 proto_library(
+    name = "task_resource_usage_proto",
+    srcs = ["task_resource_usage.proto"],
+)
+
+cc_proto_library(
+    name = "task_resource_usage_cc_proto",
+    deps = [":task_resource_usage_proto"],
+)
+
+proto_library(
     name = "events_placement_group_definition_event_proto",
     srcs = ["events_placement_group_definition_event.proto"],
     deps = ["//src/ray/protobuf:common_proto"],
