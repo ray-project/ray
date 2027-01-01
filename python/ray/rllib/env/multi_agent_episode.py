@@ -528,12 +528,12 @@ class MultiAgentEpisode:
                         continue
                     # This must be the agent's initial observation.
                     else:
-                        # Prepend n skip tags to this agent's mapping + the initial [0].
+                        # Prepend n skip tags to this agent's mapping + its first step.
                         assert agent_id not in self.env_t_to_agent_t
                         self.env_t_to_agent_t[agent_id].extend(
                             [self.SKIP_ENV_TS_TAG]
                             * (self._len_lookback_buffers + len(self))
-                            + [0]
+                            + [self.agent_t_started[agent_id]]
                         )
                         self.env_t_to_agent_t[
                             agent_id

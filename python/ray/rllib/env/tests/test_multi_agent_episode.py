@@ -3487,6 +3487,20 @@ class TestMultiAgentEpisode(unittest.TestCase):
             first_chunk.get_actions(slice(3, 6), return_list=True), actions
         )
 
+        # a1 waits for its next observation during a cut without lookback buffer.
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0, "a1": 0})
+        for t, observing in [(1, ["a0", "a1"]), (2, ["a0"]), (3, ["a0", "a1"])]:
+            acting = ["a0", "a1"] if t < 3 else ["a0"]
+            episode.add_env_step(
+                observations=dict.fromkeys(observing, t),
+                actions=dict.fromkeys(acting, t),
+                rewards=dict.fromkeys(acting, t),
+            )
+            if t == 2:
+                episode = episode.cut()
+        self.assertEqual(episode.get_observations(1), {"a0": 3, "a1": 3})
+
     def test_len(self):
         # Generate an empty episode and ensure that `len()` raises an error.
         episode = MultiAgentEpisode()
