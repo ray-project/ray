@@ -786,7 +786,22 @@ def _build_lerobot_read_task(
         all_input_files.extend(video_segs)
         total_rows += end - start
         size_bytes += (end - start) * root.row_size_bytes
-        resolved.append((root_idx, start, end, parquet_segs, ep_slice))
+        # Read one data file at a time, so that a task holds one file's rows, with
+        # their encoded images, in memory. An episode never spans data files.
+        for file_start, file_end in LeRobotDatasource._slices_by_file_group(
+            ep_slice, video_keys=[]
+        ):
+            start_ep, end_ep = _episodes_for_row_range(ep_slice, file_start, file_end)
+            file_eps = ep_slice.slice(start_ep, end_ep - start_ep).combine_chunks()
+            resolved.append(
+                (
+                    root_idx,
+                    max(start, file_start),
+                    min(end, file_end),
+                    _resolve_paths(root, file_eps)[0],
+                    file_eps,
+                )
+            )
 
     schema = roots[segments[0][0]].schema
     block_metadata = BlockMetadata(
@@ -868,11 +883,14 @@ class _DeltaSegment(NamedTuple):
     segment as ``(n_seg, *shape)``, dtype preserved; the per-batch gather
     fancy-indexes it with the clamped ``(A, S)`` positions."""
 
-    segment_images: Dict[str, np.ndarray]
-    """Each windowed in-parquet image camera decoded once for the whole segment
-    and stacked to ``(n_seg, H, W, C)``; gathered like ``tabular_base``.
-    Whole-segment (not per-batch) because a window near a batch edge reaches
-    adjacent rows."""
+    images: pa.Table
+    """The segment's windowed in-parquet image cameras, still encoded, and the
+    ``index`` column. Whole-segment (not per-batch) because a window near a batch
+    edge reaches adjacent rows; each batch decodes only the rows it reaches."""
+
+    decoded_images: Dict[str, Dict[int, np.ndarray]]
+    """Per camera in ``images``, the decoded rows that the next batches' windows can
+    still reach, by position."""
 
 
 def _read_lerobot_segment(
@@ -983,7 +1001,7 @@ def _prepare_delta_segment(
 ) -> _DeltaSegment:
     """Build the per-segment state the delta gather reuses across batches:
     per-row episode bounds (for clamping), key routing, and the segment-level
-    tabular / decoded-image buffers whose windows may span batch boundaries.
+    tabular / encoded-image buffers whose windows may span batch boundaries.
 
     Validates the invariant the gather relies on: the segment is a contiguous run
     of whole episodes in the global frame index (guaranteed by the
@@ -1061,14 +1079,8 @@ def _prepare_delta_segment(
         row_to=row_to,
         pad_order=pad_order,
         tabular_base=tabular_base,
-        # Stack each decoded image camera to one (n_seg, H, W, C) array so a batch
-        # can gather its windows by fancy-indexing with the (A, S) positions.
-        segment_images={
-            image_key: np.stack(frames)
-            for image_key, frames in _decode_image_frames(
-                root, full, keys=delta_image_keys
-            ).items()
-        },
+        images=full.select(["index", *delta_image_keys]),
+        decoded_images={image_key: {} for image_key in delta_image_keys},
     )
 
 
@@ -1156,10 +1168,24 @@ def _build_delta_batch(
         if name in image_set:
             if name in delta_steps:
                 positions, pad = _targets_for(tuple(delta_steps[name]))
-                # segment_images[name]: (n_seg, H, W, C); [positions] -> (A, S, H, W, C).
+                # Windows overlap, so decode each row they reach only once.
+                rows, slots = np.unique(positions, return_inverse=True)
+                decoded = delta_segment.decoded_images[name]
+                for row in rows.tolist():
+                    if row not in decoded:
+                        image = delta_segment.images.slice(row, 1)
+                        [decoded[row]] = _decode_image_frames(root, image, [name])[name]
+                # Gathered from one array, the windows are contiguous in memory,
+                # so from_numpy doesn't copy them.
+                frames = np.stack([decoded[row] for row in rows.tolist()])
                 columns[name] = ArrowVariableShapedTensorArray.from_numpy(
-                    list(delta_segment.segment_images[name][positions])
+                    list(frames[slots.reshape(positions.shape)])
                 )
+                # Later windows don't reach further back than this.
+                first = batch_start + batch.num_rows + min(0, *delta_steps[name])
+                delta_segment.decoded_images[name] = {
+                    row: frame for row, frame in decoded.items() if row >= first
+                }
                 pad_buffers[name] = list(pad)
             else:
                 columns[name] = ArrowVariableShapedTensorArray.from_numpy(
@@ -1381,7 +1407,7 @@ def _decode_image_frames(
     decoded: dict = {}
     for ik in keys:
         frames: List[Any] = []
-        for cell in full.column(ik).to_pylist():
+        for row, cell in enumerate(full.column(ik).to_pylist()):
             data = cell.get("bytes") if isinstance(cell, dict) else cell
             if data is None and isinstance(cell, dict) and cell.get("path"):
                 # Derived from how lerobot stores images
@@ -1393,13 +1419,15 @@ def _decode_image_frames(
                 raise ValueError(
                     f"image column {ik!r}: row has neither inline bytes nor a path"
                 )
-            arr = np.asarray(
-                Image.open(io.BytesIO(data), formats=_ALLOWED_PIL_FORMATS).convert(
-                    "RGB"
-                ),
-                dtype=np.uint8,
-            )
-            frames.append(arr)
+            try:
+                image = Image.open(io.BytesIO(data), formats=_ALLOWED_PIL_FORMATS)
+                frames.append(np.asarray(image.convert("RGB"), dtype=np.uint8))
+            except Exception as e:
+                e.add_note(
+                    f"Couldn't decode image column {ik!r} of the frame with index "
+                    f"{full.column('index')[row]} in {root.root!r}."
+                )
+                raise
         decoded[ik] = frames
     return decoded
 
