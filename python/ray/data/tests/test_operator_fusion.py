@@ -166,6 +166,57 @@ def test_read_map_batches_operator_fusion_compatible_remote_args(
         )
 
 
+@pytest.mark.parametrize(
+    "remote_args",
+    [
+        {"scheduling_strategy": "SPREAD"},
+        {"label_selector": {"pool": "preprocessing"}},
+    ],
+)
+def test_map_batches_operator_fusion_multi_pass_inherited_remote_args(
+    ray_start_regular_shared_2_cpus,
+    remote_args,
+):
+    """Test that multi-pass physical optimization fuses maps whose remote args
+    become compatible only after an upstream fusion inherits them.
+
+    Regression test for #68999: in Read -> op1(args) -> op2 -> op3(args),
+    FuseOperators traverses downstream-to-upstream and mutates op3's
+    input_dependencies in place on pass 1 (fusing op1->op2 while leaving op3
+    as the root). Optimizer must detect the in-place DAG change and run a
+    second pass to fuse (op1->op2) with op3.
+    """
+    ctx = DataContext.get_current()
+
+    def op1(batch):
+        return batch
+
+    def op2(batch):
+        return batch
+
+    def op3(batch):
+        return batch
+
+    planner = create_planner()
+    read_op = get_parquet_read_logical_op(parallelism=1)
+    map1 = MapBatches(op1, input_dependencies=[read_op], ray_remote_args=remote_args)
+    map2 = MapBatches(op2, input_dependencies=[map1])
+    map3 = MapBatches(op3, input_dependencies=[map2], ray_remote_args=remote_args)
+
+    logical_plan = LogicalPlan(map3, ctx)
+    physical_plan, _ = planner.plan(logical_plan)
+    optimized_physical_plan = PhysicalOptimizer().optimize(physical_plan)
+    physical_op = optimized_physical_plan.dag
+
+    assert physical_op.name == "MapBatches(op1)->MapBatches(op2)->MapBatches(op3)"
+    assert isinstance(physical_op, MapOperator)
+    assert len(physical_op.input_dependencies) == 1
+    assert physical_op.input_dependencies[0].name == "ReadParquet"
+    assert physical_op._logical_operators == [map1, map2, map3]
+    for key, value in remote_args.items():
+        assert physical_op._ray_remote_args[key] == value
+
+
 def test_read_map_batches_operator_fusion_incompatible_remote_args(
     ray_start_regular_shared_2_cpus,
 ):

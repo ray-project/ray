@@ -34,16 +34,19 @@ class Optimizer:
 
     def optimize(self, plan: Plan) -> Plan:
         """Optimize operators with a list of rules."""
-        # Apply rules until the plan is not changed
-        previous_plan = plan
+        # Apply rules until the plan is not changed.
+        # Snapshot the DAG string rather than keeping a plan reference, since
+        # rules may mutate the DAG in place without replacing the root operator.
+        previous_dag_str = plan.dag.dag_str
         while True:
             for rule in self.rules:
                 plan = rule.apply(plan)
             # TODO: Eventually we should implement proper equality.
             # Using str to check equality seems brittle
-            if plan.dag.dag_str == previous_plan.dag.dag_str:
+            current_dag_str = plan.dag.dag_str
+            if current_dag_str == previous_dag_str:
                 break
-            previous_plan = plan
+            previous_dag_str = current_dag_str
         return self._post_optimize(plan)
 
     def _post_optimize(self, plan: Plan) -> Plan:
