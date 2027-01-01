@@ -65,6 +65,8 @@ Training iteration 1 -> evaluation round 2
 """
 from typing import Tuple
 
+from gymnasium.wrappers import TimeLimit
+
 from ray.rllib.algorithms.algorithm import Algorithm
 from ray.rllib.algorithms.algorithm_config import AlgorithmConfig
 from ray.rllib.env.env_runner_group import EnvRunnerGroup
@@ -80,7 +82,7 @@ from ray.rllib.utils.metrics import (
     NUM_ENV_STEPS_SAMPLED_LIFETIME,
 )
 from ray.rllib.utils.typing import ResultDict
-from ray.tune.registry import get_trainable_cls
+from ray.tune.registry import get_trainable_cls, register_env
 from ray.tune.result import TRAINING_ITERATION
 
 parser = add_rllib_example_script_args(
@@ -169,13 +171,20 @@ def custom_eval_function(
 
 if __name__ == "__main__":
     args = parser.parse_args()
+
+    # Without a step limit, a policy that always walks left never finishes an episode.
+    register_env(
+        "simple_corridor",
+        lambda cfg: TimeLimit(SimpleCorridor(cfg), max_episode_steps=200),
+    )
+
     base_config = (
         get_trainable_cls(args.algo)
         .get_default_config()
         # For training, we use a corridor length of n. For evaluation, we use different
         # values, depending on the eval worker index (1 or 2).
         .environment(
-            SimpleCorridor,
+            "simple_corridor",
             env_config={"corridor_length": args.corridor_length_training},
         )
         .env_runners(create_env_on_local_worker=True)
