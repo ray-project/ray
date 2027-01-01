@@ -565,9 +565,8 @@ class MultiAgentEpisode:
                     # duplicate the previous one (this is a technical "fix" to properly
                     # complete the single agent episode; this last observation is never
                     # used for learning anyway).
-                    if agent_id in self.agent_episodes:
-                        _observation = sa_episode.get_observations(-1)
-                        _infos = sa_episode.get_infos(-1)
+                    _observation = sa_episode._last_added_observation
+                    _infos = sa_episode._last_added_infos
                 # Agent is still alive.
                 # [previous obs] [action] (hanging) ...
                 else:
@@ -610,9 +609,8 @@ class MultiAgentEpisode:
                     # duplicate the previous one (this is a technical "fix" to properly
                     # complete the single agent episode; this last observation is never
                     # used for learning anyway).
-                    if agent_id in self.agent_episodes:
-                        _observation = sa_episode.get_observations(-1)
-                        _infos = sa_episode.get_infos(-1)
+                    _observation = sa_episode._last_added_observation
+                    _infos = sa_episode._last_added_infos
                     # `_action` is already `get` above. We don't need to pop out from
                     # the cache as it gets wiped out anyway below b/c the agent is
                     # done.
@@ -1014,6 +1012,13 @@ class MultiAgentEpisode:
         # Copy over the hanging (end) values into the hanging (begin) caches of the
         # successor.
         successor._hanging_rewards_begin = self._hanging_rewards_end.copy()
+
+        # Hand over the last observations as sent by the env. Connectors may have changed
+        # the ones in the episode.
+        for agent_id, sa_episode in successor.agent_episodes.items():
+            prev = self.agent_episodes[agent_id]
+            sa_episode._last_added_observation = prev._last_added_observation
+            sa_episode._last_added_infos = prev._last_added_infos
 
         # Deepcopy all custom data in `self` to be continued in the cut episode.
         successor._custom_data = copy.deepcopy(self.custom_data)
