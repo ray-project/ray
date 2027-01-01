@@ -384,7 +384,7 @@ These examples use {meth}`Checkpoint.as_directory <ray.train.Checkpoint.as_direc
 
 *If the checkpoint points to a remote directory*, this method downloads the checkpoint to a local temporary directory and returns the path to that directory.
 
-*If multiple processes on the same node call this method simultaneously*, only one process performs the download, and the others wait for it to finish. After the download finishes, all processes receive the same local temporary directory to read from.
+*If multiple processes on the same node call this method simultaneously*, they share a single download. On POSIX systems, only processes running as the same user share a temporary directory. Each user gets a separate download.
 
 After all processes finish working with the checkpoint, the temporary directory is cleaned up.
 :::

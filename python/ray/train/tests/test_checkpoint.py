@@ -1,4 +1,5 @@
 import os
+import stat
 from pathlib import Path
 from typing import Dict
 
@@ -71,6 +72,52 @@ def test_to_directory_with_user_specified_path(checkpoint: Checkpoint, tmp_path)
     checkpoint_path = Path(checkpoint.to_directory(tmp_path / "special_dir"))
     assert (checkpoint_path / _CHECKPOINT_CONTENT_FILE).exists()
     assert checkpoint_path.name == "special_dir"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_private_checkpoint_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(_checkpoint.tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / _CHECKPOINT_CONTENT_FILE).write_text("dummy")
+    checkpoint = Checkpoint.from_directory(source)
+
+    downloaded = Path(checkpoint.to_directory())
+    assert downloaded.parent.parent == tmp_path
+    for path in (downloaded.parent, downloaded):
+        assert path.stat().st_uid == os.geteuid()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    assert (
+        Path(_checkpoint._checkpoint_lock(str(downloaded)).lock_file).parent
+        == downloaded.parent
+    )
+    assert checkpoint.to_directory() == str(downloaded)
+
+    downloaded.chmod(0o755)
+    with pytest.raises(PermissionError, match="private checkpoint directory"):
+        checkpoint.to_directory()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+@pytest.mark.parametrize("kind", ["shared", "symlink", "other_owner"])
+def test_reject_nonprivate_checkpoint_root(tmp_path, monkeypatch, kind):
+    monkeypatch.setattr(_checkpoint.tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    checkpoint = Checkpoint.from_directory(source)
+    root = Path(checkpoint._get_temp_dirname()).parent
+    if kind == "shared":
+        root.chmod(0o755)
+    elif kind == "symlink":
+        root.rmdir()
+        root.symlink_to(tmp_path, target_is_directory=True)
+    else:
+        uid = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+        root.rename(tmp_path / f"ray_checkpoints_{uid + 1}")
+
+    with pytest.raises(PermissionError, match="private checkpoint directory"):
+        checkpoint.to_directory()
 
 
 def test_multiprocess_to_directory(checkpoint: Checkpoint):
@@ -196,6 +243,23 @@ def test_as_directory_download_error(checkpoint: Checkpoint, monkeypatch):
     with pytest.raises(RuntimeError, match=error_text):
         with checkpoint.as_directory() as _:
             pass
+    assert not Path(checkpoint._get_temp_dirname() + _STAGING_SUFFIX).exists()
+
+
+def test_checkpoint_publish_failure(checkpoint: Checkpoint, monkeypatch):
+    """A failed rename leaves no staging directory or keep marker."""
+    temp_dir = checkpoint._get_temp_dirname()
+
+    def fail_rename(src, dst):
+        raise OSError("rename failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", fail_rename)
+        with pytest.raises(OSError, match="rename failed"):
+            checkpoint.to_directory()
+    assert not Path(temp_dir + _STAGING_SUFFIX).exists()
+    assert not Path(temp_dir + _checkpoint._KEEP_SUFFIX).exists()
+    assert _read_content(checkpoint.to_directory()) == "dummy"
 
 
 def test_as_directory_waits_for_reader_in_other_process(

@@ -5,12 +5,14 @@ import logging
 import os
 import platform
 import shutil
+import stat
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Union
 
 import pyarrow.fs
+from filelock import FileLock
 
 from ray.air._internal.filelock import TempFileLock
 from ray.train._internal.storage import _download_from_fs_path, _exists_at_fs_path
@@ -32,6 +34,25 @@ _DELETING_SUFFIX = ".deleting"
 _READER_SUFFIX = ".reader_"
 # Marks a temporary directory that `to_directory` returned, so it's never deleted.
 _KEEP_SUFFIX = ".keep"
+
+
+def _check_private_directory(path: str) -> None:
+    """Check a POSIX directory without following links or changing permissions."""
+    info = os.lstat(path)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise PermissionError(f"Expected a private checkpoint directory at {path}")
+
+
+def _checkpoint_lock(temp_dir: str) -> Union[FileLock, TempFileLock]:
+    # Keep the lock alongside the reader markers in the private parent.
+    # On Windows retain the short hashed lock path.
+    if os.name == "posix":
+        return FileLock(f"{temp_dir}.lock")
+    return TempFileLock(temp_dir)
 
 
 class _CheckpointMetaClass(type):
@@ -204,15 +225,13 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
     def to_directory(self, path: Optional[Union[str, os.PathLike]] = None) -> str:
         """Write checkpoint data to a local directory.
 
-        If multiple workers on the same node call this method simultaneously,
-        only a single one will perform the download, while the others wait for
-        the download to finish. Once the download finishes, all workers
-        receive the same local directory to read from.
+        If multiple workers on the same node download to the same directory,
+        one worker performs the download while the others wait for it to finish.
 
         If no path is given, the checkpoint is downloaded to a temporary directory
-        that is shared with every ``to_directory()`` and ``as_directory()`` call
-        for this checkpoint on the node, so the checkpoint is downloaded only
-        once. If it's already downloaded, the path is returned immediately.
+        shared by ``to_directory()`` and ``as_directory()`` calls for this checkpoint
+        on the node. On POSIX, only workers running as the same user share the
+        download. If it's already downloaded, the path is returned immediately.
         Once this method returns the temporary directory, Ray never deletes it,
         so treat it as read-only.
 
@@ -222,13 +241,15 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
 
         Returns:
             str: Directory containing checkpoint data.
+
+        Raises:
+            PermissionError: On POSIX, if the temporary cache directory is
+                not a private directory owned by the current user.
         """
         if path is None:
             temp_dir = self._get_temp_dirname()
-            with TempFileLock(temp_dir):
-                # Check if the checkpoint has been downloaded already
-                if not os.path.isdir(temp_dir):
-                    self._download_to_temp_dir(temp_dir)
+            with _checkpoint_lock(temp_dir):
+                self._download_to_temp_dir(temp_dir)
 
                 # Mark the directory to prevent a future `as_directory()` from deleting it
                 Path(f"{temp_dir}{_KEEP_SUFFIX}").touch()
@@ -267,14 +288,11 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
         returns the checkpoint path without making a copy, and nothing is
         cleaned up.
 
-        If the checkpoint is stored remotely, this method will
-        download the checkpoint to a local temporary directory and return the
-        path. Additionally, if multiple workers on the same node call this
-        method simultaneously, only a single worker will perform the download.
-        Meanwhile, the other workers will wait for the download to finish and
-        return the shared checkpoint path. Once all workers have left this
-        function's context, the temporary directory will be deleted and future
-        workers will need to redownload the checkpoint.
+        For a remote checkpoint, workers on the same node share a temporary
+        download. On POSIX, only workers running as the same user share it.
+        One worker downloads the checkpoint while the others wait. When the
+        last reader exits, Ray deletes the temporary directory unless a call
+        to ``to_directory()`` has marked it for reuse.
 
         Examples:
             >>> from pathlib import Path
@@ -292,6 +310,10 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
 
         Yields:
             str: The local path to the checkpoint directory.
+
+        Raises:
+            PermissionError: On POSIX, if the temporary cache directory is
+                not a private directory owned by the current user.
         """
         if isinstance(self.filesystem, pyarrow.fs.LocalFileSystem):
             yield self.path
@@ -302,10 +324,8 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
             # in one process count as separate readers.
             reader_path = _get_reader_path(temp_dir)
 
-            with TempFileLock(temp_dir):
-                # Check if the checkpoint has been downloaded already
-                if not os.path.isdir(temp_dir):
-                    self._download_to_temp_dir(temp_dir)
+            with _checkpoint_lock(temp_dir):
+                self._download_to_temp_dir(temp_dir)
 
                 Path(reader_path).touch()
 
@@ -319,7 +339,7 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
                     # under the lock, so no reader can register between the
                     # check and the deletion. If a process dies before removing
                     # its reader file, the directory is never deleted.
-                    with TempFileLock(temp_dir):
+                    with _checkpoint_lock(temp_dir):
                         os.remove(reader_path)
 
                         if not _list_readers(temp_dir) and not os.path.exists(
@@ -342,7 +362,7 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
     def _download_to_temp_dir(self, temp_dir: str) -> None:
         """Download the checkpoint to ``temp_dir``, unless it's already there.
 
-        The caller must hold ``TempFileLock(temp_dir)``. The download goes to
+        The caller must hold ``_checkpoint_lock(temp_dir)``. The download goes to
         ``<temp_dir>.staging``, which is renamed to ``temp_dir`` once complete,
         so ``temp_dir`` exists only when it holds the complete checkpoint, even if
         a process crashes partway through. Never create ``temp_dir`` any other
@@ -352,6 +372,16 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
         Args:
             temp_dir: The temporary checkpoint directory.
         """
+        if os.name == "posix":
+            try:
+                _check_private_directory(temp_dir)
+            except FileNotFoundError:
+                pass
+            else:
+                return
+        elif os.path.isdir(temp_dir):
+            return
+
         staging_path = f"{temp_dir}{_STAGING_SUFFIX}"
 
         # Delete a staging path in case an old download failed midway through
@@ -360,13 +390,20 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
         shutil.rmtree(f"{temp_dir}{_DELETING_SUFFIX}", ignore_errors=True)
 
         # Download to the staging path then rename to the temporary directory
-        _download_from_fs_path(
-            fs=self.filesystem,
-            fs_path=self.path,
-            local_path=staging_path,
-            filelock=False,
-        )
-        os.rename(staging_path, temp_dir)
+        if os.name == "posix":
+            os.mkdir(staging_path, mode=0o700)
+        try:
+            _download_from_fs_path(
+                fs=self.filesystem,
+                fs_path=self.path,
+                local_path=staging_path,
+                filelock=False,
+            )
+            os.rename(staging_path, temp_dir)
+        except Exception:
+            # The storage helper leaves pre-created directories to its caller.
+            shutil.rmtree(staging_path, ignore_errors=True)
+            raise
 
     def _get_temp_dirname(self) -> str:
         """Return the temporary directory that ``to_directory()`` and
@@ -376,6 +413,10 @@ class Checkpoint(metaclass=_CheckpointMetaClass):
             The temporary checkpoint directory path.
         """
         tmp_dir_path = tempfile.gettempdir()
+        if os.name == "posix":
+            tmp_dir_path = os.path.join(tmp_dir_path, f"ray_checkpoints_{os.geteuid()}")
+            os.makedirs(tmp_dir_path, mode=0o700, exist_ok=True)
+            _check_private_directory(tmp_dir_path)
         checkpoint_dir_name = _CHECKPOINT_TEMP_DIR_PREFIX + self._uuid.hex
         if platform.system() == "Windows":
             # Max path on Windows is 260 chars, -1 for joining \

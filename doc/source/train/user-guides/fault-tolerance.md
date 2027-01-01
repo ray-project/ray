@@ -63,7 +63,7 @@ The following example shows a complete PyTorch training script with worker fault
 Ray Train populates {func}`ray.train.get_checkpoint() <ray.train.get_checkpoint>` with the latest available {ref}`checkpoint reported to Ray Train <train-checkpointing>`. The {class}`~ray.train.Checkpoint` object that this method returns has the {meth}`~ray.train.Checkpoint.as_directory` and {meth}`~ray.train.Checkpoint.to_directory` methods, which download the checkpoint from the {class}`RunConfig(storage_path) <ray.train.RunConfig>` to local disk.
 
 :::{note}
-{meth}`~ray.train.Checkpoint.as_directory` and {meth}`~ray.train.Checkpoint.to_directory` download the checkpoint only once per node, even if the node runs multiple workers. The workers share the same checkpoint directory on local disk.
+Workers on the same node share a temporary download when they call {meth}`~ray.train.Checkpoint.as_directory` or {meth}`~ray.train.Checkpoint.to_directory` without a destination path. On POSIX systems, Ray Train uses a separate temporary directory for each user.
 :::
 
 ### Illustrated example
