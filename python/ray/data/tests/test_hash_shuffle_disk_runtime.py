@@ -133,18 +133,31 @@ def test_pwrite_sink_reset(tmp_path):
 
 # ----------------------------------------------- ShuffleFileServer actor lifecycle
 def test_shuffle_file_server_lifecycle(ray_start_regular_shared_2_cpus, tmp_path):
-    # Creating a file server should (1) mkdir the base_dir on disk, (2) return a
-    # well-formed endpoint, and (3) leave the Flight endpoint reachable via TCP.
+    # Creating a file server should (1) not mkdir the base_dir, or a server that
+    # starts late would bring it back after teardown, (2) return a well-formed
+    # endpoint, (3) leave the Flight endpoint reachable via TCP, and (4) serve
+    # files from a base_dir created after the server started.
     sub = tmp_path / "does-not-exist-yet"
-    _actor, (host, port, incarnation) = _make_file_server(sub)
+    _actor, endpoint = _make_file_server(sub)
+    host, port, incarnation = endpoint
 
-    assert sub.exists() and sub.is_dir()
+    assert not sub.exists()
     assert isinstance(host, str) and host
     assert isinstance(port, int) and 1024 < port < 65536
     assert isinstance(incarnation, str) and incarnation
 
     s = socket.create_connection((host, port), timeout=5)
     s.close()
+
+    sub.mkdir()
+    (sub / "s.bin").write_bytes(b"SHARD")
+    fd, sink = _open_sink(tmp_path)
+    try:
+        members = [_FileRanges(path="s.bin", ranges=[(0, 5)])]
+        _stream_members_flight(endpoint, members, sink=sink)
+        assert os.pread(fd, 5, 0) == b"SHARD"
+    finally:
+        os.close(fd)
 
 
 def test_fetch_unregistered_name_is_anomaly(ray_start_regular_shared_2_cpus, tmp_path):

@@ -654,8 +654,9 @@ class ShuffleFileServer:
         self,
         base_dir: str,
     ):
+        # Don't create the directory: map tasks do that before they write, and
+        # an actor that starts late would bring it back after teardown.
         self.base_dir = os.path.realpath(base_dir)
-        os.makedirs(self.base_dir, exist_ok=True)
         ip = ray.util.get_node_ip_address()
         self._server = _make_flight_server(ip, self.base_dir)
         self._host, self._port = ip, self._server.port
