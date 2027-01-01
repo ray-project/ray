@@ -1933,7 +1933,7 @@ googleapis-common-protos==1.74.0 \
 #   google-api-core
 #   grpcio-status
 #   tensorflow-metadata
-greenlet==3.4.0; (python_full_version < "3.14" and platform_machine == "AMD64") or (python_full_version < "3.14" and platform_machine == "WIN32") or (python_full_version < "3.14" and platform_machine == "aarch64") or (python_full_version < "3.14" and platform_machine == "amd64") or (python_full_version < "3.14" and platform_machine == "ppc64le") or (python_full_version < "3.14" and platform_machine == "win32") or (python_full_version < "3.14" and platform_machine == "x86_64") \
+greenlet==3.4.0; (python_full_version < "3.15" and platform_machine == "AMD64") or (python_full_version < "3.15" and platform_machine == "WIN32") or (python_full_version < "3.15" and platform_machine == "aarch64") or (python_full_version < "3.15" and platform_machine == "amd64") or (python_full_version < "3.15" and platform_machine == "ppc64le") or (python_full_version < "3.15" and platform_machine == "win32") or (python_full_version < "3.15" and platform_machine == "x86_64") \
     --hash=sha256:04403ac74fe295a361f650818de93be11b5038a78f49ccfb64d3b1be8fbf1267 \
     --hash=sha256:05fa0803561028f4b2e3b490ee41216a842eaee11aed004cc343a996d9523aa2 \
     --hash=sha256:06c2d3b89e0c62ba50bd7adf491b14f39da9e7e701647cb7b9ff4c99bee04b19 \
@@ -4321,36 +4321,43 @@ pygments==2.18.0 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   rich
-pyiceberg==0.11.0; python_full_version < "3.14" \
-    --hash=sha256:095bbafc87d204cf8d3ffc1c434e07cf9a67a709192ac0b11dcb0f8251f7ad4e \
-    --hash=sha256:0c50cedaf98f5e671e14f46e5904a3243003bb08980cd6207cc1f3d9e34bb854 \
-    --hash=sha256:0c651bf7ab26b73f75b7cc63e387b416dee9822643b08ca9fcba4ae9547a577d \
-    --hash=sha256:1be075b9ecc175b8dd76822b081b379ce33cda33d6403eaf607268f6061f3275 \
-    --hash=sha256:1fbe5fc7eb99d8efad74449ee7ba7edd30910f81dcc2d4a9cd4efaf6292caccf \
-    --hash=sha256:2f73e476108b4fe25db4a4a9e0e3fa5ac0aef7a180c276f7dff45e7fa4e79603 \
-    --hash=sha256:4543e93c78bb4fd78da7093c8232d62487a68661ba6bff0bafc0b346b34ca38c \
-    --hash=sha256:483914a79b5f0a8732ccd9928f204571b98250e2e3876135fcb2123fab0aa589 \
-    --hash=sha256:4bb26a9308e8bb97c1d3518209d221f2a790a37b9806b8b91fee4c47be4919a6 \
-    --hash=sha256:63c76f882ad30bda5b5fc685c6ab053e5b5585eadab04d1afc515eec4e272b14 \
-    --hash=sha256:6f6a9df9aa862217e2039cbbeac18c6ab9cba8acfe78a873f31041201f77333e \
-    --hash=sha256:6fc89c9581d42ff2383cc9ba3f443ab9f175d8e85216ecbd819e955e9069bc46 \
-    --hash=sha256:79092b327cdb969c218e91bedcbadb63876f1a5b86e899a77d2051cd86e8631b \
-    --hash=sha256:7996d498e33b952c63cc8ef3ec60ea6647c79289738a0ba1b681131778de5252 \
-    --hash=sha256:839688576a1d275b89fa2baab34f771c4d6ecf59f2a1f5ce5fa8634948e03366 \
-    --hash=sha256:8dda2ad8d57e3af743ab67d976a23ca1cd54a4849110b5c2375f5d9466a4ae80 \
-    --hash=sha256:918277e5c1c58dfe9efdf4b55bac3f08e3218181c30d51f44d311b535071c5a8 \
-    --hash=sha256:9f6f31b5e7656ff53a4938a4f961d2f79d88ea14d7eaf4009f9baa06d35caf12 \
-    --hash=sha256:a3507d079d43d724bffb80e75201f2995822af844b674642dcf73c19d5303994 \
-    --hash=sha256:a436858753195bc0087083f4e15d5a051faa1ac9ec9cd72476da8c4a5c03ecf9 \
-    --hash=sha256:b5999fb41ea0b4b153a5c80d56512ef0596f95fdd62512d1806b8db89fd4a5f9 \
-    --hash=sha256:b9a71fd6b1c3c625ed2a9ca2cecf0dc8713acc5814e78c9becde3b1f42315c35 \
-    --hash=sha256:bed2df9eb7e1496af22fa2307dbd13f29865b98ba5851695ffd1f4436edc05f9 \
-    --hash=sha256:c707f4463dd9c1ca664d41d5ddd38babadf1bf5fa1946cb591c033a6a2827eb4 \
-    --hash=sha256:d33c44139e2e07a0e9d3e3c13cbac9060e6b5b7692880b0d32b5c20082c2b4d3 \
-    --hash=sha256:e2dfdf5438cc5ad8eb8b2e3f7a41ab6f286fe8b6fd6f5c1407381f627097e2e0 \
-    --hash=sha256:eb3719cd61a0512596b4306283072de443d84ec7b68654f565b0d7c2d7cdeeeb \
-    --hash=sha256:f1c944969fda799a2d26dc6f57448ace44ee07e334306ba6f5110df1aadeeef1 \
-    --hash=sha256:fe20129bfe408173c1a4483891bedcbf3378dcfac7d0dfe369e209fcb13674cd
+pyiceberg==0.12.0; python_full_version < "3.15" \
+    --hash=sha256:0079c44d065fc70df09deb03dc7297314c31b8d9708559c0bec2b8f851ffbf21 \
+    --hash=sha256:0b432f97a7774a211980f8d135c12a75221d0696204a0dc67f9b750a5c1a3332 \
+    --hash=sha256:0fcce46f5633491b50ebf8ed94fbf5c8d3b6bed76902cf28361368e9169e16f2 \
+    --hash=sha256:115ecdabd4c47d64b4eda1a4271a4c4eea0514411832f11adc7cdf6630e57a66 \
+    --hash=sha256:16f2f03c20d01ced43198aedfffb620163e7debc21d33ff02cc18e107aa43e69 \
+    --hash=sha256:17dca4377c76b7b047a2e807f009595b8f0b090c792a84ecb427c2fa683a96e2 \
+    --hash=sha256:19f165d298054f9436108691098b60fa0fa99d0eff5fb884700c43b29334a39d \
+    --hash=sha256:21f7462f4777bcda2af0a7c270a51525542a79ff37cf1334a82e0dd80717aa92 \
+    --hash=sha256:29fb5032276aaac1ad01f98125622012067be075cc70053a0dbd0d61e4a6e8e5 \
+    --hash=sha256:2c0bcdff87f92b35c4374a6f680b3c6e25e5a87e40fa61df49a563dc8ae13e44 \
+    --hash=sha256:2dec70218c8e81f1630b9d7184b760cd161eff936127745355ba94100a4e7380 \
+    --hash=sha256:307e46f46ffd48e0b270acf10bc5892f09e8c9fa2c828e9ffbf32ad480504bae \
+    --hash=sha256:498763380220a1d8881d52c218318e884be28c3ea5824cbbcb22a042c12a9ad3 \
+    --hash=sha256:5902178a7d46bc4b783a4026c474178a8cb4c9c413b47cdb2e520df4082ed255 \
+    --hash=sha256:5a667fd37415626fbfc7b01e373ef66a09f0ddd185875a11e868a5ef128da1f6 \
+    --hash=sha256:63929b5664512c67bb89603c5ca8c568a08b4a9922ec86675b339214d362ea81 \
+    --hash=sha256:7bb480f6ac06e4afb3de1e1a46781d071e3f1cfcc5802de9e48e6289b3546c0a \
+    --hash=sha256:82e0250f6c9baa11644efa44da5f968205c158c75126deb1b1730ce158cb3f76 \
+    --hash=sha256:82e7164eb23c46b567d7fafb38058d7ca13aec5d4ef59d0ee701cfdeda004dfe \
+    --hash=sha256:893e35df750644dab19bb873522d15914335e22368a711703176ea187c26b655 \
+    --hash=sha256:8c6484af01afa37a3f3cfb299b4fd8b14b138f95955b57cb01c10acd88171d28 \
+    --hash=sha256:934c30733c3debf9b13bbcdb85c4cfdaf4b72a808f7af1dd027a38e4e2baef07 \
+    --hash=sha256:97132565255b94831ce858837cc333a1ac837a116e1ce233299e0b6a67f82418 \
+    --hash=sha256:ae611854967d691f3158ae06407622072a9c442e29f5fba073ecbedb4d0b8b66 \
+    --hash=sha256:b20c36d08b4b12da572b10c20594be78eee7e51845040443c45231d2ad57c28a \
+    --hash=sha256:b54c151610a4f9e198fa8c13c881c4c4d4f1beaa4571023dd79428aa1bbe7f5e \
+    --hash=sha256:baf35f45ed5ee1a14c8db8264de31fb942b9d0d21913262f0d444d2df45e8176 \
+    --hash=sha256:bb4d04f93c1b98c19c365dc2bc8115e8396a1b2e1eb99ec9e04ade262c82c565 \
+    --hash=sha256:cbb9f060d170b1b072e2ba2e821f5c76302e5731452f37fa63e104334f3feba1 \
+    --hash=sha256:cd913759564d08444567690c27a187b408d06e6c82a17ba4e4f98aaf90031e86 \
+    --hash=sha256:e055cc459d7b6eba21bd62eedbda0d0845ade0c2161a04c0f8eb252ec3e2d7d1 \
+    --hash=sha256:e73a396826d745b2a6ac0d3b5151c8cdcbb090e81bfc31f07139cb463e62dbe3 \
+    --hash=sha256:eb3db80cd510ddc34246059f4631661aa5b5d94c36b131499c56e746f22db3c5 \
+    --hash=sha256:ee7b572d209a39224a093661f462f95551b2bd3982a07aecd80c7dd560be15ea \
+    --hash=sha256:f53afc4ae649d35d43eee2b32515f22bc64fa0d4921c359ed9e7744ca1101ae0 \
+    --hash=sha256:fd57f73a55dc9439f183e13aa1d9c79ac4274564bdd412da735314e4e26b77ff
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   -r python/requirements/ml/data-test-requirements.txt
@@ -4376,7 +4383,7 @@ pyparsing==3.3.2 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   pyiceberg
 #   torch-geometric
-pyroaring==1.0.4; python_full_version < "3.14" \
+pyroaring==1.0.4; python_full_version < "3.15" \
     --hash=sha256:01f990499a4f34a666702da16080b6a94b990c5dc5cd7f2b1f6f92a7184b94ed \
     --hash=sha256:0333b18734475c531977e7a9027fc5753d7cac836f2475198f630ecefbbfd764 \
     --hash=sha256:048b915bacfc8e4d05de4fe6c2d7f7dd9d4c7a200b3b23dc1589226ca2526b41 \
@@ -5175,7 +5182,7 @@ soundfile==0.13.1 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   -r python/requirements/ml/data-test-requirements.txt
-sqlalchemy==2.0.49; python_full_version < "3.14" \
+sqlalchemy==2.0.49; python_full_version < "3.15" \
     --hash=sha256:01146546d84185f12721a1d2ce0c6673451a7894d1460b592d378ca4871a0c72 \
     --hash=sha256:059d7151fff513c53a4638da8778be7fce81a0c4854c7348ebd0c4078ddf28fe \
     --hash=sha256:0c98c59075b890df8abfcc6ad632879540f5791c68baebacb4f833713b510e75 \
@@ -5249,7 +5256,7 @@ starlette==1.7.0 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   fastapi
 #   ray
-strictyaml==1.7.3; python_full_version < "3.14" \
+strictyaml==1.7.3; python_full_version < "3.15" \
     --hash=sha256:22f854a5fcab42b5ddba8030a0e4be51ca89af0267961c8d6cfa86395586c407 \
     --hash=sha256:fb5c8a4edb43bebb765959e420f9b3978d7f1af88c80606c03fb420888f5d1c7
 # via
@@ -5279,7 +5286,7 @@ tblib==3.2.2 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
 #   distributed
-tenacity==9.1.4; python_full_version < "3.14" \
+tenacity==9.1.4; python_full_version < "3.15" \
     --hash=sha256:6095a360c919085f28c6527de529e76a06ad89b23659fa881ae0649b867a9d55 \
     --hash=sha256:adb31d4c263f2bd041081ab33b498309a57c77f9acf2db65aadf0898179cf93a
 # via
