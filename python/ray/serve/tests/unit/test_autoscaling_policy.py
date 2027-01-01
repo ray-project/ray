@@ -1356,7 +1356,7 @@ class TestGangSchedulingAutoscalingPolicy:
             downscale_to_zero_delay_s=0,
         )
         policy = GangSchedulingAutoscalingPolicy(
-            _apply_autoscaling_config(lambda _: (0, {})), gang_size=2
+            _apply_autoscaling_config(lambda _: (0, {}), gang_size=2), gang_size=2
         )
 
         # The first scale-down preserves one complete gang.
@@ -1370,12 +1370,93 @@ class TestGangSchedulingAutoscalingPolicy:
         decision, _ = policy(ctx)
         assert decision == 0
 
+    @pytest.mark.parametrize("gang_size", [2, 4])
+    def test_scale_to_zero_with_downscaling_factor(self, gang_size):
+        """Downscaling in complete gangs reaches zero when downscaling_factor < 1."""
+        state = self._create_state(
+            gang_size=gang_size,
+            min_replicas=0,
+            max_replicas=8,
+            downscaling_factor=0.5,
+            downscale_delay_s=0,
+            downscale_to_zero_delay_s=0,
+        )
+        ctx = self._make_ctx(current_num_replicas=8)
+        ctx.target_num_replicas = 8
+        ctx.config = state._config
+
+        decisions = []
+        for _ in range(10):
+            decision, ctx.policy_state = state._policy(ctx)
+            decisions.append(decision)
+            ctx.current_num_replicas = decision
+            ctx.target_num_replicas = decision
+
+        assert decisions[-1] == 0
+        assert all(decision % gang_size == 0 for decision in decisions)
+
+    def test_partial_downscale_with_downscaling_factor(self):
+        """Downscaling stops at the smallest number of gangs that fits the load."""
+        state = self._create_state(
+            gang_size=2,
+            min_replicas=0,
+            max_replicas=8,
+            target_ongoing_requests=2,
+            downscaling_factor=0.5,
+            downscale_delay_s=0,
+        )
+        ctx = self._make_ctx(current_num_replicas=8)
+        ctx.target_num_replicas = 8
+        ctx.config = state._config
+        # Load that needs 5 replicas.
+        ctx.total_num_requests = 10
+
+        for _ in range(3):
+            decision, ctx.policy_state = state._policy(ctx)
+            ctx.current_num_replicas = decision
+            ctx.target_num_replicas = decision
+
+        assert decision == 6
+
+    def test_upscale_delay_at_one_gang(self):
+        """Steady load at one gang does not count toward upscale_delay_s."""
+        state = self._create_state(
+            gang_size=2,
+            min_replicas=0,
+            max_replicas=8,
+            target_ongoing_requests=2,
+            upscale_delay_s=30,
+        )
+        ctx = self._make_ctx(current_num_replicas=2)
+        ctx.target_num_replicas = 2
+        ctx.config = state._config
+
+        now = 0
+        with patch("ray.serve.autoscaling_policy.time") as mock_time:
+            mock_time.time = lambda: now
+            # Load that one gang serves at the target, for 30 seconds.
+            ctx.total_num_requests = 4
+            for now in range(30):
+                decision, ctx.policy_state = state._policy(ctx)
+                assert decision == 2
+
+            # Load that needs two gangs waits for the full upscale delay.
+            ctx.total_num_requests = 8
+            for now in range(30, 60):
+                decision, ctx.policy_state = state._policy(ctx)
+                assert decision == 2
+            now = 60
+            decision, ctx.policy_state = state._policy(ctx)
+            assert decision == 4
+
     def test_gang_size_one_no_op(self):
         ctx = self._make_ctx(current_num_replicas=3)
         policy = self._make_policy(gang_size=1, inner_result=5)
         assert policy(ctx)[0] == 5
 
-    def _create_state(self, gang_size, min_replicas, max_replicas, running=0):
+    def _create_state(
+        self, gang_size, min_replicas, max_replicas, running=0, **config_kwargs
+    ):
         """Create a DeploymentAutoscalingState with gang config registered."""
         dep_id = DeploymentID(name="test", app_name="app")
         state = DeploymentAutoscalingState(dep_id)
@@ -1384,6 +1465,7 @@ class TestGangSchedulingAutoscalingPolicy:
         info.deployment_config.autoscaling_config = AutoscalingConfig(
             min_replicas=min_replicas,
             max_replicas=max_replicas,
+            **config_kwargs,
         )
         info.deployment_config.gang_scheduling_config = GangSchedulingConfig(
             gang_size=gang_size,

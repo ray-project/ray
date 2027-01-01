@@ -30,14 +30,21 @@ logger = logging.getLogger(SERVE_LOGGER_NAME)
 _DELAY_ELAPSED_EPS_S = 1e-6
 
 
+def _round_up_to_gang(num_replicas: int, gang_size: int) -> int:
+    """Round a replica count up to a multiple of gang_size."""
+    return math.ceil(num_replicas / gang_size) * gang_size
+
+
 def _apply_scaling_factors(
     desired_num_replicas: Union[int, float],
     current_num_replicas: int,
     autoscaling_config: AutoscalingConfig,
+    gang_size: int = 1,
 ) -> int:
     """Apply scaling factors to the desired number of replicas.
     Returns the scaled number of replicas depending on the scaling factor.
     The computation uses the difference between desired and current to scale.
+    With gang scheduling, the result is a multiple of gang_size.
 
     """
     # When scaling from zero, the scaling factor is not meaningful: the
@@ -53,15 +60,17 @@ def _apply_scaling_factors(
         if replicas_delta > 0
         else autoscaling_config.get_downscaling_factor()
     )
-    scaled_num_replicas = math.ceil(
-        current_num_replicas + scaling_factor * replicas_delta
+    scaled_num_replicas = _round_up_to_gang(
+        math.ceil(current_num_replicas + scaling_factor * replicas_delta), gang_size
     )
-    # If the scaled_replicas are stuck during downscaling because of scaling factor, decrement by 1.
+    # If the scaled_replicas are stuck during downscaling because of scaling factor,
+    # decrement by one gang (one replica without gang scheduling).
     if (
-        math.ceil(float(desired_num_replicas)) < current_num_replicas
+        _round_up_to_gang(math.ceil(float(desired_num_replicas)), gang_size)
+        < current_num_replicas
         and scaled_num_replicas == current_num_replicas
     ):
-        scaled_num_replicas -= 1
+        scaled_num_replicas -= gang_size
     return scaled_num_replicas
 
 
@@ -71,6 +80,7 @@ def _apply_delay_logic(
     config: AutoscalingConfig,
     policy_state: Dict[str, Any],
     _now: Optional[float] = None,
+    gang_size: int = 1,
 ) -> Tuple[int, Dict[str, Any]]:
 
     """Apply delay logic to the desired number of replicas.
@@ -116,8 +126,9 @@ def _apply_delay_logic(
             decision_timestamp = None
         decision_counter -= 1
 
-        # Downscaling to zero is only allowed from 1 -> 0
-        is_scaling_to_zero = curr_target_num_replicas == 1
+        # Downscaling to zero is only allowed from one gang (one replica
+        # without gang scheduling) -> 0
+        is_scaling_to_zero = curr_target_num_replicas <= gang_size
         # Determine the delay to use
         if is_scaling_to_zero:
             if config.downscale_to_zero_delay_s is not None:
@@ -127,7 +138,7 @@ def _apply_delay_logic(
         else:
             delay_s = config.downscale_delay_s
             # The desired_num_replicas>0 for downscaling cases other than 1->0
-            desired_num_replicas = max(1, desired_num_replicas)
+            desired_num_replicas = max(gang_size, desired_num_replicas)
 
         # Record the timestamp when we first start wanting to scale down.
         if decision_timestamp is None:
@@ -154,11 +165,12 @@ def _apply_default_params(
     desired_num_replicas: Union[int, float],
     ctx: AutoscalingContext,
     policy_state: Dict[str, Any],
+    gang_size: int = 1,
 ) -> Tuple[int, Dict[str, Any]]:
     """Apply the default parameters to the desired number of replicas."""
 
     desired_num_replicas = _apply_scaling_factors(
-        desired_num_replicas, ctx.current_num_replicas, ctx.config
+        desired_num_replicas, ctx.current_num_replicas, ctx.config, gang_size
     )
 
     # If curr num replicas is 0 and the policy wants to scale up (e.g. based on internal
@@ -169,7 +181,11 @@ def _apply_default_params(
     # Apply delay logic
     # Only send the internal state here to avoid overwriting the custom policy state.
     final_num_replicas, updated_state = _apply_delay_logic(
-        max(0, desired_num_replicas), ctx.target_num_replicas, ctx.config, policy_state
+        max(0, desired_num_replicas),
+        ctx.target_num_replicas,
+        ctx.config,
+        policy_state,
+        gang_size=gang_size,
     )
 
     return final_num_replicas, updated_state
@@ -192,13 +208,14 @@ def _apply_default_params_and_merge_state(
     user_policy_state: Dict[str, Any],
     desired_num_replicas: Union[int, float],
     ctx: AutoscalingContext,
+    gang_size: int = 1,
 ) -> Tuple[int, Dict[str, Any]]:
 
     internal_policy_state = _extract_internal_policy_state(policy_state)
     # Only pass the internal state used for delay counters so we don't
     # overwrite any custom user state.
     final_num_replicas, updated_state = _apply_default_params(
-        desired_num_replicas, ctx, internal_policy_state
+        desired_num_replicas, ctx, internal_policy_state, gang_size
     )
     # Merge internal updated_state with the user's custom policy state.
     if updated_state:
@@ -233,12 +250,16 @@ def _get_cold_start_scale_up_replicas(ctx: AutoscalingContext) -> Optional[int]:
 def _apply_autoscaling_config(
     policy_func: Callable[
         [AutoscalingContext], Tuple[Union[int, float], Dict[str, Any]]
-    ]
+    ],
+    gang_size: int = 1,
 ) -> Callable[[AutoscalingContext], Tuple[int, Dict[str, Any]]]:
     """Wraps a custom policy function to automatically apply:
     - upscaling_factor / downscaling_factor
     - min_replicas / max_replicas bounds
     - upscale_delay_s / downscale_delay_s / downscale_to_zero_delay_s
+
+    With gang scheduling, gang_size makes the scaling factors and delays work
+    in complete gangs.
     """
 
     @functools.wraps(policy_func)
@@ -251,7 +272,11 @@ def _apply_autoscaling_config(
         policy_state = ctx.policy_state.copy()
         desired_num_replicas, updated_custom_policy_state = policy_func(ctx)
         final_num_replicas, final_state = _apply_default_params_and_merge_state(
-            policy_state, updated_custom_policy_state, desired_num_replicas, ctx
+            policy_state,
+            updated_custom_policy_state,
+            desired_num_replicas,
+            ctx,
+            gang_size,
         )
 
         return final_num_replicas, final_state
