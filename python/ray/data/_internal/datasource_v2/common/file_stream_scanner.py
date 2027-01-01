@@ -16,6 +16,9 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
 from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.partitioning_utils import (
+    partition_value_schema,
+)
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
@@ -39,7 +42,7 @@ class FileStreamScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdow
     listing and the reader evaluates the predicate on nulls before opening it.
     """
 
-    schema: pa.Schema
+    schema: Optional[pa.Schema]
     filesystem: Optional[FileSystem] = None
     open_stream_args: Dict[str, Any] = field(default_factory=dict)
     synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
@@ -52,7 +55,7 @@ class FileStreamScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdow
         return PartitionPredicatePruner(
             self.partitioning,
             self.partition_predicate,
-            schema=self.schema,
+            schema=partition_value_schema(self.schema, self.partitioning),
             keep_unknown=True,
         )
 
@@ -66,15 +69,19 @@ class FileStreamScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdow
         return self.limit is None and self.partition_predicate is None
 
     @override
-    def read_schema(self) -> pa.Schema:
-        """Return the dataset schema after column pruning."""
-        if self.columns is None:
-            return self.schema
+    def read_schema(self) -> Optional[pa.Schema]:
+        """Return the dataset schema after column pruning.
+
+        Return ``None`` if the format plans no schema.
+        """
+        schema = self.schema
+        if schema is None or self.columns is None:
+            return schema
         fields = []
         for name in self.columns:
-            idx = self.schema.get_field_index(name)
+            idx = schema.get_field_index(name)
             assert idx >= 0, f"Column {name} not found in schema"
-            fields.append(self.schema.field(idx))
+            fields.append(schema.field(idx))
         return pa.schema(fields)
 
     def _reader_kwargs(self) -> Dict[str, Any]:

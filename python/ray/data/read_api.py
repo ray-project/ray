@@ -2376,6 +2376,40 @@ def read_images(
         ValueError: if ``mode`` is unsupported.
     """
 
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.image.image_datasource_v2 import (
+            ImageDatasourceV2,
+        )
+
+        datasource_v2 = ImageDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            size=size,
+            mode=mode,
+            filesystem=filesystem,
+            open_stream_args=arrow_open_file_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
     datasource = ImageDatasource(
         paths,
         size=size,

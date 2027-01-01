@@ -1,12 +1,9 @@
-import io
 import logging
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple, Union
 
-import numpy as np
-
-from ray.data._internal.datasource.image_utils import _ALLOWED_PIL_FORMATS
+from ray.data._internal.datasource_v2.common.image_utils import decode_image
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.util import _check_import
 from ray.data.block import Block, BlockMetadata
@@ -73,26 +70,9 @@ class ImageDatasource(FileBasedDatasource):
         f: "pyarrow.NativeFile",
         path: str,
     ) -> Iterator[Block]:
-        from PIL import Image, UnidentifiedImageError
-
-        data = f.readall()
-
-        try:
-            image = Image.open(io.BytesIO(data), formats=_ALLOWED_PIL_FORMATS)
-        except UnidentifiedImageError as e:
-            raise ValueError(
-                f"PIL couldn't load image file at path '{path}'. Ray Data only "
-                f"decodes these image formats: {_ALLOWED_PIL_FORMATS}."
-            ) from e
-
-        if self.size is not None and image.size != tuple(reversed(self.size)):
-            height, width = self.size
-            image = image.resize((width, height), resample=Image.BILINEAR)
-        if self.mode is not None and image.mode != self.mode:
-            image = image.convert(self.mode)
+        array = decode_image(f.readall(), path, self.size, self.mode)
 
         builder = DelegatingBlockBuilder()
-        array = np.asarray(image)
         item = {"image": array}
         builder.add(item)
         block = builder.build()

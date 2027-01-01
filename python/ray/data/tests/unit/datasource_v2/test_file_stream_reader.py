@@ -4,6 +4,7 @@ through a minimal format."""
 import io
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -12,6 +13,9 @@ from fsspec.implementations.local import LocalFileSystem as FsspecLocalFileSyste
 from pyarrow.fs import FileSystem, FSSpecHandler, LocalFileSystem, PyFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common import (
+    file_stream_reader as file_stream_reader_mod,
+)
 from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
     FileStreamDatasourceV2,
 )
@@ -38,7 +42,11 @@ from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
 from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
-from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+from ray.data.datasource.partitioning import (
+    HIVE_DEFAULT_PARTITION,
+    Partitioning,
+    PartitionStyle,
+)
 from ray.data.expressions import col
 from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
@@ -52,6 +60,10 @@ class LineReader(FileStreamReader):
         yield pa.table({"line": pa.array([], type=pa.string())})
         for line in stream.readall().decode().splitlines():
             yield pa.table({"line": [line]})
+
+
+class ThreadedLineReader(LineReader):
+    num_threads_per_task = 2
 
 
 class LineScanner(FileStreamScanner):
@@ -73,6 +85,13 @@ class LineDatasource(FileStreamDatasourceV2):
         **options: Any,
     ) -> LineScanner:
         return LineScanner(**self._scanner_kwargs(schema, filesystem, options))
+
+
+class DeferredLineDatasource(LineDatasource):
+    """Plans no schema."""
+
+    def _infer_file_schema(self, sample: Optional[FileManifest]) -> None:
+        return None
 
 
 class OffsetColumn(SynthesizedColumn):
@@ -134,6 +153,47 @@ def test_reader_limit_slices_tables_and_stops_opening_files(tmp_path):
     tables = list(LineReader(limit=2).read(manifest))
 
     assert pa.concat_tables(tables).column("line").to_pylist() == ["a", "b"]
+
+
+def test_reader_threads_keep_manifest_order(tmp_path):
+    files = [_write(tmp_path / f"{i}.txt", f"{i}\n") for i in range(5)]
+
+    rows = _rows(ThreadedLineReader(), *files)
+
+    assert [row["line"] for row in rows] == ["0", "1", "2", "3", "4"]
+
+
+@pytest.mark.parametrize("setting", ["limit_of_one", "preserve_order"])
+def test_reader_reads_one_file_at_a_time_under_a_limit_of_one_or_preserve_order(
+    tmp_path, monkeypatch, setting
+):
+    files = [_write(tmp_path / f"{i}.txt", f"{i}\n") for i in range(3)]
+    monkeypatch.setattr(
+        file_stream_reader_mod,
+        "make_async_gen",
+        Mock(side_effect=AssertionError("read with threads")),
+    )
+    if setting == "preserve_order":
+        monkeypatch.setattr(
+            DataContext.get_current().execution_options, "preserve_order", True
+        )
+        reader, expected = ThreadedLineReader(), ["0", "1", "2"]
+    else:
+        reader, expected = ThreadedLineReader(limit=1), ["0"]
+
+    assert [row["line"] for row in _rows(reader, *files)] == expected
+
+
+def test_reader_uses_no_more_threads_than_the_limit(tmp_path, monkeypatch):
+    files = [_write(tmp_path / f"{i}.txt", f"{i}\n") for i in range(6)]
+    monkeypatch.setattr(ThreadedLineReader, "num_threads_per_task", 4)
+    spy = Mock(wraps=file_stream_reader_mod.make_async_gen)
+    monkeypatch.setattr(file_stream_reader_mod, "make_async_gen", spy)
+
+    rows = _rows(ThreadedLineReader(limit=3), *files)
+
+    assert [row["line"] for row in rows] == ["0", "1", "2"]
+    assert spy.call_args.kwargs["num_workers"] == 3
 
 
 def test_reader_retries_by_reopening_the_file(tmp_path, monkeypatch):
@@ -218,6 +278,13 @@ def test_reader_empty_projection_keeps_the_row_count(tmp_path):
 
     assert table.column_names == [_BATCH_SIZE_PRESERVING_STUB_COL_NAME]
     assert table.num_rows == 2
+
+
+def test_reader_raises_on_a_projected_column_the_file_lacks(tmp_path):
+    path = _write(tmp_path / "a.txt", "a\n")
+
+    with pytest.raises(ValueError, match="Column 'nope' isn't in the data"):
+        _rows(LineReader(columns=["line", "nope"]), path)
 
 
 @pytest.mark.parametrize(
@@ -444,6 +511,52 @@ def test_datasource_lists_empty_files(tmp_path):
     ]
 
     assert listed == [[(str(empty), 0)], [(str(empty), 0)]]
+
+
+def test_datasource_may_leave_the_schema_to_the_first_block(tmp_path):
+    path = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    datasource = DeferredLineDatasource(
+        [str(tmp_path)],
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        include_paths=True,
+    )
+
+    assert datasource.infer_schema(manifest_of(path)) is None
+    scanner = datasource.create_scanner(None)
+    assert scanner.read_schema() is None
+    pruned = scanner.prune_columns(["line", "year", "path"])
+    assert pruned.read_schema() is None
+    assert _rows(pruned.create_reader(), path) == [
+        {"line": "a", "year": "2024", "path": str(path)}
+    ]
+
+
+def test_datasource_without_a_schema_types_partitions_from_field_types(tmp_path):
+    # With no planned schema, the reader and the listing-time pruner take the
+    # partition types from ``field_types``.
+    typed = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    older = _write(tmp_path / "year=2023" / "b.txt", "b\n")
+    null = _write(tmp_path / f"year={HIVE_DEFAULT_PARTITION}" / "c.txt", "c\n")
+    datasource = DeferredLineDatasource(
+        [str(tmp_path)],
+        partitioning=Partitioning(
+            PartitionStyle.HIVE,
+            base_dir=str(tmp_path),
+            field_types={"year": int},
+            null_fallback=HIVE_DEFAULT_PARTITION,
+        ),
+    )
+    scanner = datasource.create_scanner(datasource.infer_schema(manifest_of(typed)))
+    manifest = manifest_of(typed, older, null)
+
+    table = pa.concat_tables(list(scanner.create_reader().read(manifest)))
+    assert table.column("year").type == pa.int64()
+    assert table.column("year").to_pylist() == [2024, 2023, None]
+
+    filtered = scanner.prune_partitions(col("year") > 2023)
+    pruned = filtered.prune_input_split(manifest)
+    rows = pa.concat_tables(list(filtered.create_reader().read(pruned))).to_pylist()
+    assert rows == [{"line": "a", "year": 2024}]
 
 
 if __name__ == "__main__":
