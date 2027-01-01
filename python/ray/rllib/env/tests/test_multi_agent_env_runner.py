@@ -343,7 +343,8 @@ class TestMultiAgentEnvRunner(unittest.TestCase):
                 for episode in env_runner.sample(num_timesteps=5)
             ]
 
-        check(sample(final_obs=False), sample(final_obs=True))
+        # `check` only notices a missing agent in its second argument.
+        check(sample(final_obs=True), sample(final_obs=False))
 
     def test_module_metrics_returns_equal_sum_of_agent_returns(self):
         """Check if module metrics returns equals sum of returns of agents assigned to that module.
