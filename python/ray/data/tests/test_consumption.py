@@ -6,6 +6,7 @@ import time
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -21,6 +22,7 @@ from ray.data.dataset import Dataset, MaterializedDataset
 from ray.data.datasource.util import (
     _validate_head_node_resources_for_local_scheduling,
 )
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -296,6 +298,43 @@ def test_empty_dataset(ray_start_regular_shared):
     ds = ds.filter(lambda: True)
     ds = ds.materialize()
     assert ds.count() == 0
+
+
+def test_materialize_zero_blocks_with_incompatible_schemas(ray_start_regular_shared):
+    ds = ray.data.from_arrow([pa.table({"a": [1]}), pa.table({"a": ["s"]})])
+    assert ds.limit(0).materialize().take_all() == []
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_pruned_scan_keeps_materialized_schema(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    # Listing prunes the only file, so materialize() gets no blocks and has
+    # to keep the schema the plan inferred.
+    pq.write_table(pa.table({"k": [1], "score": [-1]}), tmp_path / "data.parquet")
+    result = (
+        ray.data.read_parquet(str(tmp_path / "data.parquet"))
+        .filter(expr=col("score") > 0)
+        .materialize()
+    )
+    assert result.take_all() == []
+    assert result.schema().names == ["k", "score"]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_empty_materialize_drops_unverified_schema(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    def rename(table):
+        if table.num_rows == 0:
+            raise ValueError("needs rows")
+        return table.rename_columns(["b"])
+
+    pq.write_table(pa.table({"a": [1]}), tmp_path / "data.parquet")
+    ds = ray.data.read_parquet(str(tmp_path / "data.parquet"), _block_udf=rename)
+    assert ds.schema().names == ["b"]
+    # No blocks, and the transform can't run on an empty table to get a schema.
+    assert ds.limit(0).materialize().schema() is None
 
 
 @ray.remote

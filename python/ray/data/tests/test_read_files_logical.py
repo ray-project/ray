@@ -238,6 +238,18 @@ def test_block_udf_keeps_post_read_predicates_above_the_read(tmp_path, predicate
     assert scanner.partition_predicate is None
 
 
+def test_block_udf_schema_is_unknown_if_it_rejects_empty_tables(tmp_path):
+    def rename(table):
+        if table.num_rows == 0:
+            raise ValueError("needs rows")
+        return table.rename_columns([f"new_{name}" for name in table.column_names])
+
+    op = _mk_partitioned_read_files(tmp_path)
+    assert op.infer_schema() is not None
+    # The columns before the transform would be wrong here.
+    assert replace(op, block_udf=rename).infer_schema() is None
+
+
 @pytest.mark.parametrize(
     "predicate,expected_data,expected_partition",
     [

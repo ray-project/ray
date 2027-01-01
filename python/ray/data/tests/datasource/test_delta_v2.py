@@ -659,7 +659,6 @@ def typed_partitions_table(tmp_path) -> str:
         ("partitioned_table", [("grp", "!=", "a b"), ("num", ">", 1)]),
         ("partitioned_table", [("grp", "not in", ["a b"])]),
         ("partitioned_table", [("grp", "in", ["", "x"])]),
-        ("partitioned_table", [("grp", "not in", ["", "x"])]),
         ("partitioned_table", [("num", "!=", "")]),
         ("partitioned_table", [("num", "<", "10")]),
         ("typed_partitions_table", [("day", "=", "2024-01-02")]),
@@ -676,7 +675,6 @@ def typed_partitions_table(tmp_path) -> str:
         "and",
         "not-in-leaves-out-null",
         "in-with-null",
-        "not-in-with-null",
         "not-null",
         "int-not-string-order",
         "date",
@@ -693,6 +691,21 @@ def test_partition_filters_match_v1(request, table, partition_filters):
     partition."""
     path = request.getfixturevalue(table)
     _assert_matches_v1(path, partition_filters=partition_filters)
+
+
+def test_not_in_with_null_preserves_schema_after_pruning(partitioned_table):
+    # NOT IN (NULL, 'x') prunes every file. V1 has no file to infer a schema
+    # from, but V2 knows the table schema from the Delta log.
+    filters = [("grp", "not in", ["", "x"])]
+    v1 = _read(partitioned_table, v2=False, partition_filters=filters)
+    v2 = _read(partitioned_table, partition_filters=filters)
+    expected = v2.schema(fetch_if_missing=False)
+    assert expected is not None
+
+    result = v2.materialize()
+    assert _rows(v1) == _rows(result) == []
+    assert result.num_blocks() == 0
+    assert result.schema(fetch_if_missing=False) == expected
 
 
 @pytest.mark.parametrize(

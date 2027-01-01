@@ -11,6 +11,7 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
 )
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
+    SupportsLimitPushdown,
     SupportsPartitionPruning,
 )
 from ray.data._internal.logical.interfaces import (
@@ -319,14 +320,14 @@ class ReadFiles(
         # called with ``tensor_column_schema`` or ``_block_udf``), probe
         # its effect on the schema so downstream consumers see the
         # post-transform column types. Mirrors V1 ``ParquetDatasource``'s
-        # dummy-table trick. Falls back to the scanner schema if the
-        # probe fails — the UDF may require a non-empty input.
+        # dummy-table trick. The schema is unknown if the probe fails: the
+        # UDF may require a non-empty input, and can change any column.
         if self.block_udf is not None and schema is not None:
             try:
                 transformed = self.block_udf(_create_empty_table(schema)).schema
                 schema = transformed.with_metadata(schema.metadata)
             except Exception:
-                pass
+                return None
         return schema
 
     def infer_metadata(self) -> BlockMetadata:
@@ -415,6 +416,13 @@ class ReadFiles(
         return combine_predicates(predicate, partition_predicate)
 
     def apply_predicate(self, predicate_expr: Expr) -> LogicalOperator:
+        if (
+            isinstance(self.scanner, SupportsLimitPushdown)
+            and self.scanner.pushed_limit() is not None
+        ):
+            # Neither row filtering nor partition pruning commutes with a
+            # limit that was already applied to this read.
+            return self
         if self.block_udf is not None:
             if self.block_udf_modified_columns is None:
                 # The transform's effects are unknown; keep every predicate
@@ -444,6 +452,9 @@ class ReadFiles(
                 # ``self`` keeps the ``Filter`` above us.
                 return self
             new_scanner, residual_unpushed = self.scanner.push_filters(predicate_expr)
+            if new_scanner is self.scanner:
+                # Keep the original Filter and its execution options.
+                return self
             new_op = replace(self, scanner=new_scanner)
             if residual_unpushed is None:
                 return new_op

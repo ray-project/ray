@@ -114,6 +114,8 @@ class ArrowFileScanner(
         computes them. Only top-level AND conjuncts can be separated; a mixed
         OR or NOT stays intact.
 
+        Filters offered after a pushed limit stay above the read.
+
         Args:
             predicate: Ray Data expression to push down.
 
@@ -123,6 +125,9 @@ class ArrowFileScanner(
             the conjuncts that must run after the read or use arithmetic the
             schema can't type, or ``None`` if all conjuncts were accepted.
         """
+        if self.limit is not None:
+            return self, predicate
+
         # The reader types the pushed arithmetic with this schema.
         split = _split_predicate_by_columns(
             predicate=predicate,

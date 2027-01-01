@@ -5,7 +5,7 @@ from typing import List, Optional
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.logical.interfaces import LogicalOperator, SourceOperator
 from ray.data._internal.util import unify_schemas_with_validation
-from ray.data.block import BlockMetadata
+from ray.data.block import BlockMetadata, Schema
 
 __all__ = [
     "InputData",
@@ -20,6 +20,7 @@ class InputData(LogicalOperator, SourceOperator):
     """
 
     input_data: List[RefBundle]
+    schema: Optional[Schema] = field(default=None, kw_only=True)
     _input_dependencies: list[LogicalOperator] = field(
         init=False, repr=False, default_factory=list
     )
@@ -57,7 +58,10 @@ class InputData(LogicalOperator, SourceOperator):
             return None
 
     def infer_schema(self):
-        return unify_schemas_with_validation([data.schema for data in self.input_data])
+        schema = unify_schemas_with_validation(
+            [data.schema for data in self.input_data]
+        )
+        return schema if schema is not None else self.schema
 
     def is_lineage_serializable(self) -> bool:
         # This operator isn't serializable because it contains ObjectRefs.

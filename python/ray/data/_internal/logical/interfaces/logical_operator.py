@@ -126,6 +126,17 @@ class LogicalOperator(Operator, ABC):
         """Returns the inferred schema of the output blocks."""
         return None
 
+    def try_infer_schema(self) -> Optional["Schema"]:
+        """Return None on incompatible schemas when the caller can run without one."""
+        import pyarrow as pa
+
+        try:
+            return self.infer_schema()
+        except (pa.ArrowTypeError, ValueError, KeyError):
+            # Unification can fail on incompatible types (including ArrowInvalid
+            # and object/tensor conflicts) or an unrelated duplicate field.
+            return None
+
     def infer_metadata(self) -> "BlockMetadata":
         """A ``BlockMetadata`` that represents the aggregate metadata of the outputs.
 

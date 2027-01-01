@@ -8,6 +8,17 @@ from ray.data.expressions import col
 from ray.tests.conftest import *  # noqa
 
 
+def test_filter_ignores_unrelated_schema_conflict(ray_start_regular_shared):
+    ds = ray.data.from_arrow(
+        [pa.table({"k": [-1, 1], "a": [10, 11]}), pa.table({"k": [2], "a": ["s"]})]
+    )
+    rows = ds.filter(expr=col("k") > 0).take_all()
+    assert sorted(rows, key=lambda row: row["k"]) == [
+        {"k": 1, "a": 11},
+        {"k": 2, "a": "s"},
+    ]
+
+
 def test_filter_mutex(ray_start_regular_shared, tmp_path):
     """Test filter op."""
 

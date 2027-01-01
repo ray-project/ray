@@ -2192,6 +2192,20 @@ class Dataset:
 
         Returns:
             A new :class:`Dataset` containing only the rows that satisfy the predicate.
+
+        Note:
+            When Ray can infer an input Arrow schema, an expression can
+            reference a declared column missing from a block. The filter
+            treats that column as null without adding it to the output.
+            Likewise, if a block stores a number in a narrower type than the
+            schema declares, the expression uses the declared type and the
+            output keeps the block's type.
+            On those blocks, the expression uses Arrow null semantics even
+            for pandas inputs. Referenced pandas columns must be convertible
+            to Arrow, and expression UDFs receive Arrow arrays. A column
+            containing only nulls still counts as present. If the schema is
+            unknown or doesn't declare a missing column, filtering still
+            raises an error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)
@@ -8102,6 +8116,10 @@ class Dataset:
         This can be used to read all blocks into memory. By default, Dataset
         doesn't read blocks from the datasource until the first transform.
 
+        If execution produces no blocks, for example when a scan skips all
+        files, the result retains the logical schema when Ray can infer it.
+        If execution produces blocks with zero rows, their schemas take precedence.
+
         Note that this does not mutate the original Dataset. Only the blocks of the
         returned MaterializedDataset class are pinned in memory.
 
@@ -8150,7 +8168,17 @@ class Dataset:
             )
             for block_with_metadata in blocks_with_metadata
         ]
-        logical_plan = LogicalPlan(InputData(input_data=ref_bundles), self.context)
+        # A fully pruned scan can produce no blocks. Keep the proven logical
+        # schema instead of losing it when replacing the plan with InputData.
+        logical_plan = LogicalPlan(
+            InputData(
+                input_data=ref_bundles,
+                schema=copy._logical_plan.dag.try_infer_schema()
+                if not ref_bundles
+                else None,
+            ),
+            self.context,
+        )
         output = MaterializedDataset(
             logical_plan,
             copy.context,

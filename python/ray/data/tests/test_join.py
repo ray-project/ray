@@ -8,6 +8,9 @@ import pytest
 
 import ray
 from ray.data._internal.logical.operators import Join, JoinType
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 from ray.data._internal.util import MiB, rows_same
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
@@ -1128,6 +1131,95 @@ def test_join_predicate_pushdown_splits_conjuncts(
     ].reset_index(drop=True)
     assert len(expected_pd) == 5  # ids 10-14
     assert rows_same(filtered_ds.to_pandas(), expected_pd)
+
+
+# With one partition, the join promotes z itself. With more, int8 and int64 rows
+# usually land in different partitions.
+@pytest.mark.parametrize("num_partitions", [1, 4, 16])
+@pytest.mark.parametrize(
+    "predicate, expected_keys",
+    [
+        pytest.param(
+            col("status").is_not_null() | ((col("z") + col("z")) > 0),
+            [1, 2],
+            id="disjunction",
+        ),
+        pytest.param(
+            col("status").is_null() & ((col("z") + col("z")) > 0),
+            [2],
+            id="conjunction",
+        ),
+    ],
+)
+def test_join_filter_arithmetic_uses_declared_types(
+    ray_start_regular_shared_2_cpus, predicate, expected_keys, num_partitions
+):
+    # The right input declares z as int64, but its sparse block stores int8,
+    # where 100 + 100 wraps to -56.
+    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3], "keep": [True, True, False]}))
+    right = ray.data.from_arrow(
+        [
+            pa.table({"k": [1, 3], "status": ["ok", "ok"], "z": [1, 1]}),
+            pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
+        ]
+    )
+    filtered = left.join(
+        right, join_type="inner", on=("k",), num_partitions=num_partitions
+    ).filter(expr=col("keep") & predicate)
+
+    plan = _optimized_plan(filtered)
+    assert isinstance(plan.dag, Join)
+    left_input, right_input = plan.dag.input_dependencies
+    _assert_filter_with(left_input, col("keep"))
+    _assert_filter_with(right_input, predicate)
+    assert sorted(row["k"] for row in filtered.take_all()) == expected_keys
+
+
+def test_join_cross_side_arithmetic_uses_declared_types(
+    ray_start_regular_shared_2_cpus,
+):
+    # This filter needs both sides, so it runs on the join's output blocks.
+    left = ray.data.from_arrow(
+        pa.table({"k": [1, 2], "a": pa.array([100, 100], type=pa.int8())})
+    )
+    right = ray.data.from_arrow(
+        [
+            pa.table({"k": [1], "z": [1]}),
+            pa.table({"k": [2], "z": pa.array([100], type=pa.int8())}),
+        ]
+    )
+    joined = left.join(right, join_type="inner", on=("k",), num_partitions=16)
+    rows = joined.filter(expr=(col("a") + col("z")) > 0).take_all()
+    assert sorted(row["k"] for row in rows) == [1, 2]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_join_arithmetic_filter_reaches_scan(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    left_path, right_path = str(tmp_path / "left"), str(tmp_path / "right")
+    ids = list(range(10))
+    ray.data.from_arrow(pa.table({"k": ids, "a": ids, "b": ids})).write_parquet(
+        left_path
+    )
+    ray.data.from_arrow(pa.table({"k": ids})).write_parquet(right_path)
+    filtered = (
+        ray.data.read_parquet(left_path)
+        .join(
+            ray.data.read_parquet(right_path),
+            join_type="inner",
+            on=("k",),
+            num_partitions=2,
+        )
+        .filter(expr=(col("a") > 5) & ((col("b") + 1) > 8))
+    )
+
+    plan = _optimized_plan(filtered)
+    assert isinstance(plan.dag, Join)
+    _assert_num_filters(plan, 0)
+    predicate = plan.dag.input_dependencies[0].scanner.predicate
+    assert get_column_references(predicate) == ["a", "b"]
+    assert sorted(row["k"] for row in filtered.take_all()) == [8, 9]
 
 
 def test_join_chained_one_sided_filters_both_push(ray_start_regular_shared_2_cpus):
@@ -2709,6 +2801,105 @@ def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus)
     assert sorted(rows, key=lambda row: row["k"]) == [
         {"k": k, "score_l": 7, "score_r": 9 if k == 1 else None} for k in range(1, 6)
     ]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(
+            col("score_r").is_null(),
+            [{"k": 2, "score_l": 7, "score_r": None}],
+            id="keeps_nulls",
+        ),
+        pytest.param(
+            col("score_r") > 0,
+            [{"k": 1, "score_l": 7, "score_r": 5}],
+            id="rejects_nulls",
+        ),
+    ],
+)
+def test_join_filter_missing_payload_after_rename(
+    ray_start_regular_shared_2_cpus, predicate, expected
+):
+    # Pushing the filter below the join rebinds score_r to score, which the
+    # first right block lacks. The filter leaves that block's columns alone and
+    # the join restores score.
+    left = ray.data.from_arrow(pa.table({"k": [1, 2], "score": [7, 7]}))
+    right = ray.data.from_arrow(
+        [pa.table({"k": [2]}), pa.table({"k": [1], "score": [5]})]
+    )
+    result = left.join(
+        right,
+        join_type="inner",
+        on=("k",),
+        num_partitions=2,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).filter(expr=predicate)
+    assert result.take_all() == expected
+
+
+@pytest.mark.parametrize(
+    "status,predicate",
+    [
+        pytest.param(
+            pa.array(["active", "inactive"]).dictionary_encode(),
+            col("status") != "inactive",
+            id="dictionary",
+        ),
+        pytest.param(
+            pa.array(["active", "inactive"]),
+            col("status").str.upper() != "INACTIVE",
+            id="upper",
+        ),
+    ],
+)
+def test_join_filter_sparse_pandas_matches_materialized(
+    ray_start_regular_shared_2_cpus, restore_data_context, status, predicate
+):
+    restore_data_context.enable_pandas_block = True
+    restore_data_context.enable_arrow_backed_pandas_conversion = True
+
+    def build():
+        left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 5]}))
+        right = ray.data.from_blocks(
+            [pa.table({"k": [1, 2], "status": status}), pd.DataFrame({"k": [3, 5]})]
+        )
+        return left.join(right, join_type="inner", on=("k",), num_partitions=2)
+
+    # Materializing first lets the join restore status before filtering.
+    # Pushing the filter into the right input must reject the same null rows.
+    expected = build().materialize().filter(expr=predicate).take_all()
+    assert expected == [{"k": 1, "status": "active"}]
+    assert build().filter(expr=predicate).take_all() == expected
+
+
+def test_join_filter_sparse_pandas_images(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    from ray.data.extensions import ArrowVariableShapedTensorArray
+
+    restore_data_context.enable_pandas_block = True
+    images = [np.ones((2, 2), dtype=np.uint8), np.ones((3, 2), dtype=np.uint8)]
+    dense = pa.table(
+        {
+            "k": [1, 2],
+            "img": ArrowVariableShapedTensorArray.from_numpy(images),
+            "status": ["active", "inactive"],
+        }
+    )
+    sparse = pd.DataFrame({"k": [3, 4], "img": images})
+
+    def build():
+        left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4]}))
+        right = ray.data.from_blocks([dense, sparse])
+        return left.join(right, join_type="inner", on=("k",), num_partitions=2)
+
+    def keys(ds):
+        predicate = col("img").is_not_null() & col("status").is_null()
+        return sorted(row["k"] for row in ds.filter(expr=predicate).take_all())
+
+    assert keys(build().materialize()) == keys(build()) == [3, 4]
 
 
 if __name__ == "__main__":

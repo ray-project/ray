@@ -4251,6 +4251,22 @@ class TestIcebergDatasourceV2:
         ]
         assert residuals and all(residuals) == free
 
+    @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+    def test_scan_limit_precedes_dataset_filter(self, datasource_v2, clean_table):
+        _, table = clean_table
+        # A single file makes the first row deterministic.
+        _append_files(table, [{"col_a": 0, "col_c": 1}, {"col_a": 1, "col_c": 1}])
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                scan_kwargs={"limit": 1},
+            )
+
+        assert [row["col_a"] for row in read().take_all()] == [0]
+        assert read().filter(expr=col("col_a") > 0).take_all() == []
+
     def test_count_under_a_limit(self, restore_data_context):
         """A limit caps the rows taken from ``record_count`` too."""
         restore_data_context.use_datasource_v2 = True
