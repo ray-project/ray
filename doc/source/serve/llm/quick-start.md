@@ -80,7 +80,7 @@ serve.run(ingress_deployment, blocking=True)
 
 ::::
 
-You can query the deployed models with either cURL or the OpenAI Python client:
+You can query the deployed models with cURL, the OpenAI Python client, or Nodecode:
 
 ::::{tab-set}
 
@@ -117,6 +117,28 @@ response = client.chat.completions.create(
 for chunk in response:
     if chunk.choices[0].delta.content is not None:
         print(chunk.choices[0].delta.content, end="", flush=True)
+```
+:::
+
+:::{tab-item} Nodecode
+:sync: nodecode
+
+[Nodecode](https://nodecode.ai/docs/install) is a terminal coding agent. It
+speaks the same OpenAI-compatible endpoint through its `openai-completions`
+dialect. Add the deployment to `~/.nodecode/config.jsonc` and start `nodecode`:
+
+```jsonc
+{
+  "providers": {
+    "ray": {
+      "sdk": "openai-completions",
+      "base_url": "http://localhost:8000/v1",
+      "api_key": "fake-key",
+      "models": [{ "id": "qwen-0.5b" }]
+    }
+  },
+  "general": { "default_model": { "provider": "ray", "model": "qwen-0.5b" } }
+}
 ```
 :::
 
