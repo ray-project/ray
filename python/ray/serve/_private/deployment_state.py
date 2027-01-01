@@ -5288,9 +5288,12 @@ class DeploymentState:
                         failed_gang_ids.add(replica.gang_context.gang_id)
                     continue
 
+                # Only count startup failures from replicas of the current target
+                # version so outdated STARTING/UPDATING replicas cannot exhaust
+                # a newer deployment's retry budget.
                 # For gang replicas, count the failure once per gang and not per replica so the
                 # retry counter isn't inflated by gang_size on every cycle.
-                if (
+                if replica.version == self._target_state.version and (
                     replica.gang_context is None
                     or replica.gang_context.gang_id not in failed_gang_ids
                 ):

@@ -13534,6 +13534,208 @@ class TestRollingUpdateTerminalFailure:
         assert restored.rolling_update is True
         assert restored.rolling_update_failed is True
 
+    def test_outdated_starting_replica_failure_does_not_poison_new_version(
+        self, mock_deployment_state_manager
+    ):
+        """Outdated STARTING replica failures must not consume the new version's retry budget."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm: DeploymentStateManager = create_dsm()
+
+        info_1, v1 = deployment_info(
+            num_replicas=4, version="1", max_constructor_retry_count=2
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        check_counts(ds, total=4, by_state=[(ReplicaState.STARTING, 4, v1)])
+
+        # Deploy healthy v2 while all v1 replicas are still STARTING.
+        info_2, v2 = deployment_info(
+            num_replicas=4, version="2", max_constructor_retry_count=2
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        dsm.update()
+
+        v1_starting = ds._replicas.get(states=[ReplicaState.STARTING])
+        v1_starting = [r for r in v1_starting if r.version == v1]
+        assert len(v1_starting) >= 2
+
+        # All remaining v1 STARTING replicas fail.
+        for replica in v1_starting:
+            replica._actor.set_failed_to_start()
+        dsm.update()
+
+        # Outdated failures must be stopped, but must not count against v2.
+        assert ds._replica_failure_count == 0
+        assert ds._replica_failure_message is None
+        assert not ds._target_state.rolling_update_failed
+        assert not ds._terminally_failed()
+        assert ds._replicas.count(version=v1, states=[ReplicaState.STARTING]) == 0
+        assert ds._replicas.count(version=v1, states=[ReplicaState.STOPPING]) >= len(
+            v1_starting
+        )
+
+        # Once v1 stops and v2 replicas start, deployment converges to HEALTHY.
+        for _ in range(20):
+            for replica in ds._replicas.get(states=[ReplicaState.STOPPING]):
+                replica._actor.set_done_stopping()
+            for replica in ds._replicas.get(states=[ReplicaState.STARTING]):
+                if replica.version == v2:
+                    replica._actor.set_ready()
+            dsm.update()
+            if ds.curr_status_info.status == DeploymentStatus.HEALTHY:
+                break
+
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        check_counts(ds, total=4, by_state=[(ReplicaState.RUNNING, 4, v2)])
+
+    def test_outdated_updating_replica_failure_does_not_poison_new_version(
+        self, mock_deployment_state_manager
+    ):
+        """Outdated UPDATING (reconfigure) failures must not count against a newer version."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm: DeploymentStateManager = create_dsm()
+        ds = _deploy_running(
+            dsm,
+            TEST_DEPLOYMENT_ID,
+            num_replicas=2,
+            version="1",
+            user_config={"v": 1},
+        )
+
+        # Push v2 (user_config change -> in-place UPDATING).
+        info_2, v2 = deployment_info(
+            num_replicas=2,
+            version="1",
+            user_config={"v": 2},
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        dsm.update()
+        v2_updating = [
+            r
+            for r in ds._replicas.get(states=[ReplicaState.UPDATING])
+            if r.version == v2
+        ]
+        assert len(v2_updating) >= 1
+
+        # Before v2 reconfigure finishes, push fixed v3.
+        info_3, v3 = deployment_info(
+            num_replicas=2,
+            version="1",
+            user_config={"v": 3},
+            max_constructor_retry_count=1,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_3)
+
+        # Outdated v2 UPDATING replica fails reconfigure.
+        for replica in v2_updating:
+            replica._actor.set_failed_to_start()
+        dsm.update()
+
+        assert ds._replica_failure_count == 0
+        assert ds._replica_failure_message is None
+        assert not ds._target_state.rolling_update_failed
+        assert ds._replicas.count(version=v2, states=[ReplicaState.STOPPING]) == len(
+            v2_updating
+        )
+
+        for _ in range(20):
+            for replica in ds._replicas.get(states=[ReplicaState.STOPPING]):
+                replica._actor.set_done_stopping()
+            for replica in ds._replicas.get(
+                states=[ReplicaState.STARTING, ReplicaState.UPDATING]
+            ):
+                if replica.version == v3:
+                    replica._actor.set_ready()
+            dsm.update()
+            if ds.curr_status_info.status == DeploymentStatus.HEALTHY:
+                break
+
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v3)])
+
+    def test_outdated_gang_startup_failure_stops_siblings_without_counting(
+        self, mock_deployment_state_manager
+    ):
+        """Failed outdated gang member still stops its gang siblings without counting against v2."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm: DeploymentStateManager = create_dsm(
+            create_placement_group_fn_override=lambda *args, **kwargs: MockPlacementGroup(
+                *args, **kwargs
+            ),
+        )
+
+        info_1, v1 = deployment_info(
+            num_replicas=4,
+            version="1",
+            max_constructor_retry_count=1,
+            gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        check_counts(ds, total=4, by_state=[(ReplicaState.STARTING, 4, v1)])
+
+        # Deploy v2 while both v1 gangs are still STARTING.
+        info_2, v2 = deployment_info(
+            num_replicas=4,
+            version="2",
+            max_constructor_retry_count=1,
+            gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        dsm.update()
+
+        v1_starting = [
+            r
+            for r in ds._replicas.get(states=[ReplicaState.STARTING])
+            if r.version == v1
+        ]
+        assert len(v1_starting) == 2
+        gang_id = v1_starting[0].gang_context.gang_id
+        assert v1_starting[1].gang_context.gang_id == gang_id
+
+        # Fail only one member of the outdated v1 gang.
+        v1_starting[0]._actor.set_failed_to_start()
+        dsm.update()
+
+        # Failure is not counted against v2, yet both gang members are stopped.
+        assert ds._replica_failure_count == 0
+        assert not ds._target_state.rolling_update_failed
+        assert ds._replicas.count(version=v1, states=[ReplicaState.STARTING]) == 0
+        assert ds._replicas.count(version=v1, states=[ReplicaState.STOPPING]) == 4
+
+    def test_scale_up_same_version_startup_failure_still_counts(
+        self, mock_deployment_state_manager
+    ):
+        """Pure num_replicas scale-up preserves DeploymentVersion, so failures still count."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm: DeploymentStateManager = create_dsm()
+        ds = _deploy_running(
+            dsm,
+            TEST_DEPLOYMENT_ID,
+            num_replicas=1,
+            version="1",
+            max_constructor_retry_count=2,
+        )
+        v1 = ds.target_version
+
+        info_scale, _ = deployment_info(
+            num_replicas=2, version="1", max_constructor_retry_count=2
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info_scale)
+        dsm.update()
+        check_counts(
+            ds,
+            total=2,
+            by_state=[(ReplicaState.RUNNING, 1, v1), (ReplicaState.STARTING, 1, v1)],
+        )
+
+        _fail_starting_replica(dsm, ds, v1)
+        assert ds._replica_failure_count == 1
+        assert ds._replica_failure_message is not None
+
 
 class TestMaxSurge:
     def _tick(self, dsm, ds, target: int):
@@ -13665,16 +13867,23 @@ class TestMaxSurge:
             assert others, "no replacement started beside the survivor"
             for replica in others:
                 replica._actor.set_failed_to_start()
-            return len(others)
+            return sum(
+                1 for replica in others if replica.version == ds._target_state.version
+            )
 
         threshold = 4 * mock_max_per_replica_retry_count
         failures = 0
-        while failures < threshold - 1:
+        for _ in range(threshold + 5):
+            if failures >= threshold - 1:
+                break
             failures += fail_other_replacements()
             dsm.update()
             for replica in ds._replicas.get(states=[ReplicaState.STOPPING]):
                 replica._actor.set_done_stopping()
             dsm.update()
+        assert (
+            failures == threshold - 1
+        ), f"Expected {threshold - 1} target-version failures, got {failures}"
         # The last failure lands in the tick that makes the survivor ready.
         survivor._actor.set_ready()
         fail_other_replacements()
