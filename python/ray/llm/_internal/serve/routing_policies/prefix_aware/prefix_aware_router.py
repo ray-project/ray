@@ -302,7 +302,12 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             and pending_request.args is not None
             and len(pending_request.args) > 0
         ):
-            input_text = self._extract_text_from_request(pending_request)
+            try:
+                input_text: Optional[str] = self._extract_text_from_request(
+                    pending_request
+                )
+            except ValueError:
+                input_text = None
             if input_text is not None:
                 tree_lookup = await self._send_tree_lookup_if_balanced(
                     input_text,
@@ -472,7 +477,12 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             and pending_request.args is not None
             and len(pending_request.args) > 0
         ):
-            input_text = self._extract_text_from_request(pending_request)
+            try:
+                input_text: Optional[str] = self._extract_text_from_request(
+                    pending_request
+                )
+            except ValueError:
+                input_text = None
             if input_text is not None:
                 # Insert into prefix tree without waiting: the replica already
                 # accepted the request, and the actor runs this process's later

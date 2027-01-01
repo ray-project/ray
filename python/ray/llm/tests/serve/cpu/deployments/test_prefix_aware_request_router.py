@@ -687,6 +687,26 @@ class TestPromptNormalization:
         with pytest.raises(ValueError):
             _ = prefix_request_router._extract_text_from_request(fake_pending_request())
 
+    @pytest.mark.asyncio
+    async def test_falls_back_when_no_prompt_or_messages(self, prefix_request_router):
+        r1 = FakeRunningReplica("r1")
+        r1.set_queue_len_response(0)
+        r2 = FakeRunningReplica("r2")
+        r2.set_queue_len_response(5)
+        prefix_request_router.update_replicas([r1, r2])
+
+        req = fake_pending_request()
+        req.args = [object()]
+        best_replicas = await prefix_request_router._prefix_match_best_replicas(
+            req, [r1, r2]
+        )
+        assert best_replicas == [[]]
+
+        chosen = await prefix_request_router._choose_replica_for_request(req)
+        assert chosen == r1
+
+        prefix_request_router.on_request_routed(req, chosen.replica_id, result=None)
+
     @pytest.mark.parametrize(
         "prefix_request_router",
         [
