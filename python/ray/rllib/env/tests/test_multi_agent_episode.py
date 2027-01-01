@@ -616,6 +616,31 @@ class TestMultiAgentEpisode(unittest.TestCase):
         self.assertTrue(episode.is_terminated)
         self.assertFalse(episode.is_truncated)
 
+    def test_slice_without_final_observations(self):
+        """Slices must keep the last steps of agents that end without an observation."""
+        # The agents act in turns. The last env step returns rewards, but no observation.
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0})
+        for t in range(1, 7):
+            episode.add_env_step(
+                observations={f"a{t % 2}": t} if t < 6 else {},
+                actions={f"a{(t - 1) % 2}": t},
+                rewards={"a0": -1.0, "a1": 1.0} if t == 6 else {},
+                terminateds={"__all__": t == 6},
+            )
+        check(episode.get_actions(-1), {"a1": 6})
+
+        for start, actions in [
+            (0, {"a0": [1, 3, 5], "a1": [2, 4, 6]}),
+            (3, {"a0": [5], "a1": [4, 6]}),
+        ]:
+            slice_ = episode[start:6]
+            for agent_id, final_reward in {"a0": -1.0, "a1": 1.0}.items():
+                sa_episode = slice_.agent_episodes[agent_id]
+                check(sa_episode.get_actions(), actions[agent_id])
+                check(sa_episode.get_rewards(-1), final_reward)
+                check(sa_episode.is_terminated, True)
+
     def test_get_observations(self):
         # Generate simple records for a multi agent environment.
         (
@@ -3338,31 +3363,6 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check(a1.actions, [2])
         check(a1.rewards, [0.2])
         check(a1.is_done, False)
-
-    def test_slice_without_final_observations(self):
-        """Slices must keep the last steps of agents that end without an observation."""
-        # The agents act in turns. The last env step returns rewards, but no observation.
-        episode = MultiAgentEpisode()
-        episode.add_env_reset(observations={"a0": 0})
-        for t in range(1, 7):
-            episode.add_env_step(
-                observations={f"a{t % 2}": t} if t < 6 else {},
-                actions={f"a{(t - 1) % 2}": t},
-                rewards={"a0": -1.0, "a1": 1.0} if t == 6 else {},
-                terminateds={"__all__": t == 6},
-            )
-        check(episode.get_actions(-1), {"a1": 6})
-
-        for start, actions in [
-            (0, {"a0": [1, 3, 5], "a1": [2, 4, 6]}),
-            (3, {"a0": [5], "a1": [4, 6]}),
-        ]:
-            slice_ = episode[start:6]
-            for agent_id, final_reward in {"a0": -1.0, "a1": 1.0}.items():
-                sa_episode = slice_.agent_episodes[agent_id]
-                check(sa_episode.get_actions(), actions[agent_id])
-                check(sa_episode.get_rewards(-1), final_reward)
-                check(sa_episode.is_terminated, True)
 
     def test_slice_with_lookback(self):
         # Test what happens if we have lookback buffers.
