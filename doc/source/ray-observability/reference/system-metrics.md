@@ -170,13 +170,13 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
   - Histogram of the peak GPU memory in use on each successful normal task's GPUs, added up over the GPUs and including other processes on them, for Python tasks that requested whole NVIDIA GPUs. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
 * - `ray_actor_cpu_cores_avg`
   - `Name`
-  - Histogram of the average number of CPU cores that each actor used in each minute that it ran, including child processes. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
+  - Histogram of the average number of CPU cores that each actor used in each window of up to a minute that it ran, including child processes. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
 * - `ray_actor_cpu_cores_peak`
   - `Name`
-  - Histogram of the average number of CPU cores over the busiest second of each minute that an actor ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
+  - Histogram of the average number of CPU cores over the busiest second of each window of up to a minute that an actor ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
 * - `ray_actor_memory_peak_bytes`
   - `Name`
-  - Histogram of the peak memory of each actor's process, excluding the object store, in each minute that it ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
+  - Histogram of the peak memory of each actor's process, excluding the object store, in each window of up to a minute that it ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.
 * - `ray_actor_memory_at_oom_kill_bytes`
   - `Name`
   - Histogram of the memory of each actor that Ray killed because its node ran low on memory. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage-actors`.

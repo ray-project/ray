@@ -505,8 +505,8 @@ class OpenTelemetryMetricRecorder:
             self._histogram_overflow_warned = True
             logger.warning(
                 f"This node's metrics agent already records the resource usage of "
-                f"{MAX_TASK_RESOURCE_USAGE_SERIES - 1} task names, its limit until it "
-                "restarts, so it records new names as "
+                f"{MAX_TASK_RESOURCE_USAGE_SERIES - 1} task and actor class names, its limit "
+                "until it restarts, so it records new names as "
                 f'"{TASK_RESOURCE_USAGE_OVERFLOW_NAME}". Set '
                 "RAY_metric_cardinality_level=low to combine all names instead."
             )
