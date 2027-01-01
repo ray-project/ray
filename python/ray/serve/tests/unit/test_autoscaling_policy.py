@@ -4,7 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ray.serve._private.autoscaling_state import DeploymentAutoscalingState
+from ray.serve._private.autoscaling_state import (
+    ApplicationAutoscalingState,
+    DeploymentAutoscalingState,
+)
 from ray.serve._private.common import (
     DeploymentID,
     ReplicaID,
@@ -37,6 +40,7 @@ from ray.serve.config import (
     AggregationFunction,
     AutoscalingConfig,
     AutoscalingContext,
+    AutoscalingPolicy,
     GangSchedulingConfig,
 )
 
@@ -1293,6 +1297,20 @@ class TestAppLevelPolicyWithDefaultParameters:
         assert decisions[d2] == 1
 
 
+class _FixedAppLevelPolicy:
+    """Test helper app-level policy returning configured replica counts by deployment name."""
+
+    def __init__(self, decisions_by_name):
+        self._decisions_by_name = decisions_by_name
+
+    def __call__(self, ctxs):
+        return {
+            dep_id: self._decisions_by_name[dep_id.name]
+            for dep_id in ctxs
+            if dep_id.name in self._decisions_by_name
+        }, {}
+
+
 class TestGangSchedulingAutoscalingPolicy:
     """Tests for GangSchedulingAutoscalingPolicy which aligns replica counts
     to gang size multiples."""
@@ -1443,6 +1461,222 @@ class TestGangSchedulingAutoscalingPolicy:
         )
         decision = state.get_decision_num_replicas(curr_target_num_replicas=8)
         assert decision == 4
+
+    def _register_app_deployment(
+        self,
+        app_state: ApplicationAutoscalingState,
+        name: str,
+        *,
+        gang_size=None,
+        min_replicas: int = 2,
+        max_replicas: int = 8,
+        running: int = 2,
+        upscale_delay_s: float = 0.0,
+        downscale_delay_s: float = 0.0,
+        downscale_to_zero_delay_s: float = 0.0,
+    ) -> DeploymentID:
+        dep_id = DeploymentID(name=name, app_name="app")
+        info = MagicMock()
+        info.deployment_config.autoscaling_config = AutoscalingConfig(
+            min_replicas=min_replicas,
+            max_replicas=max_replicas,
+            upscale_delay_s=upscale_delay_s,
+            downscale_delay_s=downscale_delay_s,
+            downscale_to_zero_delay_s=downscale_to_zero_delay_s,
+        )
+        info.deployment_config.gang_scheduling_config = (
+            GangSchedulingConfig(gang_size=gang_size) if gang_size is not None else None
+        )
+        info.target_capacity = None
+        info.target_capacity_direction = None
+        info.config_changed.return_value = False
+        app_state.register_deployment(
+            dep_id, info, curr_target_num_replicas=min_replicas
+        )
+        app_state.update_running_replica_ids(
+            dep_id, [ReplicaID(f"r{i}", deployment_id=dep_id) for i in range(running)]
+        )
+        return dep_id
+
+    def test_app_level_policy_rounds_up_to_gang_size(self):
+        """Application-level policy decisions must be rounded up to gang_size."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=2, min_replicas=2, max_replicas=8, running=2
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 3}},
+            )
+        )
+
+        decisions = app_state.get_decision_num_replicas({d1: 2})
+        assert decisions[d1] == 4
+
+    def test_app_level_policy_multiple_deployments_mixed_gang_sizes(self):
+        """Each deployment in an app uses its own gang_size (or none)."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=2, min_replicas=2, max_replicas=10, running=2
+        )
+        d2 = self._register_app_deployment(
+            app_state, "d2", gang_size=4, min_replicas=4, max_replicas=16, running=4
+        )
+        d3 = self._register_app_deployment(
+            app_state, "d3", gang_size=None, min_replicas=1, max_replicas=10, running=1
+        )
+        d4 = self._register_app_deployment(
+            app_state, "d4", gang_size=1, min_replicas=1, max_replicas=10, running=1
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={
+                    "decisions_by_name": {"d1": 3, "d2": 5, "d3": 3, "d4": 3}
+                },
+            )
+        )
+
+        decisions = app_state.get_decision_num_replicas({d1: 2, d2: 4, d3: 1, d4: 1})
+        assert decisions == {d1: 4, d2: 8, d3: 3, d4: 3}
+
+    def test_app_level_policy_gang_rounding_before_bounds(self):
+        """Gang alignment happens before apply_bounds, and skips bounds when requested."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=4, min_replicas=4, max_replicas=8, running=4
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 9}},
+            )
+        )
+
+        # ceil(9/4)*4 = 12, clipped to max_replicas=8
+        assert app_state.get_decision_num_replicas({d1: 4})[d1] == 8
+        # Without bound check, raw gang-aligned decision 12 is returned
+        assert (
+            app_state.get_decision_num_replicas({d1: 4}, _skip_bound_check=True)[d1]
+            == 12
+        )
+
+    def test_app_level_policy_zero_and_scale_to_zero(self):
+        """App-level policy keeps 0 as 0 (subject to bounds) and scales 1 gang -> 0."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=2, min_replicas=0, max_replicas=8, running=8
+        )
+        d2 = self._register_app_deployment(
+            app_state, "d2", gang_size=2, min_replicas=2, max_replicas=8, running=4
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 0, "d2": 0}},
+            )
+        )
+
+        # First downscale from 8 preserves one complete gang for d1; d2 clips to min=2.
+        decisions = app_state.get_decision_num_replicas({d1: 8, d2: 4})
+        assert decisions == {d1: 2, d2: 2}
+
+        # Next evaluation from 1 gang (target == gang_size) allows d1 to scale to 0.
+        app_state.update_running_replica_ids(
+            d1, [ReplicaID(f"r{i}", deployment_id=d1) for i in range(2)]
+        )
+        decisions = app_state.get_decision_num_replicas({d1: 2, d2: 2})
+        assert decisions == {d1: 0, d2: 2}
+
+        # When already at 0, stays 0.
+        app_state.update_running_replica_ids(d1, [])
+        decisions = app_state.get_decision_num_replicas({d1: 0, d2: 2})
+        assert decisions == {d1: 0, d2: 2}
+
+    def test_app_level_policy_float_decision_rounds_up_to_gang_size(self):
+        """Float decisions from an unwrapped app-level policy round up to gang_size."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=2, min_replicas=2, max_replicas=8, running=2
+        )
+        app_state._policy = lambda ctxs: ({d1: 2.5}, {})
+
+        decisions = app_state.get_decision_num_replicas({d1: 2})
+        assert decisions[d1] == 4
+
+    def test_app_level_policy_records_gang_aligned_decision_metric(self):
+        """Metrics gauge receives the gang-aligned decision before apply_bounds."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=4, min_replicas=4, max_replicas=8, running=4
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 9}},
+            )
+        )
+        dep_state = app_state._deployment_autoscaling_states[d1]
+        with patch.object(
+            dep_state,
+            "record_autoscaling_metrics",
+            wraps=dep_state.record_autoscaling_metrics,
+        ) as spy_metrics:
+            decision = app_state.get_decision_num_replicas({d1: 4})[d1]
+
+        assert decision == 8
+        assert spy_metrics.call_args[0][0] == 12
+
+    def test_app_level_policy_cold_start_scales_to_gang_size(self):
+        """Cold start from 0 replicas with traffic scales up to a full gang."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state, "d1", gang_size=3, min_replicas=0, max_replicas=9, running=0
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 0}},
+            )
+        )
+        dep_state = app_state._deployment_autoscaling_states[d1]
+        with patch.object(dep_state, "get_total_num_requests", return_value=1.0):
+            decisions = app_state.get_decision_num_replicas({d1: 0})
+
+        assert decisions[d1] == 3
+
+    def test_app_level_policy_respects_downscale_to_zero_delay(self):
+        """Downscaling from 1 gang to 0 uses downscale_to_zero_delay_s."""
+        app_state = ApplicationAutoscalingState("app")
+        d1 = self._register_app_deployment(
+            app_state,
+            "d1",
+            gang_size=2,
+            min_replicas=0,
+            max_replicas=8,
+            running=2,
+            downscale_delay_s=0.1,
+            downscale_to_zero_delay_s=1.0,
+        )
+        app_state.register(
+            AutoscalingPolicy(
+                policy_function=_FixedAppLevelPolicy,
+                policy_kwargs={"decisions_by_name": {"d1": 0}},
+            )
+        )
+
+        fake_now = [1000.0]
+        with patch("ray.serve.autoscaling_policy.time") as mock_time:
+            mock_time.time = lambda: fake_now[0]
+            # Start timer at t=1000.0
+            assert app_state.get_decision_num_replicas({d1: 2})[d1] == 2
+            # After downscale_delay_s (0.1s) but before downscale_to_zero_delay_s (1.0s)
+            fake_now[0] = 1000.5
+            assert app_state.get_decision_num_replicas({d1: 2})[d1] == 2
+            # After downscale_to_zero_delay_s (1.0s)
+            fake_now[0] = 1001.1
+            assert app_state.get_decision_num_replicas({d1: 2})[d1] == 0
 
 
 class TestWarmupScalingFeedbackLoop:
