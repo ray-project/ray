@@ -483,7 +483,7 @@ class PrioritizedEpisodeReplayBuffer(EpisodeReplayBuffer):
 
             # If we use random n-step sampling, draw the n-step for this item.
             if random_n_step:
-                actual_n_step = int(self.rng.integers(n_step[0], n_step[1]))
+                actual_n_step = int(self.rng.integers(*n_step, endpoint=True))
 
             # Skip, if we are too far to the end and `episode_ts` + n_step would go
             # beyond the episode's end.

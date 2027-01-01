@@ -144,6 +144,13 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
     def test_episode_replay_buffer_episode_sample_logic(self):
 
         buffer = EpisodeReplayBuffer(capacity=10000)
+        buffer.add(self._get_episode(episode_len=100))
+        # Both ends of an `n_step` range get sampled.
+        sample = buffer.sample(batch_size_B=1000, n_step=(1, 3), sample_episodes=True)
+        n_steps = {eps.get_extra_model_outputs("n_step", -1) for eps in sample}
+        self.assertEqual(n_steps, {1, 2, 3})
+
+        buffer = EpisodeReplayBuffer(capacity=10000)
 
         for _ in range(200):
             episode = self._get_episode()
