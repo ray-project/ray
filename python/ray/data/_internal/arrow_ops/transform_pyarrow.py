@@ -228,21 +228,168 @@ def _get_nullable_dtypes() -> Dict["pyarrow.DataType", Any]:
     }
 
 
+_HASH_MIX_CONST = np.uint64(0x9E3779B97F4A7C15)
+
+
+def _hash_mix(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Deterministically combine two per-row ``uint64`` hash arrays.
+
+    Non-commutative so that column order (and struct field order) matters, like
+    Python's tuple hash.
+    """
+    left = np.asarray(left, dtype=np.uint64)
+    right = np.asarray(right, dtype=np.uint64)
+    return left ^ (right + _HASH_MIX_CONST + (left << 6) + (left >> 2))
+
+
+def _hash_leaf_column(column) -> np.ndarray:
+    """Vectorized deterministic hash of a leaf (non-nested) column.
+
+    Uses pandas' xxhash-based ``hash_pandas_object``, which is stable across
+    processes (unlike Python's builtin ``hash`` for strings) and handles nulls
+    and NaN consistently with the existing pandas fallback. Reuses the nullable
+    integer/boolean dtype map so null and non-null values hash consistently
+    across blocks.
+    """
+    import pandas as pd
+
+    nullable_dtypes = _get_nullable_dtypes()
+
+    def types_mapper(dtype):
+        return nullable_dtypes.get(dtype) or pd.ArrowDtype(dtype)
+
+    return pd.util.hash_pandas_object(
+        column.to_pandas(types_mapper=types_mapper), index=False
+    ).values.astype(np.uint64)
+
+
+def _fold_segments(hashes: np.ndarray, offsets) -> np.ndarray:
+    """Fold flattened per-element hashes into per-row hashes for list/map keys.
+
+    Each element hash is first mixed with its 1-based position within its row
+    (so element order matters), then summed per row. ``np.add.at`` handles empty
+    rows (they accumulate nothing and stay at the zero seed).
+    """
+    offsets = np.asarray(offsets).astype(np.int64)
+    if len(offsets) > 0:
+        # A sliced list/map array has offsets starting at a non-zero value;
+        # normalize so the per-row positions below start at 1 and never underflow
+        # when cast to uint64.
+        offsets = offsets - offsets[0]
+    lengths = np.diff(offsets)
+    num_rows = len(lengths)
+    positions = (
+        np.arange(len(hashes), dtype=np.uint64)
+        - np.repeat(offsets[:-1], lengths)
+        + np.uint64(1)
+    )
+    mixed = _hash_mix(hashes, positions)
+    folded = np.zeros(num_rows, dtype=np.uint64)
+    np.add.at(folded, np.repeat(np.arange(num_rows, dtype=np.int64), lengths), mixed)
+    return folded
+
+
+def _hash_nested_column(column) -> np.ndarray:
+    """Deterministic per-row ``uint64`` hash of a (possibly nested) column.
+
+    Decomposes struct/list/map columns recursively and combines per-row hashes
+    entirely in NumPy/PyArrow, avoiding the Python per-row ``hash()`` loop that
+    ``_hash_partition`` otherwise uses for these unhashable-in-pandas types.
+    """
+    import pyarrow.compute as pac
+
+    if isinstance(column, pyarrow.ChunkedArray):
+        column = column.combine_chunks()
+
+    # Decode dictionary-encoded values (at any nesting depth) so that equal
+    # keys hash identically whether they arrive dictionary-encoded or plain.
+    decoded_type = _dictionary_decoded_type(column.type)
+    if decoded_type != column.type:
+        column = column.cast(decoded_type)
+    column_type = column.type
+
+    if pyarrow.types.is_union(column_type):
+        # No generic vectorized hash exists for union columns; callers fall
+        # back to the Python per-row hash.
+        raise NotImplementedError("union columns have no vectorized hash")
+    from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+
+    if isinstance(column_type, get_arrow_extension_tensor_types()) or isinstance(
+        column_type, ArrowPythonObjectType
+    ):
+        # Extension columns store opaque objects/arrays without a generic
+        # vectorized hash; callers fall back to the Python per-row hash.
+        raise NotImplementedError("extension columns have no vectorized hash")
+
+    if pyarrow.types.is_struct(column_type):
+        result = np.zeros(len(column), dtype=np.uint64)
+        for field in column_type:
+            result = _hash_mix(result, _hash_nested_column(column.field(field.name)))
+    elif pyarrow.types.is_map(column_type):
+        # ``keys`` / ``items`` are the flattened per-entry key and value arrays;
+        # combine each (key, value) pair, then fold per row.
+        entry_hashes = _hash_mix(
+            _hash_nested_column(column.keys), _hash_nested_column(column.items)
+        )
+        result = _fold_segments(entry_hashes, column.offsets)
+    elif pyarrow.types.is_list(column_type) or pyarrow.types.is_large_list(column_type):
+        result = _fold_segments(
+            _hash_nested_column(pac.list_flatten(column)), column.offsets
+        )
+    elif pyarrow.types.is_fixed_size_list(column_type):
+        hashes = _hash_nested_column(column.values).reshape(-1, column_type.list_size)
+        positions = np.arange(column_type.list_size, dtype=np.uint64) + np.uint64(1)
+        result = np.bitwise_xor.reduce(_hash_mix(hashes, positions), axis=1)
+    else:
+        return _hash_leaf_column(column)
+
+    if column.null_count > 0:
+        # A null nested value's child data is arbitrary (Arrow doesn't zero it),
+        # so hashing the children would make two null values hash differently.
+        # Mask null rows with a constant so null == null stays the same group.
+        result[np.asarray(column.is_null())] = _HASH_MIX_CONST
+
+    return result
+
+
+def _hash_columns_vectorized(table: "pyarrow.Table") -> np.ndarray:
+    """Vectorized deterministic per-row hash of all of ``table``'s columns."""
+    result = None
+    for column in table.columns:
+        column_hash = _hash_nested_column(column)
+        result = column_hash if result is None else _hash_mix(result, column_hash)
+    return result
+
+
 def _hash_partition(
     table: "pyarrow.Table",
     num_partitions: int,
 ) -> np.ndarray:
     if _has_unhashable_pandas_types(table.schema):
         # Struct/list/map columns become dicts/lists in pandas, which are
-        # unhashable. Use row-by-row hashing on PyArrow scalars instead.
-        partitions = np.zeros((table.num_rows,), dtype=np.int64)
+        # unhashable. Hash them vectorized by decomposing the nested columns;
+        # union and extension (tensor / Python-object) columns have no generic
+        # vectorized hash and fall back to the row-by-row Python hash.
+        try:
+            hashes = _hash_columns_vectorized(table)
+        except (
+            NotImplementedError,
+            TypeError,
+            ValueError,
+            pyarrow.ArrowInvalid,
+            pyarrow.ArrowNotImplementedError,
+            pyarrow.ArrowTypeError,
+        ):
+            partitions = np.zeros((table.num_rows,), dtype=np.int64)
 
-        # Hoist per-column lookups out of the row loop. Iterating columns in
-        # lockstep with zip uses ChunkedArray.__iter__ (a C-level loop) instead
-        # of per-row __getitem__ calls, which avoids Python-side method dispatch
-        # on every element.
-        for i, _tuple in enumerate(zip(*table.columns)):
-            partitions[i] = hash(_tuple) % num_partitions
+            # Hoist per-column lookups out of the row loop. Iterating columns in
+            # lockstep with zip uses ChunkedArray.__iter__ (a C-level loop) instead
+            # of per-row __getitem__ calls, which avoids Python-side method dispatch
+            # on every element.
+            for i, _tuple in enumerate(zip(*table.columns)):
+                partitions[i] = hash(_tuple) % num_partitions
+            return partitions
+        return np.mod(hashes, num_partitions)
     else:
         # Use pandas' vectorized hash (xxhash-based) instead of a Python
         # row-by-row loop.
