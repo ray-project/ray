@@ -48,6 +48,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
 from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if TYPE_CHECKING:
+    import pyarrow.dataset as pds
     from pyarrow.fs import FileSystem
 
     from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
@@ -167,6 +168,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         coalesce_bytes: int = 0,
         small_shuffle_chunk_size: int = 0,
         format_kwargs: Optional[dict] = None,
+        fragment_scan_options: Optional["pds.ParquetFragmentScanOptions"] = None,
         read_schema: Optional[pa.Schema] = None,
         synthesized_columns: Collection[str] = (),
         io_concurrency: Optional[int] = None,
@@ -202,6 +204,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # For the footer readers' size estimate: the read tasks' ``ParquetFileFormat``
         # kwargs, the dataset schema they cast to, and the columns they synthesize.
         self._format_kwargs = dict(format_kwargs or {})
+        self._fragment_scan_options = fragment_scan_options
         self._read_schema = read_schema
         self._synthesized_columns = frozenset(synthesized_columns)
         # Every knob is re-read here rather than taken from the module-level
@@ -385,6 +388,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             partition_pruner=partition_pruner,
             logical_schema=self._logical_schema,
             format_kwargs=self._format_kwargs,
+            fragment_scan_options=self._fragment_scan_options,
             read_schema=self._read_schema,
             synthesized_columns=self._synthesized_columns,
             sizing_config=self._sizing_config,

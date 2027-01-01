@@ -9,16 +9,19 @@ from ``ray.data._internal.util``, so it can be imported from anywhere without
 creating import cycles.
 """
 
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
+import logging
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pyarrow as pa
 
 from ray._common.utils import env_integer
-from ray.data._internal.util import GiB
+from ray.data._internal.util import GiB, MiB
 
 if TYPE_CHECKING:
     import pyarrow.dataset
     import pyarrow.parquet
+
+logger = logging.getLogger(__name__)
 
 # File extensions a Parquet datasource lists by default.
 PARQUET_FILE_EXTENSIONS: List[str] = ["parquet"]
@@ -36,6 +39,236 @@ READER_CPU_COUNT = env_integer("RAY_DATA_PARQUET_READER_CPU_COUNT", 1)
 
 # ``ParquetFileFormat`` options that only change the Arrow types of a read.
 _TYPE_OPTIONS = ("dictionary_columns", "binary_type", "list_type")
+
+PARQUET_READ_OPTION_KEYS = frozenset(
+    {
+        "dictionary_columns",
+        "coerce_int96_timestamp_unit",
+        "binary_type",
+        "list_type",
+    }
+)
+
+PARQUET_FRAGMENT_SCAN_OPTION_KEYS = frozenset(
+    {
+        "use_buffered_stream",
+        "buffer_size",
+        "pre_buffer",
+        "cache_options",
+        "thrift_string_size_limit",
+        "thrift_container_size_limit",
+        "schema_depth_limit",
+        "decryption_config",
+        "decryption_properties",
+        "page_checksum_verification",
+        "arrow_extensions_enabled",
+    }
+)
+
+PARQUET_FORMAT_OPTION_KEYS = (
+    PARQUET_READ_OPTION_KEYS | PARQUET_FRAGMENT_SCAN_OPTION_KEYS
+)
+
+# PyArrow Scanner tuning options managed by DataSourceV2 itself; accepted with
+# a warning for V1 compatibility.
+IGNORED_PARQUET_SCAN_OPTIONS = frozenset(
+    {
+        "batch_size",
+        "batch_readahead",
+        "fragment_readahead",
+        "use_threads",
+        "cache_metadata",
+        "memory_pool",
+    }
+)
+
+
+def make_parquet_format(
+    format_kwargs: Optional[Mapping[str, Any]] = None,
+    fragment_scan_options: Optional[
+        "pyarrow.dataset.ParquetFragmentScanOptions"
+    ] = None,
+) -> "pyarrow.dataset.ParquetFileFormat":
+    """Construct a ``ParquetFileFormat`` from format kwargs and scan options."""
+    import pyarrow.dataset as pds
+
+    kwargs = dict(format_kwargs or {})
+    if fragment_scan_options is None:
+        return pds.ParquetFileFormat(**kwargs)
+    return pds.ParquetFileFormat(
+        default_fragment_scan_options=fragment_scan_options, **kwargs
+    )
+
+
+def make_fragment_scan_options(
+    format_kwargs: Optional[Mapping[str, Any]] = None,
+    fragment_scan_options: Optional[
+        "pyarrow.dataset.ParquetFragmentScanOptions"
+    ] = None,
+    *,
+    default_use_buffered_stream: bool = True,
+    default_buffer_size: int = 8 * MiB,
+) -> "pyarrow.dataset.ParquetFragmentScanOptions":
+    """Build ``ParquetFragmentScanOptions`` preserving user settings over defaults."""
+    import pyarrow.dataset as pds
+
+    if fragment_scan_options is not None:
+        return fragment_scan_options
+    scan_kwargs = {
+        k: v
+        for k, v in (format_kwargs or {}).items()
+        if k in PARQUET_FRAGMENT_SCAN_OPTION_KEYS
+    }
+    scan_kwargs.setdefault("use_buffered_stream", default_use_buffered_stream)
+    scan_kwargs.setdefault("buffer_size", default_buffer_size)
+    return pds.ParquetFragmentScanOptions(**scan_kwargs)
+
+
+def parquet_file_kwargs(
+    format_kwargs: Optional[Mapping[str, Any]] = None,
+    fragment_scan_options: Optional[
+        "pyarrow.dataset.ParquetFragmentScanOptions"
+    ] = None,
+    *,
+    pinned_schema: Optional[pa.Schema] = None,
+) -> Dict[str, Any]:
+    """Extract ``pyarrow.parquet.ParquetFile`` kwargs for the row-level fallback."""
+    kwargs: Dict[str, Any] = {}
+    fmt_kwargs = dict(format_kwargs or {})
+    read_kwargs = read_format_kwargs(fmt_kwargs, pinned_schema=pinned_schema)
+    if "dictionary_columns" in read_kwargs:
+        kwargs["read_dictionary"] = read_kwargs["dictionary_columns"]
+    if "coerce_int96_timestamp_unit" in fmt_kwargs:
+        kwargs["coerce_int96_timestamp_unit"] = fmt_kwargs[
+            "coerce_int96_timestamp_unit"
+        ]
+
+    if fragment_scan_options is not None:
+        for attr in (
+            "pre_buffer",
+            "decryption_properties",
+            "thrift_string_size_limit",
+            "thrift_container_size_limit",
+            "schema_depth_limit",
+            "page_checksum_verification",
+            "arrow_extensions_enabled",
+        ):
+            kwargs[attr] = getattr(fragment_scan_options, attr)
+        if fragment_scan_options.use_buffered_stream:
+            kwargs["buffer_size"] = fragment_scan_options.buffer_size
+    else:
+        for key in (
+            "pre_buffer",
+            "decryption_properties",
+            "thrift_string_size_limit",
+            "thrift_container_size_limit",
+            "schema_depth_limit",
+            "page_checksum_verification",
+            "arrow_extensions_enabled",
+        ):
+            if key in fmt_kwargs:
+                kwargs[key] = fmt_kwargs[key]
+        if fmt_kwargs.get("use_buffered_stream") and "buffer_size" in fmt_kwargs:
+            kwargs["buffer_size"] = fmt_kwargs["buffer_size"]
+    return kwargs
+
+
+def resolve_parquet_options(
+    arrow_parquet_args: Optional[Mapping[str, Any]],
+    parquet_format_kwargs: Optional[Mapping[str, Any]],
+) -> Tuple[Dict[str, Any], Optional["pyarrow.dataset.ParquetFragmentScanOptions"]]:
+    """Validate and merge top-level PyArrow args and ``parquet_format_kwargs``.
+
+    Returns:
+        A ``(format_kwargs, fragment_scan_options)`` tuple ready for schema
+        inference, footer indexing, and scanning.
+    """
+    import pyarrow.dataset as pds
+
+    arrow_args = dict(arrow_parquet_args or {})
+    format_kwargs = dict(parquet_format_kwargs or {})
+
+    if "filter" in arrow_args:
+        raise ValueError(
+            "`filter=` on `read_parquet` is not supported. "
+            "Use `ray.data.read_parquet(path).filter(expr=expr)` instead."
+        )
+
+    valid_top_level = (
+        PARQUET_FORMAT_OPTION_KEYS
+        | {"fragment_scan_options"}
+        | IGNORED_PARQUET_SCAN_OPTIONS
+    )
+    unknown_top = sorted(set(arrow_args) - valid_top_level)
+    if unknown_top:
+        raise TypeError(
+            f"read_parquet() got an unexpected keyword argument {unknown_top[0]!r}"
+        )
+
+    unknown_fmt = sorted(set(format_kwargs) - PARQUET_FORMAT_OPTION_KEYS)
+    if unknown_fmt:
+        raise TypeError(
+            f"ParquetFileFormat() got an unexpected keyword argument {unknown_fmt[0]!r}"
+        )
+
+    duplicates = sorted(set(format_kwargs) & set(arrow_args))
+    if duplicates:
+        raise ValueError(
+            f"Cannot specify {duplicates[0]!r} in both `dataset_kwargs` and "
+            "top-level keyword arguments."
+        )
+
+    fragment_scan_options = arrow_args.pop("fragment_scan_options", None)
+    if fragment_scan_options is not None:
+        if not isinstance(fragment_scan_options, pds.ParquetFragmentScanOptions):
+            raise TypeError(
+                "`fragment_scan_options` must be a "
+                "pyarrow.dataset.ParquetFragmentScanOptions, got "
+                f"{type(fragment_scan_options).__name__}."
+            )
+        scan_conflicts = sorted(
+            (set(arrow_args) | set(format_kwargs)) & PARQUET_FRAGMENT_SCAN_OPTION_KEYS
+        )
+        if scan_conflicts:
+            raise ValueError(
+                "Cannot specify both `fragment_scan_options` and "
+                f"{scan_conflicts[0]!r}."
+            )
+
+    ignored = sorted(set(arrow_args) & IGNORED_PARQUET_SCAN_OPTIONS)
+    if ignored:
+        logger.warning(
+            "`read_parquet` ignores the PyArrow scan options %s: the V2 reader "
+            "sets its own batch size, readahead, threads, and memory pool.",
+            ignored,
+        )
+        for key in ignored:
+            arrow_args.pop(key)
+
+    merged_format_kwargs = {**format_kwargs, **arrow_args}
+    if (
+        "binary_type" in merged_format_kwargs
+        and merged_format_kwargs["binary_type"] is not None
+        and not isinstance(merged_format_kwargs["binary_type"], pa.DataType)
+    ):
+        raise TypeError(
+            "`binary_type` must be a pyarrow.DataType, got "
+            f"{type(merged_format_kwargs['binary_type']).__name__}."
+        )
+    if (
+        "list_type" in merged_format_kwargs
+        and merged_format_kwargs["list_type"] is not None
+        and not isinstance(merged_format_kwargs["list_type"], type)
+    ):
+        raise TypeError(
+            "`list_type` must be a pyarrow list type class, got "
+            f"{type(merged_format_kwargs['list_type']).__name__}."
+        )
+
+    if merged_format_kwargs or fragment_scan_options is not None:
+        make_parquet_format(merged_format_kwargs, fragment_scan_options)
+
+    return merged_format_kwargs, fragment_scan_options
 
 
 def read_format_kwargs(

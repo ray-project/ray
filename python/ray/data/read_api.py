@@ -1969,7 +1969,14 @@ def read_parquet(
         **arrow_parquet_args: Other parquet read options to pass to PyArrow. For the full
             set of arguments, see the `PyArrow API <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.dataset.Scanner.html\
-                    #pyarrow.dataset.Scanner.from_fragment>`_
+                    #pyarrow.dataset.Scanner.from_fragment>`_. With DataSourceV2,
+            ``ParquetFileFormat`` options (``ParquetReadOptions`` and
+            ``ParquetFragmentScanOptions`` keyword arguments as well as
+            ``fragment_scan_options``) are forwarded to PyArrow; scanner-tuning
+            options (``batch_size``, ``batch_readahead``, ``fragment_readahead``,
+            ``use_threads``, ``cache_metadata``, ``memory_pool``) are ignored with a
+            warning; unknown options raise ``TypeError``. Use
+            :meth:`~ray.data.Dataset.filter` instead of ``filter``.
 
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified parquet
@@ -2111,8 +2118,18 @@ def read_parquet(
             # ``pq.ParquetDataset(read_dictionary=[...])`` maps to
             # ``pds.ParquetFileFormat(dictionary_columns=[...])``.
             if "read_dictionary" in parquet_format_kwargs:
+                if "dictionary_columns" in parquet_format_kwargs:
+                    raise ValueError(
+                        "Cannot specify both 'read_dictionary' and "
+                        "'dictionary_columns' in 'dataset_kwargs'."
+                    )
                 parquet_format_kwargs["dictionary_columns"] = parquet_format_kwargs.pop(
                     "read_dictionary"
+                )
+            if "memory_map" in parquet_format_kwargs:
+                raise ValueError(
+                    "The 'memory_map' parameter isn't supported in "
+                    "'dataset_kwargs' on DataSourceV2."
                 )
         select_columns_after_read: Optional[List[str]] = None
         if columns is not None:
@@ -7164,7 +7181,14 @@ def read_delta(
         **arrow_parquet_args: Other parquet read options to pass to PyArrow. For the full
             set of arguments, see the `PyArrow API <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.dataset.Scanner.html\
-                    #pyarrow.dataset.Scanner.from_fragment>`_. The DataSourceV2
+                    #pyarrow.dataset.Scanner.from_fragment>`_. With DataSourceV2,
+            ``ParquetFileFormat`` options (``ParquetReadOptions`` and
+            ``ParquetFragmentScanOptions`` keyword arguments as well as
+            ``fragment_scan_options``) are forwarded to PyArrow; scanner-tuning
+            options (``batch_size``, ``batch_readahead``, ``fragment_readahead``,
+            ``use_threads``, ``cache_metadata``, ``memory_pool``) are ignored with a
+            warning; unknown options raise ``TypeError``. Use
+            :meth:`~ray.data.Dataset.filter` instead of ``filter``.. The DataSourceV2
             reader accepts only ``batch_size``, ``batch_readahead``,
             ``fragment_readahead``, ``use_threads``, ``cache_metadata`` and
             ``memory_pool``, and ignores them; it raises ``ValueError`` for

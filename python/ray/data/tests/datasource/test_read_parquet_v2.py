@@ -2523,6 +2523,114 @@ def test_small_chunks_shuffle_keeps_limit_out_of_listing(
     assert list_files.limit == (7 if listing_limited else None)
 
 
+@pytest.mark.parametrize("datasource_v2", [False, True], indirect=True)
+def test_read_parquet_pyarrow_options_v1_v2_parity(tmp_path, datasource_v2):
+    """V1 and V2 agree on checksum verification, INT96 coercion, and unknown options."""
+    import pyarrow.dataset as pds
+
+    damaged = tmp_path / "damaged.parquet"
+    pq.write_table(
+        pa.table({"x": list(range(1000, 2000))}),
+        str(damaged),
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    data = bytearray(damaged.read_bytes())
+    data[data.index((1500).to_bytes(8, "little"))] ^= 1
+    damaged.write_bytes(bytes(data))
+
+    with pytest.raises(Exception, match="checksum"):
+        ray.data.read_parquet(
+            str(damaged), dataset_kwargs={"page_checksum_verification": True}
+        ).sum("x")
+
+    with pytest.raises(Exception, match="checksum"):
+        ray.data.read_parquet(
+            str(damaged),
+            fragment_scan_options=pds.ParquetFragmentScanOptions(
+                page_checksum_verification=True
+            ),
+        ).sum("x")
+
+    int96 = tmp_path / "int96.parquet"
+    expected_dt = datetime.datetime(9999, 12, 31)
+    pq.write_table(
+        pa.table({"valid_to": pa.array([expected_dt], pa.timestamp("us"))}),
+        str(int96),
+        use_deprecated_int96_timestamps=True,
+    )
+    rows = ray.data.read_parquet(
+        str(int96), dataset_kwargs={"coerce_int96_timestamp_unit": "us"}
+    ).take_all()
+    assert rows == [{"valid_to": expected_dt}]
+
+    with pytest.raises(Exception, match="colums"):
+        ray.data.read_parquet(str(int96), colums=["valid_to"]).take_all()
+
+
+def test_read_parquet_v2_top_level_pyarrow_options(tmp_path, restore_ctx):
+    """Top-level PyArrow options flow through V2 schema inference, listing, and scan."""
+    restore_ctx.use_datasource_v2 = True
+
+    damaged = tmp_path / "damaged.parquet"
+    pq.write_table(
+        pa.table({"x": list(range(1000, 2000))}),
+        str(damaged),
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    data = bytearray(damaged.read_bytes())
+    data[data.index((1500).to_bytes(8, "little"))] ^= 1
+    damaged.write_bytes(bytes(data))
+
+    with pytest.raises(Exception, match="checksum"):
+        ray.data.read_parquet(str(damaged), page_checksum_verification=True).sum("x")
+
+    int96_dir = tmp_path / "int96_dir"
+    int96_dir.mkdir()
+    expected_dt = datetime.datetime(9999, 12, 31)
+    for i in range(2):
+        pq.write_table(
+            pa.table(
+                {
+                    "valid_to": pa.array([expected_dt], pa.timestamp("us")),
+                    "b": pa.array([b"ab"], pa.binary()),
+                }
+            ),
+            str(int96_dir / f"f{i}.parquet"),
+            use_deprecated_int96_timestamps=True,
+            store_schema=False,
+        )
+
+    for merge_schema in (False, True):
+        ds = ray.data.read_parquet(
+            str(int96_dir),
+            merge_schema=merge_schema,
+            coerce_int96_timestamp_unit="us",
+            binary_type=pa.large_binary(),
+            batch_size=2,
+            memory_pool=pa.default_memory_pool(),
+        )
+        assert ds.schema().base_schema.field("valid_to").type == pa.timestamp("us")
+        assert ds.schema().base_schema.field("b").type == pa.large_binary()
+        assert ds.take_all() == [
+            {"valid_to": expected_dt, "b": b"ab"},
+            {"valid_to": expected_dt, "b": b"ab"},
+        ]
+
+    with pytest.raises(TypeError, match="colums"):
+        ray.data.read_parquet(str(int96_dir), colums=["valid_to"])
+
+    with pytest.raises(ValueError, match="both `dataset_kwargs` and top-level"):
+        ray.data.read_parquet(
+            str(int96_dir),
+            coerce_int96_timestamp_unit="us",
+            dataset_kwargs={"coerce_int96_timestamp_unit": "ms"},
+        )
+
+
 # This test shuts Ray down and starts its own cluster, so it runs last: any
 # test after it would pay to start Ray again.
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)

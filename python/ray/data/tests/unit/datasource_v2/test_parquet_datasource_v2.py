@@ -997,6 +997,294 @@ def test_parquet_file_reader_reads_after_pickling(tmp_path):
     assert sorted(pa.concat_tables(tables).column("id").to_pylist()) == list(range(40))
 
 
+def test_parquet_v2_page_checksum_verification_catches_corruption(tmp_path):
+    """``page_checksum_verification=True`` must not be overwritten by default scan options."""
+    import pyarrow.dataset as pds
+
+    file_path = tmp_path / "damaged.parquet"
+    table = pa.table({"x": list(range(1000, 2000))})
+    pq.write_table(
+        table,
+        str(file_path),
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    data = bytearray(file_path.read_bytes())
+    idx = data.index((1500).to_bytes(8, "little"))
+    data[idx] ^= 1
+    file_path.write_bytes(bytes(data))
+
+    for ds_kwargs in [
+        {"parquet_format_kwargs": {"page_checksum_verification": True}},
+        {"arrow_parquet_args": {"page_checksum_verification": True}},
+        {
+            "arrow_parquet_args": {
+                "fragment_scan_options": pds.ParquetFragmentScanOptions(
+                    page_checksum_verification=True
+                )
+            }
+        },
+    ]:
+        datasource = ParquetDatasourceV2([str(file_path)], **ds_kwargs)
+        manifest = _manifest_of([str(file_path)])
+        schema = datasource.infer_schema(manifest)
+        reader = datasource.create_scanner(schema).create_reader()
+        with pytest.raises(OSError, match="checksum"):
+            list(reader.read(manifest))
+
+
+def test_parquet_v2_coerce_int96_timestamp_unit_infers_and_reads(tmp_path):
+    """``coerce_int96_timestamp_unit`` applies during schema inference and reading."""
+    import datetime
+
+    file_path = tmp_path / "int96.parquet"
+    expected_dt = datetime.datetime(9999, 12, 31)
+    table = pa.table({"valid_to": pa.array([expected_dt], pa.timestamp("us"))})
+    pq.write_table(table, str(file_path), use_deprecated_int96_timestamps=True)
+
+    datasource = ParquetDatasourceV2(
+        [str(file_path)],
+        arrow_parquet_args={"coerce_int96_timestamp_unit": "us"},
+    )
+    manifest = _manifest_of([str(file_path)])
+    schema = datasource.infer_schema(manifest)
+    assert schema.field("valid_to").type == pa.timestamp("us")
+
+    reader = datasource.create_scanner(schema).create_reader()
+    result = pa.concat_tables(reader.read(manifest))
+    assert result.column("valid_to").to_pylist() == [expected_dt]
+
+
+def test_parquet_v2_rejects_unknown_arrow_parquet_args(tmp_path):
+    """Unknown top-level PyArrow options fail with TypeError instead of being dropped."""
+    file_path = tmp_path / "data.parquet"
+    _write_parquet(str(file_path), pa.table({"x": [1]}))
+
+    with pytest.raises(TypeError, match="colums"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={"colums": ["x"]},
+        )
+    with pytest.raises(TypeError, match="colums"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            parquet_format_kwargs={"colums": ["x"]},
+        )
+
+
+def test_parquet_v2_option_conflicts_and_validation(tmp_path):
+    """Conflicting or invalid PyArrow options fail eagerly on construction."""
+    import pyarrow.dataset as pds
+
+    file_path = tmp_path / "data.parquet"
+    _write_parquet(str(file_path), pa.table({"x": [1]}))
+
+    with pytest.raises(ValueError, match="both `dataset_kwargs` and top-level"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={"coerce_int96_timestamp_unit": "us"},
+            parquet_format_kwargs={"coerce_int96_timestamp_unit": "ms"},
+        )
+
+    with pytest.raises(ValueError, match="both `fragment_scan_options`"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={
+                "fragment_scan_options": pds.ParquetFragmentScanOptions(),
+                "page_checksum_verification": True,
+            },
+        )
+
+    with pytest.raises(ValueError, match="both `fragment_scan_options`"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={
+                "fragment_scan_options": pds.ParquetFragmentScanOptions()
+            },
+            parquet_format_kwargs={"pre_buffer": False},
+        )
+
+    with pytest.raises(TypeError, match="ParquetFragmentScanOptions"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={"fragment_scan_options": "invalid"},
+        )
+
+    with pytest.raises(TypeError, match="binary_type"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={"binary_type": "invalid"},
+        )
+
+    with pytest.raises(ValueError, match="Invalid time unit"):
+        ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={"coerce_int96_timestamp_unit": "bad"},
+        )
+
+
+def test_parquet_v2_fragment_scan_options_preserve_user_overrides(tmp_path):
+    """User-specified scan kwargs override Ray's buffered-stream defaults."""
+    file_path = tmp_path / "data.parquet"
+    _write_parquet(str(file_path), pa.table({"x": [1, 2]}))
+
+    datasource = ParquetDatasourceV2(
+        [str(file_path)],
+        arrow_parquet_args={
+            "use_buffered_stream": False,
+            "buffer_size": 4096,
+            "pre_buffer": False,
+            "page_checksum_verification": True,
+        },
+    )
+    schema = datasource.infer_schema(_manifest_of([str(file_path)]))
+    reader = datasource.create_scanner(schema).create_reader()
+    fso = reader._arrow_scanner_kwargs()["fragment_scan_options"]
+    assert fso.use_buffered_stream is False
+    assert fso.buffer_size == 4096
+    assert fso.pre_buffer is False
+    assert fso.page_checksum_verification is True
+
+
+def test_parquet_v2_ignores_tuning_options_with_warning_and_stays_picklable(
+    tmp_path, caplog
+):
+    """Tuning-only scanner options warn, are ignored, and don't break pickling."""
+    import logging
+    import ray.cloudpickle as cloudpickle
+
+    file_path = tmp_path / "data.parquet"
+    _write_parquet(str(file_path), pa.table({"x": [1, 2]}))
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="ray.data._internal.datasource_v2.formats.parquet.parquet_utils",
+    ):
+        datasource = ParquetDatasourceV2(
+            [str(file_path)],
+            arrow_parquet_args={
+                "batch_size": 10,
+                "batch_readahead": 2,
+                "fragment_readahead": 2,
+                "use_threads": False,
+                "cache_metadata": False,
+                "memory_pool": pa.default_memory_pool(),
+                "coerce_int96_timestamp_unit": "us",
+            },
+        )
+    assert "ignores the PyArrow scan options" in caplog.text
+    manifest = _manifest_of([str(file_path)])
+    schema = datasource.infer_schema(manifest)
+    scanner = cloudpickle.loads(cloudpickle.dumps(datasource.create_scanner(schema)))
+    assert scanner.parquet_format_kwargs == {"coerce_int96_timestamp_unit": "us"}
+
+
+def test_parquet_v2_type_options_apply_to_schema_inference_and_full_metadata(
+    tmp_path,
+):
+    """``dictionary_columns``, ``binary_type``, ``list_type``, and INT96 apply to schema."""
+    import datetime
+
+    file_path = tmp_path / "types.parquet"
+    expected_dt = datetime.datetime(9999, 12, 31)
+    table = pa.table(
+        {
+            "ts": pa.array([expected_dt], pa.timestamp("us")),
+            "s": pa.array(["a"], pa.string()),
+            "b": pa.array([b"xy"], pa.binary()),
+            "lst": pa.array([[1, 2]], pa.list_(pa.int64())),
+        }
+    )
+    pq.write_table(
+        table,
+        str(file_path),
+        use_deprecated_int96_timestamps=True,
+        store_schema=False,
+    )
+
+    datasource = ParquetDatasourceV2(
+        [str(file_path)],
+        arrow_parquet_args={
+            "coerce_int96_timestamp_unit": "us",
+            "binary_type": pa.large_binary(),
+            "list_type": pa.LargeListType,
+        },
+    )
+    manifest = _manifest_of([str(file_path)])
+    schema = datasource.infer_schema(manifest)
+    assert schema.field("ts").type == pa.timestamp("us")
+    assert schema.field("b").type == pa.large_binary()
+    assert pa.types.is_large_list(schema.field("lst").type)
+
+    full_result = datasource.infer_full_schema_with_metadata(
+        manifest, ray_remote_args={}
+    )
+    assert full_result.schema.equals(schema)
+
+    # PyArrow applies ``binary_type`` ahead of ``dictionary_columns`` on strings,
+    # so verify ``dictionary_columns`` independently as well.
+    dict_ds = ParquetDatasourceV2(
+        [str(file_path)],
+        arrow_parquet_args={"dictionary_columns": ["s"]},
+    )
+    dict_schema = dict_ds.infer_schema(manifest)
+    assert pa.types.is_dictionary(dict_schema.field("s").type)
+
+
+def test_parquet_v2_fallback_reader_applies_checksum_and_int96_options(
+    tmp_path, monkeypatch
+):
+    """The ARROW-5030 ``pq.ParquetFile`` fallback honors checksum and INT96 options."""
+    import datetime
+    from ray.data._internal.datasource_v2.formats.parquet import parquet_file_reader
+
+    monkeypatch.setattr(
+        parquet_file_reader, "_needs_nested_type_fallback", lambda *args, **kwargs: True
+    )
+
+    # 1. Corrupt page + checksum verification
+    damaged = tmp_path / "damaged.parquet"
+    pq.write_table(
+        pa.table({"x": list(range(1000, 2000))}),
+        str(damaged),
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    data = bytearray(damaged.read_bytes())
+    data[data.index((1500).to_bytes(8, "little"))] ^= 1
+    damaged.write_bytes(bytes(data))
+
+    ds_damaged = ParquetDatasourceV2(
+        [str(damaged)], arrow_parquet_args={"page_checksum_verification": True}
+    )
+    manifest_damaged = _manifest_of([str(damaged)])
+    reader_damaged = ds_damaged.create_scanner(
+        ds_damaged.infer_schema(manifest_damaged)
+    ).create_reader()
+    with pytest.raises(OSError, match="checksum"):
+        list(reader_damaged.read(manifest_damaged))
+
+    # 2. INT96 timestamp coercion
+    int96 = tmp_path / "int96.parquet"
+    expected_dt = datetime.datetime(9999, 12, 31)
+    pq.write_table(
+        pa.table({"valid_to": pa.array([expected_dt], pa.timestamp("us"))}),
+        str(int96),
+        use_deprecated_int96_timestamps=True,
+    )
+    ds_int96 = ParquetDatasourceV2(
+        [str(int96)], arrow_parquet_args={"coerce_int96_timestamp_unit": "us"}
+    )
+    manifest_int96 = _manifest_of([str(int96)])
+    reader_int96 = ds_int96.create_scanner(
+        ds_int96.infer_schema(manifest_int96)
+    ).create_reader()
+    out = pa.concat_tables(reader_int96.read(manifest_int96))
+    assert out.column("valid_to").to_pylist() == [expected_dt]
+
+
 if __name__ == "__main__":
     import sys
 

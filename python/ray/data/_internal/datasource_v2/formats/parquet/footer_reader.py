@@ -63,6 +63,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_statistics im
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
     _row_group_uncompressed_size,
+    make_parquet_format,
     read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.formats.parquet.row_group_match_counts import (
@@ -410,6 +411,7 @@ class FooterReader:
         partition_pruner: PartitionPredicatePruner | None = None,
         logical_schema: pa.Schema | None = None,
         format_kwargs: dict | None = None,
+        fragment_scan_options: pds.ParquetFragmentScanOptions | None = None,
         read_schema: pa.Schema | None = None,
         synthesized_columns: Collection[str] = (),
         sizing_config: RowGroupSizingConfig | None = None,
@@ -493,12 +495,15 @@ class FooterReader:
             if projected_cols is not None
             else None
         )
-        # Reused across files; make_fragment is what lets us apply
-        # split_by_row_group.
-        self.file_format = pds.ParquetFileFormat()
         # The read's ``ParquetFileFormat`` kwargs; the estimator doesn't model
         # some of their options.
         self.format_kwargs = dict(format_kwargs or {})
+        self.fragment_scan_options = fragment_scan_options
+        # Reused across files; make_fragment is what lets us apply
+        # split_by_row_group.
+        self.file_format = make_parquet_format(
+            self.format_kwargs, self.fragment_scan_options
+        )
         # The dataset schema, and the names in it of the columns the read tasks
         # synthesize. They append its columns a file lacks.
         self.read_schema = read_schema
