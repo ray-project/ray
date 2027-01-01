@@ -138,7 +138,9 @@ def test_arrow_batch_to_tensors_error_names_the_column(
     batch = pa.table({"state": [1, 2], "wrist": wrist})
     threadpool = ThreadPoolExecutor(num_threads) if num_threads else None
 
-    with pytest.raises(ValueError, match="column wrist to a Torch Tensor of dtype None"):
+    with pytest.raises(
+        ValueError, match="column wrist to a Torch Tensor of dtype None"
+    ):
         arrow_batch_to_tensors(
             batch, dtypes, combine_chunks=combine_chunks, threadpool=threadpool
         )
