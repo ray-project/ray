@@ -65,6 +65,7 @@ proto_library(
     name = "events_task_lifecycle_event_proto",
     srcs = ["events_task_lifecycle_event.proto"],
     deps = [
+        ":task_resource_usage_proto",
         "//src/ray/protobuf:common_proto",
         "@com_google_protobuf//:timestamp_proto",
     ],
@@ -210,6 +211,16 @@ proto_library(
 cc_proto_library(
     name = "runtime_environment_cc_proto",
     deps = [":runtime_environment_proto"],
+)
+
+proto_library(
+    name = "task_resource_usage_proto",
+    srcs = ["task_resource_usage.proto"],
+)
+
+cc_proto_library(
+    name = "task_resource_usage_cc_proto",
+    deps = [":task_resource_usage_proto"],
 )
 
 proto_library(
