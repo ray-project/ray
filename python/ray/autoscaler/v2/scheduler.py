@@ -2047,7 +2047,9 @@ class ResourceDemandScheduler(IResourceScheduler):
         unlimited = copy.copy(ctx)
         unlimited._max_num_nodes = None
         unlimited._node_type_configs = {
-            node_type: replace(config, max_worker_nodes=config.max_worker_nodes * 10**9)
+            node_type: replace(
+                config, max_worker_nodes=config.max_worker_nodes * 10**9
+            )
             for node_type, config in configs.items()
         }
         unlimited.update(ctx.peek_nodes())
