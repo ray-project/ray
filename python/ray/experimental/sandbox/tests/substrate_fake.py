@@ -328,6 +328,14 @@ class FakeClient:
         shutil.rmtree(gone, ignore_errors=True)
 
     async def fork(self, env_id, count, *, atespace, ids, worker_selector=None):
+        if count < 1 or count > 64:
+            raise RpcError(
+                f"count must be between 1 and 64, got {count}", "INVALID_ARGUMENT"
+            )
+        if len(ids) != count:
+            raise RpcError(
+                f"ids length {len(ids)} must match count {count}", "INVALID_ARGUMENT"
+            )
         meta = self._meta(atespace, env_id)
         if os.environ.get("SUBSTRATE_FAKE_NO_GOLDEN") and not meta.get("snapshot"):
             self._log("fork_no_snapshot", id=env_id)
