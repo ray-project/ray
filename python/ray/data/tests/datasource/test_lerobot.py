@@ -1576,8 +1576,13 @@ def test_read_lerobot_delta_image(ray_start_regular_shared, lerobot_dataset_imag
         assert list(pad) == [False, i + 1 >= ep_to]
 
 
+@pytest.mark.parametrize("steps_back, rows_per_batch", [(1, 4), (3, 1)])
 def test_read_lerobot_decodes_image_windows_per_batch(
-    ray_start_regular_shared, lerobot_dataset_image, monkeypatch
+    ray_start_regular_shared,
+    lerobot_dataset_image,
+    monkeypatch,
+    steps_back,
+    rows_per_batch,
 ):
     """A windowed image camera is decoded batch by batch, so a read that stops
     early leaves the rest of the data file encoded. Windows still reach the rows
@@ -1595,10 +1600,10 @@ def test_read_lerobot_decodes_image_windows_per_batch(
 
     monkeypatch.setattr(Image, "open", recording_open)
     source = LeRobotDatasource(
-        lerobot_dataset_image, delta_timestamps={"observation.image": [-0.1, 0.0]}
+        lerobot_dataset_image,
+        delta_timestamps={"observation.image": [-0.1 * steps_back, 0.0]},
     )
-    # A few of the 15 rows per batch.
-    budget = source.distilled_metas[0].row_size_bytes * 4
+    budget = source.distilled_metas[0].row_size_bytes * rows_per_batch
     monkeypatch.setattr(source, "_max_block_bytes", lambda data_context=None: budget)
 
     [task] = source.get_read_tasks(1, per_task_row_limit=2)
@@ -1610,7 +1615,7 @@ def test_read_lerobot_decodes_image_windows_per_batch(
     assert len(opened) == 15
     # Fixture: every pixel of frame i is i, and episodes are 5 frames long.
     windows = [np.unique(row["observation.image"][k]) for row in rows for k in (0, 1)]
-    expected = [j for i in range(15) for j in (max(i - 1, i // 5 * 5), i)]
+    expected = [j for i in range(15) for j in (max(i - steps_back, i // 5 * 5), i)]
     np.testing.assert_array_equal(np.concatenate(windows), expected)
 
 
