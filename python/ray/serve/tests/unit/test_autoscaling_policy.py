@@ -4,7 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ray.serve._private.autoscaling_state import DeploymentAutoscalingState
+from ray.serve._private.autoscaling_state import (
+    ApplicationAutoscalingState,
+    DeploymentAutoscalingState,
+)
 from ray.serve._private.common import (
     DeploymentID,
     ReplicaID,
@@ -1420,6 +1423,18 @@ class TestGangSchedulingAutoscalingPolicy:
         state.register(info, curr_target_num_replicas=1)
         assert not isinstance(state._policy, GangSchedulingAutoscalingPolicy)
 
+    def test_desired_replicas_aligned_during_delay(self):
+        state = self._create_state(
+            gang_size=4, min_replicas=0, max_replicas=8, running=4
+        )
+        with patch.object(
+            state,
+            "get_total_num_requests",
+            return_value=9 * state._config.get_target_ongoing_requests(),
+        ), patch.object(state.autoscaling_decision_gauge, "set") as gauge:
+            assert state.get_decision_num_replicas(4) == 4
+            assert gauge.call_args.args[0] == 12
+
     def test_integration_scale_up_respects_max(self):
         """Gang alignment rounds up, but apply_bounds clips to max."""
         state = self._create_state(
@@ -1582,6 +1597,48 @@ class TestAppLevelPolicyStateIsolation:
         assert final_state[d2][SERVE_AUTOSCALING_DECISION_TIMESTAMP_KEY] == fake_now
         # user state remains intact
         assert final_state[d2]["counter"] == 5
+
+
+@pytest.mark.parametrize("current,desired", [(10, 15), (3, 1)])
+@pytest.mark.parametrize("app_policy", [False, True])
+def test_desired_replicas_during_scaling_delay(current, desired, app_policy):
+    """Sustained demand beyond a bound stays visible across delay resets."""
+    deployment_id = DeploymentID("D", "default")
+    app = ApplicationAutoscalingState("default")
+    if app_policy:
+        app._policy = _apply_app_level_autoscaling_config(
+            lambda contexts: ({deployment_id: desired}, {})
+        )
+    info = MagicMock()
+    info.deployment_config.autoscaling_config = AutoscalingConfig(
+        min_replicas=3,
+        max_replicas=10,
+        target_ongoing_requests=2,
+        upscale_delay_s=2,
+        downscale_delay_s=2,
+    )
+    info.deployment_config.gang_scheduling_config = None
+    info.target_capacity = None
+    info.target_capacity_direction = None
+    app.register_deployment(deployment_id, info, current)
+    state = app._deployment_autoscaling_states[deployment_id]
+    state.update_running_replica_ids(
+        [ReplicaID(str(i), deployment_id) for i in range(current)]
+    )
+
+    with patch.object(
+        state, "get_total_num_requests", return_value=2 * desired
+    ), patch.object(state.autoscaling_decision_gauge, "set") as gauge, patch(
+        "time.time"
+    ) as clock:
+        for tick, expected in enumerate([current, current, desired, current]):
+            clock.return_value = 1000 + tick
+            decision = app.get_decision_num_replicas(
+                {deployment_id: current}, _skip_bound_check=True
+            )[deployment_id]
+            assert decision == expected
+            assert state.apply_bounds(decision) == current
+            assert gauge.call_args.args[0] == desired
 
 
 def test_last_decision_total_num_requests_reuses_decision_value():

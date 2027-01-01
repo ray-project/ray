@@ -331,10 +331,7 @@ class DeploymentAutoscalingState:
 
         self.autoscaling_decision_gauge = metrics.Gauge(
             "serve_autoscaling_desired_replicas",
-            description=(
-                "The raw autoscaling decision (number of replicas) from the autoscaling "
-                "policy before applying min/max bounds."
-            ),
+            description="Desired replica count before scaling delays and min/max bounds.",
             tag_keys=("deployment", "application"),
         )
 
@@ -694,7 +691,9 @@ class DeploymentAutoscalingState:
         policy_execution_time_ms = (time.time() - start_time) * 1000
 
         self.record_autoscaling_metrics(
-            decision_num_replicas,
+            autoscaling_context._desired_num_replicas
+            if autoscaling_context._desired_num_replicas is not None
+            else decision_num_replicas,
             autoscaling_context.total_num_requests,
             policy_execution_time_ms,
             "deployment",
@@ -1218,9 +1217,12 @@ class ApplicationAutoscalingState:
                 deployment_autoscaling_state = self._deployment_autoscaling_states[
                     deployment_id
                 ]
+                ctx = autoscaling_contexts[deployment_id]
                 deployment_autoscaling_state.record_autoscaling_metrics(
-                    num_replicas,  # type: ignore[arg-type]
-                    autoscaling_contexts[deployment_id].total_num_requests,
+                    ctx._desired_num_replicas
+                    if ctx._desired_num_replicas is not None
+                    else math.ceil(num_replicas),
+                    ctx.total_num_requests,
                     policy_execution_time_ms,
                     "application",
                 )

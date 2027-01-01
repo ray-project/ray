@@ -166,10 +166,12 @@ def _apply_default_params(
     if ctx.current_num_replicas == 0 and desired_num_replicas > 0:
         return desired_num_replicas, policy_state
 
-    # Apply delay logic
+    # Record demand before a pending delay substitutes the current target.
+    ctx._desired_num_replicas = max(0, desired_num_replicas)
+
     # Only send the internal state here to avoid overwriting the custom policy state.
     final_num_replicas, updated_state = _apply_delay_logic(
-        max(0, desired_num_replicas), ctx.target_num_replicas, ctx.config, policy_state
+        ctx._desired_num_replicas, ctx.target_num_replicas, ctx.config, policy_state
     )
 
     return final_num_replicas, updated_state
