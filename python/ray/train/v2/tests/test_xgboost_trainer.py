@@ -1,3 +1,9 @@
+import os
+import random
+import time
+from unittest import mock
+
+import numpy as np
 import pandas as pd
 import pytest
 import xgboost
@@ -5,10 +11,15 @@ from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
 
 import ray
-from ray.train import ScalingConfig
+from ray.data import ExecutionOptions
+from ray.train import DataConfig, ScalingConfig
 from ray.train.constants import TRAIN_DATASET_KEY
 from ray.train.v2._internal.constants import is_v2_enabled
-from ray.train.xgboost import RayTrainReportCallback, XGBoostTrainer
+from ray.train.xgboost import (
+    RayTrainReportCallback,
+    XGBoostTrainer,
+    ext_mem_quantile_dmatrix,
+)
 
 assert is_v2_enabled()
 
@@ -125,6 +136,82 @@ def test_fit(ray_start_4_cpus):
     )
     with pytest.raises(DeprecationWarning):
         XGBoostTrainer.get_model(result.checkpoint)
+
+
+def test_ext_mem_quantile_dmatrix(ray_start_4_cpus, tmp_path):
+    ds = ray.data.from_pandas(train_df)
+    ds.context.execution_options.preserve_order = True
+    dtrain = ext_mem_quantile_dmatrix(
+        ds.iterator(), label="target", cache_prefix=str(tmp_path / "cache")
+    )
+
+    assert isinstance(dtrain, xgboost.ExtMemQuantileDMatrix)
+    # XGBoost keeps the training data in cache files under the prefix.
+    assert any(name.startswith("cache") for name in os.listdir(tmp_path))
+    np.testing.assert_array_equal(dtrain.get_label(), train_df["target"])
+
+    # A one-batch shard sketches like the in-memory matrix, so the models match.
+    train_X, train_y = train_df.drop("target", axis=1), train_df["target"]
+    in_memory = xgboost.QuantileDMatrix(train_X, label=train_y)
+    test_X = xgboost.DMatrix(test_df.drop("target", axis=1))
+    hist_params = {**params, "tree_method": "hist"}
+    np.testing.assert_allclose(
+        xgboost.train(hist_params, dtrain, num_boost_round=10).predict(test_X),
+        xgboost.train(hist_params, in_memory, num_boost_round=10).predict(test_X),
+    )
+
+
+def test_ext_mem_quantile_dmatrix_requires_preserve_order(ray_start_4_cpus):
+    ds = ray.data.from_pandas(train_df)
+    ds.context.execution_options.preserve_order = False
+    with pytest.raises(ValueError, match="preserve_order=True"):
+        ext_mem_quantile_dmatrix(ds.iterator(), label="target")
+
+
+def test_ext_mem_quantile_dmatrix_reads_same_batches_every_pass(ray_start_4_cpus):
+    def jitter(batch):
+        # Random task durations reorder the blocks unless the order is preserved.
+        time.sleep(random.random() * 0.05)
+        return batch
+
+    # Blocks of different sizes, so a different block order changes the batches.
+    sizes = range(10, 50)
+    starts = np.cumsum([0, *sizes])
+    ds = ray.data.from_pandas(
+        [
+            pd.DataFrame(
+                {"x": np.arange(start, start + n), "y": np.arange(start, start + n)}
+            )
+            for start, n in zip(starts, sizes)
+        ]
+    ).map_batches(jitter, batch_size=None)
+
+    def read_like_xgboost(it, **kwargs):
+        # XGBoost reads the iterator three times to build the matrix on CPU.
+        passes = []
+        for _ in range(3):
+            it.reset()
+            labels = []
+            while it.next(lambda data, label: labels.append(label.tolist())):
+                pass
+            passes.append(labels)
+        return passes
+
+    def train_fn():
+        with mock.patch.object(xgboost, "ExtMemQuantileDMatrix", read_like_xgboost):
+            passes = ext_mem_quantile_dmatrix(
+                ray.train.get_dataset_shard("train"), label="y"
+            )
+        assert passes[0] and passes[0] == passes[1] == passes[2]
+
+    XGBoostTrainer(
+        train_fn,
+        datasets={"train": ds},
+        dataset_config=DataConfig(
+            execution_options=ExecutionOptions(preserve_order=True)
+        ),
+        scaling_config=scale_config,
+    ).fit()
 
 
 # TODO: Unit test RayTrainReportCallback

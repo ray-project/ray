@@ -1017,7 +1017,7 @@ py_test(
 
 py_test(
     name = "test_xgboost_trainer",
-    size = "small",
+    size = "medium",
     srcs = ["tests/test_xgboost_trainer.py"],
     env = _TRAIN_V2_TEST_ENV,
     tags = [

@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "Convert an XGBoost script to distributed training with Ray Train using XGBoostTrainer, with checkpointing and a CPU or GPU ScalingConfig."
+    description: "Convert an XGBoost script to distributed training with Ray Train using XGBoostTrainer, with checkpointing, a CPU or GPU ScalingConfig, and external memory for shards that do not fit in memory."
 ---
 
 (train-xgboost)=
@@ -203,6 +203,54 @@ trainer.fit()
 
 
 For details, see {ref}`data-ingest-torch`.
+
+(train-xgboost-external-memory)=
+
+### Train on shards that don't fit in memory
+
+Converting a shard to pandas loads all of it into the worker's memory. For a shard that doesn't fit, build an [`xgboost.ExtMemQuantileDMatrix`](https://xgboost.readthedocs.io/en/stable/python/python_api.html#xgboost.ExtMemQuantileDMatrix) with {func}`ray.train.xgboost.ext_mem_quantile_dmatrix`. XGBoost reads the shard one batch at a time and keeps a compressed copy of it in cache files on the worker's local disk. Training then reads the cache instead of the shard. This needs XGBoost 3.0 or later and works with the `hist` tree method on CPU.
+
+XGBoost reads the shard several times while it builds the matrix, and it needs the same batches every time. Ray Data sends a different set of blocks to each worker on every read unless the dataset preserves its order. Pass a `DataConfig` with `preserve_order=True` to the trainer. `ext_mem_quantile_dmatrix` raises a `ValueError` if the dataset doesn't preserve its order.
+
+```{testcode}
+import xgboost
+
+import ray.train
+from ray.data import ExecutionOptions
+from ray.train.xgboost import XGBoostTrainer, ext_mem_quantile_dmatrix
+
+train_dataset = ray.data.read_csv("s3://anonymous@ray-example-data/iris/train")
+eval_dataset = ray.data.read_csv("s3://anonymous@ray-example-data/iris/val")
+
+
+def train_func():
+    dtrain = ext_mem_quantile_dmatrix(
+        ray.train.get_dataset_shard("train"), label="target"
+    )
+    # Pass the training matrix as `ref` so both matrices use the same histogram bins.
+    deval = ext_mem_quantile_dmatrix(
+        ray.train.get_dataset_shard("eval"), label="target", ref=dtrain
+    )
+    xgboost.train(
+        {"tree_method": "hist", "objective": "reg:squarederror"},
+        dtrain,
+        evals=[(deval, "eval")],
+        num_boost_round=10,
+    )
+
+
+trainer = XGBoostTrainer(
+    train_func,
+    scaling_config=ray.train.ScalingConfig(num_workers=2),
+    datasets={"train": train_dataset, "eval": eval_dataset},
+    dataset_config=ray.train.DataConfig(
+        execution_options=ExecutionOptions(preserve_order=True)
+    ),
+)
+result = trainer.fit()
+```
+
+By default, XGBoost reads one Ray Data block per batch. XGBoost recommends large batches, so set `batch_size` to read more rows at a time. XGBoost writes its cache files to the worker's working directory, which Ray Train places on local disk. To use a faster disk, set `cache_prefix` to a path on it. XGBoost doesn't support caching to a network file system. For more on batch sizes and disks, see the [XGBoost external memory guide](https://xgboost.readthedocs.io/en/stable/tutorials/external_memory.html).
 
 ## Configure scale and GPUs
 

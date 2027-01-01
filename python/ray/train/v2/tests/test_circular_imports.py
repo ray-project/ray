@@ -141,8 +141,15 @@ def test_xgboost_import():
     def import_xgboost_trainer():
         from ray.train.v2.xgboost.xgboost_trainer import XGBoostTrainer  # noqa: F401
 
+    @ray.remote
+    def import_xgboost_train_loop_utils():
+        from ray.train.v2.xgboost.train_loop_utils import (  # noqa: F401
+            ext_mem_quantile_dmatrix,
+        )
+
     run_import_task(import_xgboost_config)
     run_import_task(import_xgboost_trainer)
+    run_import_task(import_xgboost_train_loop_utils)
 
 
 if __name__ == "__main__":

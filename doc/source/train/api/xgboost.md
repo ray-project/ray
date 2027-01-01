@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "API reference for ray.train.xgboost: XGBoostTrainer and its report callback."
+    description: "API reference for ray.train.xgboost: XGBoostTrainer, its report callback, and a helper that builds an external memory DMatrix from a dataset shard."
 ---
 
 (train-api-xgboost)=
@@ -21,4 +21,5 @@ The `ray.train.xgboost` module runs distributed XGBoost training.
 
     ~train.xgboost.XGBoostTrainer
     ~train.xgboost.RayTrainReportCallback
+    ~train.xgboost.ext_mem_quantile_dmatrix
 ```
