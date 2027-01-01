@@ -179,9 +179,9 @@ class OfflineSingleAgentEnvRunner(SingleAgentEnvRunner):
             num_timesteps: The minimum number of timesteps to sample during this
                 call. Only one of `num_timesteps` or `num_episodes` may be
                 provided.
-            num_episodes: The minimum number of episodes to sample during this
-                call. Only one of `num_timesteps` or `num_episodes` may be
-                provided.
+            num_episodes: The number of episodes to sample during this call, an
+                equal share from each env. Only one of `num_timesteps` or
+                `num_episodes` may be provided.
             explore: Whether to compute actions with the RLModule's
                 `forward_exploration()` method, instead of `forward_inference()`.
                 If None, uses the `explore` setting from the config.
