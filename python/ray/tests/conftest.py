@@ -272,6 +272,35 @@ def redis_alive(port, enable_tls):
     return False
 
 
+def _port_is_free(port: int) -> bool:
+    """Whether a test Redis server could bind ``port`` on all local addresses."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name == "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("", port))
+    except OSError:
+        return False
+    if os.name != "nt":
+        return True
+    # The Redis server binds the IPv6 wildcard as well as the IPv4 one. On
+    # Windows a plain wildcard bind succeeds even when another process listens
+    # on a specific address such as [::1]:port (the Bazel server does), but the
+    # Redis server's bind then fails. An exclusive bind fails in that case.
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        # No IPv6 support, so Redis will not bind it either.
+        return True
+    with s:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("::", port))
+        except OSError:
+            return False
+    return True
+
+
 def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
     ports = []
     for _ in range(num):
@@ -279,20 +308,21 @@ def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
         with socket.socket() as s:
             s.bind(("", 0))
             random_port = s.getsockname()[1]
-        if random_port >= start and random_port <= end and random_port not in ports:
+        if (
+            random_port >= start
+            and random_port <= end
+            and random_port not in ports
+            and _port_is_free(random_port)
+        ):
             ports.append(random_port)
             continue
 
         for port in range(start, end + 1):
             if port in ports:
                 continue
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(("", port))
+            if _port_is_free(port):
                 ports.append(port)
                 break
-            except OSError:
-                pass
 
     if len(ports) != num:
         raise RuntimeError(f"Can't find {num} available port from {start} to {end}.")

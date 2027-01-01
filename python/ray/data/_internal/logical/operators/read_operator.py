@@ -7,6 +7,7 @@ from ray.data._internal.compute import ComputeStrategy
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
+    derive_implied_predicate,
 )
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
@@ -145,7 +146,7 @@ class Read(
             return BlockMetadataWithSchema.from_metadata(empty_meta, schema=None)
 
         # HACK: Try to get a single read task to get the metadata.
-        read_tasks = self.datasource.get_read_tasks(1)
+        read_tasks = self.datasource.guarded_get_read_tasks(1)
         if len(read_tasks) == 0:
             # If there are no read tasks, the dataset is probably empty.
             empty_meta = BlockMetadata(
@@ -270,6 +271,8 @@ class ReadFiles(
     scanner: "Scanner"
     schema: "pa.Schema"
     parallelism: int
+    # Complete input count from schema planning, or None when unavailable.
+    planned_num_rows: Optional[int] = field(default=None, kw_only=True)
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
     compute: Optional[ComputeStrategy] = None
     # Optional post-read block transform. Used by ``read_parquet``'s
@@ -306,7 +309,7 @@ class ReadFiles(
             object.__setattr__(self, "ray_remote_args", {})
         object.__setattr__(self, "_name", f"ReadFiles{self.datasource_name}")
 
-    def infer_schema(self) -> "pa.Schema":
+    def infer_schema(self) -> Optional["pa.Schema"]:
         # Scanner schema reflects any applied projection pushdown
         # (``scanner.prune_columns`` / empty projection from
         # ``select_columns([])``); the stored ``self.schema`` is the
@@ -318,7 +321,7 @@ class ReadFiles(
         # post-transform column types. Mirrors V1 ``ParquetDatasource``'s
         # dummy-table trick. Falls back to the scanner schema if the
         # probe fails — the UDF may require a non-empty input.
-        if self.block_udf is not None:
+        if self.block_udf is not None and schema is not None:
             try:
                 transformed = self.block_udf(_create_empty_table(schema)).schema
                 schema = transformed.with_metadata(schema.metadata)
@@ -327,15 +330,20 @@ class ReadFiles(
         return schema
 
     def infer_metadata(self) -> BlockMetadata:
-        """Return empty metadata; downstream callers fall back to materialization.
+        """Return the row count if the scanner knows it; nothing else.
 
         Prior ``ReadFiles`` versions reached into a driver-side file cache to
         compute size hints. With listing owned by an upstream
         ``ListFiles`` op, metadata-for-sizing is computed from the
         materialized manifest at execution time — the logical op doesn't
-        try to pre-estimate.
+        try to pre-estimate. The row count comes from
+        ``Scanner.exact_row_count``; a ``block_udf`` could change it, so it is
+        dropped then.
         """
-        return BlockMetadata(None, None, None, None)
+        num_rows = None if self.block_udf else self.scanner.exact_row_count()
+        return BlockMetadata(
+            num_rows=num_rows, size_bytes=None, input_files=None, exec_stats=None
+        )
 
     def supports_projection_pushdown(self) -> bool:
         from ray.data._internal.datasource_v2.interfaces.pushdown import (
@@ -387,6 +395,10 @@ class ReadFiles(
         return isinstance(
             self.scanner, (SupportsFilterPushdown, SupportsPartitionPruning)
         )
+
+    def supports_arithmetic_pushdown(self) -> bool:
+        # Readers type it with the read schema; partition pruning uses Ray's evaluator.
+        return True
 
     def get_current_predicate(self) -> Optional[Expr]:
         # Scanner predicate plus partition pruning: all this read enforces.
@@ -441,31 +453,50 @@ class ReadFiles(
             return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
 
         # Cuts the top-level ``AND`` chain into three buckets by referenced
-        # columns: partition-only, data-only, and mixed (bindable by neither).
+        # columns: partition-only, data-only, and mixed. Only an ``AND`` chain
+        # is splittable: each conjunct must hold on its own, so where each one
+        # is applied doesn't change the result.
         split = _split_predicate_by_columns(predicate_expr, partition_cols)
 
-        if split.data_predicate is None and split.partition_predicate is None:
-            # Entire predicate is residual (e.g. a single mixed-column
-            # ``OR``); nothing safe to push. Returning ``self`` tells
-            # ``PredicatePushdown`` to keep the ``Filter`` above us.
-            return self
+        def on_partition_columns(conjunct: Expr) -> bool:
+            columns = set(get_column_references(conjunct))
+            return bool(columns) and columns <= partition_cols
+
+        # A mixed ``OR`` whose every branch names a partition column also prunes
+        # partitions: ``((p == "a") & (x > 1)) | (p == "b")`` keeps ``p=a``
+        # and ``p=b`` only.
+        implied = (
+            None
+            if split.residual_predicate is None
+            else derive_implied_predicate(
+                split.residual_predicate, on_partition_columns
+            )
+        )
+        partition_predicate = combine_predicates(split.partition_predicate, implied)
 
         new_scanner = self.scanner
-        # Only an ``AND`` chain is splittable: each conjunct must hold on its
-        # own, so where each one is applied doesn't change the result.
-        residual_unpushed = split.residual_predicate
-        if split.partition_predicate is not None:
-            new_scanner = new_scanner.prune_partitions(split.partition_predicate)
-        if split.data_predicate is not None:
+        residual_unpushed = None
+        if partition_predicate is not None:
+            new_scanner = new_scanner.prune_partitions(partition_predicate)
+        # Mixed conjuncts (e.g. an ``OR`` over partition and data columns) are
+        # pushed only to a scanner whose reader adds partition values first.
+        filter_predicate = split.data_predicate
+        if pushes_filters and self.scanner.reader_filters_partition_columns:
+            filter_predicate = combine_predicates(
+                filter_predicate, split.residual_predicate
+            )
+        else:
+            residual_unpushed = split.residual_predicate
+        if filter_predicate is not None:
             if pushes_filters:
                 # ``push_filters`` may decline part of what it was offered; that
                 # leftover is another conjunct of the same chain, so it goes back
                 # into the residual.
-                new_scanner, declined = new_scanner.push_filters(split.data_predicate)
+                new_scanner, declined = new_scanner.push_filters(filter_predicate)
             else:
-                # No filter pushdown: the data-column conjuncts stay in a ``Filter``
-                # above the read, and only the partition ones move.
-                declined = split.data_predicate
+                # No filter pushdown: these conjuncts stay in a ``Filter`` above
+                # the read, and only the partition ones move.
+                declined = filter_predicate
             residual_unpushed = combine_predicates(residual_unpushed, declined)
 
         if new_scanner is self.scanner:
@@ -478,10 +509,8 @@ class ReadFiles(
         if residual_unpushed is None:
             return new_op
 
-        # Residual conjuncts can't be pushed through either ``push_filters``
-        # (pyarrow only binds data columns) or ``prune_partitions`` (path
-        # parser only binds partition columns), so re-emit them as a
-        # ``Filter`` above the new ``ReadFiles``. Without this, we'd keep
+        # Conjuncts the scanner declined still have to run, so re-emit them
+        # as a ``Filter`` above the new ``ReadFiles``. Without this, we'd keep
         # the splittable parts and silently drop the residual — letting
         # rows through that the original predicate would have rejected.
         return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
@@ -544,7 +573,7 @@ class ListFiles(LogicalOperator, SourceOperator):
     def output_data(self) -> Optional[list]:
         return None
 
-    def infer_schema(self) -> "pa.Schema":
+    def infer_schema(self) -> Optional["pa.Schema"]:
         # ``FileManifest`` columns are fixed: __path, __file_size.
         import pyarrow as pa
 
@@ -553,6 +582,9 @@ class ListFiles(LogicalOperator, SourceOperator):
             PATH_COLUMN_NAME,
         )
 
+        if self.prelisted_file_infos is not None:
+            # Listing output depends on the indexer, not the prelisted input.
+            return None
         return pa.schema(
             [
                 pa.field(PATH_COLUMN_NAME, pa.string()),

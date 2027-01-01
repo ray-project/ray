@@ -1,10 +1,9 @@
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
-import tree  # pip install dm_tree
-
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core.rl_module.rl_module import RLModule
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.spaces.space_utils import unbatch as unbatch_fn
 from ray.rllib.utils.typing import EpisodeType

@@ -292,6 +292,8 @@ class InstanceManager:
             instance.node_kind = update.node_kind
             instance.instance_type = update.instance_type
             instance.node_id = update.ray_node_id
+            if update.launch_request_id:
+                instance.launch_request_id = update.launch_request_id
         elif update.new_instance_status == Instance.RAY_RUNNING:
             assert update.ray_node_id, "RAY_RUNNING update must have ray_node_id"
             instance.node_id = update.ray_node_id
@@ -351,7 +353,9 @@ class InstanceManager:
             The updated instance.
         """
         logger.info(InstanceUtil.get_log_str_for_update(instance, update))
-        assert InstanceUtil.set_status(instance, update.new_instance_status), (
+        assert InstanceUtil.set_status(
+            instance, update.new_instance_status, details=update.details
+        ), (
             "Invalid status transition from "
             f"{Instance.InstanceStatus.Name(instance.status)} to "
             f"{Instance.InstanceStatus.Name(update.new_instance_status)}"

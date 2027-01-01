@@ -18,6 +18,11 @@ def test_file_chunk_defaults():
         "fully_matched": True,
         "unit_sizes": (),
         "unit_rows": (),
+        "peak_decoded_memory_bytes": None,
+        "matched_rows": None,
+        "unit_fully_matched": (),
+        "uncompressed_size_bytes": None,
+        "unit_uncompressed_sizes": (),
     }
 
 
@@ -38,6 +43,9 @@ def test_file_chunk_round_trips_through_a_manifest():
         fully_matched=False,
         unit_sizes=(40, 50),
         unit_rows=(10, 20),
+        peak_decoded_memory_bytes=120,
+        uncompressed_size_bytes=60,
+        unit_uncompressed_sizes=(25, 35),
     )
     manifest = FileManifest.construct_manifest(
         paths=["a"], sizes=[90], chunk_metadatas=[run.to_metadata()]

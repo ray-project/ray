@@ -384,7 +384,7 @@ class RequestRouterConfig(BaseModel):
             )
         )
 
-    def __init__(self, **kwargs: dict[str, Any]):
+    def __init__(self, **kwargs: Any):
         """Initialize RequestRouterConfig with the given parameters.
 
         Needed to serialize the request router class since validators are not called

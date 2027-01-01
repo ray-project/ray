@@ -6,6 +6,10 @@ This module tests:
 - Unsupported expression handling
 """
 
+from datetime import date, datetime
+from decimal import Decimal
+
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
@@ -28,7 +32,9 @@ from pyiceberg.expressions import (
     literal,
 )
 
-from ray.data._internal.datasource.iceberg_datasource import _IcebergExpressionVisitor
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    _IcebergExpressionVisitor,
+)
 from ray.data.datatype import DataType
 from ray.data.expressions import (
     BinaryExpr,
@@ -166,6 +172,54 @@ class TestToPyArrow:
             assert result_converted.equals(result_expected)
         except (TypeError, pa.lib.ArrowInvalid, pa.lib.ArrowNotImplementedError):
             pass
+
+    @pytest.mark.parametrize(
+        "ray_expr,expected",
+        [
+            pytest.param(
+                col("d") >= datetime(1995, 9, 1),
+                lambda: pc.greater_equal(pc.field("d"), pc.scalar(date(1995, 9, 1))),
+                id="midnight_becomes_date",
+            ),
+            pytest.param(
+                col("d") >= datetime(1995, 9, 1, 12),
+                lambda: pc.greater_equal(
+                    pc.field("d"), pc.scalar(datetime(1995, 9, 1, 12))
+                ),
+                id="noon_unchanged",
+            ),
+            pytest.param(
+                col("price") >= 1,
+                lambda: pc.greater_equal(pc.field("price"), pc.scalar(Decimal(1))),
+                id="int_becomes_decimal",
+            ),
+            pytest.param(
+                col("price") == np.int64(100),
+                lambda: pc.equal(pc.field("price"), pc.scalar(Decimal(100))),
+                id="numpy_int_becomes_decimal",
+            ),
+            pytest.param(
+                col("f32").is_in([0.1]),
+                lambda: pc.is_in(pc.field("f32"), pa.array([0.1], pa.float32())),
+                id="float64_is_in_becomes_float32",
+            ),
+        ],
+    )
+    def test_literal_takes_a_type_the_column_accepts(self, ray_expr, expected):
+        """A pushed literal is converted when PyArrow mishandles its own type.
+
+        Parquet statistics skip row groups only for a date literal, an int64
+        can't be bound to a decimal column, and float64 ``is_in`` values can
+        skip a float32 row group that has a match.
+        """
+        schema = pa.schema(
+            [
+                ("d", pa.date32()),
+                ("price", pa.decimal128(10, 2)),
+                ("f32", pa.float32()),
+            ]
+        )
+        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
 
     # ── Boolean Expressions ──
 

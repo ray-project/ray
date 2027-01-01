@@ -1,3 +1,4 @@
+import functools
 import logging
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -8,9 +9,15 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
+from ray.data._internal.util import MiB, NumBytes
 from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
+from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
+
+# Assumed decoded size when an estimate is missing. Two such files fill a
+# bucket at the default 128 MiB target block size.
+_DEFAULT_UNKNOWN_FILE_SIZE_BYTES: NumBytes = 64 * MiB
 
 
 class RoundRobinPartitioner(FilePartitioner):
@@ -30,9 +37,13 @@ class RoundRobinPartitioner(FilePartitioner):
               the bucket, and move to the next bucket.
         3. Yield any remaining paths in the buckets as blocks.
 
-    This algorithm ensures that each block contains [min_bucket_size, max_bucket_size]
-    worth of files.  It's a deterministic algorithm, but it doesn't maintain the order
-    of the input paths.
+    An individual file can exceed the maximum, and a final bucket can be
+    smaller than the minimum. A read that preserves order uses one bucket.
+    Multiple buckets can reorder the input files.
+
+    When a decoded size estimate is missing, use the datasource's
+    ``default_unknown_file_size_bytes`` (64 MiB by default). An explicit
+    ``DataContext.unknown_file_size_estimate_bytes`` takes precedence.
     """
 
     def __init__(
@@ -40,12 +51,30 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimator: InMemorySizeEstimator,
         *,
         hints: PartitionHints,
+        default_unknown_file_size_bytes: float = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
-        self._partitioner = WeightedRoundRobinPartitioner(
-            min_bucket_size=hints.min_bucket_size,
-            max_bucket_size=hints.max_bucket_size,
-            num_buckets=hints.num_buckets,
+        fallback = hints.unknown_file_size_estimate_bytes
+        if fallback is None:
+            fallback = default_unknown_file_size_bytes
+        if not (fallback > 0):
+            raise ValueError(
+                "The size estimate for files without a size must be positive, "
+                f"got {fallback!r}"
+            )
+        self._unknown_file_size_estimate_bytes = fallback
+        self._hints = hints
+
+    @functools.cached_property
+    def _partitioner(self) -> WeightedRoundRobinPartitioner:
+        # Built on first use, in the listing task, so it sees the dataset's
+        # execution options rather than those current when the read was created.
+        preserve_order = DataContext.get_current().execution_options.preserve_order
+        # One bucket fills in listing order; several deal files round-robin.
+        return WeightedRoundRobinPartitioner(
+            min_bucket_size=self._hints.min_bucket_size,
+            max_bucket_size=self._hints.max_bucket_size,
+            num_buckets=1 if preserve_order else self._hints.num_buckets,
         )
 
     def add_input(self, input_manifest: FileManifest):
@@ -66,11 +95,16 @@ class RoundRobinPartitioner(FilePartitioner):
             input_manifest.paths,
             input_manifest.file_sizes,
             input_manifest.file_chunk_metadatas,
-            in_memory_size_estimates,
+            # Plain Python numbers. A missing estimate is None or NaN (x != x)
+            # and weighs the fallback; the file keeps its listed size.
+            in_memory_size_estimates.tolist(),
         ):
             self._partitioner.add_item(
                 (file_path, file_size, file_chunk_metadata),
-                in_memory_size_estimate,
+                self._unknown_file_size_estimate_bytes
+                if in_memory_size_estimate is None
+                or in_memory_size_estimate != in_memory_size_estimate
+                else in_memory_size_estimate,
             )
 
     def has_partition(self) -> bool:

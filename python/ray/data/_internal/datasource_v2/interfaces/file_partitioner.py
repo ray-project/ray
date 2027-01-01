@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Optional
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
@@ -9,7 +10,7 @@ class PartitionHints:
     """Sizing hints ``read_api`` derives for ``DataSourceV2.get_file_partitioner``.
 
     They are hints: a partitioner that sizes read units from its own metadata
-    (Parquet's ``OnlineBinPacker``) ignores them.
+    may ignore them, as Parquet's ``OnlineBinPacker`` does.
 
     Attributes:
         min_bucket_size: Lower bound on estimated bytes per read unit, from
@@ -18,11 +19,14 @@ class PartitionHints:
             ``DataContext.target_max_block_size`` (``sys.maxsize`` when unset).
         num_buckets: Target read-unit count: ``override_num_blocks`` when the
             user set it, else ``DataContext.read_op_min_num_blocks``.
+        unknown_file_size_estimate_bytes: User override for the decoded size
+            of a file without an estimate. ``None`` uses the datasource default.
     """
 
     min_bucket_size: int
     max_bucket_size: int
     num_buckets: int
+    unknown_file_size_estimate_bytes: Optional[float] = None
 
 
 class FilePartitioner(ABC):

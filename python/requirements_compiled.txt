@@ -31,7 +31,7 @@ adal==1.2.7
     # via msrestazure
 adlfs==2026.4.0
     # via -r python/requirements/cloud-requirements.txt
-aim==3.23.0 ; python_version < "3.12"
+aim==3.23.0
     # via -r python/requirements/ml/tune-test-requirements.txt
 aim-ui==3.23.0
     # via aim
@@ -53,10 +53,10 @@ aiohappyeyeballs==2.6.1
     # via aiohttp
 aiohttp==3.14.4
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aiobotocore
     #   aiohttp-cors
     #   azure-core
@@ -76,7 +76,7 @@ aiorwlock==1.5.1
     # via -r python/requirements.txt
 aiosignal==1.4.0
     # via aiohttp
-ale-py==0.10.1 ; python_version < "3.14"
+ale-py==0.10.1
     # via -r python/requirements/ml/rllib-test-requirements.txt
 alembic==1.18.4
     # via
@@ -95,8 +95,9 @@ annotated-types==0.7.0
     # via pydantic
 antlr4-python3-runtime==4.13.2
     # via moto
-anyio==4.13.0
+anyio==4.16.0
     # via
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   gradio
     #   httpx
@@ -119,7 +120,7 @@ argon2-cffi-bindings==25.1.0
     # via argon2-cffi
 argparse==1.4.0
     # via mosaicml
-array-record==0.5.1 ; python_version < "3.12" and sys_platform != "darwin" and platform_system != "Windows"
+array-record==0.5.1
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   tensorflow-datasets
@@ -166,7 +167,7 @@ aws-xray-sdk==2.15.0
     # via moto
 ax-platform==1.2.1
     # via -r python/requirements/ml/tune-requirements.txt
-azure-cli-core==2.77.0
+azure-cli-core==2.93.0
     # via -r python/requirements/test-requirements.txt
 azure-cli-telemetry==1.1.0
     # via azure-cli-core
@@ -176,8 +177,9 @@ azure-common==1.1.28
     #   azure-mgmt-network
     #   azure-mgmt-resource
     #   smart-open
-azure-core==1.35.1
+azure-core==1.39.0
     # via
+    #   -r python/requirements/security-requirements.txt
     #   adlfs
     #   azure-cli-core
     #   azure-identity
@@ -237,6 +239,8 @@ black==22.10.0
     # via -r python/requirements/lint-requirements.txt
 bleach==6.3.0
     # via nbconvert
+blinker==1.9.0
+    # via flask
 bokeh==3.1.0
     # via
     #   -r python/requirements/ml/data-requirements.txt
@@ -300,7 +304,7 @@ certifi==2026.10.19
     #   requests
     #   sentry-sdk
     #   snowflake-connector-python
-cffi==1.17.1 ; python_version < "3.14"
+cffi==2.1.1
     # via
     #   -r python/requirements/test-requirements.txt
     #   argon2-cffi-bindings
@@ -321,8 +325,8 @@ clang-format==12.0.1
     # via -r python/requirements/lint-requirements.txt
 click==8.5.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
+    #   -r python/requirements.txt
     #   aim
     #   black
     #   celery
@@ -359,7 +363,6 @@ cloudpickle==3.1.1
     #   gymnasium
     #   hyperopt
     #   mlflow-skinny
-    #   pymars
     #   statsforecast
     #   tensordict
     #   tensorflow-probability
@@ -389,25 +392,26 @@ comm==0.2.3
     #   ipywidgets
 configobj==5.0.9
     # via everett
-configspace==1.2.2 ; python_version < "3.12"
+configspace==1.2.2
     # via
     #   -r python/requirements/ml/tune-requirements.txt
     #   hpbandster
 confluent-kafka==2.14.0
     # via -r python/requirements/ml/data-test-requirements.txt
-contourpy==1.3.3 ; python_version >= "3.11"
+contourpy==1.3.3
     # via
     #   -r python/requirements/test-requirements.txt
     #   bokeh
     #   matplotlib
 cramjam==2.11.0
     # via python-snappy
-crc32c==2.3 ; python_version < "3.14"
+crc32c==2.3
     # via -r python/requirements/ml/data-requirements.txt
 crcmod==1.7
     # via gsutil
-cryptography==44.0.3
+cryptography==50.0.2
     # via
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
     #   adal
     #   aim
@@ -423,10 +427,10 @@ cryptography==44.0.3
     #   pyopenssl
     #   snowflake-connector-python
     #   trustme
-cupy-cuda12x==13.6.0 ; sys_platform != "darwin" and python_version < "3.14"
+cupy-cuda12x==13.6.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
+    #   -r python/requirements.txt
 cycler==0.12.1
     # via matplotlib
 cython==0.29.37
@@ -437,7 +441,7 @@ dask==2026.3.0
     # via
     #   -r python/requirements/ml/data-requirements.txt
     #   distributed
-databricks-sdk==0.72.0 ; python_version < "3.12"
+databricks-sdk==0.72.0
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -448,7 +452,7 @@ datasets==4.8.5
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/train-requirements.txt
     #   evaluate
-datasketches==5.2.0 ; python_version < "3.14"
+datasketches==5.2.0
     # via -r python/requirements/ml/data-test-requirements.txt
 debugpy==1.8.20
     # via ipykernel
@@ -459,12 +463,11 @@ decorator==5.2.1
     #   tensorflow-probability
 decord==0.6.0
     # via -r python/requirements/ml/data-test-requirements.txt
-deepspeed===0.18.9
+deepspeed==0.18.9
     # via -r python/requirements/ml/train-requirements.txt
 defusedxml==0.7.1
     # via
     #   nbconvert
-    #   pymars
     #   semgrep
 delta-kernel-rust-sharing-wrapper==0.3.1
     # via delta-sharing
@@ -492,13 +495,12 @@ distributed==2026.3.0
     #   dask
 distro==1.9.0
     # via azure-cli-core
-dm-control==1.0.12 ; python_version < "3.12"
+dm-control==1.0.12
     # via -r python/requirements/ml/rllib-test-requirements.txt
 dm-env==1.6
     # via dm-control
 dm-tree==0.1.10
     # via
-    #   -r python/requirements.txt
     #   dm-control
     #   dm-env
     #   tensorflow-datasets
@@ -522,7 +524,7 @@ einops==0.8.2
     # via deepspeed
 et-xmlfile==2.0.0
     # via openpyxl
-etils==1.5.2 ; python_version < "3.12"
+etils==1.5.2
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   array-record
@@ -544,8 +546,8 @@ farama-notifications==0.0.4
     # via gymnasium
 fastapi==0.133.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aim
     #   gradio
     #   mlflow-skinny
@@ -558,7 +560,7 @@ fasteners==0.20
     #   zarr
 fastjsonschema==2.21.2
     # via nbformat
-fastrlock==0.8.3 ; sys_platform != "darwin" and python_version < "3.14"
+fastrlock==0.8.3
     # via
     #   -r python/requirements/test-requirements.txt
     #   cupy-cuda12x
@@ -566,8 +568,8 @@ feather-format==0.4.1
     # via -r python/requirements/test-requirements.txt
 filelock==3.29.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aim
     #   datasets
     #   huggingface-hub
@@ -576,7 +578,7 @@ filelock==3.29.0
     #   snowflake-connector-python
     #   torch
     #   virtualenv
-flask==2.1.3
+flask==3.1.3
     # via
     #   -r python/requirements/test-requirements.txt
     #   flask-cors
@@ -634,9 +636,10 @@ gcs-oauth2-boto-plugin==3.3
     # via gsutil
 gitdb==4.0.11
     # via gitpython
-gitpython==3.1.47
+gitpython==3.2.1
     # via
     #   -r python/requirements/cloud-requirements.txt
+    #   -r python/requirements/security-requirements.txt
     #   mlflow-skinny
     #   wandb
 glfw==2.10.0
@@ -712,7 +715,7 @@ googleapis-common-protos==1.74.0
     #   tensorflow-metadata
 gpytorch==1.15.2
     # via botorch
-gradio==6.15.2 ; platform_system != "Windows"
+gradio==6.15.2
     # via
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -724,8 +727,9 @@ graphemeu==0.7.2
     # via alive-progress
 graphene==3.4.3
     # via mlflow
-graphql-core==3.2.8
+graphql-core==3.2.14
     # via
+    #   -r python/requirements/security-requirements.txt
     #   graphene
     #   graphql-relay
     #   moto
@@ -737,11 +741,10 @@ greenlet==3.4.0
     # via sqlalchemy
 groovy==0.1.2
     # via gradio
-grpcio==1.75.0 ; python_version < "3.14"
+grpcio==1.85.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
-    #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   google-api-core
     #   google-cloud-bigquery-storage
     #   grpcio-reflection
@@ -750,15 +753,15 @@ grpcio==1.75.0 ; python_version < "3.14"
     #   opentelemetry-exporter-otlp-proto-grpc
     #   tensorboard
     #   tensorflow
-grpcio-reflection==1.67.1 ; python_version < "3.12"
+grpcio-reflection==1.67.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
-grpcio-status==1.71.2 ; python_version < "3.12"
+    #   -r python/requirements.txt
+grpcio-status==1.71.2
     # via
     #   -r python/requirements/test-requirements.txt
     #   google-api-core
-grpcio-tools==1.71.2 ; python_version < "3.12"
+grpcio-tools==1.71.2
     # via
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -777,7 +780,7 @@ h11==0.16.0
     #   -r python/requirements/test-requirements.txt
     #   httpcore
     #   uvicorn
-h5py==3.12.1 ; python_version < "3.14"
+h5py==3.12.1
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   keras
@@ -794,7 +797,7 @@ holidays==0.39
     # via
     #   -r python/requirements/ml/tune-test-requirements.txt
     #   prophet
-hpbandster==0.7.4 ; python_version < "3.12"
+hpbandster==0.7.4
     # via -r python/requirements/ml/tune-requirements.txt
 httpcore==1.0.9
     # via
@@ -840,7 +843,7 @@ humanize==4.15.0
     # via -r python/requirements/cloud-requirements.txt
 hyperopt @ git+https://github.com/hyperopt/hyperopt.git@2504ee61419737e814e2dec2961b15d12775529c
     # via -r python/requirements/ml/tune-requirements.txt
-hypothesis==6.170.15 ; python_version >= "3.11"
+hypothesis==6.170.15
     # via -r python/requirements/ml/data-test-requirements.txt
 identify==2.6.19
     # via pre-commit
@@ -867,7 +870,6 @@ importlib-metadata==6.11.0
     #   -r python/requirements/test-requirements.txt
     #   dask
     #   mlflow-skinny
-    #   opentelemetry-api
     #   pytest-virtualenv
     #   tensordict
 importlib-resources==7.1.0
@@ -901,11 +903,11 @@ isoduration==20.11.0
     # via jsonschema
 itsdangerous==2.2.0
     # via flask
-jax==0.4.33 ; sys_platform != "darwin" and python_version < "3.14"
+jax==0.4.33
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
-jaxlib==0.4.33 ; sys_platform != "darwin" and python_version < "3.14"
+jaxlib==0.4.33
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
@@ -914,8 +916,8 @@ jedi==0.19.2
     # via ipython
 jinja2==3.1.6
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aim
     #   ax-platform
     #   bokeh
@@ -958,9 +960,9 @@ jsonpointer==3.1.1
     #   jsonschema
 jsonschema==4.24.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aws-sam-translator
     #   comet-ml
     #   jupyter-events
@@ -976,6 +978,10 @@ jsonschema-specifications==2025.9.1
     # via
     #   jsonschema
     #   openapi-schema-validator
+jupyter-builder==1.3.0
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   jupyterlab
 jupyter-client==8.8.0
     # via
     #   ipykernel
@@ -984,6 +990,7 @@ jupyter-client==8.8.0
 jupyter-core==5.9.1
     # via
     #   ipykernel
+    #   jupyter-builder
     #   jupyter-client
     #   jupyter-server
     #   jupyterlab
@@ -994,18 +1001,20 @@ jupyter-events==0.12.1
     # via jupyter-server
 jupyter-lsp==2.3.1
     # via jupyterlab
-jupyter-server==2.17.0
+jupyter-server==2.21.1
     # via
+    #   -r python/requirements/security-requirements.txt
     #   jupyter-lsp
     #   jupyterlab
     #   jupyterlab-server
     #   notebook-shim
 jupyter-server-terminals==0.5.4
     # via jupyter-server
-jupyterlab==4.5.6
+jupyterlab==4.6.7
     # via
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/ml/tune-test-requirements.txt
+    #   -r python/requirements/security-requirements.txt
 jupyterlab-pygments==0.3.0
     # via nbconvert
 jupyterlab-server==2.28.0
@@ -1018,13 +1027,13 @@ jupytext==1.19.3
     #   -r python/requirements/test-requirements.txt
 jwcrypto==1.5.7
     # via delta-sharing
-keras==3.14.0 ; python_version >= "3.11"
+keras==3.14.0
     # via
     #   -r python/requirements/ml/ml-requirements.txt
     #   tensorflow
 kiwisolver==1.5.0
     # via matplotlib
-knack==0.11.0
+knack==0.14.0
     # via azure-cli-core
 kombu==5.6.2
     # via celery
@@ -1056,7 +1065,7 @@ linear-operator==0.6.1
     #   gpytorch
 linkify-it-py==2.1.0
     # via markdown-it-py
-llvmlite==0.44.0 ; python_version < "3.14"
+llvmlite==0.44.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   numba
@@ -1072,13 +1081,15 @@ lxml==6.1.0
     #   dm-control
 lz4==4.4.5
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   clickhouse-connect
     #   dask
     #   mcap
-mako==1.3.11
-    # via alembic
+mako==1.4.3
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   alembic
 markdown==3.10.2
     # via
     #   ax-platform
@@ -1092,6 +1103,7 @@ markdown-it-py==2.2.0
     #   textual
 markupsafe==3.0.3
     # via
+    #   flask
     #   gradio
     #   jinja2
     #   mako
@@ -1116,16 +1128,18 @@ mdit-py-plugins==0.3.5
     #   markdown-it-py
 mdurl==0.1.2
     # via markdown-it-py
-memray==1.19.3 ; platform_system != "Windows" and sys_platform != "darwin" and platform_machine != "aarch64"
+memray==1.19.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
 microsoft-security-utilities-secret-masker==1.0.0b4
     # via azure-cli-core
-minigrid==2.3.1 ; python_version < "3.14"
+minigrid==2.3.1
     # via -r python/requirements/ml/rllib-test-requirements.txt
-mistune==3.2.0
-    # via nbconvert
+mistune==3.4.0
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   nbconvert
 ml-collections==1.1.0
     # via open-spiel
 ml-dtypes==0.5.4
@@ -1159,7 +1173,7 @@ moocore==0.2.0
     # via pymoo
 more-itertools==11.1.0
     # via configspace
-mosaicml==0.3.1 ; python_version < "3.12"
+mosaicml==0.3.1
     # via -r python/requirements/ml/train-test-requirements.txt
 moto==5.1.18
     # via -r python/requirements/test-requirements.txt
@@ -1169,21 +1183,22 @@ mpmath==1.3.0
     # via
     #   gpytorch
     #   sympy
-msal==1.34.0b1
+msal==1.39.0
     # via
     #   azure-cli-core
     #   azure-datalake-store
     #   azure-identity
     #   msal-extensions
-msal-extensions==1.2.0
+msal-extensions==1.3.1
     # via
     #   azure-cli-core
     #   azure-identity
-msgpack==1.1.2
+msgpack==1.2.4
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/ml/rllib-requirements.txt
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   deepspeed
     #   distributed
     #   msgpack-numpy
@@ -1194,7 +1209,7 @@ msrest==0.7.1
     # via msrestazure
 msrestazure==0.6.4.post1
     # via -r python/requirements/test-requirements.txt
-mujoco==3.2.4 ; python_version < "3.14"
+mujoco==3.2.4
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   dm-control
@@ -1227,8 +1242,10 @@ narwhals==2.20.0
     #   utilsforecast
 nbclient==0.10.4
     # via nbconvert
-nbconvert==7.17.1
-    # via jupyter-server
+nbconvert==7.17.2
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   jupyter-server
 nbformat==5.10.4
     # via
     #   jupyter-server
@@ -1241,7 +1258,7 @@ netifaces==0.11.0
     # via
     #   hpbandster
     #   raydp
-networkx==3.6.1 ; python_version >= "3.11"
+networkx==3.6.1
     # via
     #   -r python/requirements/test-requirements.txt
     #   cfn-lint
@@ -1257,11 +1274,11 @@ nodeenv==1.10.0
     #   pyright
 notebook-shim==0.2.4
     # via jupyterlab
-numba==0.61.2 ; python_version < "3.14"
+numba==0.61.2
     # via
     #   -r python/requirements/test-requirements.txt
     #   statsforecast
-numcodecs==0.15.1 ; python_version >= "3.11" and python_version < "3.14"
+numcodecs==0.15.1
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   zarr
@@ -1271,11 +1288,10 @@ numexpr==2.14.1
     #   -r python/requirements/ml/train-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
-    #   pymars
-numpy==2.1.3 ; python_version < "3.12"
+numpy==2.1.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   accelerate
     #   aim
     #   ale-py
@@ -1334,7 +1350,6 @@ numpy==2.1.3 ; python_version < "3.12"
     #   pettingzoo
     #   prophet
     #   pylance
-    #   pymars
     #   pymoo
     #   pyro-ppl
     #   raydp
@@ -1364,7 +1379,7 @@ numpy==2.1.3 ; python_version < "3.12"
     #   xgboost
     #   zarr
     #   zoopt
-nvidia-nccl-cu12==2.27.5 ; platform_system == "Linux" and platform_machine != "aarch64"
+nvidia-nccl-cu12==2.27.5
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   xgboost
@@ -1373,22 +1388,24 @@ oauth2client==4.1.3
     #   -r python/requirements/cloud-requirements.txt
     #   gcs-oauth2-boto-plugin
     #   google-apitools
-oauthlib==3.3.1
-    # via requests-oauthlib
+oauthlib==4.0.1
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   requests-oauthlib
 obstore==0.10.0
     # via -r python/requirements/ml/data-test-requirements.txt
-onnx==1.22.0 ; sys_platform != "darwin" or platform_machine != "arm64"
+onnx==1.22.0
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   onnx-ir
     #   onnxscript
 onnx-ir==0.2.1
     # via onnxscript
-onnxruntime==1.24.4 ; (sys_platform != "darwin" or platform_machine != "arm64") and python_version > "3.10"
+onnxruntime==1.24.4
     # via -r python/requirements/ml/rllib-test-requirements.txt
-onnxscript==0.7.1 ; sys_platform != "darwin" or platform_machine != "arm64"
+onnxscript==0.7.1
     # via -r python/requirements/ml/rllib-test-requirements.txt
-open-spiel==1.4 ; python_version < "3.14"
+open-spiel==1.4
     # via -r python/requirements/ml/rllib-test-requirements.txt
 openapi-schema-validator==0.6.3
     # via
@@ -1406,10 +1423,10 @@ openlineage-python==1.46.0
     # via -r python/requirements/cloud-requirements.txt
 openpyxl==3.0.10
     # via -r python/requirements/test-requirements.txt
-opentelemetry-api==1.39.0
+opentelemetry-api==1.45.2
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   mlflow-skinny
     #   mlflow-tracing
     #   opentelemetry-exporter-otlp-proto-grpc
@@ -1419,46 +1436,49 @@ opentelemetry-api==1.39.0
     #   opentelemetry-instrumentation-fastapi
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-otlp-proto-common==1.39.0
+opentelemetry-exporter-otlp-common==0.66b2
     # via opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-exporter-otlp-proto-grpc==1.39.0
+opentelemetry-exporter-otlp-proto-common==1.45.2
+    # via opentelemetry-exporter-otlp-proto-grpc
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
     # via -r python/requirements/test-requirements.txt
-opentelemetry-exporter-prometheus==0.60b0
+opentelemetry-exporter-prometheus==0.66b2
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
-opentelemetry-instrumentation==0.60b0
+    #   -r python/requirements.txt
+opentelemetry-instrumentation==0.66b2
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
-opentelemetry-instrumentation-asgi==0.60b0
+opentelemetry-instrumentation-asgi==0.66b2
     # via opentelemetry-instrumentation-fastapi
-opentelemetry-instrumentation-fastapi==0.60b0
+opentelemetry-instrumentation-fastapi==0.66b2
     # via -r python/requirements/test-requirements.txt
-opentelemetry-proto==1.39.0
+opentelemetry-proto==1.45.2
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   mlflow-skinny
     #   mlflow-tracing
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-sdk==1.39.0
+opentelemetry-sdk==1.45.2
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   mlflow-skinny
     #   mlflow-tracing
+    #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-prometheus
-opentelemetry-semantic-conventions==0.60b0
+opentelemetry-semantic-conventions==0.66b2
     # via
     #   -r python/requirements/test-requirements.txt
     #   opentelemetry-instrumentation
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
     #   opentelemetry-sdk
-opentelemetry-util-http==0.60b0
+opentelemetry-util-http==0.66b2
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
@@ -1468,7 +1488,9 @@ opt-einsum==3.4.0
     #   pyro-ppl
     #   tensorflow
 optree==0.19.0
-    # via keras
+    # via
+    #   -r python/requirements.txt
+    #   keras
 optuna==4.1.0
     # via -r python/requirements/ml/tune-requirements.txt
 orjson==3.11.8
@@ -1477,14 +1499,14 @@ orjson==3.11.8
     #   tensordict
 ormsgpack==1.12.2
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/ml/rllib-requirements.txt
+    #   -r python/requirements.txt
 overrides==7.7.0
     # via jupyter-server
 packaging==26.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
+    #   -r python/requirements.txt
     #   accelerate
     #   aim
     #   azure-cli-core
@@ -1544,8 +1566,8 @@ packaging==26.3
     #   wheel
 pandas==2.3.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/ml/data-requirements.txt
+    #   -r python/requirements.txt
     #   ax-platform
     #   bokeh
     #   cmdstanpy
@@ -1559,7 +1581,6 @@ pandas==2.3.3
     #   modin
     #   nevergrad
     #   prophet
-    #   pymars
     #   raydp
     #   statsforecast
     #   statsmodels
@@ -1589,7 +1610,7 @@ pexpect==4.8.0
     #   ipython
 pickleshare==0.7.5
     # via ipython
-pillow==11.3.0 ; platform_system != "Windows"
+pillow==11.3.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   aim
@@ -1619,9 +1640,7 @@ polars==1.40.0
 polars-runtime-32==1.40.0
     # via polars
 portalocker==2.10.1
-    # via
-    #   azure-cli-telemetry
-    #   msal-extensions
+    # via azure-cli-telemetry
 pre-commit==3.5.0
     # via -r python/requirements/lint-requirements.txt
 prettytable==3.17.0
@@ -1649,10 +1668,10 @@ proto-plus==1.27.2
     # via
     #   google-api-core
     #   google-cloud-bigquery-storage
-protobuf==5.27.5 ; python_version < "3.12"
+protobuf==5.27.5
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   databricks-sdk
     #   dm-control
     #   google-api-core
@@ -1688,7 +1707,6 @@ psutil==5.9.8
     #   distributed
     #   ipykernel
     #   modin
-    #   pymars
     #   raydp
     #   tensorflow-datasets
     #   torch-geometric
@@ -1706,14 +1724,14 @@ py-deviceid==0.1.1
     # via azure-cli-core
 py-partiql-parser==0.6.3
     # via moto
-py-spy==0.4.2 ; python_version < "3.12"
+py-spy==0.4.2
     # via -r python/requirements.txt
 py4j==0.10.9.7
     # via pyspark
 pyarrow==25.0.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/ml/data-test-requirements.txt
+    #   -r python/requirements.txt
     #   daft
     #   dask
     #   datasets
@@ -1726,8 +1744,9 @@ pyarrow==25.0.1
     #   triad
 pyarrow-hotfix==0.7
     # via hudi
-pyasn1==0.6.3
+pyasn1==0.6.5
     # via
+    #   -r python/requirements/security-requirements.txt
     #   oauth2client
     #   pyasn1-modules
     #   rsa
@@ -1743,10 +1762,10 @@ pycron==3.2.0
     # via taskiq
 pycurl==7.45.7
     # via -r python/requirements/cloud-requirements.txt
-pydantic==2.12.3 ; python_version < "3.14"
+pydantic==2.12.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aws-sam-translator
     #   deepspeed
     #   fastapi
@@ -1763,7 +1782,7 @@ pydot==1.4.2
     # via -r python/requirements/test-requirements.txt
 pydub==0.25.1
     # via gradio
-pygame==2.5.2 ; python_version < "3.14"
+pygame==2.5.2
     # via
     #   -r python/requirements/test-requirements.txt
     #   minigrid
@@ -1776,23 +1795,22 @@ pygments==2.18.0
     #   knack
     #   nbconvert
     #   rich
-pyiceberg==0.11.0 ; python_version < "3.14"
+pyiceberg==0.11.0
     # via -r python/requirements/ml/data-test-requirements.txt
-pyjwt==2.12.1
+pyjwt==2.15.1
     # via
+    #   -r python/requirements/security-requirements.txt
     #   adal
     #   azure-cli-core
     #   msal
     #   snowflake-connector-python
 pylance==4.0.0
     # via -r python/requirements/ml/data-test-requirements.txt
-pymars==0.10.0 ; python_version < "3.12"
-    # via -r python/requirements/ml/data-requirements.txt
-pymongo==4.3.2 ; python_version < "3.14"
+pymongo==4.3.2
     # via -r python/requirements/test-requirements.txt
 pymoo==0.6.1.6
     # via botorch
-pymunk==6.2.1 ; python_version < "3.14"
+pymunk==6.2.1
     # via -r python/requirements/ml/rllib-test-requirements.txt
 pymysql==1.1.3
     # via -r python/requirements/serve/serve-test-requirements.txt
@@ -1800,11 +1818,12 @@ pyopengl==3.1.10
     # via
     #   dm-control
     #   mujoco
-pyopenssl==25.1.0
+pyopenssl==26.5.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   azure-cli-core
     #   gcs-oauth2-boto-plugin
     #   gsutil
@@ -1839,7 +1858,7 @@ pyspark==3.4.1
     # via
     #   -r python/requirements/test-requirements.txt
     #   raydp
-pytest==7.4.4 ; python_version < "3.14"
+pytest==7.4.4
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
@@ -1875,7 +1894,7 @@ pytest-forked==1.4.0
     # via -r python/requirements/test-requirements.txt
 pytest-httpserver==1.1.3
     # via -r python/requirements/test-requirements.txt
-pytest-lazy-fixtures==1.1.2
+pytest-lazy-fixtures==1.4.1
     # via -r python/requirements/test-requirements.txt
 pytest-mock==3.14.0
     # via
@@ -1889,13 +1908,13 @@ pytest-rerunfailures==11.1.2
     # via -r python/requirements/test-requirements.txt
 pytest-shutil==1.8.1
     # via pytest-virtualenv
-pytest-sphinx @ git+https://github.com/ray-project/pytest-sphinx
+pytest-sphinx @ git+https://github.com/ray-project/pytest-sphinx@c1ab2b33c784d04fa467211a15f89edf631107a1
     # via -r python/requirements/test-requirements.txt
 pytest-sugar==0.9.5
     # via -r python/requirements/test-requirements.txt
 pytest-timeout==2.1.0
     # via -r python/requirements/test-requirements.txt
-pytest-virtualenv==1.8.1 ; python_version < "3.12"
+pytest-virtualenv==1.8.1
     # via -r python/requirements/test-requirements.txt
 python-box==6.1.0
     # via comet-ml
@@ -1931,8 +1950,9 @@ python-json-logger==4.1.0
     # via jupyter-events
 python-lsp-jsonrpc==1.0.0
     # via semgrep
-python-multipart==0.0.26
+python-multipart==0.0.32
     # via
+    #   -r python/requirements/security-requirements.txt
     #   gradio
     #   mlflow-skinny
 python-snappy==0.7.3
@@ -1953,9 +1973,9 @@ pyu2f==0.1.5
     # via google-reauth
 pyyaml==6.0.3
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   accelerate
     #   bokeh
     #   cfn-lint
@@ -1977,7 +1997,6 @@ pyyaml==6.0.3
     #   openlineage-python
     #   optuna
     #   pre-commit
-    #   pymars
     #   pytorch-lightning
     #   ray
     #   responses
@@ -1993,11 +2012,11 @@ pyzmq==27.1.0
     #   ipykernel
     #   jupyter-client
     #   jupyter-server
-ray-haproxy==2.8.25 ; sys_platform == "linux"
+ray-haproxy==2.8.25
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
-raydp==1.7.0b20250423.dev0 ; python_version < "3.14"
+    #   -r python/requirements.txt
+raydp==1.7.0b20250423.dev0
     # via -r python/requirements/ml/data-test-requirements.txt
 redis==4.5.4
     # via
@@ -2016,9 +2035,9 @@ regex==2026.5.9
     #   transformers
 requests==2.33.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   adal
     #   aim
     #   azure-cli-core
@@ -2085,9 +2104,9 @@ rfc3986-validator==0.1.1
     #   jupyter-events
 rich==13.7.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/ml/rllib-requirements.txt
+    #   -r python/requirements.txt
     #   comet-ml
     #   keras
     #   memray
@@ -2112,7 +2131,7 @@ ruamel-yaml-clib==0.2.15
     # via ruamel-yaml
 s3fs==2023.12.1
     # via -r python/requirements/ml/core-requirements.txt
-s3torchconnector==1.4.3 ; python_version < "3.14"
+s3torchconnector==1.4.3
     # via -r python/requirements/ml/train-test-requirements.txt
 s3torchconnectorclient==1.4.3
     # via s3torchconnector
@@ -2132,13 +2151,12 @@ scikit-learn==1.7.2
     #   bayesian-optimization
     #   gpytorch
     #   mlflow
-    #   pymars
     #   skops
     #   torch-geometric
-scipy==1.17.1 ; python_version >= "3.11"
+scipy==1.17.1
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   ax-platform
     #   bayesian-optimization
     #   botorch
@@ -2154,7 +2172,6 @@ scipy==1.17.1 ; python_version >= "3.11"
     #   linear-operator
     #   mlflow
     #   open-spiel
-    #   pymars
     #   pymoo
     #   scikit-learn
     #   skops
@@ -2195,7 +2212,6 @@ six==1.17.0
     # via
     #   -r python/requirements/cloud-requirements.txt
     #   astunparse
-    #   azure-core
     #   gcs-oauth2-boto-plugin
     #   google-apitools
     #   google-pasta
@@ -2219,12 +2235,12 @@ skops==0.14.0
     # via mlflow
 smart-open==6.2.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
 smmap==5.0.3
     # via gitdb
-snowflake-connector-python==4.3.0
+snowflake-connector-python==4.8.0
     # via -r python/requirements/ml/data-test-requirements.txt
 sortedcontainers==2.4.0
     # via
@@ -2233,8 +2249,10 @@ sortedcontainers==2.4.0
     #   snowflake-connector-python
 soundfile==0.13.1
     # via -r python/requirements/ml/data-test-requirements.txt
-soupsieve==2.8.3
-    # via beautifulsoup4
+soupsieve==2.10
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   beautifulsoup4
 spinners==0.0.24
     # via halo
 sqlalchemy==2.0.49
@@ -2245,17 +2263,19 @@ sqlalchemy==2.0.49
     #   mlflow
     #   optuna
     #   pyiceberg
-    #   pymars
-sqlparse==0.5.5
-    # via mlflow-skinny
+sqlparse==0.6.1
+    # via
+    #   -r python/requirements/security-requirements.txt
+    #   mlflow-skinny
 stack-data==0.6.3
     # via ipython
 stanio==0.5.1
     # via cmdstanpy
-starlette==1.0.1
+starlette==1.7.0
     # via
-    #   -r python/requirements.txt
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   fastapi
     #   gradio
     #   mlflow-skinny
@@ -2267,7 +2287,7 @@ statsmodels==0.14.6
     #   statsforecast
 strictyaml==1.7.3
     # via pyiceberg
-supersuit==3.9.3 ; python_version < "3.14"
+supersuit==3.9.3
     # via -r python/requirements/ml/rllib-test-requirements.txt
 sympy==1.14.0
     # via
@@ -2297,7 +2317,7 @@ tenacity==9.1.4
     # via
     #   -r python/requirements/ml/train-test-requirements.txt
     #   pyiceberg
-tensorboard==2.19.0 ; python_version < "3.12"
+tensorboard==2.19.0
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -2308,23 +2328,23 @@ tensorboard-data-server==0.7.2
     #   tensorboard
 tensorboardx==2.6.5
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
-tensordict==0.8.3 ; sys_platform != "darwin" and python_version < "3.14"
+    #   -r python/requirements.txt
+tensordict==0.8.3
     # via -r python/requirements/test-requirements.txt
-tensorflow==2.19.1 ; python_version < "3.12" and (sys_platform != "darwin" or platform_machine != "arm64")
+tensorflow==2.19.1
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   tf-keras
-tensorflow-datasets==4.9.3 ; python_version < "3.12" and platform_system != "Windows"
+tensorflow-datasets==4.9.3
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
 tensorflow-estimator==2.15.0
     # via -r python/requirements/ml/rllib-test-requirements.txt
-tensorflow-io-gcs-filesystem==0.31.0 ; python_version < "3.12"
+tensorflow-io-gcs-filesystem==0.31.0
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   tensorflow
@@ -2353,7 +2373,7 @@ testfixtures==7.0.0
     # via -r python/requirements/test-requirements.txt
 textual==4.0.0
     # via memray
-tf-keras==2.19.0 ; python_version < "3.12"
+tf-keras==2.19.0
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
@@ -2369,7 +2389,7 @@ timm==0.9.2
     # via -r python/requirements/ml/tune-test-requirements.txt
 tinycss2==1.4.0
     # via bleach
-tinyscaler==1.2.8 ; python_version < "3.14"
+tinyscaler==1.2.8
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   supersuit
@@ -2416,9 +2436,9 @@ torch-geometric==2.5.3
     # via -r python/requirements/ml/dl-cpu-requirements.txt
 torch-optimizer==0.1.0
     # via mosaicml
-torch-scatter==2.1.2 ; sys_platform == "linux"
+torch-scatter==2.1.2
     # via -r python/requirements/ml/dl-cpu-requirements.txt
-torch-sparse==0.6.18 ; sys_platform == "linux"
+torch-sparse==0.6.18
     # via -r python/requirements/ml/dl-cpu-requirements.txt
 torchmetrics==0.10.3
     # via
@@ -2426,7 +2446,7 @@ torchmetrics==0.10.3
     #   lightning
     #   mosaicml
     #   pytorch-lightning
-torchtext==0.18.0 ; python_version < "3.14"
+torchtext==0.18.0
     # via -r python/requirements/ml/dl-cpu-requirements.txt
 torchvision==0.25.0
     # via
@@ -2435,8 +2455,9 @@ torchvision==0.25.0
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   mosaicml
     #   timm
-tornado==6.5.5
+tornado==6.5.10
     # via
+    #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
     #   bokeh
     #   distributed
@@ -2444,7 +2465,6 @@ tornado==6.5.5
     #   jupyter-client
     #   jupyter-server
     #   jupyterlab
-    #   pymars
     #   terminado
 tqdm==4.67.1
     # via
@@ -2465,7 +2485,6 @@ tqdm==4.67.1
     #   optuna
     #   proglog
     #   prophet
-    #   pymars
     #   pyro-ppl
     #   pytorch-lightning
     #   statsforecast
@@ -2478,6 +2497,7 @@ traitlets==5.14.3
     #   ipykernel
     #   ipython
     #   ipywidgets
+    #   jupyter-builder
     #   jupyter-client
     #   jupyter-core
     #   jupyter-events
@@ -2544,6 +2564,7 @@ typing-extensions==4.16.0
     #   grpcio
     #   gymnasium
     #   huggingface-hub
+    #   jupyterlab
     #   jwcrypto
     #   lance-namespace-urllib3-client
     #   lightning
@@ -2624,31 +2645,29 @@ uv==0.8.9
     # via -r python/requirements/test-requirements.txt
 uvicorn==0.53.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   aim
     #   gradio
     #   mlflow-skinny
-uvloop==0.22.1
-    # via pymars
 vine==5.1.0
     # via
     #   amqp
     #   celery
     #   kombu
-virtualenv==21.14.12
+virtualenv==21.16.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/security-requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
     #   pre-commit
     #   pytest-virtualenv
 wandb==0.24.2
     # via -r python/requirements/ml/core-requirements.txt
 watchfiles==1.3.0
     # via
-    #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
+    #   -r python/requirements.txt
 wcmatch==8.5.2
     # via semgrep
 wcwidth==0.6.0
@@ -2672,7 +2691,7 @@ websockets==15.0.1
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
     #   aim
-werkzeug==2.3.8
+werkzeug==3.1.9
     # via
     #   -r python/requirements/test-requirements.txt
     #   flask
@@ -2725,7 +2744,7 @@ yq==3.2.2
     # via
     #   -r python/requirements/lint-requirements.txt
     #   -r python/requirements/test-requirements.txt
-zarr==2.18.7 ; python_version >= "3.11" and python_version < "3.14"
+zarr==2.18.7
     # via -r python/requirements/ml/data-test-requirements.txt
 zict==3.0.0
     # via distributed
@@ -2741,7 +2760,7 @@ zstandard==0.25.0
     #   mcap
     #   pyiceberg
 
-# The following packages are considered to be unsafe in a requirements file:
-# pip
+# The following packages were excluded from the output:
 # ray
+# pip
 # setuptools

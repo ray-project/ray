@@ -174,6 +174,12 @@ message PushTaskReply {
   // A list of streaming generator return IDs and whether
   // they are stored in a plasma store.
   repeated StreamingGeneratorReturnIdInfo streaming_generator_return_ids = 10;
+
+  // Serialized exception of a failed streaming generator attempt with
+  // attempt_number > 0. The owner acts on it only for a lineage replay, to fail
+  // the stream returns that replay never produced. Kept out of `return_objects`
+  // so the generator's return object stays the `None` completion value.
+  ReturnObject streaming_generator_completion_error = 11;
 }
 
 message ActorCallArgWaitCompleteRequest {
@@ -263,6 +269,9 @@ message ObjectLocationUpdate {
   // by the same worker. If the outer ObjectID is still in scope, then the
   // owner can add the dynamically created ObjectID to its ref count.
   optional bytes generator_id = 4;
+  // When it's set, the node that now holds the primary copy of a moved object
+  // (a consume_once argument pulled by the consumer's node).
+  optional bytes primary_moved_to_node_id = 5;
 }
 
 message GetObjectLocationsOwnerRequest {
@@ -359,6 +368,16 @@ message PlasmaObjectReadyRequest {
 }
 
 message PlasmaObjectReadyReply {}
+
+message OnObjectFreedRequest {
+  // The worker the raylet means to reach. A worker that reuses the address of a dead
+  // one drops the request.
+  bytes intended_worker_id = 1;
+  // An object this worker's actor created, freed from the node.
+  bytes object_id = 2;
+}
+
+message OnObjectFreedReply {}
 
 message SpillObjectsRequest {
   repeated ObjectReference object_refs_to_spill = 1;
@@ -558,6 +577,13 @@ service CoreWorkerService {
   // Notification from raylet that an object ID is available in local plasma.
   // Failure: Should not fail, always from local raylet.
   rpc PlasmaObjectReady(PlasmaObjectReadyRequest) returns (PlasmaObjectReadyReply);
+
+  // Notification from the raylet that an object this worker's actor created was freed.
+  // Runs the actor's __on_object_freed__ hook. Replies once the hook is scheduled, not
+  // once it has run.
+  // Failure: Always from the local raylet, so it fails only when the worker is gone, and
+  // then the hook can't run anyway. Not retried.
+  rpc OnObjectFreed(OnObjectFreedRequest) returns (OnObjectFreedReply);
 
   // Request for a worker to exit from its raylet.
   // Failure: Should not fail, always from local raylet.

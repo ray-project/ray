@@ -10,6 +10,7 @@ from benchmark import (
     RuntimeEnvSetupTracker,
     collect_dataset_stats,
     benchmark_py_modules,
+    benchmark_job_config,
 )
 from torchvision.models import ResNet50_Weights, resnet50
 
@@ -103,7 +104,7 @@ def main(args):
             ds = ray.data.read_images(url, size=(256, 256))
         elif data_format == "parquet":
             if smoke_test:
-                url += "/8cc8856e16c343829ef320fef4b353b1_000000.parquet"
+                url += "/part-00000.parquet"
             ds = ray.data.read_parquet(url)
 
         # Secondary timer that excludes the read_* metadata fetch.
@@ -174,5 +175,8 @@ def main(args):
 
 if __name__ == "__main__":
     args = parse_args()
-    ray.init(runtime_env={"py_modules": benchmark_py_modules()})
+    ray.init(
+        runtime_env={"py_modules": benchmark_py_modules()},
+        job_config=benchmark_job_config(),
+    )
     main(args)

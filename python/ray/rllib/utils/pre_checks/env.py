@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING, Any, Set
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI
 from ray.rllib.utils.error import ERR_MSG_OLD_GYM_API, UnsupportedSpaceException
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space

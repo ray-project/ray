@@ -4,7 +4,6 @@ from collections import defaultdict
 from typing import Any
 
 import numpy as np
-import tree  # dm_tree
 
 from ray import cloudpickle
 from ray.rllib.connectors.connector import (
@@ -15,6 +14,7 @@ from ray.rllib.connectors.connector import (
 from ray.rllib.connectors.registry import register_connector
 from ray.rllib.core.columns import Columns
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space
 from ray.rllib.utils.typing import ActionConnectorDataType, AgentConnectorDataType

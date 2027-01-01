@@ -45,7 +45,7 @@ _DEFAULT_STEP_TEMPLATE: Dict[str, Any] = {
     "plugins": [
         {
             DOCKER_PLUGIN_KEY: {
-                "image": "python:3.10",
+                "image": "python:3.11",
                 "shell": ["/bin/bash", "-elic"],
                 "propagate-environment": True,
                 # Lets the test job run `buildkite-agent` -- the reporters use

@@ -3,7 +3,6 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 import ray
 from ray.rllib.algorithms.ppo.ppo_catalog import PPOCatalog
@@ -13,6 +12,7 @@ from ray.rllib.algorithms.ppo.torch.default_ppo_torch_rl_module import (
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.models.preprocessors import get_preprocessor
+from ray.rllib.utils import tree
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.torch_utils import convert_to_torch_tensor

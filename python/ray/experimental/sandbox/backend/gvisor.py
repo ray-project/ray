@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import selectors
 import shlex
 import shutil
 import subprocess
@@ -71,6 +72,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -503,6 +505,71 @@ _EXEC_KILL_GRACE_SECONDS = 5.0
 # The most times a timed-out command's processes are listed and killed.
 _EXEC_KILL_ROUNDS = 5
 
+# The most of /etc/passwd or /etc/group that resolving an exec's user reads.
+_ACCOUNT_FILE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _communicate(
+    proc: subprocess.Popen,
+    timeout: Optional[float] = None,
+    max_bytes: Optional[int] = None,
+    stop_over_max: bool = False,
+) -> Tuple[bytes, Optional[bytes]]:
+    """``proc.communicate()`` that keeps at most ``max_bytes`` + 1 of each output.
+
+    The byte over ``max_bytes`` tells the caller that an output went over.
+    The rest is read and dropped, so the process never blocks on a full
+    pipe.
+
+    Args:
+        proc: A process started with ``stdout=PIPE`` and no stdin pipe.
+        timeout: Seconds to wait for the outputs to end and the process to
+            exit, or None to wait as long as they take.
+        max_bytes: Keep at most this many bytes, plus one, of each output.
+            None keeps all of it.
+        stop_over_max: Return as soon as stdout goes over ``max_bytes``,
+            without waiting for the process, which the caller must stop.
+
+    Returns:
+        What was kept of stdout and of stderr; None for stderr if the
+        process writes it to stdout.
+
+    Raises:
+        subprocess.TimeoutExpired: The outputs didn't end, or the process
+            didn't exit, within ``timeout`` seconds. A later call goes on
+            reading the outputs that are still open.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if proc.stdout is None:
+        raise ValueError("_communicate requires stdout=PIPE")
+    limit = None if max_bytes is None else max_bytes + 1
+    outputs = {p: bytearray() for p in (proc.stdout, proc.stderr) if p is not None}
+
+    def kept() -> Tuple[bytes, Optional[bytes]]:
+        stderr = outputs.get(proc.stderr)
+        return bytes(outputs[proc.stdout]), None if stderr is None else bytes(stderr)
+
+    with selectors.DefaultSelector() as selector:
+        for pipe in outputs:
+            if not pipe.closed:
+                selector.register(pipe, selectors.EVENT_READ)
+        while selector.get_map():
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in selector.select(left):
+                data = os.read(key.fd, 65536)
+                if not data:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                output = outputs[key.fileobj]
+                output += data if limit is None else data[: limit - len(output)]
+                if stop_over_max and len(outputs[proc.stdout]) == limit:
+                    return kept()
+    proc.wait(None if deadline is None else max(deadline - time.monotonic(), 0))
+    return kept()
+
 
 def _exec_processes(procfs_dump: str, root_pid: int) -> List[int]:
     """Live PIDs of an exec'd command and of every process it started.
@@ -566,6 +633,8 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
 
 class GVisorSandboxBackend(BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
+
+    checkpoint_format = "gvisor"
 
     def __init__(self, image_manager: Optional[BaseImageManager] = None):
         super().__init__(image_manager=image_manager)
@@ -771,7 +840,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
         try:
             # The instance id pins the image in the cache while this sandbox
-            # lives (its EROFS image is the sandbox's root filesystem).
+            # lives (its EROFS image is the sandbox's root filesystem). Pinned
+            # only once the owner file names the image, so whenever this
+            # process dies, a reclaim can release the pin.
             image_dir = self._image_manager.pull_image(
                 config.image,
                 timeout_seconds=config.timeout_seconds,
@@ -783,6 +854,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 config.workdir or self._image_manager.get_workdir(config.image) or "/"
             )
         except Exception as err:
+            if isinstance(err, SandboxCreationError):
+                # It says what failed, as a pull's error (say, an unknown
+                # image) does, so the caller gets it as raised.
+                raise
             raise SandboxCreationError(
                 f"Failed to initialize local sandbox directory '{root_dir}': {err}"
             ) from err
@@ -1323,7 +1398,8 @@ class GVisorSandboxBackend(BaseSandboxBackend):
     def _read_account_file(self, sandbox_id: str, path: str) -> str:
         """``/etc/passwd`` or ``/etc/group`` as the running sandbox sees it."""
         try:
-            return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
+            content = self.read_file(sandbox_id, path, _ACCOUNT_FILE_MAX_BYTES)
+            return content.decode("utf-8", errors="replace")
         except SandboxError as err:
             raise SandboxExecError(
                 f"cannot read {path} inside the sandbox to resolve a user name "
@@ -1385,8 +1461,11 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a process inside the running gVisor sandbox instance via runsc exec."""
+        if max_output_bytes is not None and max_output_bytes < 0:
+            raise ValueError("max_output_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
@@ -1424,14 +1503,14 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 env=runsc_env(),
             )
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                stdout, stderr = _communicate(proc, timeout, max_output_bytes)
             except subprocess.TimeoutExpired as err:
                 # Killing `runsc exec` alone leaves the command running in the
                 # sandbox, with its output pipes open until it exits.
                 self._kill_exec(config, sandbox_id, pid_file)
                 proc.kill()
                 try:
-                    proc.communicate(timeout=_EXEC_KILL_GRACE_SECONDS)
+                    _communicate(proc, _EXEC_KILL_GRACE_SECONDS, max_bytes=0)
                 except subprocess.TimeoutExpired:
                     # A process that escaped the kill still holds the pipes.
                     proc.stdout.close()
@@ -1582,8 +1661,12 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         _, stderr = proc.communicate(input=content)
         return proc.returncode, stderr
 
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read binary content from a file inside the local gVisor sandbox directory."""
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
@@ -1599,7 +1682,17 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             stderr=subprocess.PIPE,
             env=runsc_env(),
         )
-        stdout, stderr = proc.communicate()
+        stdout, stderr = _communicate(proc, max_bytes=max_bytes, stop_over_max=True)
+        if max_bytes is not None and len(stdout) > max_bytes:
+            # With its output pipe closed, `cat` dies at its next write.
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.kill()
+            proc.wait()
+            raise SandboxFileTooLargeError(
+                f"File '{path}' inside sandbox '{sandbox_id}' is larger than "
+                f"{max_bytes} bytes"
+            )
         if proc.returncode != 0:
             err = stderr.decode("utf-8", errors="replace")
             raise SandboxError(
@@ -1730,6 +1823,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         exclude_committed_zero_pages: bool = True,
         direct: bool = False,
         timeout_seconds: float = 30.0,
+        remote: bool = False,
         **kwargs,
     ) -> Dict[str, Any]:
         """Save the sandbox state to a checkpoint bundle directory.
@@ -1765,6 +1859,21 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 f"{', '.join(repr(c) for c in _CHECKPOINT_COMPRESSIONS)}."
             )
 
+        if remote and not checkpoint_path:
+            # The default location is node-local, so a restore scheduled on
+            # another node wouldn't find it.
+            raise SandboxError(
+                "remote=True needs a checkpoint_path on storage that every node "
+                "mounts at the same path; the default location "
+                f"'{os.path.join(_RAY_SANDBOX_DIR, 'checkpoints')}' is node-local."
+            )
+        if remote and not os.path.isabs(checkpoint_path):
+            # A relative or blank path resolves against this worker's cwd,
+            # which another node doesn't share.
+            raise SandboxError(
+                "remote=True needs an absolute checkpoint_path on storage that "
+                f"every node mounts at the same path, got {checkpoint_path!r}."
+            )
         if not checkpoint_path:
             chk_uuid = uuid.uuid4().hex[:8]
             checkpoint_path = os.path.join(
@@ -1879,6 +1988,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                         config=config,
                         cwd=meta["cwd"],
                         leave_running=leave_running,
+                        remote=remote,
                         node_id=node_id,
                         compression=compression,
                         # set_egress_allowlist may have changed it since.
@@ -1924,6 +2034,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         ckpt_path_obj = CheckpointPath(
             checkpoint_path,
             node_id=node_id,
+            remote=remote,
             cpu=config.cpu,
             memory=config.memory,
         )
@@ -1934,6 +2045,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             "duration_seconds": duration,
             "leave_running": leave_running,
             "image": config.image,
+            "remote": remote,
             "node_id": node_id,
         }
 
@@ -2026,6 +2138,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         background: Optional[bool] = None,
         direct: bool = False,
         timeout_seconds: float = 30.0,
+        remote: Optional[bool] = None,
         **kwargs,
     ) -> str:
         """Restore a new sandbox instance from a checkpoint bundle.
@@ -2052,21 +2165,24 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             **kwargs,
         )
 
-        # A checkpoint is node-local: its memory image and filesystem copy
-        # are only on the node that took it.
-        checkpoint_node_id = manifest.get("node_id")
-        current_node_id = get_current_node_id()
-        if (
-            checkpoint_node_id
-            and current_node_id
-            and checkpoint_node_id != current_node_id
-        ):
-            raise SandboxError(
-                f"Checkpoint at '{checkpoint_path}' was taken on node "
-                f"'{checkpoint_node_id}', but restore is running on node "
-                f"'{current_node_id}'. Checkpoints are node-local: restore on the "
-                "node that took it (sandbox.restore() schedules there)."
-            )
+        is_remote = (
+            remote if remote is not None else bool(manifest.get("remote", False))
+        )
+        if not is_remote:
+            checkpoint_node_id = manifest.get("node_id")
+            current_node_id = get_current_node_id()
+            if (
+                checkpoint_node_id
+                and current_node_id
+                and checkpoint_node_id != current_node_id
+            ):
+                raise SandboxError(
+                    f"Checkpoint at '{checkpoint_path}' was created as a node-local "
+                    f"checkpoint on node '{checkpoint_node_id}', but restore is running "
+                    f"on a different node '{current_node_id}'. To restore checkpoints "
+                    f"across different VM nodes, create or restore the checkpoint with "
+                    f"remote=True on a shared mount path."
+                )
 
         if config.rootless:
             raise SandboxError(
