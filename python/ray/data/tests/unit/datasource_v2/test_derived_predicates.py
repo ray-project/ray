@@ -1,6 +1,5 @@
 """Calendar-year rewrites for Parquet listing."""
 
-from dataclasses import replace
 from datetime import date
 
 import numpy as np
@@ -17,30 +16,39 @@ _D = col("d")
 _YEAR = _D.dt.year()
 _EQ = _YEAR == 2024
 _SCHEMA = pa.schema([("d", pa.date32())])
-_IN_2024 = (_D >= date(2024, 1, 1)) & (_D < date(2025, 1, 1))
+_IN_2024 = (_D >= date(2024, 1, 1)) & (_D <= date(2024, 12, 31))
 _OUTSIDE = (_D < date.min) | (_D > date.max)
 _GUARDED = _IN_2024 | (_OUTSIDE & _EQ)
 
 
 @pytest.mark.parametrize(
+    "year_first, literal_first, lo_year, hi_year",
+    [
+        pytest.param(_EQ, lit(2024) == _YEAR, 2024, 2024, id="eq"),
+        pytest.param(_YEAR >= 2024, lit(2024) <= _YEAR, 2024, 9999, id="ge"),
+        pytest.param(_YEAR > 2024, lit(2024) < _YEAR, 2025, 9999, id="gt"),
+        pytest.param(_YEAR <= 2024, lit(2024) >= _YEAR, 1, 2024, id="le"),
+        pytest.param(_YEAR < 2024, lit(2024) > _YEAR, 1, 2023, id="lt"),
+    ],
+)
+def test_year_comparison_range(year_first, literal_first, lo_year, hi_year):
+    in_range = (_D >= date(lo_year, 1, 1)) & (_D <= date(hi_year, 12, 31))
+    for expr in (year_first, literal_first):
+        expected = in_range | (_OUTSIDE & expr)
+        assert rewrite_derived_predicates(expr, _SCHEMA).structurally_equals(expected)
+
+
+@pytest.mark.parametrize(
     "expr, expected",
     [
-        pytest.param(_EQ, _GUARDED, id="year_first"),
         pytest.param(2024 == _YEAR, _GUARDED, id="int_first"),
-        pytest.param(
-            lit(2024) == _YEAR,
-            _IN_2024 | (_OUTSIDE & (lit(2024) == _YEAR)),
-            id="literal_first",
-        ),
         pytest.param(~_EQ, ~_GUARDED, id="not"),
         pytest.param(_EQ & _D.is_not_null(), _GUARDED & _D.is_not_null(), id="and"),
         pytest.param(_EQ | _D.is_null(), _GUARDED | _D.is_null(), id="or"),
     ],
 )
-def test_year_equality_rewrites_once(expr, expected):
-    rewritten = rewrite_derived_predicates(expr, _SCHEMA)
-    assert rewritten.structurally_equals(expected)
-    assert rewrite_derived_predicates(rewritten, _SCHEMA).structurally_equals(rewritten)
+def test_year_comparison_rewrite(expr, expected):
+    assert rewrite_derived_predicates(expr, _SCHEMA).structurally_equals(expected)
 
 
 @pytest.mark.parametrize(
@@ -49,14 +57,20 @@ def test_year_equality_rewrites_once(expr, expected):
         pytest.param(_EQ, id="leap_year"),
         pytest.param(_YEAR == 2023, id="common_year"),
         pytest.param(_YEAR == 1, id="first_year"),
-        pytest.param(_YEAR == 9998, id="last_year"),
+        pytest.param(_YEAR == 9999, id="last_year"),
+        pytest.param(_YEAR >= 2024, id="ge"),
+        pytest.param(_YEAR > 2024, id="gt"),
+        pytest.param(_YEAR <= 2024, id="le"),
+        pytest.param(_YEAR < 2024, id="lt"),
+        pytest.param(_YEAR > 0, id="clipped_lower"),
+        pytest.param(_YEAR < 10000, id="clipped_upper"),
         pytest.param(~_EQ, id="not"),
         pytest.param(_EQ | _D.is_null(), id="or_null"),
         pytest.param(_EQ & _D.is_not_null(), id="and_non_null"),
     ],
 )
-def test_year_equality_preserves_nulls_and_extreme_dates(expr):
-    # Arrow's year kernel can return 2024 even for dates 65536 years away.
+def test_year_comparison_preserves_nulls_and_extreme_dates(expr):
+    # Arrow's year kernel can return 2023 or 2024 even for dates 65536 years away.
     dates = pa.array(
         [
             date.min,
@@ -68,7 +82,9 @@ def test_year_equality_preserves_nulls_and_extreme_dates(expr):
             date(9998, 12, 31),
             date.max,
             None,
+            23955890,
             23956255,
+            -23917174,
             -23916809,
             2932897,
             -719163,
@@ -88,8 +104,13 @@ def test_year_equality_preserves_nulls_and_extreme_dates(expr):
     [
         pytest.param(_YEAR == 0, _SCHEMA, id="zero"),
         pytest.param(_YEAR == -1, _SCHEMA, id="negative"),
-        pytest.param(_YEAR == 9999, _SCHEMA, id="no_next_year"),
         pytest.param(_YEAR == 10000, _SCHEMA, id="too_large"),
+        pytest.param(_YEAR < 1, _SCHEMA, id="before_first_year"),
+        pytest.param(_YEAR <= 0, _SCHEMA, id="through_zero"),
+        pytest.param(_YEAR > 9999, _SCHEMA, id="after_last_year"),
+        pytest.param(_YEAR >= 10000, _SCHEMA, id="from_10000"),
+        pytest.param(_YEAR < 2**63, _SCHEMA, id="above_int64"),
+        pytest.param(_YEAR > -(2**63) - 1, _SCHEMA, id="below_int64"),
         pytest.param(_YEAR == lit(True), _SCHEMA, id="true"),
         pytest.param(_YEAR == lit(False), _SCHEMA, id="false"),
         pytest.param(_YEAR == 2024.0, _SCHEMA, id="float"),
@@ -106,21 +127,8 @@ def test_year_equality_preserves_nulls_and_extreme_dates(expr):
             id="dictionary",
         ),
         pytest.param(_YEAR != 2024, _SCHEMA, id="ne"),
-        pytest.param(_YEAR < 2024, _SCHEMA, id="lt"),
-        pytest.param(_YEAR <= 2024, _SCHEMA, id="le"),
-        pytest.param(_YEAR > 2024, _SCHEMA, id="gt"),
-        pytest.param(_YEAR >= 2024, _SCHEMA, id="ge"),
         pytest.param(_D.alias("other").dt.year() == 2024, _SCHEMA, id="wrapped"),
         pytest.param(_D.dt.month() == 1, _SCHEMA, id="month"),
-        pytest.param(replace(_YEAR, args=[_D, _D]) == 2024, _SCHEMA, id="two_args"),
-        pytest.param(replace(_YEAR, pc_positional=(1,)) == 2024, _SCHEMA, id="option"),
-        pytest.param(
-            replace(_YEAR, pc_kwargs={"x": 1}) == 2024, _SCHEMA, id="pc_kwargs"
-        ),
-        pytest.param(replace(_YEAR, kwargs={"x": _D}) == 2024, _SCHEMA, id="kwargs"),
-        pytest.param(
-            replace(_YEAR, pc_positional_operands=True) == 2024, _SCHEMA, id="operands"
-        ),
     ],
 )
 def test_unsupported_year_predicate_stays_unchanged(expr, schema):

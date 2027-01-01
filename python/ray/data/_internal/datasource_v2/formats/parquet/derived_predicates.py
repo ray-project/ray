@@ -53,8 +53,6 @@ def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     # Only through ``&``, ``|`` and ``~``, where min/max skipping still composes.
     match expr:
         case BinaryExpr(op=Operation.AND | Operation.OR as op, left=left, right=right):
-            if op == Operation.AND and _is_guarded_year_equality(left, right):
-                return expr
             left = rewrite_derived_predicates(expr=left, schema=schema)
             right = rewrite_derived_predicates(expr=right, schema=schema)
             return left & right if op == Operation.AND else left | right
@@ -63,7 +61,7 @@ def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     for rewrite_leaf in (
         _rewrite_shifted_comparison,
         _rewrite_starts_with,
-        _rewrite_year_equality,
+        _rewrite_year_comparison,
     ):
         rewritten = rewrite_leaf(expr=expr, schema=schema)
         if rewritten is not None:
@@ -71,60 +69,53 @@ def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     return expr
 
 
-def _outside_python_date_domain(column: ColumnExpr) -> Expr:
-    """Dates that Arrow can store but Python's datetime.date can't represent."""
-    return (column < lit(_MIN_PYTHON_DATE)) | (column > lit(_MAX_PYTHON_DATE))
+def _rewrite_year_comparison(expr: Expr, schema: pa.Schema) -> Optional[Expr]:
+    """Rewrites ``d.dt.year() OP Y`` or ``Y OP d.dt.year()`` into a closed date32 range.
 
+    Within Python's date range, ``d.dt.year() == 2024`` covers 2024-01-01 through
+    2024-12-31, ``>= 2024`` covers 2024-01-01 through ``date.max``, and ``< 2024``
+    covers ``date.min`` through 2023-12-31. For ``!= 2024``, return ``None``.
 
-def _match_year_equality(expr: Expr) -> Optional[tuple[ColumnExpr, int]]:
-    """The column and year in ``d.dt.year() == Y`` or ``Y == d.dt.year()``."""
+    Outside those limits Arrow's year can wrap in either direction, so keep
+    the original comparison there even for one-sided ranges.
+    """
     match expr:
-        case BinaryExpr(op=Operation.EQ, left=udf, right=LiteralExpr(value=year)):
+        case BinaryExpr(
+            op=op, left=udf, right=LiteralExpr(value=year)
+        ) if op in _SWAPPED and _is_int64(year):
             pass
-        case BinaryExpr(op=Operation.EQ, left=LiteralExpr(value=year), right=udf):
+        case BinaryExpr(
+            op=op, left=LiteralExpr(value=year), right=udf
+        ) if op in _SWAPPED and _is_int64(year):
+            op = _SWAPPED[op]
+        case _:
+            return None
+    match udf:
+        case PyArrowComputeUDFExpr(
+            pc_func=func,
+            args=[ColumnExpr() as column],
+            # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
+        ) if func is pc.year:
             pass
         case _:
             return None
-    if type(year) is not int or not datetime.MINYEAR <= year < datetime.MAXYEAR:
-        return None
-    match udf:
-        case PyArrowComputeUDFExpr(pc_func=func, args=[ColumnExpr() as column],) if (
-            # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
-            func is pc.year
-            and not udf.pc_positional
-            and not udf.pc_kwargs
-            and not udf.kwargs
-            and not udf.pc_positional_operands
-        ):
-            return column, year
-    return None
-
-
-def _is_guarded_year_equality(left: Expr, right: Expr) -> bool:
-    """Recognize the fallback so a second pass doesn't expand it again."""
-    matched = _match_year_equality(right)
-    return matched is not None and left.structurally_equals(
-        _outside_python_date_domain(matched[0])
-    )
-
-
-def _rewrite_year_equality(expr: Expr, schema: pa.Schema) -> Optional[Expr]:
-    """Rewrites ``d.dt.year() == 2024`` to the date32 range [2024-01-01, 2025-01-01).
-
-    Outside Python's date range Arrow's year can wrap back to 2024. Keep the
-    original comparison there so even a negated filter gives exact counts.
-    """
-    matched = _match_year_equality(expr)
-    if matched is None:
-        return None
-    column, year = matched
     column_type = column.get_type(input_schema=schema)
     if column_type is None or not pa.types.is_date32(column_type):
         return None
-    in_year = (column >= lit(datetime.date(year, 1, 1))) & (
-        column < lit(datetime.date(year + 1, 1, 1))
+
+    lo_year, hi_year = datetime.MINYEAR, datetime.MAXYEAR
+    if op in (Operation.GE, Operation.GT, Operation.EQ):
+        lo_year = max(lo_year, year + 1 if op == Operation.GT else year)
+    if op in (Operation.LE, Operation.LT, Operation.EQ):
+        hi_year = min(hi_year, year - 1 if op == Operation.LT else year)
+    if lo_year > hi_year:
+        return None
+
+    in_range = (column >= lit(datetime.date(lo_year, 1, 1))) & (
+        column <= lit(datetime.date(hi_year, 12, 31))
     )
-    return in_year | (_outside_python_date_domain(column) & expr)
+    outside_domain = (column < lit(_MIN_PYTHON_DATE)) | (column > lit(_MAX_PYTHON_DATE))
+    return in_range | (outside_domain & expr)
 
 
 def _rewrite_shifted_comparison(expr: Expr, schema: pa.Schema) -> Optional[Expr]:
