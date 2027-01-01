@@ -165,13 +165,20 @@ class SGLangServer:
         temperature = getattr(request, "temperature", None)
         top_p = getattr(request, "top_p", None)
         max_tokens = getattr(request, "max_tokens", None)
+        max_completion_tokens = getattr(request, "max_completion_tokens", None)
         stop = getattr(request, "stop", None)
 
         if was_explicitly_set("temperature") and temperature is not None:
             sampling_params["temperature"] = temperature
         if was_explicitly_set("top_p") and top_p is not None:
             sampling_params["top_p"] = top_p
-        if was_explicitly_set("max_tokens") and max_tokens is not None:
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and was_explicitly_set("max_completion_tokens")
+            and max_completion_tokens is not None
+        ):
+            sampling_params["max_new_tokens"] = max_completion_tokens
+        elif was_explicitly_set("max_tokens") and max_tokens is not None:
             sampling_params["max_new_tokens"] = max_tokens
         if was_explicitly_set("stop") and stop is not None:
             sampling_params["stop"] = stop
