@@ -865,6 +865,45 @@ def test_min_max_scaler_near_zero_range():
     assert not np.isinf(out_df["A"]).any(), "Should not contain inf values"
 
 
+@pytest.mark.parametrize(
+    ("dtype", "fit_values", "values", "expected"),
+    [
+        ("int8", [-100, 100], [-100, 0, 100], [0.0, 0.5, 1.0]),
+        ("Int8", [-100, 100], [-100, None, 100], [0.0, None, 1.0]),
+        ("int64", [-(2**62), 2**62], [-(2**62), 0, 2**62], [0.0, 0.5, 1.0]),
+        # A value below the fitted minimum wraps around in an unsigned dtype.
+        ("uint8", [10, 20], [5, 10, 20], [-0.5, 0.0, 1.0]),
+        # Floats would round these values together.
+        (
+            "int64",
+            [-(2**60), -(2**60) + 2],
+            [-(2**60), -(2**60) + 1, -(2**60) + 2],
+            [0.0, 0.5, 1.0],
+        ),
+    ],
+)
+def test_min_max_scaler_integer_overflow(dtype, fit_values, values, expected):
+    """Test MinMaxScaler doesn't overflow the dtype of integer columns."""
+    fit_df = pd.DataFrame({"A": fit_values}, dtype=dtype)
+    scaler = MinMaxScaler(["A"]).fit(ray.data.from_pandas(fit_df))
+
+    out_df = scaler.transform_batch(pd.DataFrame({"A": values}, dtype=dtype))
+
+    expected_dtype = "Float64" if dtype == "Int8" else "float64"
+    expected_df = pd.DataFrame({"A": expected}, dtype=expected_dtype)
+    pd.testing.assert_frame_equal(out_df, expected_df)
+
+
+def test_min_max_scaler_large_arrow_integers():
+    """Test MinMaxScaler doesn't mix large Arrow integers with floats."""
+    values = pa.array([0, 2**60 + 1])
+    ds = ray.data.from_arrow(pa.table({"A": values}))
+
+    out_df = MinMaxScaler(["A"]).fit_transform(ds).to_pandas()
+
+    assert out_df["A"].tolist() == [0.0, 1.0]
+
+
 def test_standard_scaler_exact_zero_std():
     """Test StandardScaler still handles exact zero standard deviation.
 
