@@ -11,6 +11,7 @@ from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource.path_util import (
     _has_file_extension,
     _is_filesystem_compatible_with_scheme,
+    _is_http_filesystem,
     _is_local_windows_path,
     _resolve_paths_and_filesystem,
     _resolve_single_path_with_fallback,
@@ -55,6 +56,51 @@ def test_resolve_http_paths(filesystem):
     assert isinstance(resolve_filesystem, pyarrow.fs.PyFileSystem)
     assert isinstance(resolve_filesystem.handler, pyarrow.fs.FSSpecHandler)
     assert isinstance(resolve_filesystem.handler.fs, HTTPFileSystem)
+
+
+@pytest.fixture(params=["module_not_found", "cannot_import_name"])
+def unimportable_http_filesystem(request, monkeypatch):
+    """Make ``from fsspec.implementations.http import HTTPFileSystem`` fail.
+
+    fsspec's HTTP module imports aiohttp, which ``ray[data]`` doesn't install.
+    Without aiohttp, the import raises ``ModuleNotFoundError``; when several
+    threads import the module at once, it can instead raise
+    ``ImportError: cannot import name 'HTTPFileSystem'``.
+    """
+    import sys
+    import types
+
+    if request.param == "module_not_found":
+        broken = None
+    else:
+        broken = types.ModuleType("fsspec.implementations.http")
+    monkeypatch.setitem(sys.modules, "fsspec.implementations.http", broken)
+    with pytest.raises(ImportError):
+        from fsspec.implementations.http import HTTPFileSystem  # noqa: F401
+
+
+@pytest.mark.parametrize(
+    "filesystem",
+    [
+        pyarrow.fs.LocalFileSystem(),
+        RetryingPyFileSystem.wrap(pyarrow.fs.LocalFileSystem(), retryable_errors=[]),
+        PyFileSystem(FSSpecHandler(MemoryFileSystem())),
+    ],
+    ids=["local", "retrying_local", "fsspec_memory"],
+)
+def test_is_http_filesystem_when_http_filesystem_unimportable(
+    unimportable_http_filesystem, filesystem
+):
+    assert not _is_http_filesystem(filesystem)
+
+
+def test_resolve_local_path_when_http_filesystem_unimportable(
+    unimportable_http_filesystem, tmp_path
+):
+    path = str(tmp_path / "data.parquet")
+    resolved_paths, filesystem = _resolve_paths_and_filesystem(path)
+    assert resolved_paths == [path]
+    assert isinstance(filesystem, pyarrow.fs.LocalFileSystem)
 
 
 @pytest.mark.parametrize(

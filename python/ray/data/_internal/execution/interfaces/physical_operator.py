@@ -46,7 +46,12 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
+from ray.exceptions import (
+    ActorDiedError,
+    ObjectLostError,
+    OutOfMemoryError,
+    RayTaskError,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -216,16 +221,44 @@ class TaskGeneratorState(Enum):
     FINISHED = auto()
 
 
-def is_data_lineage_recoverable_error(error: BaseException) -> bool:
-    """Whether Ray Data lineage reconstruction can recover from ``error``: a
-    lost object, or the death of the actor that was producing it (actors are
-    never restarted by Ray core under Data reconstruction). A temporarily
-    unavailable actor is neither: with ``max_task_retries=-1`` (the actor-only
-    default) core retries the task, and fails it with ``ActorDiedError`` once
-    the actor is declared dead, so a real death still lands here."""
-    if isinstance(error, ActorUnavailableError):
-        return False
-    return isinstance(error, (ObjectLostError, RayActorError))
+class TaskFailure(str, Enum):
+    """What a data task's error says happened to the task.
+
+    NOTE: The backends handle ``OUT_OF_MEMORY`` differently. Ray Core retries the
+    task on the task backend, and Ray Data reconstructs it on the actor-only
+    backend. See ``_recoverable_failures`` on each operator.
+    """
+
+    # A block or the actor that worked on it is gone. Reconstruct without a limit.
+    LOST = "lost"
+    # Ray killed the task's worker because its node ran out of memory. Kept apart from
+    # LOST because the task can run out of memory every time, so retries need a limit.
+    OUT_OF_MEMORY = "out_of_memory"
+    # Any other error, such as an error from user code.
+    OTHER = "other"
+
+
+def classify_task_failure(error: BaseException) -> TaskFailure:
+    """Classify the error of a failed data task.
+
+    Args:
+        error: The error of the failed task.
+
+    Returns:
+        The failure that ``error`` reports.
+
+    NOTE: A ``RayTaskError`` wraps an error raised inside the task. A wrapped
+    ``OutOfMemoryError`` comes from user code, so it is ``OTHER``. A wrapped
+    ``ObjectLostError`` can be a lost input block, so it is ``LOST``.
+
+    NOTE: ``ActorUnavailableError`` is ``OTHER`` because the actor may still be
+    alive. Ray Core raises ``ActorDiedError`` once the actor is dead.
+    """
+    if isinstance(error, OutOfMemoryError) and not isinstance(error, RayTaskError):
+        return TaskFailure.OUT_OF_MEMORY
+    if isinstance(error, (ObjectLostError, ActorDiedError)):
+        return TaskFailure.LOST
+    return TaskFailure.OTHER
 
 
 class DataOpTask(OpTask):
@@ -253,6 +286,7 @@ class DataOpTask(OpTask):
         operator_name: str = "Unknown",
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
+        recoverable_failures: FrozenSet[TaskFailure] = frozenset({TaskFailure.LOST}),
     ):
         """Create a DataOpTask
         Args:
@@ -281,6 +315,8 @@ class DataOpTask(OpTask):
             reconstruction_plan_ids: The reconstruction plans this attempt serves; empty
                 for a fresh attempt. Carried here because the output and completion
                 callbacks need them after submission.
+            recoverable_failures: The failures that lineage reconstruction recovers
+                this task from.
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
@@ -298,6 +334,7 @@ class DataOpTask(OpTask):
         self._producer_id: str = producer_id
         self._lineage_task_id = lineage_task_id
         self._reconstruction_plan_ids: FrozenSet[str] = reconstruction_plan_ids
+        self._recoverable_failures: FrozenSet[TaskFailure] = recoverable_failures
 
         # If the generator hasn't produced block metadata yet, or if the block metadata
         # object isn't available after we get a reference, we need store the pending
@@ -451,7 +488,7 @@ class DataOpTask(OpTask):
                         # its outputs already in flight still land.
                         if (
                             self.is_lineage_tracked
-                            and is_data_lineage_recoverable_error(ex)
+                            and classify_task_failure(ex) in self._recoverable_failures
                         ):
                             raise
                         self._task_error = ex
@@ -540,6 +577,11 @@ class DataOpTask(OpTask):
         derived from the id rather than stored separately.
         """
         return self._lineage_task_id is not None
+
+    @property
+    def recoverable_failures(self) -> FrozenSet[TaskFailure]:
+        """The failures that lineage reconstruction recovers this task from."""
+        return self._recoverable_failures
 
     @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:

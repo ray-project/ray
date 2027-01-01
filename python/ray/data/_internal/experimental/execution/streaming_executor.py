@@ -47,6 +47,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     OpState,
     Topology,
 )
+from ray.data._internal.execution.util import FireAndForgetRunner
 from ray.data._internal.experimental.execution.actor_only_metrics import (
     ActorOnlyMetrics,
 )
@@ -76,14 +77,20 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # more may be) and doubles after a miss, within these bounds.
     MIN_IDLE_DETECTION_INTERVAL_S: float = 0.1
     MAX_IDLE_DETECTION_INTERVAL_S: float = 2.0
-    # ``_launch_tasks`` can run long on a large backlog; refresh progress from
-    # inside it at this cadence so the display keeps moving.
+    # How often the progress display and its resource line refresh. Each
+    # refresh reads every operator's object store use, too costly for every
+    # step. ``_launch_tasks`` can run long on a large backlog, so it also
+    # refreshes from inside at this cadence to keep the display moving.
     PROGRESS_REFRESH_INTERVAL_S: float = 1.0
+    # How long shutdown waits for the queued kills of drained actors.
+    ACTOR_KILLER_SHUTDOWN_TIMEOUT_S: float = 5.0
 
     # Handles actor pool sizing and placement
     _sizer: Optional[OperatorSizer] = None
     _resource_reporter: Optional[ActorOnlyResourceReporter] = None
     _actor_only_metrics: Optional[ActorOnlyMetrics] = None
+    # Kills drained actors off the scheduling loop, since ``ray.kill`` can block.
+    _actor_killer: Optional[FireAndForgetRunner] = None
     # Used to ensure shutting down the executor is thread-safe
     _finalized: bool = False
     # Whether this step's escape hatch raised an output limit.
@@ -131,7 +138,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._sizer = OperatorSizer(dataset_id=self._dataset_id)
         self._sizer.bootstrap(topology=self._topology)
 
-        # 3. Metrics
+        # 3. Metrics and the actor killer
+        self._actor_killer = FireAndForgetRunner(
+            name=f"ray-data-actor-killer-{self._dataset_id}"
+        )
         self._actor_only_metrics = ActorOnlyMetrics(
             dataset_id=self._dataset_id,
             update_interval=self.UPDATE_METRICS_INTERVAL_S,
@@ -139,6 +149,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         for op, op_state in self._topology.items():
             if isinstance(op, ExperimentalActorPoolMapOperator):
                 op.set_actor_only_metrics(self._actor_only_metrics, op_state.op_tag())
+                op.actor_pool.set_actor_killer(self._actor_killer)
 
     @override
     def _scheduling_loop_step(self, topology: Topology) -> bool:
@@ -213,7 +224,6 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._actor_only_metrics.maybe_update(
             topology=topology, resource_bank=self._resource_bank
         )
-        self._report_current_usage()
 
         # 8. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
@@ -353,13 +363,6 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             while op.can_submit_task():
                 op.launch_task()
                 num_launched += 1
-                now = time.perf_counter()
-                if (
-                    now - self._last_progress_refresh_timestamp
-                    >= self.PROGRESS_REFRESH_INTERVAL_S
-                ):
-                    self._refresh_progress_manager(self._topology)
-                    self._last_progress_refresh_timestamp = now
             # Classic metric, kept for backwards compatibility: a ready bundle
             # no serving actor will take is this backend's submission
             # backpressure. While no actor is serving yet the op is starting
@@ -420,6 +423,12 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                         )
                 finally:
                     self._resource_bank.finalize_dataset(ops=set(self._topology.keys()))
+                    # Runs after the base shutdown has stopped the scheduling
+                    # loop, which submits the kills.
+                    if self._actor_killer is not None:
+                        self._actor_killer.shutdown(
+                            timeout=self.ACTOR_KILLER_SHUTDOWN_TIMEOUT_S
+                        )
             # The base shutdown cancels the coordinator allocation through the
             # cluster autoscaler; the sizer holds no coordinator lifecycle.
             self._sizer = None
@@ -442,6 +451,20 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 if isinstance(op, ExperimentalActorPoolMapOperator):
                     op_state.refresh_actor_metrics()
         super()._update_stats_metrics(state, force_update=force_update)
+
+    @override
+    def _refresh_progress_manager(self, topology: Topology) -> None:
+        """Refresh the progress display and its resource line at most once
+        per ``PROGRESS_REFRESH_INTERVAL_S``, and once more when every operator
+        has completed, so the display ends on the final counts."""
+        now = time.perf_counter()
+        if now - self._last_progress_refresh_timestamp < (
+            self.PROGRESS_REFRESH_INTERVAL_S
+        ) and not all(op.has_completed() for op in topology):
+            return
+        self._last_progress_refresh_timestamp = now
+        self._report_current_usage()
+        super()._refresh_progress_manager(topology)
 
     @override
     def _get_operator_progress_extra(self, op_state: OpState) -> str:

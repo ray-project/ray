@@ -783,6 +783,13 @@ RAY_CONFIG(uint64_t, ray_event_recorder_max_queued_events, 10000)
 /// available *after* a grpc call.
 RAY_CONFIG(std::string, enable_grpc_metrics_collection_for, "")
 
+/// Whether to record the network latency of RPCs between nodes: the client's round trip
+/// time minus the processing time the server reports in the reply's trailing metadata.
+/// When false, servers stop reporting processing time and clients stop recording.
+/// Prefer setting it through the RAY_enable_rpc_network_latency_recording env var:
+/// raylets and core workers only receive the system config after their first RPCs.
+RAY_CONFIG(bool, enable_rpc_network_latency_recording, true)
+
 /// Only effective if `enable_metrics_collection` is also true.
 ///
 /// If > 0, we monitor each instrumented_io_context every
@@ -1358,3 +1365,8 @@ RAY_CONFIG(bool, enable_worker_fork_server, false)
 /// Timeout in milliseconds for a fork server socket request before falling back to
 /// starting a fresh worker process.
 RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 100)
+
+/// Maximum number of active fork server processes (including the default server) that
+/// RuntimeEnvAgent keeps running on a single node before new environments fall back to
+/// spawning workers via execvpe.
+RAY_CONFIG(int64_t, max_active_fork_servers, 32)

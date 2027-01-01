@@ -373,6 +373,8 @@ inline constexpr std::string_view HTTP_PATH_GET_OR_CREATE_RUNTIME_ENV =
     "/get_or_create_runtime_env";
 inline constexpr std::string_view HTTP_PATH_DELETE_RUNTIME_ENV_IF_POSSIBLE =
     "/delete_runtime_env_if_possible";
+inline constexpr std::string_view HTTP_PATH_REMOVE_WORKER_CONTAINER =
+    "/remove_worker_container";
 
 class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
@@ -457,13 +459,15 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
-                             GetOrCreateRuntimeEnvCallback callback) override {
+                             GetOrCreateRuntimeEnvCallback callback,
+                             const std::string &source_process) override {
     RetryInvokeOnNotFoundWithDeadline<rpc::GetOrCreateRuntimeEnvReply>(
         [=](SuccCallback<rpc::GetOrCreateRuntimeEnvReply> succ_callback,
             FailCallback fail_callback) {
           return TryGetOrCreateRuntimeEnv(job_id,
                                           serialized_runtime_env,
                                           runtime_env_config,
+                                          source_process,
                                           succ_callback,
                                           fail_callback);
         },
@@ -509,12 +513,14 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
       const JobID &job_id,
       const std::string &serialized_runtime_env,
       const rpc::RuntimeEnvConfig &runtime_env_config,
+      const std::string &source_process,
       std::function<void(rpc::GetOrCreateRuntimeEnvReply)> succ_callback,
       std::function<void(ray::Status)> fail_callback) {
     rpc::GetOrCreateRuntimeEnvRequest request;
     request.set_job_id(job_id.Hex());
     request.set_serialized_runtime_env(serialized_runtime_env);
     request.mutable_runtime_env_config()->CopyFrom(runtime_env_config);
+    request.set_source_process(source_process);
     std::string payload = request.SerializeAsString();
 
     connection_pool_.enqueue(Request{http::verb::post,
@@ -537,12 +543,15 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   // POST /delete_runtime_env_if_possible
   // Body = proto rpc::DeleteRuntimeEnvIfPossibleRequest
   void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
-                                  DeleteRuntimeEnvIfPossibleCallback callback) override {
+                                  DeleteRuntimeEnvIfPossibleCallback callback,
+                                  const std::string &source_process) override {
     RetryInvokeOnNotFoundWithDeadline<rpc::DeleteRuntimeEnvIfPossibleReply>(
         [=](SuccCallback<rpc::DeleteRuntimeEnvIfPossibleReply> succ_callback,
             FailCallback fail_callback) {
-          return TryDeleteRuntimeEnvIfPossible(
-              serialized_runtime_env, std::move(succ_callback), std::move(fail_callback));
+          return TryDeleteRuntimeEnvIfPossible(serialized_runtime_env,
+                                               source_process,
+                                               std::move(succ_callback),
+                                               std::move(fail_callback));
         },
         /*succ_callback=*/
         [=](rpc::DeleteRuntimeEnvIfPossibleReply reply) {
@@ -573,11 +582,12 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   // or invokes `fail_callback` on network error or protobuf deserialization error.
   void TryDeleteRuntimeEnvIfPossible(
       const std::string &serialized_runtime_env,
+      const std::string &source_process,
       std::function<void(rpc::DeleteRuntimeEnvIfPossibleReply)> succ_callback,
       std::function<void(ray::Status)> fail_callback) {
     rpc::DeleteRuntimeEnvIfPossibleRequest request;
     request.set_serialized_runtime_env(serialized_runtime_env);
-    request.set_source_process("raylet");
+    request.set_source_process(source_process);
     std::string payload = request.SerializeAsString();
 
     connection_pool_.enqueue(
@@ -594,6 +604,51 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
                   }
                 },
                 fail_callback});
+  }
+
+  // Making HTTP call.
+  // POST /remove_worker_container
+  // Body = proto rpc::RemoveWorkerContainerRequest
+  void RemoveWorkerContainer(const WorkerID &worker_id,
+                             const std::string &serialized_runtime_env) override {
+    rpc::RemoveWorkerContainerRequest request;
+    request.set_worker_id(worker_id.Hex());
+    request.set_serialized_runtime_env(serialized_runtime_env);
+    std::string payload = request.SerializeAsString();
+    RetryInvokeOnNotFoundWithDeadline<rpc::RemoveWorkerContainerReply>(
+        [this, payload](SuccCallback<rpc::RemoveWorkerContainerReply> succ_callback,
+                        FailCallback fail_callback) {
+          connection_pool_.enqueue(
+              Request{http::verb::post,
+                      std::string(HTTP_PATH_REMOVE_WORKER_CONTAINER),
+                      payload,
+                      /*succ_callback=*/
+                      [succ_callback, fail_callback](std::string body) {
+                        rpc::RemoveWorkerContainerReply reply;
+                        if (!reply.ParseFromString(body)) {
+                          fail_callback(Status::IOError("protobuf parse error"));
+                        } else {
+                          succ_callback(std::move(reply));
+                        }
+                      },
+                      fail_callback});
+        },
+        /*succ_callback=*/
+        [worker_id](rpc::RemoveWorkerContainerReply reply) {
+          if (reply.status() != rpc::AGENT_RPC_STATUS_OK) {
+            RAY_LOG(WARNING).WithField(worker_id)
+                << "Failed to remove the worker's container, error message: "
+                << reply.error_message();
+          }
+        },
+        /*fail_callback=*/
+        [worker_id](ray::Status status) {
+          RAY_LOG(WARNING).WithField(worker_id)
+              << "Failed to ask the runtime env agent to remove the worker's "
+                 "container, status = "
+              << status;
+        },
+        clock_.SteadyNowMillis() + agent_register_timeout_ms_);
   }
 
  private:
