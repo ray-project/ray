@@ -2101,7 +2101,6 @@ class Algorithm(Checkpointable, Trainable):
         # How many episodes/timesteps do we need to run?
         unit = self.config.evaluation_duration_unit
         eval_cfg = self.evaluation_config
-        num_workers = self.config.evaluation_num_env_runners
         force_reset = self.config.evaluation_force_reset_envs_before_iteration
         time_out = self.config.evaluation_sample_timeout_s
 
@@ -2112,10 +2111,8 @@ class Algorithm(Checkpointable, Trainable):
             # to save time. Also return the iteration to check, whether we should
             # discard and outdated result (from a slow worker).
             episodes = worker.sample(
-                num_timesteps=(
-                    num[worker.worker_index] if unit == "timesteps" else None
-                ),
-                num_episodes=(num[worker.worker_index] if unit == "episodes" else None),
+                num_timesteps=num if unit == "timesteps" else None,
+                num_episodes=num if unit == "episodes" else None,
                 force_reset=_force_reset and round == 0,
             )
             metrics = worker.get_metrics()
@@ -2147,20 +2144,25 @@ class Algorithm(Checkpointable, Trainable):
 
             # New API stack -> EnvRunners return Episodes.
             if self.config.enable_env_runner_and_connector_v2:
-                _num = [None] + [  # [None]: skip idx=0 (local worker)
-                    (units_left_to_do // num_healthy_workers)
-                    + bool(i <= (units_left_to_do % num_healthy_workers))
-                    for i in range(1, num_workers + 1)
-                ]
+                # Split the work between the healthy EnvRunners only. An episode given
+                # to a dead one never gets done and this loop would not end.
+                healthy_ids = self.eval_env_runner_group.healthy_worker_ids()
+                num_per_env_runner, remainder = divmod(
+                    units_left_to_do, len(healthy_ids)
+                )
 
                 results = self.eval_env_runner_group.foreach_env_runner(
-                    func=_env_runner_remote,
-                    kwargs={
-                        "num": _num,
-                        "round": _round,
-                        "iter": algo_iteration,
-                        "_force_reset": force_reset,
-                    },
+                    func=[_env_runner_remote] * len(healthy_ids),
+                    kwargs=[
+                        {
+                            "num": num_per_env_runner + (i < remainder),
+                            "round": _round,
+                            "iter": algo_iteration,
+                            "_force_reset": force_reset,
+                        }
+                        for i in range(len(healthy_ids))
+                    ],
+                    remote_worker_ids=healthy_ids,
                     timeout_seconds=time_out,
                     local_env_runner=False,
                 )
