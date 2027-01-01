@@ -612,6 +612,11 @@ class _TorchAccelerator(Accelerator):
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
 
+# Marks the end of the wrapped iterator. A batch itself can be None, for example
+# when a collate_fn returns None to skip a bad batch.
+_END_OF_DATA = object()
+
+
 class _WrappedDataLoader(DataLoader):
     def __init__(
         self, base_dataloader: DataLoader, device: torch.device, auto_transfer: bool
@@ -634,7 +639,7 @@ class _WrappedDataLoader(DataLoader):
             if device.type != "cpu" and self._auto_transfer
             else None
         )
-        self.next_batch = None
+        self.next_batch = _END_OF_DATA
         self._supports_record_stream = True
 
     def _move_to_device(self, item):
@@ -728,8 +733,10 @@ class _WrappedDataLoader(DataLoader):
         return len(self._dataloader)
 
     def _prefetch_next_batch(self):
-        next_batch = next(self.dataloader_iter, None)
-        self.next_batch = self._move_to_device(next_batch)
+        next_batch = next(self.dataloader_iter, _END_OF_DATA)
+        if next_batch is not _END_OF_DATA:
+            next_batch = self._move_to_device(next_batch)
+        self.next_batch = next_batch
 
     def __iter__(self):
         self.dataloader_iter = iter(self._dataloader)
@@ -738,7 +745,7 @@ class _WrappedDataLoader(DataLoader):
 
     def __next__(self):
         next_batch = self.next_batch
-        if next_batch is None:
+        if next_batch is _END_OF_DATA:
             raise StopIteration
         self._wait_for_batch(next_batch)
         self._prefetch_next_batch()
