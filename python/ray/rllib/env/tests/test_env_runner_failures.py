@@ -786,8 +786,10 @@ class TestEnvRunnerFailures(unittest.TestCase):
 
         # EnvRunners 2 and 3 do all episodes but the last one, which always goes to
         # EnvRunner 1.
-        results = algo.evaluate()
+        with self.assertLogs("ray.rllib.algorithms.algorithm", "WARNING") as logs:
+            results = algo.evaluate()
         self.assertEqual(results[ENV_RUNNER_RESULTS][NUM_EPISODES], 6)
+        self.assertIn("Evaluation ends after 6 of 7 episodes", "".join(logs.output))
 
     def test_env_runner_failing_recover_with_hanging_env_runners(self):
         # Counter that will survive restarts.

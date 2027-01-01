@@ -2172,6 +2172,14 @@ class Algorithm(Checkpointable, Trainable):
                 if any(env_s > 0 for env_s, *_ in results):
                     t_last_result = time_now
                 elif time_now - t_last_result > time_out:
+                    logger.warning(
+                        f"Evaluation ends after {num_units_done} of "
+                        f"{self.config.evaluation_duration} {unit}, because no "
+                        f"evaluation EnvRunner finished any work for {time_out} "
+                        "seconds. Check whether an environment is stuck. If your "
+                        "episodes only take longer than that, increase the timeout via "
+                        "`config.evaluation(evaluation_sample_timeout_s=...)`."
+                    )
                     break
                 for env_s, ag_s, met, iter in results:
                     if iter != self.iteration:
