@@ -118,7 +118,8 @@ class HashingVectorizer(SerializablePreprocessorBase):
         output_columns: The names of the transformed columns. If None, the transformed
             columns will be the same as the input columns. If not None, the length of
             ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+            will be raised. Each column is transformed from its original input,
+            even if an output column has the same name as another input column.
 
     .. seealso::
 
@@ -185,13 +186,14 @@ class HashingVectorizer(SerializablePreprocessorBase):
                 counts[simple_hash(token, num_features)] += 1
             return counts
 
-        for col, output_col in zip(self._columns, self._output_columns):
-            tokenized = _tokenize_ignoring_nulls(df[col], self._tokenization_fn)
+        input_columns = [df[col] for col in self._columns]
+        for output_col, input_series in zip(self._output_columns, input_columns):
+            tokenized = _tokenize_ignoring_nulls(input_series, self._tokenization_fn)
             # Build each row's integer count vector directly so a missing row
             # in the batch does not upcast non-null rows to float64 via
             # intermediate Series/DataFrame concatenation.
             counts_per_row = tokenized.map(hash_count, na_action="ignore").tolist()
-            df[output_col] = _null_where_source_is_missing(counts_per_row, df[col])
+            df[output_col] = _null_where_source_is_missing(counts_per_row, input_series)
 
         return df
 
@@ -310,7 +312,8 @@ class CountVectorizer(SerializablePreprocessorBase):
         output_columns: The names of the transformed columns. If None, the transformed
             columns will be the same as the input columns. If not None, the length of
             ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+            will be raised. Each column is transformed from its original input,
+            even if an output column has the same name as another input column.
     """  # noqa: E501
 
     def __init__(
@@ -413,10 +416,13 @@ class CountVectorizer(SerializablePreprocessorBase):
         return self
 
     def _transform_pandas(self, df: pd.DataFrame):
-        for col, output_col in zip(self._columns, self._output_columns):
+        input_columns = [df[col] for col in self._columns]
+        for col, output_col, input_series in zip(
+            self._columns, self._output_columns, input_columns
+        ):
             token_counts = self.stats_[f"token_counts({col})"]
             sorted_tokens = [token for (token, count) in token_counts.most_common()]
-            tokenized = _tokenize_ignoring_nulls(df[col], self._tokenization_fn)
+            tokenized = _tokenize_ignoring_nulls(input_series, self._tokenization_fn)
 
             def count_row(tokens: List[str]) -> List[int]:
                 if not sorted_tokens:
@@ -428,7 +434,7 @@ class CountVectorizer(SerializablePreprocessorBase):
             # in the batch does not upcast non-null rows to float64 via
             # intermediate Series/DataFrame concatenation.
             counts_per_row = tokenized.map(count_row, na_action="ignore").tolist()
-            df[output_col] = _null_where_source_is_missing(counts_per_row, df[col])
+            df[output_col] = _null_where_source_is_missing(counts_per_row, input_series)
 
         return df
 

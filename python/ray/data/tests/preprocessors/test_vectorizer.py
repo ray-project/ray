@@ -6,6 +6,29 @@ import pytest
 import ray
 from ray.data.preprocessors import CountVectorizer, HashingVectorizer
 
+pytestmark = pytest.mark.usefixtures("ray_start_regular_shared")
+
+
+@pytest.mark.parametrize(
+    "vectorizer_cls,kwargs",
+    [(CountVectorizer, {}), (HashingVectorizer, {"num_features": 8})],
+)
+@pytest.mark.parametrize("outputs", [["b", "right"], ["b", "a"]])
+def test_vectorizer_overlapping_outputs(
+    ray_start_regular_shared, vectorizer_cls, kwargs, outputs
+):
+    batch = pd.DataFrame({"a": ["red blue", None], "b": ["cold", "warm warm"]})
+    vectorizer = vectorizer_cls(["a", "b"], output_columns=outputs, **kwargs)
+    vectorizer.fit(ray.data.from_pandas(batch))
+    control = vectorizer_cls(["a", "b"], output_columns=["left", "right"], **kwargs)
+    control.fit(ray.data.from_pandas(batch))
+
+    actual = vectorizer.transform_batch(batch.copy())
+    expected = control.transform_batch(batch.copy())
+    pd.testing.assert_frame_equal(
+        actual[outputs].set_axis(["left", "right"], axis=1), expected[["left", "right"]]
+    )
+
 
 def test_count_vectorizer():
     """Tests basic CountVectorizer functionality."""

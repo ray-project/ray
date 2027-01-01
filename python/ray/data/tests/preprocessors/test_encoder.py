@@ -8,6 +8,7 @@ import pytest
 
 import ray
 from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray.data.block import BlockAccessor
 from ray.data.exceptions import UserCodeException
 from ray.data.preprocessor import (
     PreprocessorNotFittedException,
@@ -20,6 +21,48 @@ from ray.data.preprocessors import (
     OneHotEncoder,
     OrdinalEncoder,
 )
+
+pytestmark = pytest.mark.usefixtures("ray_start_regular_shared")
+
+
+@pytest.mark.parametrize(
+    "encoder_cls", [OrdinalEncoder, OneHotEncoder, MultiHotEncoder]
+)
+@pytest.mark.parametrize("outputs", [["b", "right"], ["b", "a"]])
+def test_encoder_overlapping_outputs(ray_start_regular_shared, encoder_cls, outputs):
+    batch = pa.table({"a": [10, 20], "b": [1, 0]})
+    encoder = encoder_cls(["a", "b"], output_columns=outputs)
+    encoder.fit(ray.data.from_arrow(batch))
+    expected_encoder = encoder_cls(["a", "b"], output_columns=["left", "right"])
+    expected_encoder.fit(ray.data.from_arrow(batch))
+
+    actual = (
+        BlockAccessor.for_block(encoder.transform_batch(batch)).to_arrow().to_pydict()
+    )
+    expected = (
+        BlockAccessor.for_block(expected_encoder.transform_batch(batch))
+        .to_arrow()
+        .to_pydict()
+    )
+    assert [actual[name] for name in outputs] == [expected["left"], expected["right"]]
+
+
+def test_one_hot_overlapping_outputs_list_fallback(ray_start_regular_shared):
+    batch = pa.table({"a": [["red"], ["blue"]], "b": [["cold"], ["warm"]]})
+    encoder = OneHotEncoder(["a", "b"], output_columns=["b", "right"])
+    encoder.fit(ray.data.from_arrow(batch))
+    expected_encoder = OneHotEncoder(["a", "b"], output_columns=["left", "right"])
+    expected_encoder.fit(ray.data.from_arrow(batch))
+
+    actual = (
+        BlockAccessor.for_block(encoder.transform_batch(batch)).to_arrow().to_pydict()
+    )
+    expected = (
+        BlockAccessor.for_block(expected_encoder.transform_batch(batch))
+        .to_arrow()
+        .to_pydict()
+    )
+    assert [actual["b"], actual["right"]] == [expected["left"], expected["right"]]
 
 
 # Helper functions for parameterized OrdinalEncoder tests
