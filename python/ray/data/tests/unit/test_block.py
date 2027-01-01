@@ -270,6 +270,106 @@ def test_get_boundaries_from_numeric_samples_with_null():
     assert boundaries[1:] == [(2.0, 1), (1.0, 2)]
 
 
+@pytest.mark.parametrize(
+    "samples,sort_key,expected",
+    [
+        pytest.param(
+            [pa.table({"s": ["d", "a", "c", "b", "e", "f"]})],
+            SortKey("s"),
+            [("b",), ("c",), ("d",)],
+            id="string_ascending",
+        ),
+        pytest.param(
+            [pa.table({"s": ["d", "a", "c", "b", "e", "f"]})],
+            SortKey("s", descending=True),
+            [("e",), ("d",), ("c",)],
+            id="string_descending",
+        ),
+        pytest.param(
+            [pa.table({"b": pa.array([b"d", b"a", b"c", b"b", b"e", b"f"])})],
+            SortKey("b"),
+            [(b"b",), (b"c",), (b"d",)],
+            id="binary_ascending",
+        ),
+        pytest.param(
+            [
+                pa.table(
+                    {"a": ["x", "y", "x", "y", "x", "y"], "b": [1, 1, 2, 2, 3, 3]}
+                )
+            ],
+            SortKey(["a", "b"], descending=[False, True]),
+            [("x", 2), ("x", 1), ("y", 3)],
+            id="mixed_string_int_directions",
+        ),
+        pytest.param(
+            [
+                pa.table(
+                    {
+                        "d": pa.array(
+                            [
+                                datetime(2021, 5, 3),
+                                datetime(2020, 1, 1),
+                                datetime(2022, 7, 7),
+                                datetime(2021, 1, 1),
+                                datetime(2023, 2, 2),
+                                datetime(2024, 9, 9),
+                            ],
+                            pa.date32(),
+                        )
+                    }
+                )
+            ],
+            SortKey("d"),
+            [
+                (np.datetime64("2021-01-01"),),
+                (np.datetime64("2021-05-03"),),
+                (np.datetime64("2022-07-07"),),
+            ],
+            id="date_ascending",
+        ),
+    ],
+)
+def test_get_boundaries_from_non_numeric_samples(samples, sort_key, expected):
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, sort_key, num_reducers=4
+    )
+    assert boundaries == expected
+
+
+def test_get_boundaries_from_string_samples_with_null_keeps_fallback():
+    # Samples with nulls take the legacy Python-sort fallback, which places null
+    # keys first for descending sorts (as opposed to Arrow's null-last order).
+    samples = [
+        pa.table({"s": ["d", "a", None, "c", "b", None, "e", "f"]}),
+    ]
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey("s", descending=True), num_reducers=4
+    )
+    assert boundaries == [(None,), ("e",), ("c",)]
+
+
+def test_get_boundaries_from_dictionary_float_with_nan_keeps_fallback():
+    # A dictionary-encoded float column has ``is_floating`` False on its column
+    # type; NaN must be detected in the dictionary values so the sample still
+    # takes the Python fallback (which sorts NaN as null, first for descending).
+    samples = [
+        pa.table(
+            {
+                "f": pa.array(
+                    [1.0, 2.0, float("nan"), 3.0, 4.0, float("nan")],
+                    type=pa.float64(),
+                ).dictionary_encode()
+            }
+        )
+    ]
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey("f", descending=True), num_reducers=4
+    )
+    assert np.isnan(boundaries[0][0])
+    assert boundaries[1:] == [(4.0,), (3.0,)]
+
+
+
 if __name__ == "__main__":
     import sys
 

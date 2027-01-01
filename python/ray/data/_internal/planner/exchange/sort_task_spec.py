@@ -212,10 +212,8 @@ class SortTaskSpec(ExchangeTaskSpec):
         if len(samples) == 0:
             return [None] * (num_reducers - 1)
 
-        # Convert samples to a sorted list[tuple[...]] where each tuple represents a
-        # sample.
-        # TODO: Once we deprecate pandas blocks, we can avoid this conversion and
-        # directly sort the samples.
+        # Pool the per-block samples into a single block and project its key
+        # columns to NumPy for the boundary extraction below.
         builder = DelegatingBlockBuilder()
         for sample in samples:
             builder.add_block(sample)
@@ -225,8 +223,8 @@ class SortTaskSpec(ExchangeTaskSpec):
         descending = sort_key.get_descending()
 
         # Keep the samples columnar for native numeric sorts, materializing only
-        # the chosen boundaries. Leave NaNs and other dtypes on the existing path
-        # so their ordering follows Python's original comparison rules.
+        # the chosen boundaries. Non-numeric samples, and numeric samples with
+        # nulls or NaNs, are handled below.
         if (
             sample_columns
             and len(sample_columns) == len(descending)
@@ -250,6 +248,54 @@ class SortTaskSpec(ExchangeTaskSpec):
                 tuple(col[i] for col in sample_columns)
                 for i in order[_boundary_indices(len(order), num_reducers)]
             ]
+
+        # For samples without nulls or NaNs, sort natively in Arrow instead of
+        # transposing them to a list of Python tuples and calling ``list.sort``
+        # once per key. Arrow orders strings/binary by code point / byte order
+        # and all other types by value, exactly matching the Python sort, so this
+        # is a pure speedup: it avoids the O(num_keys * n log n) Python-level
+        # comparisons of the fallback below. Samples with nulls or NaNs keep the
+        # fallback, because their ordering (nulls first for descending keys, NaN
+        # treated as null) differs from Arrow's null-last placement.
+        import pyarrow as pa
+        import pyarrow.compute as pac
+
+        samples_arrow = BlockAccessor.for_block(samples_table).to_arrow()
+
+        def _has_null_or_nan(column_name: str) -> bool:
+            column = samples_arrow[column_name]
+            if column.null_count > 0:
+                return True
+            column_type = column.type
+            if pa.types.is_dictionary(column_type):
+                # ``is_floating`` is False for a dictionary type, so NaN in a
+                # dictionary-encoded float column would be missed and Arrow
+                # would order it differently from the Python fallback (which
+                # treats NaN as null). NaN values live in the dictionary (the
+                # unique values), so only those need inspecting.
+                if not pa.types.is_floating(column_type.value_type):
+                    return False
+                return any(
+                    pac.any(pac.is_nan(chunk.dictionary)).as_py()
+                    for chunk in column.chunks
+                )
+            return pa.types.is_floating(column_type) and bool(
+                pac.any(pac.is_nan(column)).as_py()
+            )
+
+        if not any(_has_null_or_nan(col) for col in columns):
+            try:
+                order = pac.sort_indices(
+                    samples_arrow, sort_keys=sort_key.to_arrow_sort_args()
+                ).to_numpy()
+                return [
+                    tuple(col[i] for col in sample_columns)
+                    for i in order[_boundary_indices(len(order), num_reducers)]
+                ]
+            except pa.ArrowException:
+                # Arrow can't sort this key (e.g. nested or extension types);
+                # fall through to the Python sort below instead of crashing.
+                pass
 
         # This zip does the transposition from list of column values to list of tuples.
         samples_list = list(zip(*sample_columns))
