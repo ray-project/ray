@@ -1,5 +1,6 @@
 import functools
 import logging
+import math
 import random
 import re
 import time
@@ -78,7 +79,7 @@ def call_with_retry(
     description: str,
     match: Optional[Sequence[str]] = None,
     max_attempts: int = 10,
-    max_backoff_s: int = 32,
+    max_backoff_s: float = 32,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> R:
@@ -92,7 +93,9 @@ def call_with_retry(
             pattern is first checked as a substring, then as a regex. If
             ``None``, any error is retried.
         max_attempts: The maximum number of attempts to retry.
-        max_backoff_s: The maximum number of seconds to backoff.
+        max_backoff_s: The absolute maximum number of seconds to sleep between
+            attempts. The cap is applied after the jitter multiplier, so the
+            actual delay never exceeds this value.
         *args: Arguments to pass to the function.
         **kwargs: Keyword arguments to pass to the function.
 
@@ -112,7 +115,14 @@ def call_with_retry(
             )
             if is_retryable and i + 1 < max_attempts:
                 # Retry with binary exponential backoff with 20% random jitter.
-                backoff = min(2**i, max_backoff_s) * (random.uniform(0.8, 1.2))
+                # Cap after jitter so that max_backoff_s is a real upper bound;
+                # capping first let the jitter multiplier exceed it by up to 20%.
+                try:
+                    jittered_backoff = math.ldexp(random.uniform(0.8, 1.2), i)
+                except OverflowError:
+                    # The exponential delay exceeds any finite float cap.
+                    jittered_backoff = math.inf
+                backoff = min(jittered_backoff, max_backoff_s)
                 logger.debug(
                     f"Retrying {i+1} attempts to {description} after {backoff} seconds."
                 )
@@ -133,7 +143,7 @@ def retry(
     description: str,
     match: Optional[Sequence[str]] = None,
     max_attempts: int = 10,
-    max_backoff_s: int = 32,
+    max_backoff_s: float = 32,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator-based version of call_with_retry.
 
@@ -144,7 +154,9 @@ def retry(
             pattern is first checked as a substring, then as a regex. If
             ``None``, any error is retried.
         max_attempts: The maximum number of attempts to retry.
-        max_backoff_s: The maximum number of seconds to backoff.
+        max_backoff_s: The absolute maximum number of seconds to sleep between
+            attempts. The cap is applied after the jitter multiplier, so the
+            actual delay never exceeds this value.
 
     Returns:
         A Callable that can be applied in a normal decorator fashion.
