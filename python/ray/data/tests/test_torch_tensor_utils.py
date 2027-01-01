@@ -1,4 +1,5 @@
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyarrow as pa
@@ -7,6 +8,7 @@ import torch
 
 from ray.data._internal.tensor_extensions.utils import create_ragged_ndarray
 from ray.data.util.torch_utils import (
+    arrow_batch_to_tensors,
     concat_tensors_to_device,
     convert_ndarray_to_torch_tensor,
     convert_table_to_torch_tensor,
@@ -119,6 +121,31 @@ def test_convert_ndarray_with_none_rows_names_the_null_rows():
         convert_ndarray_to_torch_tensor(ragged)
 
 
+@pytest.mark.parametrize("num_threads", [0, 2])
+@pytest.mark.parametrize("combine_chunks", [True, False])
+@pytest.mark.parametrize(
+    "wrist, dtypes",
+    [
+        (pa.array(["a", "b"]), None),
+        (pa.array([[1], [2, 3]]), None),
+        (pa.array([1, 2]), {"state": torch.float32}),
+    ],
+    ids=["string", "ragged", "missing_dtype"],
+)
+def test_arrow_batch_to_tensors_error_names_the_column(
+    wrist, dtypes, combine_chunks, num_threads
+):
+    batch = pa.table({"state": [1, 2], "wrist": wrist})
+    threadpool = ThreadPoolExecutor(num_threads) if num_threads else None
+
+    with pytest.raises(
+        ValueError, match="column wrist to a Torch Tensor of dtype None"
+    ):
+        arrow_batch_to_tensors(
+            batch, dtypes, combine_chunks=combine_chunks, threadpool=threadpool
+        )
+
+
 def test_move_tensors_to_device():
     """Test that move_tensors_to_device moves and concatenates tensors correctly."""
     device = torch.device("cpu")
@@ -201,6 +228,12 @@ def test_move_invalid_batch_type():
         ValueError, match="Invalid input type: dict[str, Tensor | list[Tensor]]*"
     ):
         move_tensors_to_device({"a": torch.ones(1), "b": [torch.ones(1)]}, device)
+
+
+def test_move_tensors_to_device_shape_mismatch_names_the_key():
+    batch = {"state": [torch.ones(1)], "wrist": [torch.ones(1, 2), torch.ones(1, 3)]}
+    with pytest.raises(AssertionError, match="tensors of wrist: .*same shape"):
+        move_tensors_to_device(batch, torch.device("cpu"))
 
 
 def test_concat_tensors_to_device_no_copy():
