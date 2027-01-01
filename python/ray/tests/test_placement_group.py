@@ -766,6 +766,11 @@ class TestPlacementGroupValidation:
         with pytest.raises(ValueError, match="only 0 values"):
             _validate_bundles([{"CPU": 0, "GPU": 0}])
 
+    @pytest.mark.parametrize("quantity", [-1, float("nan"), float("inf")])
+    def test_bundle_quantity_out_of_range(self, quantity):
+        with pytest.raises(ValueError, match="Bundle 1 asks for .* resource 'CPU'"):
+            _validate_bundles([{"CPU": 1}, {"GPU": 1, "CPU": quantity}])
+
     def test_bundle_label_selector_validation(self):
         """Test _validate_bundle_label_selector()."""
 
