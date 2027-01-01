@@ -46,6 +46,8 @@ struct ProcessUsage {
   bool has_unaccounted_children = false;
   /// Resident memory that isn't shared, so without the object store.
   int64_t memory_bytes = 0;
+  /// CPU time of the thread that took the reading.
+  absl::Duration thread_cpu;
 };
 
 /**
@@ -64,8 +66,10 @@ std::optional<ProcessUsage> ReadProcessUsage();
   tasks that run at the same time, as in an actor that runs methods concurrently, report
   nothing. So do the tasks of a process that uses the CPU between tasks, which is how a
   background thread shows up: after a task, Sample checks the next pause in which no
-  task runs. A value that the readings can't measure correctly, such as the memory of
-  child processes, is left out rather than reported too low.
+  task runs. Until a later pause shows the process idle, such a task reports only if
+  the threads other than the one that runs it stay under kMaxCoresBetweenTasks. A value
+  that the readings can't measure correctly, such as the memory of child processes, is
+  left out rather than reported too low.
 
   Thread-safe. The threads that run tasks call StartTask and FinishTask while another
   thread calls Sample every kSampleIntervalMs.
@@ -107,7 +111,8 @@ class TaskResourceUsageTracker {
     \return The task's usage, with the GPU usage if SetGpuUsage was called. Nullopt if
     the task ran for less than kSampleIntervalMs, if no sample was taken while it ran,
     if another task ran at the same time, or if the process used more than
-    kMaxCoresBetweenTasks cores in the last pause between tasks that Sample checked.
+    kMaxCoresBetweenTasks cores in the last pause between tasks that Sample checked and
+    its threads other than the one that ran the task used that much while it ran.
     Only the GPU usage, or nullopt without it, if the usage couldn't be read at the
     end or if child processes were running when the task started or finished. Without the
     peaks and memory if the task ran child processes, which the samples don't cover.

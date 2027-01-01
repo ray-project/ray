@@ -1225,8 +1225,9 @@
     byod:
       runtime_env:
         RAYTEST_FAIL_ON_DEAD_NODES: "0"
-        RAY_MAX_LIMIT_FROM_API_SERVER: "20000"
-        RAY_MAX_LIMIT_FROM_DATA_SOURCE: "20000"
+        # The placement check lists every task. Keep in sync with LIST_TASKS_LIMIT.
+        RAY_MAX_LIMIT_FROM_API_SERVER: "50000"
+        RAY_MAX_LIMIT_FROM_DATA_SOURCE: "50000"
         # Only Ray OOM kills fail this test; workers are killed intentionally.
         RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
     cluster_compute: heterogeneous_memory_compute_multitenancy.yaml

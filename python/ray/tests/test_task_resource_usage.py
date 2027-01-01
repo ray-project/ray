@@ -457,6 +457,37 @@ def test_whole_actor_with_overlapping_calls(ray_with_usage, kill):
     assert usage["actor_memory_peak_bytes"] > 200 * MB
 
 
+def test_actor_whose_thread_stops_before_calls_come_back_to_back(
+    ray_with_usage, tmp_path
+):
+    stop_file = str(tmp_path / "stop")
+
+    @ray.remote
+    class Warmer:
+        def __init__(self):
+            def warm_up():
+                while not os.path.exists(stop_file):
+                    pass
+
+            threading.Thread(target=warm_up).start()
+
+        def predict(self):
+            time.sleep(0.2)
+
+    warmer = Warmer.remote()
+    ray.get(warmer.__ray_ready__.remote())
+    # Ray checks the pause that follows while the thread keeps the worker busy.
+    time.sleep(1)
+    # The thread stops. Ray has checked this pause, and checks none until a call ends.
+    open(stop_file, "w").close()
+    time.sleep(0.5)
+    # Queued at once, so no pause between them shows that the thread stopped.
+    ray.get([warmer.predict.remote() for _ in range(10)])
+
+    _wait_until_exported()
+    assert _samples("count")["count"]["task_cpu_cores_avg"]["Warmer.predict"] == 10
+
+
 def test_generator_and_single_use_worker(ray_with_usage):
     @ray.remote(num_returns="streaming")
     def generator():

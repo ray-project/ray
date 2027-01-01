@@ -16,7 +16,7 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
-    Active      blocked by its consumer some of the time,
+    Active      blocked by a full consumer some of the time,
                 the allocation has settled, and a short
                 upscaler fits where it frees              DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
@@ -68,7 +68,7 @@ from ray.data._internal.execution.execution_flags import (
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
-    blocked_by_consumer_share,
+    blocked_by_full_consumer_share,
     why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -421,13 +421,13 @@ class SizingPolicy:
                 reason=f"busy {shares.busy:.2f} with no bottleneck named",
                 ctx=ctx,
             )
-        blocked = blocked_by_consumer_share(
+        # A consumer with room in its queue still needs this op's actors.
+        blocked = blocked_by_full_consumer_share(
             op=op,
-            shares=bottleneck_snapshot.shares,
+            snapshot=bottleneck_snapshot,
             next_ops=next_ops,
-            edge_shares=bottleneck_snapshot.edge_shares,
         )
-        is_blocked = blocked >= _WASTED_SHARE_MIN
+        is_blocked_by_full_consumer = blocked >= _WASTED_SHARE_MIN
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
@@ -438,11 +438,11 @@ class SizingPolicy:
         feeds_starving_op = self._feeds_starving_op(
             op=op, bottleneck_snapshot=bottleneck_snapshot
         )
-        if is_blocked and allocation_settled and not feeds_starving_op:
+        if is_blocked_by_full_consumer and allocation_settled and not feeds_starving_op:
             decision = self._step(
                 op=op,
                 rule=OpRule.DOWNSCALE_BLOCKED,
-                reason=f"blocked by its consumer {blocked:.2f}",
+                reason=f"blocked by a full consumer {blocked:.0%} of the time",
                 ctx=ctx,
                 floor=_downscale_floor(op=op, wasted=blocked),
             )
