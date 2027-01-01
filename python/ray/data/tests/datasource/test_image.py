@@ -11,17 +11,28 @@ from ray.data._internal.datasource.image_datasource import (
     ImageDatasource,
     ImageFileMetadataProvider,
 )
+from ray.data._internal.logical.operators import ReadFiles
 from ray.data._internal.tensor_extensions.arrow import (
     get_arrow_extension_fixed_shape_tensor_types,
 )
+from ray.data.context import DataContext
+from ray.data.datasource.partitioning import HIVE_DEFAULT_PARTITION, Partitioning
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.tests.conftest import *  # noqa
 
 
+@pytest.fixture(params=[False, True], ids=["v1", "v2"])
+def use_datasource_v2(request, monkeypatch):
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", request.param)
+    return request.param
+
+
 class TestReadImages:
-    def test_basic(self, ray_start_regular_shared):
+    def test_basic(self, ray_start_regular_shared, use_datasource_v2):
         # "simple" contains three 32x32 RGB images.
         ds = ray.data.read_images("example://image-datasets/simple")
+        assert isinstance(ds._logical_plan.dag, ReadFiles) == use_datasource_v2
         assert ds.schema().names == ["image"]
         column_type = ds.schema().types[0]
         assert isinstance(column_type, get_arrow_extension_fixed_shape_tensor_types())
@@ -29,6 +40,9 @@ class TestReadImages:
 
     @pytest.mark.parametrize("num_threads", [-1, 0, 1, 2, 4])
     def test_multi_threading(self, ray_start_regular_shared, num_threads, monkeypatch):
+        # ``_NUM_THREADS_PER_TASK`` is V1's; ``test_file_stream_reader.py`` covers
+        # the threads of the V2 reader.
+        monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", False)
         monkeypatch.setattr(
             ray.data._internal.datasource.image_datasource.ImageDatasource,
             "_NUM_THREADS_PER_TASK",
@@ -46,14 +60,14 @@ class TestReadImages:
         expected_paths = ["image1.jpg", "image2.jpg", "image3.jpg"]
         assert paths == expected_paths
 
-    def test_size(self, ray_start_regular_shared):
+    def test_size(self, ray_start_regular_shared, use_datasource_v2):
         # "different-sizes" contains RGB images with different heights and widths.
         ds = ray.data.read_images(
             "example://image-datasets/different-sizes", size=(32, 32)
         )
         assert all(record["image"].shape == (32, 32, 3) for record in ds.take())
 
-    def test_different_sizes(self, ray_start_regular_shared):
+    def test_different_sizes(self, ray_start_regular_shared, use_datasource_v2):
         ds = ray.data.read_images("example://image-datasets/different-sizes")
         assert sorted(record["image"].shape for record in ds.take()) == [
             (16, 16, 3),
@@ -62,9 +76,10 @@ class TestReadImages:
         ]
 
     @pytest.mark.parametrize(
-        "size", [(-32, 32), (32, -32), (-32, -32), (0, 32), (32, 0), (0, 0)]
+        "size",
+        [(-32, 32), (32, -32), (-32, -32), (0, 32), (32, 0), (0, 0), (32, 32, 3)],
     )
-    def test_invalid_size(self, ray_start_regular_shared, size):
+    def test_invalid_size(self, ray_start_regular_shared, size, use_datasource_v2):
         with pytest.raises(ValueError):
             ray.data.read_images("example://image-datasets/simple", size=size)
 
@@ -76,10 +91,59 @@ class TestReadImages:
         mode,
         expected_shape,
         ray_start_regular_shared,
+        use_datasource_v2,
     ):
         # "different-modes" contains 32x32 images with modes "CMYK", "L", and "RGB"
         ds = ray.data.read_images("example://image-datasets/different-modes", mode=mode)
         assert all([record["image"].shape == expected_shape for record in ds.take()])
+
+    def test_size_and_mode(self, ray_start_regular_shared, use_datasource_v2):
+        # V2 plans this schema without decoding, so it must match the blocks.
+        ds = ray.data.read_images(
+            "example://image-datasets/different-sizes", size=(24, 16), mode="L"
+        )
+        assert ds.schema() == ds.materialize().schema()
+        assert all(record["image"].shape == (24, 16) for record in ds.take())
+
+    def test_select_path_only(self, ray_start_regular_shared, use_datasource_v2):
+        ds = ray.data.read_images("example://image-datasets/simple", include_paths=True)
+        paths = sorted(
+            row["path"][-len("image1.jpg") :]
+            for row in ds.select_columns(["path"]).take_all()
+        )
+        assert paths == ["image1.jpg", "image2.jpg", "image3.jpg"]
+
+    def test_partition_field_types(
+        self, ray_start_regular_shared, tmp_path, use_datasource_v2
+    ):
+        # Partition columns take their types from ``field_types``, also when
+        # the schema is left to the first block (no ``size``/``mode``).
+        for year, score in [
+            ("2024", "0.5"),
+            ("2023", "1.5"),
+            (HIVE_DEFAULT_PARTITION, "2.0"),
+        ]:
+            directory = tmp_path / f"year={year}" / f"score={score}"
+            directory.mkdir(parents=True)
+            Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(
+                directory / "0.png"
+            )
+        partitioning = Partitioning(
+            "hive",
+            base_dir=str(tmp_path),
+            field_types={"year": int, "score": float},
+            null_fallback=HIVE_DEFAULT_PARTITION,
+        )
+        ds = ray.data.read_images(str(tmp_path), partitioning=partitioning)
+
+        rows = sorted(
+            ((row["year"], row["score"]) for row in ds.take_all()),
+            key=lambda row: row[1],
+        )
+        assert rows == [(2024, 0.5), (2023, 1.5), (None, 2.0)]
+        assert ds.filter(expr=col("year") > 2023).count() == 1
+        assert ds.filter(expr=col("year").is_null()).count() == 1
+        assert ds.filter(expr=col("score") >= 1.5).count() == 2
 
     def test_e2e_prediction(self, shutdown_only):
         import torch
@@ -150,7 +214,7 @@ class TestReadImages:
         data_size = datasource.estimate_inmemory_data_size()
         assert data_size >= 0, "estimated data size is out of expected bound"
 
-    def test_dynamic_block_split(ray_start_regular_shared):
+    def test_dynamic_block_split(ray_start_regular_shared, use_datasource_v2):
         ctx = ray.data.context.DataContext.get_current()
         target_max_block_size = ctx.target_max_block_size
         # Reduce target max block size to trigger block splitting on small input.
@@ -159,7 +223,9 @@ class TestReadImages:
         try:
             root = "example://image-datasets/simple"
             ds = ray.data.read_images(root, override_num_blocks=1)
-            assert ds._logical_plan.initial_num_blocks() == 1
+            if not use_datasource_v2:
+                # V2 knows its read tasks only after listing, at execution.
+                assert ds._logical_plan.initial_num_blocks() == 1
             ds = ds.materialize()
             # Verify dynamic block splitting taking effect to generate more blocks.
             assert ds._logical_plan.initial_num_blocks() == 3
@@ -170,7 +236,9 @@ class TestReadImages:
         finally:
             ctx.target_max_block_size = target_max_block_size
 
-    def test_unidentified_image_error(ray_start_regular_shared, tmp_path):
+    def test_unidentified_image_error(
+        ray_start_regular_shared, tmp_path, use_datasource_v2
+    ):
         path = str(tmp_path / "invalid.png")
         with open(path, "wb") as file:
             file.write(b"spam")  # Invalid bytes for a PNG file
@@ -178,7 +246,9 @@ class TestReadImages:
         with pytest.raises(ValueError):
             ray.data.read_images(paths=file.name).materialize()
 
-    def test_disallowed_format_not_decoded(ray_start_regular_shared, tmp_path):
+    def test_disallowed_format_not_decoded(
+        ray_start_regular_shared, tmp_path, use_datasource_v2
+    ):
         # EPS bytes named `.jpg`. PIL selects a plugin by file signature, not
         # extension, and the EPS plugin shells out to Ghostscript. The reader
         # must refuse formats outside its raster allowlist instead of dispatching

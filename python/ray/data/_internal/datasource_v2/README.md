@@ -157,6 +157,14 @@ and append partition and `path` columns. The format implements:
 3. `_infer_file_schema` and `create_scanner` on its `FileStreamDatasourceV2`,
    using `_scanner_kwargs()`.
 
+`_infer_file_schema` can return `None` if the column types are not known before
+decoding, as for images of different sizes. The first block that is read then
+sets the schema. Partition columns get their types from `field_types`.
+
+A format with many small files, such as images, can set `num_threads_per_task`
+on its reader. One read task then reads that many files at the same time. If
+each file yields one table, rows keep the manifest's order.
+
 A format whose every file holds the same number of rows also mixes
 `FixedRowsPerFileMetadata` into its reader, so `count()` opens no file.
 

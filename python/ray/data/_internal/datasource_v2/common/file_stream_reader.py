@@ -15,6 +15,8 @@ which turns one open stream into Arrow tables; the base class does the rest:
 - retries transient errors, up to ``DataContext.io_retry_max_attempts``, by
   reopening the file, so every attempt replays the same rows;
 - evaluates a pushed-down partition predicate on the path before opening it;
+- reads several files at the same time if the format sets
+  ``num_threads_per_task``;
 - applies the per-task row limit;
 - appends the planned partition columns and synthesized columns such as
   ``path``, null-fills planned columns a file lacks, applies the projection,
@@ -37,6 +39,7 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
+    partition_value_schema,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
@@ -56,6 +59,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data._internal.util import (
     RetryingPyFileSystem,
     iterate_with_retry,
+    make_async_gen,
 )
 from ray.data.block import BlockMetadata
 from ray.data.datasource.partitioning import (
@@ -79,11 +83,17 @@ def _raise_on_partition_field_clash(partition_names, column_names) -> None:
 
 @DeveloperAPI
 class FileStreamReader(Reader[FileManifest], ABC):
-    """Reads each file of a manifest as one byte stream, one file at a time.
+    """Reads each file of a manifest as one byte stream.
 
     Subclass this for a format that decodes a whole file from an open stream
     and implement :meth:`_read_stream`.
     """
+
+    # Number of files that one read task reads at the same time.
+    # 0 means one file at a time. A format with many small files, such as
+    # images, can set this higher. With more than one thread, tables keep
+    # manifest order only if each file yields one table.
+    num_threads_per_task: int = 0
 
     def __init__(
         self,
@@ -140,6 +150,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
             synthesized_columns
         )
         self._schema = schema
+        self._partition_value_schema = partition_value_schema(schema, partitioning)
 
     @abstractmethod
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
@@ -176,25 +187,51 @@ class FileStreamReader(Reader[FileManifest], ABC):
         if remaining is not None and remaining <= 0:
             return
         ctx = DataContext.get_current()
-        for path in input_split.paths:
-            path = str(path)
-            if not self._partition_matches(path):
-                continue
-            # Each attempt reopens the file and replays its tables from the
-            # start; ``iterate_with_retry`` skips the ones already yielded.
-            for table in iterate_with_retry(
+        paths = [str(path) for path in input_split.paths]
+        paths = [path for path in paths if self._partition_matches(path)]
+        read_paths = partial(
+            self._read_paths, ctx.retried_io_errors, ctx.io_retry_max_attempts
+        )
+        num_threads = min(self.num_threads_per_task, len(paths))
+        if remaining is not None:
+            # Do not use more threads than the number of rows still needed.
+            num_threads = min(num_threads, remaining)
+        if ctx.execution_options.preserve_order or num_threads <= 1:
+            tables = read_paths(iter(paths))
+        else:
+            tables = make_async_gen(
+                iter(paths),
+                read_paths,
+                preserve_ordering=True,
+                num_workers=num_threads,
+            )
+        for table in tables:
+            if remaining is not None:
+                if table.num_rows > remaining:
+                    table = table.slice(0, remaining)
+                remaining -= table.num_rows
+            yield table
+            if remaining is not None and remaining <= 0:
+                return
+
+    def _read_paths(
+        self,
+        retried_io_errors: Sequence[str],
+        max_attempts: int,
+        paths: Iterator[str],
+    ) -> Iterator[pa.Table]:
+        """Yield the tables of each path in turn, retrying transient errors.
+
+        Each attempt reopens the file and replays its tables from the start;
+        ``iterate_with_retry`` skips the ones already yielded.
+        """
+        for path in paths:
+            yield from iterate_with_retry(
                 partial(self._read_file, path),
                 f"read {path}",
-                match=list(ctx.retried_io_errors),
-                max_attempts=ctx.io_retry_max_attempts,
-            ):
-                if remaining is not None:
-                    if table.num_rows > remaining:
-                        table = table.slice(0, remaining)
-                    remaining -= table.num_rows
-                yield table
-                if remaining is not None and remaining <= 0:
-                    return
+                match=list(retried_io_errors),
+                max_attempts=max_attempts,
+            )
 
     def _read_file(self, path: str) -> Iterator[pa.Table]:
         """Yield the finished tables of one file; empty tables are dropped."""
@@ -226,7 +263,10 @@ class FileStreamReader(Reader[FileManifest], ABC):
         values = {name: parsed.get(name) for name in self._predicate_columns}
         return bool(
             _evaluate_path_predicate(
-                self._partition_predicate, values, self._schema, path=path
+                self._partition_predicate,
+                values,
+                self._partition_value_schema,
+                path=path,
             )
         )
 
@@ -240,6 +280,13 @@ class FileStreamReader(Reader[FileManifest], ABC):
         table = self._fill_missing_planned_columns(table, wanted)
         if self._columns is not None:
             produced = set(table.column_names)
+            missing = [c for c in self._columns if c not in produced]
+            if missing:
+                columns = sorted(produced - {_BATCH_SIZE_PRESERVING_STUB_COL_NAME})
+                raise ValueError(
+                    f"Column {missing[0]!r} isn't in the data read from {path!r}. "
+                    f"Its columns are {columns}."
+                )
             kept = [c for c in self._columns if c in produced]
             if not kept and num_rows > 0:
                 # ``count()`` projects no columns; a stub keeps the row count.
@@ -293,7 +340,10 @@ class FileStreamReader(Reader[FileManifest], ABC):
             if planned is not None and name not in planned:
                 continue
             table = table.append_column(
-                name, _broadcast_partition_value(name, value, num_rows, self._schema)
+                name,
+                _broadcast_partition_value(
+                    name, value, num_rows, self._partition_value_schema
+                ),
             )
         return table
 
