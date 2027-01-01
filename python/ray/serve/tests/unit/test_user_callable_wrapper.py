@@ -851,6 +851,150 @@ async def test_user_loop_watchdog_started_when_sync_in_threadpool(monkeypatch):
     assert w._user_loop_probe_task is None
 
 
+class TestSyncMethodThreadpool:
+    @pytest.mark.asyncio
+    async def test_reuses_worker_threads_across_requests(self):
+        class ThreadRecorder:
+            def __call__(self) -> int:
+                return threading.get_ident()
+
+        w = UserCallableWrapper(
+            ThreadRecorder,
+            tuple(),
+            dict(),
+            deployment_id=DeploymentID(name="test", app_name="test"),
+            run_sync_methods_in_threadpool=True,
+            run_user_code_in_separate_thread=True,
+            local_testing_mode=False,
+            deployment_config=DeploymentConfig(max_ongoing_requests=1),
+            actor_id="test_actor",
+        )
+        await w.initialize_callable()
+        request_metadata = _make_request_metadata()
+
+        thread_ids = set()
+        for _ in range(10):
+            tid = await w.call_user_method(request_metadata, tuple(), dict())
+            thread_ids.add(tid)
+
+        assert len(thread_ids) == 1
+        assert w._sync_method_threadpool is not None
+        assert w._sync_method_threadpool._max_workers == 1
+
+        await w.call_destructor()
+        assert w._sync_method_threadpool is None
+
+    @pytest.mark.asyncio
+    async def test_threadpool_respects_max_ongoing_requests_and_reconfigure(self):
+        class SyncCallable:
+            def __call__(self) -> str:
+                return "ok"
+
+        w = UserCallableWrapper(
+            SyncCallable,
+            tuple(),
+            dict(),
+            deployment_id=DeploymentID(name="test", app_name="test"),
+            run_sync_methods_in_threadpool=True,
+            run_user_code_in_separate_thread=True,
+            local_testing_mode=False,
+            deployment_config=DeploymentConfig(max_ongoing_requests=3),
+            actor_id="test_actor",
+        )
+        await w.initialize_callable()
+        request_metadata = _make_request_metadata()
+        assert await w.call_user_method(request_metadata, tuple(), dict()) == "ok"
+        first_pool = w._sync_method_threadpool
+        assert first_pool is not None
+        assert first_pool._max_workers == 3
+
+        # Updating to the same limit should keep the existing executor.
+        await w.set_sync_method_threadpool_limit(3)
+        assert w._sync_method_threadpool is first_pool
+
+        # Updating to a new limit should swap the executor.
+        await w.set_sync_method_threadpool_limit(7)
+        assert w._sync_method_threadpool is None
+        assert await w.call_user_method(request_metadata, tuple(), dict()) == "ok"
+        second_pool = w._sync_method_threadpool
+        assert second_pool is not None
+        assert second_pool is not first_pool
+        assert second_pool._max_workers == 7
+
+        await w.call_destructor()
+
+    @pytest.mark.asyncio
+    async def test_contextvars_propagated_to_sync_worker(self):
+        import contextvars
+
+        test_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+            "test_var", default="unset"
+        )
+
+        class ContextReader:
+            def __call__(self) -> str:
+                return test_var.get()
+
+        w = UserCallableWrapper(
+            ContextReader,
+            tuple(),
+            dict(),
+            deployment_id=DeploymentID(name="test", app_name="test"),
+            run_sync_methods_in_threadpool=True,
+            run_user_code_in_separate_thread=False,
+            local_testing_mode=False,
+            deployment_config=DeploymentConfig(max_ongoing_requests=2),
+            actor_id="test_actor",
+        )
+        await w.initialize_callable()
+        request_metadata = _make_request_metadata()
+
+        token = test_var.set("request-123")
+        try:
+            result = await w.call_user_method(request_metadata, tuple(), dict())
+            assert result == "request-123"
+        finally:
+            test_var.reset(token)
+
+        await w.call_destructor()
+
+    @pytest.mark.asyncio
+    async def test_sync_generator_reuses_worker_threads(self):
+        class SyncGenerator:
+            def __call__(self):
+                yield threading.get_ident()
+                yield threading.current_thread().name
+
+        w = UserCallableWrapper(
+            SyncGenerator,
+            tuple(),
+            dict(),
+            deployment_id=DeploymentID(name="test", app_name="test"),
+            run_sync_methods_in_threadpool=True,
+            run_user_code_in_separate_thread=True,
+            local_testing_mode=False,
+            deployment_config=DeploymentConfig(max_ongoing_requests=1),
+            actor_id="test_actor",
+        )
+        await w.initialize_callable()
+        request_metadata = _make_request_metadata(is_streaming=True)
+
+        thread_ids = set()
+        thread_names = set()
+        for _ in range(5):
+            gen = w.call_user_generator(request_metadata, tuple(), dict())
+            items = [item async for item in gen]
+            thread_ids.add(items[0])
+            thread_names.add(items[1])
+
+        assert len(thread_ids) == 1
+        assert all(name.startswith("ServeSyncWorker") for name in thread_names)
+        assert w._sync_method_threadpool is not None
+
+        await w.call_destructor()
+        assert w._sync_method_threadpool is None
+
+
 if __name__ == "__main__":
     # Tests are timing out on Windows for an unknown reason. Given this is just a unit
     # test, running on Linux and Mac should be sufficient.

@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextvars
 import errno
 import functools
 import gc
@@ -3731,6 +3732,12 @@ class UserCallableWrapper:
         self._user_code_threadpool: Optional[
             concurrent.futures.ThreadPoolExecutor
         ] = None
+        self._sync_method_threadpool: Optional[
+            concurrent.futures.ThreadPoolExecutor
+        ] = None
+        self._sync_method_threadpool_max_workers: int = max(
+            1, deployment_config.max_ongoing_requests
+        )
 
         if self._run_user_code_in_separate_thread:
             # All interactions with user code run on this loop to avoid blocking the
@@ -3886,11 +3893,36 @@ class UserCallableWrapper:
 
         return wrapper
 
+    def _get_or_create_sync_method_threadpool(
+        self,
+    ) -> concurrent.futures.ThreadPoolExecutor:
+        if self._sync_method_threadpool is None:
+            self._sync_method_threadpool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._sync_method_threadpool_max_workers,
+                thread_name_prefix="ServeSyncWorker",
+            )
+        return self._sync_method_threadpool
+
+    async def _run_in_sync_method_threadpool(self, fn: Callable[[], Any]) -> Any:
+        executor = self._get_or_create_sync_method_threadpool()
+        ctx = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            executor, ctx.run, fn
+        )
+
     @_run_user_code
     async def set_sync_method_threadpool_limit(self, limit: int):
         # NOTE(edoakes): the limit is thread local, so this must
         # be run on the user code event loop.
+        # Keep the anyio limiter aligned for Starlette/FastAPI `anyio.to_thread`
+        # dependencies and callers that inspect `current_default_thread_limiter()`.
         to_thread.current_default_thread_limiter().total_tokens = limit
+        new_max_workers = max(1, limit)
+        if new_max_workers != self._sync_method_threadpool_max_workers:
+            self._sync_method_threadpool_max_workers = new_max_workers
+            if self._sync_method_threadpool is not None:
+                self._sync_method_threadpool.shutdown(wait=False)
+                self._sync_method_threadpool = None
 
     def get_user_method_info(self, method_name: str) -> UserMethodInfo:
         """Get UserMethodInfo for the provided call method name.
@@ -4005,11 +4037,12 @@ class UserCallableWrapper:
 
                 return result
 
-            # NOTE(edoakes): we use anyio.to_thread here because it's what Starlette
-            # uses (and therefore FastAPI too). The max size of the threadpool is
-            # set to max_ongoing_requests in the replica wrapper.
-            # anyio.to_thread propagates ContextVars to the worker thread automatically.
-            result = await to_thread.run_sync(run_callable)
+            # Run sync methods on a per-replica reusable ThreadPoolExecutor sized by
+            # max_ongoing_requests. Unlike anyio.to_thread.run_sync (whose worker
+            # threads are stopped when the spawning root asyncio Task finishes), a
+            # ThreadPoolExecutor reuses worker threads across requests while
+            # propagating ContextVars explicitly.
+            result = await self._run_in_sync_method_threadpool(run_callable)
         else:
             if (
                 is_sync_method
@@ -4595,7 +4628,7 @@ class UserCallableWrapper:
                 )
 
         if enqueue and is_sync_method and self._run_sync_methods_in_threadpool:
-            await to_thread.run_sync(_call_generator_sync)
+            await self._run_in_sync_method_threadpool(_call_generator_sync)
         elif enqueue:
 
             async def gen_coro_wrapper():
@@ -4695,3 +4728,6 @@ class UserCallableWrapper:
         finally:
             if self._user_code_threadpool is not None:
                 self._user_code_threadpool.shutdown(wait=False)
+            if self._sync_method_threadpool is not None:
+                self._sync_method_threadpool.shutdown(wait=False)
+                self._sync_method_threadpool = None
