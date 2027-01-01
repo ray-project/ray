@@ -24,7 +24,7 @@ from ray.rllib.env.multi_agent_episode import MultiAgentEpisode
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
 from ray.rllib.examples.envs.classes.multi_agent import MultiAgentCartPole
-from ray.rllib.utils import check, override
+from ray.rllib.utils import check, override, tree
 from ray.rllib.utils.metrics import (
     EPISODE_DURATION_SEC_MEAN,
     EPISODE_LEN_MAX,
@@ -1103,6 +1103,48 @@ class TestEnvRunnerConnectors:
         done_records = EnvToModuleConnectorTracker.get_done_episode_records()
         # Each done episode should have at least one record where is_done=True
         assert len(done_records) >= num_episodes
+
+
+class TestEnvRunnerSeeding:
+    """Tests the start states of the envs with `config.debugging(seed=..)`."""
+
+    @staticmethod
+    def _get_config(runner_type):
+        config = PPOConfig().debugging(seed=42)
+        if runner_type == "single_agent":
+            return config.environment("CartPole-v1")
+        return config.environment(MultiAgentCartPole).multi_agent(
+            policies={"p0"}, policy_mapping_fn=lambda aid, *a, **kw: "p0"
+        )
+
+    @staticmethod
+    def _get_start_states(episodes):
+        """Returns the set of the first observations (as tuples) of all episodes."""
+        return {
+            tuple(tree.flatten(eps.get_observations(0))[0].tolist()) for eps in episodes
+        }
+
+    def test_envs_are_seeded_once(self, runner_type, env_runner_cls, ray_init):
+        """Tests that only evaluation starts from the same states in each `sample()`."""
+
+        def sample_twice(in_evaluation):
+            config = self._get_config(runner_type)
+            config.in_evaluation = in_evaluation
+            env_runner = env_runner_cls(config=config)
+            return [
+                self._get_start_states(
+                    env_runner.sample(num_episodes=2, random_actions=True)
+                )
+                for _ in range(2)
+            ]
+
+        first, second = sample_twice(in_evaluation=False)
+        assert first.isdisjoint(second)
+        # A 2nd EnvRunner with the same seed samples the same episodes.
+        assert sample_twice(in_evaluation=False) == [first, second]
+
+        first, second = sample_twice(in_evaluation=True)
+        assert first == second
 
 
 if __name__ == "__main__":
