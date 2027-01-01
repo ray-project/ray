@@ -17,6 +17,7 @@ from ray.data.checkpoint.generated_id import (
     _build_generated_ids,
     _checkpoint_from_compacted,
     _compact_file_ids,
+    _compact_file_ids_with_counts,
     _drop_committed_rows,
     _partial_mask_lookup,
 )
@@ -78,6 +79,23 @@ def test_compact_counts_duplicate_ids_once():
     assert compacted.to_pylist() == [
         {"unit_id": f"{PATH}#rg1", "partial_mask": [True, True, False, False]}
     ]
+
+
+def test_compact_counts_committed_rows_per_unit():
+    _, counts = _compact_file_ids_with_counts(
+        _ids(PATH, [(0, [0, 1, 2, 3]), (2, [1, 3, 1])])
+    )
+
+    assert counts == [4, 2]
+
+
+def test_compact_counts_committed_rows_whole_done_file():
+    every_row = list(range(ROW_GROUP_SIZE))
+    _, counts = _compact_file_ids_with_counts(
+        _ids(PATH, [(g, every_row) for g in range(NUM_ROW_GROUPS)])
+    )
+
+    assert counts == [NUM_ROW_GROUPS * ROW_GROUP_SIZE]
 
 
 def test_compact_ignores_row_ids_outside_the_row_group():

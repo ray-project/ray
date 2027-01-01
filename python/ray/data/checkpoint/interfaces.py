@@ -117,8 +117,9 @@ class CheckpointConfig:
         checkpoint_manager_cls: Override the
             :class:`~ray.data.checkpoint.CheckpointManager` subclass used to
             load checkpoint data during restoration. The class is instantiated
-            on the driver with ``(checkpoint_config=..., data_context=...)``
-            and its ``load_checkpoint`` must return an ``(ObjectRef, int)``
+            on the driver with ``(checkpoint_config=..., data_context=...)``,
+            and an overridden ``__init__`` must call ``super().__init__``. Its
+            ``load_checkpoint`` must return an ``(ObjectRef, int)``
             tuple: the ref is passed opaquely to ``checkpoint_filter_cls``,
             and the int (size in bytes) feeds the per-actor memory
             reservation. Typically customized together with

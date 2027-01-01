@@ -21,12 +21,12 @@ from ray.data.block import Block, BlockAccessor, BlockMetadata, Schema
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_writer import PENDING_CHECKPOINT_SUFFIX
 from ray.data.checkpoint.generated_id import (
-    _COMPACTED_CHECKPOINT_SCHEMA,
+    _COMPACTED_CHECKPOINT_LOAD_SCHEMA,
     FILE_NAME_FIELD,
     PATH_PREFIX_FIELD,
     GeneratedIdCheckpoint,
     _checkpoint_from_compacted,
-    _compact_file_ids,
+    _compact_file_ids_with_counts,
 )
 from ray.data.checkpoint.util import build_pending_checkpoint_trie
 from ray.data.context import DataContext
@@ -183,7 +183,8 @@ class CheckpointManager(abc.ABC):
 
     Subclasses passed as ``CheckpointConfig.checkpoint_manager_cls`` must have
     a constructor accepting ``(checkpoint_config=..., data_context=...)``
-    keyword arguments, and their ``load_checkpoint`` must return an
+    keyword arguments and call ``super().__init__`` with them if they
+    override it. Their ``load_checkpoint`` must return an
     ``(ObjectRef, int)`` tuple: the ref is passed opaquely to the configured
     ``CheckpointFilter`` class's constructor, and the int (size in bytes) is
     used for the per-actor memory reservation of the filter actors. Returning
@@ -217,6 +218,25 @@ class CheckpointManager(abc.ABC):
             checkpoint_config.checkpoint_path
         )
         self._data_context = data_context
+        self._num_checkpointed_ids: Optional[int] = None
+        self._checkpoint_committed_size_bytes: Optional[int] = None
+        self._checkpoint_load_duration_s: Optional[float] = None
+
+    @property
+    def num_checkpointed_ids(self) -> Optional[int]:
+        """Number of IDs in the checkpoint this manager loaded."""
+        return self._num_checkpointed_ids
+
+    @property
+    def checkpoint_committed_size_bytes(self) -> Optional[int]:
+        """On-disk bytes of the committed checkpoint files under
+        ``checkpoint_path``, before any partition filter."""
+        return self._checkpoint_committed_size_bytes
+
+    @property
+    def checkpoint_load_duration_s(self) -> Optional[float]:
+        """Wall-clock seconds the driver spent waiting on the checkpoint load."""
+        return self._checkpoint_load_duration_s
 
     def load_checkpoint(
         self,
@@ -246,7 +266,7 @@ class CheckpointManager(abc.ABC):
         loaded = self._load_checkpoint_block(data_file_dir, data_file_filesystem)
         if loaded is None:
             return None, 0
-        block_ref, schema = loaded
+        block_ref, schema, self._num_checkpointed_ids = loaded
 
         # Convert arrow-typed ids to sorted numpy-typed ids.
         # Note: the convert is very time-consuming.
@@ -263,10 +283,11 @@ class CheckpointManager(abc.ABC):
 
         checkpoint_size = ray.get(checkpoint_size_ref)
 
+        self._checkpoint_load_duration_s = time.perf_counter() - start_t
         logger.info(
             "Checkpoint loaded for %s in %.2f seconds. SizeBytes = %d, Schema = %s",
             type(self).__name__,
-            time.perf_counter() - start_t,
+            self._checkpoint_load_duration_s,
             checkpoint_size,
             schema.to_string(),
         )
@@ -276,7 +297,7 @@ class CheckpointManager(abc.ABC):
         self,
         data_file_dir: Optional[str] = None,
         data_file_filesystem: Optional["pyarrow.fs.FileSystem"] = None,
-    ) -> Optional[Tuple[ObjectRef[Block], Schema]]:
+    ) -> Optional[Tuple[ObjectRef[Block], Schema, int]]:
         """Clean pending checkpoints, then load the committed IDs as one block.
 
         The IDs pass through :meth:`_preprocess_data_pipeline` first. Shared by
@@ -289,8 +310,8 @@ class CheckpointManager(abc.ABC):
                 :meth:`load_checkpoint`.
 
         Returns:
-            The block ref and its schema, or None when there are no committed
-            checkpoint rows.
+            The block ref, its schema and its row count, or None when there
+            are no committed checkpoint rows.
         """
         logger.info(
             "Loading checkpoint from %s, this could take a while.", self.checkpoint_path
@@ -315,15 +336,22 @@ class CheckpointManager(abc.ABC):
                 allow_not_found=True,
             )
         )
-        committed_checkpoint_paths = [
-            entry.path
+        committed_checkpoint_entries = [
+            entry
             for entry in entries
             if entry.type == FileType.File
             and entry.path.endswith(".parquet")
             and not entry.path.endswith(f"{PENDING_CHECKPOINT_SUFFIX}.parquet")
         ]
-        if not committed_checkpoint_paths:
+        if not committed_checkpoint_entries:
             return None
+        committed_checkpoint_paths = [
+            entry.path for entry in committed_checkpoint_entries
+        ]
+        sizes = [entry.size for entry in committed_checkpoint_entries]
+        self._checkpoint_committed_size_bytes = (
+            None if any(size is None for size in sizes) else sum(sizes)
+        )
 
         # Read explicit committed files so pending checkpoints can't filter rows
         # when a sink doesn't provide a data-file directory for cleanup.
@@ -368,7 +396,7 @@ class CheckpointManager(abc.ABC):
         metadata: BlockMetadata = ref_bundle.blocks[0].metadata
         # Validate the loaded checkpoint
         self._validate_loaded_checkpoint(schema, metadata)
-        return block_ref, schema
+        return block_ref, schema, ref_bundle.num_rows()
 
     def _clean_pending_checkpoints(
         self,
@@ -460,7 +488,11 @@ def _add_file_key_columns(batch: pyarrow.Table, id_column: str) -> pyarrow.Table
 
 
 def _compact_file_group(batch: pyarrow.Table, id_column: str) -> pyarrow.Table:
-    return _compact_file_ids(batch[id_column])
+    compacted, committed_counts = _compact_file_ids_with_counts(batch[id_column])
+    return compacted.append_column(
+        "num_committed_rows",
+        pyarrow.array(committed_counts, type=pyarrow.int64()),
+    )
 
 
 @DeveloperAPI
@@ -492,9 +524,9 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
         self, schema: Schema, metadata: BlockMetadata
     ) -> None:
         if metadata.num_rows > 0:
-            assert schema == _COMPACTED_CHECKPOINT_SCHEMA, (
+            assert schema == _COMPACTED_CHECKPOINT_LOAD_SCHEMA, (
                 f"Compacted checkpoint schema {schema} != "
-                f"{_COMPACTED_CHECKPOINT_SCHEMA}"
+                f"{_COMPACTED_CHECKPOINT_LOAD_SCHEMA}"
             )
 
     def load_checkpoint(
@@ -528,13 +560,19 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
         loaded = self._load_checkpoint_block(data_file_dir, data_file_filesystem)
         if loaded is None:
             return GeneratedIdCheckpoint()
-        block_ref, _ = loaded
+        block_ref, _, _ = loaded
         compacted = BlockAccessor.for_block(ray.get(block_ref)).to_arrow()
-        checkpoint = _checkpoint_from_compacted(compacted)
+        self._num_checkpointed_ids = int(
+            pyarrow.compute.sum(compacted["num_committed_rows"]).as_py()
+        )
+        checkpoint = _checkpoint_from_compacted(
+            compacted.drop_columns(["num_committed_rows"])
+        )
+        self._checkpoint_load_duration_s = time.perf_counter() - start_t
         logger.info(
             "Generated-ID checkpoint loaded in %.2f seconds: %d done read "
             "units, %d partly done row groups.",
-            time.perf_counter() - start_t,
+            self._checkpoint_load_duration_s,
             len(checkpoint.done_unit_ids),
             checkpoint.partial_masks.num_rows,
         )

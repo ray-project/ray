@@ -1,4 +1,4 @@
-from typing import Iterable, List, Optional
+from typing import TYPE_CHECKING, Iterable, List, Optional
 
 import numpy
 import pyarrow
@@ -23,6 +23,9 @@ from ray.data.context import DataContext
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.types import ObjectRef
 
+if TYPE_CHECKING:
+    from ray.data.checkpoint.load_checkpoint_callback import CheckpointRestoreStats
+
 CHECKPOINT_MEMORY_SAFETY_FACTOR = 1.5
 
 
@@ -31,6 +34,7 @@ def create_checkpoint_filter_op(
     data_context: DataContext,
     data_file_dir: Optional[str],
     data_file_filesystem: Optional["pyarrow.fs.FileSystem"],
+    checkpoint_restore_stats: Optional["CheckpointRestoreStats"] = None,
 ) -> PhysicalOperator:
     """Wrap ``physical_input_op`` with an actor-pool checkpoint filter operator.
 
@@ -42,6 +46,8 @@ def create_checkpoint_filter_op(
             up orphaned data files from pending (incomplete) checkpoints.
         data_file_filesystem: Filesystem for data files. Defaults to the
             checkpoint filesystem if not provided.
+        checkpoint_restore_stats: Stats about the loaded checkpoint to fill in
+            while loading it, or ``None`` to skip.
 
     Returns:
         A ``CheckpointFilter`` ``MapOperator`` downstream of
@@ -70,6 +76,20 @@ def create_checkpoint_filter_op(
     )
     if not checkpointed_ids_ref:
         return physical_input_op
+    if checkpoint_restore_stats is not None:
+        checkpoint_restore_stats.restored = True
+        checkpoint_restore_stats.num_committed_ids = (
+            checkpoint_manager.num_checkpointed_ids
+        )
+        checkpoint_restore_stats.committed_size_bytes = (
+            checkpoint_manager.checkpoint_committed_size_bytes
+        )
+        duration_s = checkpoint_manager.checkpoint_load_duration_s
+        if duration_s is not None:
+            # Each read loads the checkpoint, so the load time adds up.
+            checkpoint_restore_stats.load_duration_s = (
+                checkpoint_restore_stats.load_duration_s or 0.0
+            ) + duration_s
 
     map_transformer = _get_checkpoint_map_transformer(
         data_context, checkpointed_ids_ref
@@ -101,6 +121,7 @@ def plan_read_op_with_checkpoint_filter(
     op: Read,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
+    checkpoint_restore_stats: Optional["CheckpointRestoreStats"] = None,
 ) -> PhysicalOperator:
     """Plan the read op to physical operators.
     1. If checkpoint is not enabled, or the checkpoint_path is an empty directory,
@@ -114,7 +135,11 @@ def plan_read_op_with_checkpoint_filter(
     """
     physical_read_op = plan_read_op(op, physical_children, data_context)
     return create_checkpoint_filter_op(
-        physical_read_op, data_context, data_file_dir, data_file_filesystem
+        physical_read_op,
+        data_context,
+        data_file_dir,
+        data_file_filesystem,
+        checkpoint_restore_stats=checkpoint_restore_stats,
     )
 
 

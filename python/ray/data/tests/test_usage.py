@@ -4,6 +4,8 @@ import json
 import sys
 from unittest.mock import MagicMock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -21,6 +23,7 @@ from ray.data._internal.usage.actor import (
     get_or_create_usage_collection_actor,
 )
 from ray.data._internal.usage.execution_callback import UsageCallback
+from ray.data.checkpoint import CheckpointConfig
 
 
 @pytest.fixture
@@ -216,7 +219,7 @@ def test_context_records_ray_data_reconstruction(
 
     _, payload_json = mock_record[-1]
     context = json.loads(payload_json)["executions"][0]["env"]["context"]
-    assert context == {"enable_ray_data_reconstruction": enabled}
+    assert context["enable_ray_data_reconstruction"] is enabled
 
 
 def test_executor_reconstruction_enabled_follows_lineage_tracker():
@@ -239,14 +242,231 @@ def test_execution_setting_missing_on_executor_recorded_as_none():
         collector.collect_context(MagicMock(), {"field": fail})
 
 
-def test_execution_settings_read_real_executor(reset_collector, mock_record):
+def _checkpointed_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(),
+        "checkpoint_config",
+        CheckpointConfig("id", str(tmp_path / "ckpt")),
+    )
+    ray.data.range(10).write_parquet(str(tmp_path / "out"))
+
+
+def _recorded_contexts(mock_record):
+    _, payload_json = mock_record[-1]
+    return [e["env"]["context"] for e in json.loads(payload_json)["executions"]]
+
+
+def _recorded_start_contexts(mock_record):
+    contexts = []
+    for _, payload_json in mock_record:
+        if not isinstance(payload_json, str) or not payload_json.startswith("{"):
+            continue
+        contexts.extend(
+            e["env"]["context"]
+            for e in json.loads(payload_json)["executions"]
+            if "performance" not in e
+        )
+    return contexts
+
+
+def test_execution_settings_read_real_executor(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
     """Every execution setting reader works against a real ``StreamingExecutor``."""
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (context,) = _recorded_contexts(mock_record)
+    expected_keys = set(collector._EXECUTION_SETTINGS) | set(
+        collector.collect_checkpoint_settings(None)
+    )
+    assert context.keys() == expected_keys
+    assert None not in context.values()
+
+
+def test_checkpoint_settings_recorded(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (context,) = _recorded_contexts(mock_record)
+    assert context["checkpoint_enabled"] is True
+    assert context["checkpoint_storage_backend"] == "FILE_STORAGE"
+    assert context["checkpoint_write_num_threads"] == 3
+
+
+def test_checkpoint_settings_recorded_in_start_record(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The start record reports checkpointing, so a run whose driver is killed
+    before finishing still shows checkpointing was on."""
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (start_context,) = _recorded_start_contexts(mock_record)
+    assert start_context["checkpoint_enabled"] is True
+    assert start_context["checkpoint_storage_backend"] == "FILE_STORAGE"
+    assert start_context["checkpoint_write_num_threads"] == 3
+
+
+def test_checkpoint_start_record_written_before_generated_load_fails(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """A resume whose generated-ID checkpoint load fails still records the
+    attempted execution's start, with checkpointing enabled."""
+    from ray.data.checkpoint.checkpoint_filter import GeneratedIdColumnCheckpointManager
+
+    def fail_load(self, *args, **kwargs):
+        raise RuntimeError("broken checkpoint")
+
+    monkeypatch.setattr(
+        GeneratedIdColumnCheckpointManager, "load_generated_id_checkpoint", fail_load
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    pq.write_table(pa.table({"x": range(10)}), src / "data.parquet")
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(),
+        "checkpoint_config",
+        CheckpointConfig(
+            generated_id_column="generated_id",
+            checkpoint_path=str(tmp_path / "ckpt"),
+            delete_checkpoint_on_success=False,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="broken checkpoint"):
+        ray.data.read_parquet(str(src)).write_parquet(str(tmp_path / "out"))
+
+    payloads = [
+        json.loads(payload)
+        for _, payload in mock_record
+        if isinstance(payload, str) and payload.startswith("{")
+    ]
+    (entry,) = [e for payload in payloads for e in payload["executions"]]
+    assert entry["env"]["context"]["checkpoint_enabled"] is True
+
+
+def test_checkpoint_write_num_threads_records_only_ints():
+    config = MagicMock()
+    config.write_num_threads = "s3://bucket/x"
+    assert collector._checkpoint_write_num_threads(config) is None
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_checkpoint_settings_off_without_checkpointed_write(
+    reset_collector, mock_record, tmp_path, monkeypatch, configured
+):
+    """Checkpointing is recorded as off when it isn't configured, and when it's
+    configured but the plan doesn't support it (the planner disables it)."""
+    if configured:
+        monkeypatch.setattr(
+            ray.data.DataContext.get_current(),
+            "checkpoint_config",
+            CheckpointConfig("id", str(tmp_path / "ckpt")),
+        )
     ray.data.range(1).materialize()
 
+    context = _recorded_contexts(mock_record)[-1]
+    assert context["checkpoint_enabled"] is False
+    assert context["checkpoint_storage_backend"] is None
+    assert context["checkpoint_write_num_threads"] is None
+
+
+def _resume_twice(monkeypatch, mock_record, write, checkpoint_path, **config_kwargs):
+    """Run ``write`` twice, the second time resuming from the first run's
+    checkpoint. Returns the checkpoint info each run recorded and the size of
+    the checkpoint files left by the first run for the second to load."""
+    size_bytes = 0
+    for run in range(2):
+        # A fresh config per run, like a resumed job: a successful run turns
+        # off restoring on the config it ran with.
+        monkeypatch.setattr(
+            ray.data.DataContext.get_current(),
+            "checkpoint_config",
+            CheckpointConfig(
+                delete_checkpoint_on_success=False,
+                checkpoint_path=str(checkpoint_path),
+                **config_kwargs,
+            ),
+        )
+        write()
+        if run == 0:
+            size_bytes = _checkpoint_committed_size_bytes(checkpoint_path)
     _, payload_json = mock_record[-1]
-    context = json.loads(payload_json)["executions"][0]["env"]["context"]
-    assert context.keys() == collector._EXECUTION_SETTINGS.keys()
-    assert None not in context.values()
+    infos = [
+        e["performance"]["checkpoint"]
+        for e in json.loads(payload_json)["executions"]
+        if "checkpoint" in e.get("performance", {})
+    ]
+    return infos, size_bytes
+
+
+def _checkpoint_committed_size_bytes(path):
+    return sum(
+        f.stat().st_size
+        for f in path.rglob("*.parquet")
+        if not f.name.endswith(".pending.parquet")
+    )
+
+
+def test_checkpoint_restore_recorded_for_id_column(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The resumed run loads the 10 IDs the first run committed."""
+    infos, size_bytes = _resume_twice(
+        monkeypatch,
+        mock_record,
+        lambda: ray.data.range(10).write_parquet(str(tmp_path / "out")),
+        tmp_path / "ckpt",
+        id_column="id",
+    )
+    assert infos[0] == {
+        "checkpoint_restored": False,
+        "checkpoint_num_committed_ids": 0,
+        "checkpoint_committed_size_bytes": 0,
+        "checkpoint_load_duration_s": 0.0,
+    }
+    restored = infos[1]
+    duration_s = restored.pop("checkpoint_load_duration_s")
+    assert duration_s > 0
+    assert restored == {
+        "checkpoint_restored": True,
+        "checkpoint_num_committed_ids": 10,
+        "checkpoint_committed_size_bytes": size_bytes,
+    }
+
+
+def test_checkpoint_restore_recorded_for_generated_id_column(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The resumed run finds the one source file fully done."""
+    src = tmp_path / "src"
+    src.mkdir()
+    pq.write_table(pa.table({"x": range(10)}), src / "data.parquet")
+    infos, size_bytes = _resume_twice(
+        monkeypatch,
+        mock_record,
+        lambda: ray.data.read_parquet(str(src)).write_parquet(str(tmp_path / "out")),
+        tmp_path / "ckpt",
+        generated_id_column="generated_id",
+    )
+    assert infos[0] == {
+        "checkpoint_restored": False,
+        "checkpoint_num_committed_ids": 0,
+        "checkpoint_committed_size_bytes": 0,
+        "checkpoint_load_duration_s": 0.0,
+        "checkpoint_num_done_read_units": 0,
+        "checkpoint_num_partial_row_groups": 0,
+    }
+    restored = infos[1]
+    duration_s = restored.pop("checkpoint_load_duration_s")
+    assert duration_s > 0
+    assert restored == {
+        "checkpoint_restored": True,
+        "checkpoint_num_committed_ids": 10,
+        "checkpoint_committed_size_bytes": size_bytes,
+        "checkpoint_num_done_read_units": 1,
+        "checkpoint_num_partial_row_groups": 0,
+    }
 
 
 def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from ray.data._internal.issue_detection.issue_detector import IssueType
     from ray.data._internal.logical.interfaces.logical_operator import LogicalOperator
     from ray.data._internal.logical.interfaces.logical_plan import LogicalPlan
+    from ray.data.checkpoint import CheckpointConfig
+    from ray.data.checkpoint.load_checkpoint_callback import CheckpointRestoreStats
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,8 @@ class UsageCallback(ExecutionCallback):
 
     def __init__(self, logical_plan: "LogicalPlan"):
         self._logical_plan = logical_plan
+        self.checkpoint_config: Optional["CheckpointConfig"] = None
+        self.checkpoint_restore_stats: Optional["CheckpointRestoreStats"] = None
         # Globally unique per-execution id, used for deduplicating executions for usage collection
         self._execution_id: ExecutionId = uuid.uuid4().hex
         # id(logical_op) -> usage_id, built while assembling the payload and used
@@ -68,6 +72,14 @@ class UsageCallback(ExecutionCallback):
         # Aggregates across operators, computed once at execution end.
         self._task_max_uss_bytes: Optional[MemoryStats] = None
         self._num_object_lost_task_failures: Optional[int] = None
+
+    def set_checkpoint(
+        self,
+        checkpoint_config: "CheckpointConfig",
+        checkpoint_restore_stats: "CheckpointRestoreStats",
+    ) -> None:
+        self.checkpoint_config = checkpoint_config
+        self.checkpoint_restore_stats = checkpoint_restore_stats
 
     # --- ExecutionCallback interface ---
 
@@ -236,11 +248,14 @@ class UsageCallback(ExecutionCallback):
                     object_reconstruction_attempts=object_reconstruction_attempts,
                     num_object_lost_task_failures=self._num_object_lost_task_failures,
                 ),
+                checkpoint=collector.collect_checkpoint_info(
+                    self.checkpoint_config, self.checkpoint_restore_stats
+                ),
             )
         return UsageInfo(
             id=self._execution_id,
             started_at=self._started_at,
-            env=collector.collect_env(self._executor),
+            env=collector.collect_env(self._executor, self.checkpoint_config),
             workload=self._workload,
             performance=performance,
             detected_issues=collector.collect_issues(
