@@ -221,15 +221,19 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
 
         """
         # Define the weights.
-        weight_per_module = {}
+        weight_per_module: Optional[Union[float, Dict[ModuleID, float]]] = {}
         # If no weight is provided, use the maximum priority.
         if weight is None:
             weight = self._max_priority
         # If `weight` is a dictionary, use the module weights.
-        elif isinstance(dict, weight):
+        elif isinstance(weight, dict):
             weight_per_module = weight
             # Define the weight as the mean of the module weights.
-            weight = np.mean(list(weight.values()))
+            weight = (
+                float(np.mean(list(weight.values()))) if weight else self._max_priority
+            )
+        else:
+            weight_per_module = weight
 
         episodes: List["MultiAgentEpisode"] = force_list(episodes)
 
@@ -716,9 +720,14 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
                 self._num_module_episodes[module_id] += 1
 
             # Add new module indices.
-            module_weight = weight.get(
-                module_id, self._module_to_max_priority[module_id]
-            )
+            if isinstance(weight, dict):
+                module_weight = weight.get(
+                    module_id, self._module_to_max_priority[module_id]
+                )
+            elif weight is not None:
+                module_weight = weight
+            else:
+                module_weight = self._module_to_max_priority[module_id]
             j = len(self._module_to_indices[module_id])
             self._module_to_indices[module_id].extend(
                 [

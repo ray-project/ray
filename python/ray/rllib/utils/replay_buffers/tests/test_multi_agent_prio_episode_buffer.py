@@ -325,6 +325,113 @@ class TestMultiAgentPrioritizedEpisodeReplayBuffer(unittest.TestCase):
                 buffer2._module_to_tree_idx_to_sample_idx[module_id],
             )
 
+    def test_add_with_dict_weights(self):
+        """Tests adding episodes with per-module, partial, and empty weight dicts."""
+        alpha = 0.6
+        buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100, alpha=alpha)
+
+        # Partial dict: module_1 uses 0.25, unspecified module_2 falls back to its max priority (1.0).
+        chunk1 = MultiAgentEpisode(
+            id_="eps-dict",
+            observations=[{"agent_1": 0.0, "agent_2": 0.0}],
+            infos=[{"agent_1": {}, "agent_2": {}}],
+            agent_module_ids={"agent_1": "module_1", "agent_2": "module_2"},
+        )
+        for t in range(2):
+            chunk1.add_env_step(
+                observations={"agent_1": float(t + 1), "agent_2": float(t + 1)},
+                actions={"agent_1": t, "agent_2": t},
+                rewards={"agent_1": 0.1, "agent_2": 0.1},
+                infos={"agent_1": {}, "agent_2": {}},
+            )
+        chunk2 = chunk1.cut()
+        for t in range(2, 4):
+            chunk2.add_env_step(
+                observations={"agent_1": float(t + 1), "agent_2": float(t + 1)},
+                actions={"agent_1": t, "agent_2": t},
+                rewards={"agent_1": 0.1, "agent_2": 0.1},
+                infos={"agent_1": {}, "agent_2": {}},
+            )
+
+        buffer.add(chunk1, weight={"module_1": 0.25})
+        check(buffer._module_to_sum_segment["module_1"].sum(), 2 * (0.25**alpha))
+        check(buffer._module_to_min_segment["module_1"].min(), 0.25**alpha)
+        check(buffer._module_to_sum_segment["module_2"].sum(), 2 * (1.0**alpha))
+        check(buffer._sum_segment.sum(), 2 * (0.25**alpha))
+
+        # Continuation chunk (ma_episode_exists=True) with weights for both modules.
+        buffer.add(chunk2, weight={"module_1": 0.5, "module_2": 0.75})
+        check(
+            buffer._module_to_sum_segment["module_1"].sum(),
+            2 * (0.25**alpha) + 2 * (0.5**alpha),
+        )
+        check(
+            buffer._module_to_sum_segment["module_2"].sum(),
+            2 * (1.0**alpha) + 2 * (0.75**alpha),
+        )
+        check(buffer._module_to_min_segment["module_2"].min(), 0.75**alpha)
+        check(
+            buffer._sum_segment.sum(),
+            2 * (0.25**alpha) + 2 * (0.625**alpha),
+        )
+
+        # Empty dict must fall back to max priority without producing NaN.
+        eps_empty = self._get_episode(id_="eps-empty", episode_len=2)
+        buffer.add(eps_empty, weight={})
+        self.assertFalse(np.isnan(buffer._sum_segment.sum()))
+        check(
+            buffer._sum_segment.sum(),
+            2 * (0.25**alpha) + 2 * (0.625**alpha) + 2 * (1.0**alpha),
+        )
+        sampled = buffer.sample(num_items=2)
+        self.assertEqual(len(sampled), 4)
+        for sa_eps in sampled:
+            is_weights = sa_eps.get_extra_model_outputs("weights")
+            self.assertTrue(np.all(np.isfinite(is_weights)))
+
+    def test_add_with_scalar_weight(self):
+        """Tests adding new and continued episodes with a scalar float weight."""
+        alpha = 0.6
+        buffer = MultiAgentPrioritizedEpisodeReplayBuffer(capacity=100, alpha=alpha)
+
+        chunk1 = MultiAgentEpisode(
+            id_="eps-scalar",
+            observations=[{"agent_1": 0.0, "agent_2": 0.0}],
+            infos=[{"agent_1": {}, "agent_2": {}}],
+            agent_module_ids={"agent_1": "module_1", "agent_2": "module_2"},
+        )
+        for t in range(2):
+            chunk1.add_env_step(
+                observations={"agent_1": float(t + 1), "agent_2": float(t + 1)},
+                actions={"agent_1": t, "agent_2": t},
+                rewards={"agent_1": 0.1, "agent_2": 0.1},
+                infos={"agent_1": {}, "agent_2": {}},
+            )
+        chunk2 = chunk1.cut()
+        for t in range(2, 4):
+            chunk2.add_env_step(
+                observations={"agent_1": float(t + 1), "agent_2": float(t + 1)},
+                actions={"agent_1": t, "agent_2": t},
+                rewards={"agent_1": 0.1, "agent_2": 0.1},
+                infos={"agent_1": {}, "agent_2": {}},
+            )
+
+        buffer.add(chunk1, weight=0.5)
+        buffer.add(chunk2, weight=0.25)
+
+        expected_sum = 2 * (0.5**alpha) + 2 * (0.25**alpha)
+        expected_min = 0.25**alpha
+        check(buffer._sum_segment.sum(), expected_sum)
+        check(buffer._min_segment.min(), expected_min)
+        for module_id in ("module_1", "module_2"):
+            check(buffer._module_to_sum_segment[module_id].sum(), expected_sum)
+            check(buffer._module_to_min_segment[module_id].min(), expected_min)
+        sampled = buffer.sample(num_items=2)
+        self.assertEqual(len(sampled), 4)
+        for sa_eps in sampled:
+            is_weights = sa_eps.get_extra_model_outputs("weights")
+            self.assertTrue(np.all(np.isfinite(is_weights)))
+
 
 if __name__ == "__main__":
     import sys
