@@ -132,6 +132,8 @@ def report(
         checkpoint_upload_fn: A user defined function that will be called with the
             checkpoint to upload it. If not provided, defaults to using the `pyarrow.fs.copy_files`
             utility for copying to the destination `storage_path`.
+            Uploads follow the retry settings in ``RunConfig.checkpoint_config``.
+            A custom function should tolerate repeated writes to the same destination.
         validation: [Alpha] If True, triggers validation with default kwargs from validation_config.
             If a ValidationTaskConfig, validation is run using fn_kwargs merged with validation_config
             defaults, with fn_kwargs taking precedence on conflicts, and with its timeout_s,

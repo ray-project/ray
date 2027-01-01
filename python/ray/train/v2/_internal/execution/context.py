@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import ray
 from ray._common.observability.annotation import AnnotationEmitter
-from ray._common.retry import retry
+from ray._common.retry import call_with_retry
 from ray._common.utils import env_float
 from ray.actor import ActorHandle
 from ray.train.health.probe import ProbeResult
@@ -313,8 +314,6 @@ class TrainContext:
                 )
             )
 
-    # TODO: make retry configurable
-    @retry(description="upload checkpoint", max_attempts=3, match=AWS_RETRYABLE_TOKENS)
     def _upload_checkpoint(
         self,
         checkpoint_dir_name: str,
@@ -363,6 +362,14 @@ class TrainContext:
                     )
                 )
 
+        config = self.train_run_context.run_config.checkpoint_config
+        # Compiling skips the retry helper's substring check on the escaped text.
+        retry_errors = AWS_RETRYABLE_TOKENS + tuple(
+            re.compile(re.escape(error))
+            for error in config.additional_upload_retry_errors
+        )
+        upload = checkpoint_upload_fn or self.storage_context.persist_current_checkpoint
+
         # Records how long the checkpoint transfer took
         warn_message = (
             CUSTOM_CHECKPOINT_UPLOAD_WARN_MESSAGE
@@ -377,18 +384,12 @@ class TrainContext:
         ):
             try:
                 with context_watchdog(slow_upload_warning, warn_message):
-                    if checkpoint_upload_fn:
-                        # Upload the checkpoint using the custom checkpoint_upload_fn
-                        persisted_checkpoint = checkpoint_upload_fn(
-                            checkpoint, checkpoint_dir_name
-                        )
-                    else:
-                        # Upload the checkpoint using PyArrow
-                        persisted_checkpoint = (
-                            self.storage_context.persist_current_checkpoint(
-                                checkpoint, checkpoint_dir_name
-                            )
-                        )
+                    persisted_checkpoint = call_with_retry(
+                        lambda: upload(checkpoint, checkpoint_dir_name),
+                        description="upload checkpoint",
+                        match=retry_errors,
+                        max_attempts=config.upload_max_attempts,
+                    )
             except FileNotFoundError:
                 logger.exception(
                     f"Failed to find local checkpoint ({checkpoint}) when attempting to upload it. "

@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import pyarrow.fs
 
@@ -328,6 +328,12 @@ class CheckpointConfig:
             the ``checkpoint_score_attribute`` will be kept. Defaults to "max".
         checkpoint_frequency: [Deprecated]
         checkpoint_at_end: [Deprecated]
+        upload_max_attempts: Maximum number of attempts per checkpoint upload,
+            including the first attempt. Defaults to 3. Set to 1 to disable retries.
+        additional_upload_retry_errors: Extra case-sensitive substrings to match
+            in checkpoint upload exceptions, in addition to the built-in transient
+            AWS errors. Defaults to an empty sequence. Use specific messages for
+            errors that are safe to retry.
     """
 
     num_to_keep: Optional[int] = None
@@ -335,8 +341,28 @@ class CheckpointConfig:
     checkpoint_score_order: Literal["max", "min"] = "max"
     checkpoint_frequency: Union[Optional[int], Literal[_DEPRECATED]] = _DEPRECATED
     checkpoint_at_end: Union[Optional[bool], Literal[_DEPRECATED]] = _DEPRECATED
+    upload_max_attempts: int = 3
+    additional_upload_retry_errors: Sequence[str] = ()
 
     def __post_init__(self):
+        if (
+            isinstance(self.upload_max_attempts, bool)
+            or not isinstance(self.upload_max_attempts, int)
+            or self.upload_max_attempts < 1
+        ):
+            raise ValueError("upload_max_attempts must be a positive integer.")
+
+        errors = self.additional_upload_retry_errors
+        if (
+            isinstance(errors, (str, bytes))
+            or not isinstance(errors, Sequence)
+            or any(not isinstance(error, str) or not error.strip() for error in errors)
+        ):
+            raise ValueError(
+                "additional_upload_retry_errors must be a sequence of non-empty strings."
+            )
+        self.additional_upload_retry_errors = tuple(errors)
+
         if self.checkpoint_frequency != _DEPRECATED:
             raise DeprecationWarning(
                 "`checkpoint_frequency` is deprecated since it does not "

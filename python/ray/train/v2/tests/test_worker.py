@@ -1,11 +1,12 @@
 import queue
 import time
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 
 import ray.train.health as health
 from ray.actor import ActorHandle
+from ray.train import Checkpoint, CheckpointConfig, RunConfig
 from ray.train.v2._internal.constants import ENABLE_WORKER_STRUCTURED_LOGGING_ENV_VAR
 from ray.train.v2._internal.execution.context import (
     DistributedContext,
@@ -38,6 +39,77 @@ def _init_worker(monkeypatch) -> RayTrainWorker:
         controller_actor=create_autospec(ActorHandle, instance=True),
     )
     return worker
+
+
+@pytest.mark.parametrize("custom_upload", [False, True])
+def test_checkpoint_upload_retry_is_per_run(monkeypatch, tmp_path, custom_upload):
+    _init_worker(monkeypatch)
+    ctx = get_train_context()
+    upload_fn = Mock() if custom_upload else None
+    upload = upload_fn or ctx.storage_context.persist_current_checkpoint
+    checkpoint = Checkpoint.from_directory(tmp_path)
+    error = OSError("Backend unavailable (503)")
+    upload.side_effect = [error, checkpoint]
+    ctx.train_run_context.run_config = RunConfig(
+        checkpoint_config=CheckpointConfig(
+            additional_upload_retry_errors=["unavailable (503)"]
+        )
+    )
+
+    with patch("ray._common.retry.time.sleep"):
+        report = ctx._upload_checkpoint(
+            "step", {"step": 1}, checkpoint, checkpoint_upload_fn=upload_fn
+        )
+    assert report.checkpoint is checkpoint
+    assert report.metrics == {"step": 1}
+    assert upload.call_count == 2
+    upload.assert_called_with(checkpoint, "step")
+    if custom_upload:
+        ctx.storage_context.persist_current_checkpoint.assert_not_called()
+
+    # A different run must not inherit the additional retryable error.
+    ctx.train_run_context.run_config = RunConfig()
+    upload.side_effect = error
+    with pytest.raises(OSError) as exc:
+        ctx._upload_checkpoint("step", {}, checkpoint, checkpoint_upload_fn=upload_fn)
+    assert exc.value is error
+    assert upload.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "options,message,attempts",
+    [
+        ({}, "AWS Error SLOW_DOWN", 3),
+        ({"upload_max_attempts": 1}, "AWS Error SLOW_DOWN", 1),
+        ({"additional_upload_retry_errors": ["busy"]}, "AWS Error SLOW_DOWN", 3),
+        (
+            {"additional_upload_retry_errors": ["busy"], "upload_max_attempts": 2},
+            "busy",
+            2,
+        ),
+        ({"additional_upload_retry_errors": ["backend.busy"]}, "backend busy", 1),
+        ({"additional_upload_retry_errors": ["backend.busy"]}, r"backend\.busy", 1),
+    ],
+)
+def test_checkpoint_upload_retry_limit(
+    monkeypatch, tmp_path, options, message, attempts
+):
+    _init_worker(monkeypatch)
+    ctx = get_train_context()
+    ctx.train_run_context.run_config = RunConfig(
+        checkpoint_config=CheckpointConfig(**options)
+    )
+    checkpoint = Checkpoint.from_directory(tmp_path)
+    error = OSError(message)
+    upload = ctx.storage_context.persist_current_checkpoint
+    upload.side_effect = error
+    with patch("ray._common.retry.time.sleep"), pytest.raises(OSError) as exc:
+        ctx._upload_checkpoint(
+            "step", {}, checkpoint, delete_local_checkpoint_after_upload=True
+        )
+    assert exc.value is error
+    assert upload.call_count == attempts
+    assert tmp_path.exists()
 
 
 @pytest.mark.parametrize("created_nested_threads", [True, False])

@@ -288,6 +288,32 @@ To save the top `num_to_keep` checkpoints with respect to a metric through {py:c
 Ray Train never deletes the latest checkpoint, because training resumes from it after a failure. If the latest checkpoint isn't among the top `num_to_keep`, Ray Train keeps `num_to_keep + 1` checkpoints. Ray Train also keeps any checkpoint whose {ref}`validation <train-validating-checkpoints>` hasn't finished, until the validation completes.
 :::
 
+### Retry transient checkpoint upload failures
+
+By default, Ray Train makes up to three attempts to upload a checkpoint for
+certain transient AWS errors. If your storage backend reports a different
+transient error, add a specific substring from its exception message.
+
+```python
+from ray import train
+
+run_config = train.RunConfig(
+    checkpoint_config=train.CheckpointConfig(
+        upload_max_attempts=4,
+        additional_upload_retry_errors=["Backend temporarily unavailable (503)"],
+    )
+)
+```
+
+Pass `run_config` to your trainer. Ray Train matches the extra strings literally
+and case-sensitively. The limit includes the initial attempt. Set
+`upload_max_attempts=1` to disable retries.
+
+These settings apply to synchronous and asynchronous uploads. If you supply
+a custom `checkpoint_upload_fn`, make sure it can safely repeat an upload
+to the same destination after a partial write. An unmatched error or a failed
+final attempt propagates to the training worker.
+
 (using-checkpoints-during-training)=
 
 ## Use checkpoints during training

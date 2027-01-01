@@ -5,7 +5,7 @@ import re
 import time
 import traceback
 from collections.abc import Sequence
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Optional, TypeVar, Union
 
 try:
     from typing import ParamSpec
@@ -52,19 +52,22 @@ def format_exception(exc: BaseException, include_cause: bool = False) -> str:
     return s
 
 
-def matches_error(pattern: str, error_str: str) -> bool:
+def matches_error(pattern: Union[str, re.Pattern[str]], error_str: str) -> bool:
     """True if ``pattern`` matches ``error_str`` as a substring or as a regex.
 
-    Substring is tried first so literal patterns are not interpreted as regex.
+    For strings, try a substring match first, then a regex search.
     Invalid regex patterns return False instead of raising.
 
     Args:
-        pattern: Pattern to match, tried first as a substring then as a regex.
+        pattern: A string or a compiled regex. Compiled regexes skip the
+            substring check.
         error_str: Formatted exception string.
 
     Returns:
         True if ``pattern`` matches ``error_str`` as a substring or as a regex.
     """
+    if isinstance(pattern, re.Pattern):
+        return pattern.search(error_str) is not None
     if pattern in error_str:
         return True
     try:
@@ -76,7 +79,7 @@ def matches_error(pattern: str, error_str: str) -> bool:
 def call_with_retry(
     f: Callable[P, R],
     description: str,
-    match: Optional[Sequence[str]] = None,
+    match: Optional[Sequence[Union[str, re.Pattern[str]]]] = None,
     max_attempts: int = 10,
     max_backoff_s: int = 32,
     *args: P.args,
@@ -88,9 +91,9 @@ def call_with_retry(
         f: The function to retry.
         description: An imperative description of the function being retried. For
             example, "open the file".
-        match: A sequence of patterns to match in the exception message. Each
-            pattern is first checked as a substring, then as a regex. If
-            ``None``, any error is retried.
+        match: Strings or compiled regexes to match in the exception message.
+            Strings are checked as substrings first, then as regexes. Compiled
+            regexes use only regex search. If ``None``, any error is retried.
         max_attempts: The maximum number of attempts to retry.
         max_backoff_s: The maximum number of seconds to backoff.
         *args: Arguments to pass to the function.
@@ -131,7 +134,7 @@ def call_with_retry(
 
 def retry(
     description: str,
-    match: Optional[Sequence[str]] = None,
+    match: Optional[Sequence[Union[str, re.Pattern[str]]]] = None,
     max_attempts: int = 10,
     max_backoff_s: int = 32,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
@@ -140,9 +143,9 @@ def retry(
     Args:
         description: An imperative description of the function being retried. For
             example, "open the file".
-        match: A sequence of patterns to match in the exception message. Each
-            pattern is first checked as a substring, then as a regex. If
-            ``None``, any error is retried.
+        match: Strings or compiled regexes to match in the exception message.
+            Strings are checked as substrings first, then as regexes. Compiled
+            regexes use only regex search. If ``None``, any error is retried.
         max_attempts: The maximum number of attempts to retry.
         max_backoff_s: The maximum number of seconds to backoff.
 
