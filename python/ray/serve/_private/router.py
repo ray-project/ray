@@ -58,7 +58,7 @@ from ray.serve._private.constants import (
 )
 from ray.serve._private.constants_utils import warn_if_deprecated_env_var_set
 from ray.serve._private.event_loop_monitoring import EventLoopMonitor
-from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
+from ray.serve._private.long_poll import KeyType, LongPollClient, LongPollNamespace
 from ray.serve._private.metrics_utils import (
     QUEUED_REQUESTS_KEY,
     InMemoryMetricsStore,
@@ -2033,39 +2033,54 @@ class SharedRouterLongPollClient:
         # See https://github.com/ray-project/ray/pull/53613 for more details.
         self.event_loop.call_soon_threadsafe(self._register, router)
 
-    def _register(self, router: AsyncioRouter) -> None:
-        self.routers[router.deployment_id].add(router)
-
-        # Remove the entries for any deployment ids that no longer have any routers.
-        # The WeakSets will automatically lose track of Routers that get GC'd,
-        # but the outer dict will keep the key around, so we need to clean up manually.
-        # Note the list(...) to avoid mutating self.routers while iterating over it.
-        for deployment_id, routers in list(self.routers.items()):
-            if not routers:
-                self.routers.pop(deployment_id)
-
-        # Register the new listeners on the long poll client.
-        # Some of these listeners may already exist, but it's safe to add them again.
-        key_listeners = {
-            (LongPollNamespace.DEPLOYMENT_TARGETS, deployment_id): partial(
-                self.update_deployment_targets, deployment_id=deployment_id
-            )
-            for deployment_id in self.routers.keys()
-        } | {
-            (LongPollNamespace.DEPLOYMENT_CONFIG, deployment_id): partial(
-                self.update_deployment_config, deployment_id=deployment_id
-            )
-            for deployment_id in self.routers.keys()
-        }
-        self.long_poll_client.add_key_listeners(
-            cast(
-                Dict[
-                    Union[str, LongPollNamespace, Tuple[LongPollNamespace, str]],
-                    Callable[[Any], None],
-                ],
-                key_listeners,
-            )
+    @staticmethod
+    def _subscription_keys(deployment_id: DeploymentID) -> Tuple[KeyType, KeyType]:
+        return (
+            cast(KeyType, (LongPollNamespace.DEPLOYMENT_TARGETS, deployment_id)),
+            cast(KeyType, (LongPollNamespace.DEPLOYMENT_CONFIG, deployment_id)),
         )
+
+    def _register(self, router: AsyncioRouter) -> None:
+        deployment_id = router.deployment_id
+        # A new router can arrive before the old router's cleanup runs.
+        self._remove_if_unused(deployment_id)
+        routers = self.routers[deployment_id]
+        if router in routers:
+            return
+
+        # Weakref callbacks run newest first. Let the WeakSet discard the
+        # router before scheduling cleanup, even when GC runs off-loop.
+        weakref.finalize(router, self._schedule_cleanup, deployment_id)
+        routers.add(router)
+        if len(routers) > 1:
+            return
+
+        targets, config = self._subscription_keys(deployment_id)
+        self.long_poll_client._add_key_listeners(
+            {
+                targets: partial(
+                    self.update_deployment_targets, deployment_id=deployment_id
+                ),
+                config: partial(
+                    self.update_deployment_config, deployment_id=deployment_id
+                ),
+            }
+        )
+
+    def _schedule_cleanup(self, deployment_id: DeploymentID) -> None:
+        try:
+            self.event_loop.call_soon_threadsafe(self._remove_if_unused, deployment_id)
+        except RuntimeError:
+            if not self.event_loop.is_closed():
+                raise
+
+    def _remove_if_unused(self, deployment_id: DeploymentID) -> None:
+        routers = self.routers.get(deployment_id)
+        if routers is not None and not routers:
+            del self.routers[deployment_id]
+            self.long_poll_client._remove_key_listeners(
+                self._subscription_keys(deployment_id)
+            )
 
 
 class CurrentLoopRouter(Router):

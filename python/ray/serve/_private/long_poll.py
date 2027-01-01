@@ -143,6 +143,8 @@ class LongPollClient:
         self.snapshot_ids: Dict[KeyType, int] = dict.fromkeys(
             self.key_listeners.keys(), -1
         )
+        # A key removed and re-added during an RPC belongs to the next poll.
+        self._pending_keys: Set[KeyType] = set()
         self.is_running = True
 
         # Metric to track end-to-end latency from controller to client
@@ -192,11 +194,18 @@ class LongPollClient:
         """Inner method that actually adds the key listeners, to be called
         via call_soon_threadsafe for thread safety.
         """
-        # Only initialize snapshot ids for *new* keys.
-        self.snapshot_ids.update(
-            {key: -1 for key in key_listeners.keys() if key not in self.key_listeners}
-        )
+        for key in key_listeners:
+            if key not in self.key_listeners:
+                self.snapshot_ids[key] = -1
+                self._pending_keys.add(key)
         self.key_listeners.update(key_listeners)
+
+    def _remove_key_listeners(self, keys: Iterable[KeyType]) -> None:
+        """Drop subscriptions on the polling event loop, including pending additions."""
+        for key in keys:
+            self.key_listeners.pop(key, None)
+            self.snapshot_ids.pop(key, None)
+            self._pending_keys.discard(key)
 
     def _on_callback_completed(self, trigger_at: int):
         """Called after a single callback is completed.
@@ -217,6 +226,7 @@ class LongPollClient:
         if not self.is_running:
             return
 
+        self._pending_keys.clear()
         self._callbacks_processed_count = 0
         self._current_ref = self.host_actor.listen_for_change.remote(self.snapshot_ids)
         self._current_ref._on_completed(lambda update: self._process_update(update))
@@ -303,13 +313,12 @@ class LongPollClient:
                     f"for key {key} (exceeds threshold {max_valid_latency_ms:.0f}ms)."
                 )
 
-            self.snapshot_ids[key] = update.snapshot_id
-            callback = self.key_listeners[key]
-
-            # Bind the parameters because closures are late-binding.
-            # https://docs.python-guide.org/writing/gotchas/#late-binding-closures # noqa: E501
-            def chained(callback=callback, arg=update.object_snapshot):
-                callback(arg)
+            # RPC completion can run off-loop. Resolve the listener on the loop
+            # so a late reply cannot restore a removed key or reach its replacement.
+            def chained(key=key, update=update):
+                if key in self.key_listeners and key not in self._pending_keys:
+                    self.snapshot_ids[key] = update.snapshot_id
+                    self.key_listeners[key](update.object_snapshot)
                 self._on_callback_completed(trigger_at=len(updates))
 
             self._schedule_to_event_loop(chained)
