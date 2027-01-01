@@ -168,6 +168,7 @@ def placement_group(
     Raises:
         ValueError: if bundle type is not a list.
         ValueError: if empty bundle or empty resource bundles are given.
+        ValueError: if a resource quantity is negative, infinite or NaN.
         ValueError: if the wrong lifetime arguments are given.
         ValueError: if `topology_strategy` and `strategy` are both provided,
             or if invalid `topology_strategy` is passed.
