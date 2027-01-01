@@ -7462,6 +7462,7 @@ def read_kafka(
             If None (default), no task-level timeout is applied and each read task
             will poll until it reaches end_offset. If set, the read task will stop
             polling after the timeout and return the messages it has read so far.
+            Only for ``trigger="once"``.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -7504,6 +7505,12 @@ def read_kafka(
             raise ValueError(
                 "A continuous read has no end_offset; leave it at 'latest'. "
                 f"Got end_offset={end_offset!r}"
+            )
+        if timeout_ms is not None:
+            raise ValueError(
+                "A continuous read can't use timeout_ms: a read task that stops "
+                "early would skip the rest of its offsets. "
+                f"Got timeout_ms={timeout_ms!r}"
             )
         if not DataContext.get_current().use_datasource_v2:
             raise ValueError(

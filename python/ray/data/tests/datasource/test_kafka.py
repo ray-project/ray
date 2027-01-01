@@ -1494,6 +1494,11 @@ def _read_continuously(bootstrap_server, topic, **kwargs):
             id="end_offset",
         ),
         pytest.param(
+            {"trigger": "continuous", "timeout_ms": 1000},
+            "can't use timeout_ms",
+            id="timeout_ms",
+        ),
+        pytest.param(
             {"trigger": "always"}, "must be 'once' or 'continuous'", id="trigger"
         ),
     ],
