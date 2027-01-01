@@ -323,6 +323,13 @@ def get_dataset_shard(
     :meth:`~ray.data.DataIterator.to_tf` on this shard to convert it to the
     appropriate framework-specific data type.
 
+    By default, Ray Train splits datasets with a push-based streaming split, which
+    sends blocks directly to this train worker. Iterate over the shard of a split
+    dataset inside this train worker. Passing the shard to a Ray task or to another
+    actor and iterating over it there raises an error. If you need that pattern, set
+    the ``RAY_TRAIN_USE_PUSH_BASED_STREAMING_SPLIT=0`` environment variable to use the
+    pull-based :meth:`Dataset.streaming_split <ray.data.Dataset.streaming_split>`.
+
     Examples:
         >>> import ray.train
         >>> from ray.train.torch import TorchTrainer
