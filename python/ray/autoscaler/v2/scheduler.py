@@ -2039,10 +2039,18 @@ class ResourceDemandScheduler(IResourceScheduler):
                 if node.status == SchedulingNodeStatus.TO_LAUNCH
             )
 
+        def get_key(demand: _Demand) -> bytes:
+            if isinstance(demand, GangResourceRequest):
+                # `details` names the placement group and doesn't affect scheduling.
+                demand = GangResourceRequest(
+                    requests=demand.requests, bundle_selectors=demand.bundle_selectors
+                )
+            return demand.SerializeToString(deterministic=True)
+
         # Try one of each distinct demand again, without the limits. Scaling max_workers
         # leaves node types with max_workers=0 turned off, and is still a multiple of
         # workers_per_replica.
-        keys = [demand.SerializeToString(deterministic=True) for demand in unmet]
+        keys = [get_key(demand) for demand in unmet]
         configs = ctx.get_node_type_configs()
         unlimited = copy.copy(ctx)
         unlimited._max_num_nodes = None
@@ -2054,7 +2062,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         }
         unlimited.update(ctx.peek_nodes())
         infeasible_keys = {
-            demand.SerializeToString(deterministic=True)
+            get_key(demand)
             for demand in schedule_fn(unlimited, list(dict(zip(keys, unmet)).values()))
         }
         # A higher max_workers doesn't add head nodes.
