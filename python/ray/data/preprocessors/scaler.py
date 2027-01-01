@@ -345,10 +345,12 @@ class MinMaxScaler(SerializablePreprocessorBase):
             if diff < _EPSILON:
                 diff = 1
 
-            # Subtract as floats to avoid integer overflow. Skip Arrow columns: Arrow
-            # raises on overflow, and also on mixing large integers with floats.
-            if pd.api.types.is_integer_dtype(s.dtype) and not isinstance(
-                s.dtype, pd.ArrowDtype
+            # Subtract as floats to avoid integer overflow, except for large integers in
+            # a narrow range, which floats would round together. Arrow doesn't wrap.
+            if (
+                pd.api.types.is_integer_dtype(s.dtype)
+                and not isinstance(s.dtype, pd.ArrowDtype)
+                and (abs(s_min) <= 2**52 or diff > 2**52)
             ):
                 s_min = float(s_min)
 

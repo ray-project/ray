@@ -873,6 +873,13 @@ def test_min_max_scaler_near_zero_range():
         ("int64", [-(2**62), 2**62], [-(2**62), 0, 2**62], [0.0, 0.5, 1.0]),
         # A value below the fitted minimum wraps around in an unsigned dtype.
         ("uint8", [10, 20], [5, 10, 20], [-0.5, 0.0, 1.0]),
+        # Floats would round these values together.
+        (
+            "int64",
+            [-(2**60), -(2**60) + 2],
+            [-(2**60), -(2**60) + 1, -(2**60) + 2],
+            [0.0, 0.5, 1.0],
+        ),
     ],
 )
 def test_min_max_scaler_integer_overflow(dtype, fit_values, values, expected):
@@ -888,13 +895,13 @@ def test_min_max_scaler_integer_overflow(dtype, fit_values, values, expected):
 
 
 def test_min_max_scaler_large_arrow_integers():
-    """Test MinMaxScaler keeps full precision for Arrow integers above 2**53."""
-    values = pa.array([2**60, 2**60 + 1, 2**60 + 2])
+    """Test MinMaxScaler doesn't mix large Arrow integers with floats."""
+    values = pa.array([0, 2**60 + 1])
     ds = ray.data.from_arrow(pa.table({"A": values}))
 
     out_df = MinMaxScaler(["A"]).fit_transform(ds).to_pandas()
 
-    assert out_df["A"].tolist() == [0.0, 0.5, 1.0]
+    assert out_df["A"].tolist() == [0.0, 1.0]
 
 
 def test_standard_scaler_exact_zero_std():
