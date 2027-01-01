@@ -280,7 +280,10 @@ def prepare_data_loader(
         ...         ...
 
     Args:
-        data_loader: The DataLoader to prepare.
+        data_loader: The DataLoader to prepare. If it uses
+            `multiprocessing_context="spawn"`, define its dataset, `collate_fn` and
+            `worker_init_fn` in a module that the training workers can import, not in
+            the training script.
         add_dist_sampler: Whether to add a DistributedSampler to
             the provided DataLoader.
         move_to_device: If set, automatically move the data
