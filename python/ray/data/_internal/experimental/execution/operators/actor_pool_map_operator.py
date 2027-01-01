@@ -39,6 +39,7 @@ from typing import (
     Any,
     DefaultDict,
     Dict,
+    FrozenSet,
     List,
     NoReturn,
     Optional,
@@ -90,7 +91,10 @@ from ray.data._internal.execution.interfaces.common import (
     ActorStatus,
     PlacementGroupIdStr,
 )
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskFailure,
+    TaskPullRequest,
+)
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
 )
@@ -128,8 +132,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 )
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
-from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, ActorUnschedulableError, RayActorError
+from ray.exceptions import ActorUnschedulableError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -257,6 +260,8 @@ class SlotUsage:
     obp_slots: int
     # Of ``busy_slots``, those on output-backpressured actors.
     obp_busy_slots: int
+    # num open slots for non backpressured actors up to ``current_tasks_in_flight_limit``.
+    free_queue_positions: int
 
     @property
     def non_obp_busy_slots(self) -> int:
@@ -472,6 +477,22 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             return
         super()._on_actor_init_death(error)
+
+    @override
+    def _recoverable_failures(self) -> FrozenSet[TaskFailure]:
+        """Get the failures that lineage reconstruction recovers a task from.
+
+        Returns:
+            The base failures, plus ``OUT_OF_MEMORY`` if
+            ``lineage_reconstruction_max_consecutive_oom_retries`` is above 0.
+
+        NOTE: Ray Core can't retry a task whose actor ran out of memory, because it
+        never restarts actors on this backend.
+        """
+        failures = super()._recoverable_failures()
+        if self.data_context.lineage_reconstruction_max_consecutive_oom_retries > 0:
+            failures |= {TaskFailure.OUT_OF_MEMORY}
+        return failures
 
     @override
     def extra_resource_usage(self) -> ExecutionResources:
@@ -1260,28 +1281,29 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         exception: Optional[Exception],
         actor_to_return: ActorHandle,
     ) -> None:
-        """Reverse the in-flight accounting a finished task held, and release
-        the actor right away if the task failed because it died, so nothing
-        else is dispatched to it before the next state refresh.
+        """Reverse the in-flight accounting of a finished task. If the task failed
+        and its actor is dead, also release the actor.
 
-        The bank and pool calls are tolerant of an already-released actor (a
-        forced shutdown, or an earlier failed task on the same dead actor,
-        releases it before its other in-flight tasks finish).
+        Args:
+            inputs: The input bundle of the task.
+            task_index: The index of the task within this operator.
+            exception: The error of the task, or None if the task succeeded.
+            actor_to_return: The actor that ran the task.
 
-        A dead actor is released before its in-flight count is reversed, so a
-        draining actor that dies on its last task records the drain as
-        interrupted, not completed."""
+        NOTE: The pool may have released the actor already, for example after
+        another task on the same dead actor failed. The bank and pool calls allow
+        that.
+
+        NOTE: Release a dead actor before reversing its in-flight count. Otherwise,
+        a draining actor that dies on its last task records a completed drain.
+        """
         ray_task_id = self._task_ray_id.pop(task_index)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
-        if isinstance(exception, LineageReconstructionError):
-            # Reconstruction couldn't start and aborted the task with this
-            # wrapper; the actor's death is the wrapped error.
-            exception = exception.lost_error
-        if isinstance(exception, RayActorError) and not isinstance(
-            exception, ActorUnavailableError
-        ):
-            self.actor_pool.release_dead_actor(actor_to_return)
+        if exception is not None:
+            # The exception can't tell whether this actor died: a lost input block
+            # can carry the death of the actor that produced the block.
+            self.actor_pool.release_if_dead(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
         for entry in inputs.blocks:
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
@@ -1678,7 +1700,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
-        serving = busy = obp_actors = obp_busy = 0
+        limit = self.actor_pool.current_tasks_in_flight_limit()
+        serving = busy = obp_actors = obp_busy = free_queue = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
@@ -1691,6 +1714,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 ):
                     obp_actors += 1
                     obp_busy += held
+                else:
+                    free_queue += max(0, limit - max(conc, state.num_tasks_in_flight))
         return SlotUsage(
             serving_actors=serving,
             slots=serving * conc,
@@ -1699,6 +1724,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             busy_slot_seconds=self.actor_pool.busy_slot_seconds(),
             obp_slots=obp_actors * conc,
             obp_busy_slots=obp_busy,
+            free_queue_positions=free_queue,
         )
 
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:

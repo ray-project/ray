@@ -806,6 +806,26 @@ NODE_HARDWARE_UTILIZATION_PANELS = [
             ),
         ],
     ),
+    Panel(
+        id=73,
+        title="Node RPC Network Latency",
+        description="P50 and P99 network latency of Ray's gRPC calls from each node to servers on other nodes, over a 5 minute window. "
+        "Network latency is the client's round trip time minus the time the server reports spending on the request, "
+        "so it covers the network and gRPC transport but not Ray's request handling.",
+        unit="ms",
+        targets=[
+            Target(
+                expr='histogram_quantile(0.5, sum(rate(ray_grpc_client_network_latency_ms_bucket{{instance=~"$Instance", {global_filters}}}[5m])) by (instance, le))',
+                legend="P50: {{instance}}",
+            ),
+            Target(
+                expr='histogram_quantile(0.99, sum(rate(ray_grpc_client_network_latency_ms_bucket{{instance=~"$Instance", {global_filters}}}[5m])) by (instance, le))',
+                legend="P99: {{instance}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
 ]
 
 NODE_TPU_UTILIZATION_PANELS = [
@@ -897,7 +917,7 @@ _HIGHEST_MEMORY_BOUND = 512 * 1024**3
 
 TASK_RESOURCE_USAGE_PANELS = [
     Panel(
-        id=73,
+        id=74,
         title="Task CPU Cores Used",
         description="The CPU cores that each task used, by task name. A task might need anything between its average and its busiest second. This is what the task got, so a value close to num_cpus can mean that num_cpus limited it. Percentiles are estimated from histogram buckets, and a 95th percentile above 70 cores isn't shown. "
         + _TASK_RESOURCE_USAGE_NOTE,
@@ -920,7 +940,7 @@ TASK_RESOURCE_USAGE_PANELS = [
         stack=False,
     ),
     Panel(
-        id=74,
+        id=75,
         title="Task Memory Used",
         description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Ray OOM Kills (Tasks). Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
         + _TASK_RESOURCE_USAGE_NOTE,
@@ -943,7 +963,7 @@ TASK_RESOURCE_USAGE_PANELS = [
         stack=False,
     ),
     Panel(
-        id=75,
+        id=76,
         title="Ray OOM Kills (Tasks)",
         description="The number of tasks that the Ray Out of Memory killer killed, by the task name that the worker was started for. Their memory isn't part of Task Memory Used. When Ray reuses a worker for tasks with other names, a kill can show up under one of those, so treat this as a hint.",
         unit="tasks",
@@ -957,7 +977,7 @@ TASK_RESOURCE_USAGE_PANELS = [
         stack=False,
     ),
     Panel(
-        id=76,
+        id=77,
         title="Tasks Measured",
         description="The number of tasks that the panels above are based on, by task name. Some tasks have an average but no busiest second or memory, for example tasks that run child processes. Names beyond the limit on time series are counted under (other). "
         + _TASK_RESOURCE_USAGE_NOTE,
