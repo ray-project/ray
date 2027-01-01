@@ -1351,7 +1351,7 @@ def test_demand_over_max_workers_is_not_infeasible(max_gpu_nodes, max_num_nodes)
             },
             max_num_nodes=max_num_nodes,
             resource_requests=[gpu, gpu, gpu, head, too_big, turned_off],
-            gang_resource_requests=[[gpu, gpu], [too_big]],
+            gang_resource_requests=[[gpu, gpu], [gpu, gpu, gpu], [too_big]],
             cluster_resource_constraints=[gpu, gpu],
             instances=[
                 make_autoscaler_instance(
@@ -1389,9 +1389,8 @@ def test_demand_over_max_workers_is_not_infeasible(max_gpu_nodes, max_num_nodes)
         {"GPU": 1},
         {"head": 1},
     ]
-    assert [maps(gang.requests) for gang in reply.capped_gang_resource_requests] == [
-        [{"GPU": 1}, {"GPU": 1}]
-    ]
+    capped_gangs = [maps(g.requests) for g in reply.capped_gang_resource_requests]
+    assert sorted(capped_gangs, key=len) == [[{"GPU": 1}] * 2, [{"GPU": 1}] * 3]
     assert len(reply.capped_cluster_resource_constraints) == 1
     # max_workers doesn't add head nodes, so the warning leaves the head type out.
     warnings = "\n".join(mock_logger.get_logs("warning"))
