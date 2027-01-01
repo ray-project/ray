@@ -158,7 +158,7 @@ To check a branch before you push, run the guard and the examples locally, with 
 
 ```bash
 python ci/ray_ci/doc/check_docstring_only.py --base upstream/master
-python ci/ray_ci/doc/run_docstring_examples.py python/ray/data/aggregate.py
+python ci/ray_ci/doc/run_docstring_examples.py python/ray/data/aggregate/summary.py
 ```
 
 Both scripts diff from the merge base of `--base` and your branch, so commits that land on master after you branch don't count as your changes.

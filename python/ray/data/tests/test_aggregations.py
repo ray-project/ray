@@ -15,8 +15,8 @@ from ray.data.aggregate import (
     Unique,
     ValueCounter,
     ZeroPercentage,
-    _to_hashable,
 )
+from ray.data.aggregate.values import _to_hashable
 from ray.data.tests.conftest import *  # noqa
 from ray.tests.conftest import *  # noqa
 

@@ -93,7 +93,7 @@ scope their review. Use these names (with the main code location):
 - **Resource allocation / backpressure** — resource manager, backpressure policies, autoscaling (`_internal/execution/resource_manager.py`, `backpressure_policy/`, `autoscaler/`, `actor_autoscaler/`, `cluster_autoscaler/`)
 - **IO** — datasources and datasinks (`_internal/datasource/`, `_internal/datasource_v2/`, `datasource/`)
 - **Block / data format** — block builders, Arrow/pandas blocks, batching (`arrow_block.py`, `pandas_block.py`, `block_batching/`, `batcher.py`)
-- **Shuffle / aggregation** — sorts, joins, repartitions, aggregates (`aggregate.py`, `gpu_shuffle/`, shuffle operators)
+- **Shuffle / aggregation** — sorts, joins, repartitions, aggregates (`aggregate/`, `gpu_shuffle/`, shuffle operators)
 - **Observability** — stats, metrics, progress, issue detection (`stats.py`, `progress/`, `issue_detection/`, exporters)
 
 A single line is enough, e.g. `Subsystems: physical planning, execution`. If a
@@ -197,7 +197,7 @@ line, and the checks a change must pass live in the `REVIEW.md` next to it.
 top-level `REVIEW.md` applies to every change.
 
 - **Logical plan, optimizer and expressions** (`_internal/logical/`, `expressions.py`) → `_internal/logical/AGENTS.md`
-- **Planner, shuffle and aggregation** (`_internal/planner/`, `aggregate.py`) → `_internal/planner/AGENTS.md`
+- **Planner, shuffle and aggregation** (`_internal/planner/`, `aggregate/`) → `_internal/planner/AGENTS.md`
 - **Streaming executor, operators, resources and lineage** (`_internal/execution/`) → `_internal/execution/AGENTS.md`
 - **Datasources: DSv2** (`_internal/datasource_v2/`) → `_internal/datasource_v2/AGENTS.md`
 - **Datasources: v1** (`_internal/datasource/`) → `_internal/datasource/AGENTS.md`
@@ -215,7 +215,7 @@ top-level `REVIEW.md` applies to every change.
 - **`==` on an `Expr` builds an expression.** Use `structurally_equals` to
   compare expressions, and never use an `Expr` in a boolean context.
 - **`stats.py` is not execution stats.** Those live in `_internal/stats.py`.
-  `_internal/aggregate.py` is empty; aggregation lives in `aggregate.py`
+  `_internal/aggregate.py` is empty; aggregation lives in `aggregate/`
   and the shuffle operators.
 - **Re-execution.** Every consumption of a non-materialized dataset re-runs
   the whole pipeline, including each `streaming_split` epoch.

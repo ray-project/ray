@@ -294,9 +294,9 @@ nb_output_folder = "_build/jupyter_execute"
 nitpicky = True
 nitpick_ignore_regex = [
     ("py:obj", "ray.actor.T"),
-    ("py:obj", "ray.data.aggregate.AccumulatorType"),
-    ("py:obj", "ray.data.aggregate.SupportsRichComparisonType"),
-    ("py:obj", "ray.data.aggregate.AggOutputType"),
+    ("py:obj", "ray.data.aggregate.base.AccumulatorType"),
+    ("py:obj", "ray.data.aggregate.summary.SupportsRichComparisonType"),
+    ("py:obj", "ray.data.aggregate.base.AggOutputType"),
     ("py:class", ".*"),
     # Workaround for https://github.com/sphinx-doc/sphinx/issues/10974
     ("py:obj", "ray\\.data\\.datasource\\.datasink\\.WriteReturnType"),

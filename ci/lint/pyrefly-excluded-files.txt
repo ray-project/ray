@@ -158,7 +158,11 @@ python/ray/data/_internal/util.py
 python/ray/data/_internal/utils/arrow_utils.py
 python/ray/data/_internal/utils/tensorflow_utils.py
 python/ray/data/_internal/utils/transform_pyarrow.py
-python/ray/data/aggregate.py
+python/ray/data/aggregate/approximate.py
+python/ray/data/aggregate/base.py
+python/ray/data/aggregate/data_quality.py
+python/ray/data/aggregate/summary.py
+python/ray/data/aggregate/values.py
 python/ray/data/block.py
 python/ray/data/checkpoint/checkpoint_filter.py
 python/ray/data/checkpoint/generated_id.py
