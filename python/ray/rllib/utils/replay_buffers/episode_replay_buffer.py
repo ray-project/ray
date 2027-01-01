@@ -920,6 +920,20 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
         # Record all n-steps that have been used.
         sampled_n_steps = []
 
+        # The loop below redraws until enough timesteps follow the drawn one. If no
+        # episode is long enough for that, it would never end.
+        if min_batch_length_T > 0 and not any(
+            len(episode) > min_batch_length_T for episode in self.episodes
+        ):
+            longest = max((len(episode) for episode in self.episodes), default=0)
+            raise ValueError(
+                f"Can't sample with `min_batch_length_T={min_batch_length_T}`: it "
+                "needs an episode with more timesteps than that, but the longest "
+                f"episode in the buffer has {longest}. Reduce `min_batch_length_T` "
+                "(`burn_in_len` for DQN, `burnin_len` for MARWIL) or use longer "
+                "episodes."
+            )
+
         B = 0
         while B < batch_size_B:
             # Pull a new uniform random index tuple: (eps_idx, ts_in_eps_idx).
