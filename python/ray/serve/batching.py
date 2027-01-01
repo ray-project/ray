@@ -453,6 +453,11 @@ class _BatchQueue:
             for future in futures:
                 if future is not FINISHED_TOKEN:
                     _set_exception_if_not_done(future, StopAsyncIteration)
+        except asyncio.CancelledError:
+            # After a yield each active caller waits on a new future.
+            for future in futures:
+                if future is not FINISHED_TOKEN:
+                    future.cancel()
         except Exception as e:
             for future in futures:
                 if future is not FINISHED_TOKEN:
@@ -471,6 +476,11 @@ class _BatchQueue:
             self._validate_results(results, input_batch_length)
             for result, future in zip(results, futures):
                 _set_result_if_not_done(future, result)
+        except asyncio.CancelledError:
+            # Keep handler cancellation local to this sub-batch so gather
+            # still waits for the other models sharing the batch permit.
+            for future in futures:
+                future.cancel()
         except Exception as e:
             for future in futures:
                 _set_exception_if_not_done(future, e)
@@ -896,6 +906,10 @@ def batch(
     When invoked, the caller passes a single object. These will be batched
     and executed asynchronously once there is a batch of `max_batch_size`
     or `batch_wait_timeout_s` has elapsed, whichever occurs first.
+
+    If the batch handler raises ``asyncio.CancelledError``, callers still
+    waiting for a result from that invocation receive ``asyncio.CancelledError``.
+    This includes callers waiting for the next item in a stream.
 
     `max_batch_size` and `batch_wait_timeout_s` can be updated using setter
     methods from the batch_handler (`set_max_batch_size` and
