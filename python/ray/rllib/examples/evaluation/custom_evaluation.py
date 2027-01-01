@@ -174,7 +174,7 @@ if __name__ == "__main__":
 
     # Without a step limit, a policy that always walks left never finishes an episode.
     register_env(
-        "simple_corridor",
+        "SimpleCorridor",
         lambda cfg: TimeLimit(SimpleCorridor(cfg), max_episode_steps=200),
     )
 
@@ -184,7 +184,7 @@ if __name__ == "__main__":
         # For training, we use a corridor length of n. For evaluation, we use different
         # values, depending on the eval worker index (1 or 2).
         .environment(
-            "simple_corridor",
+            "SimpleCorridor",
             env_config={"corridor_length": args.corridor_length_training},
         )
         .env_runners(create_env_on_local_worker=True)
