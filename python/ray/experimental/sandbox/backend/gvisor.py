@@ -106,6 +106,9 @@ _CPUS_LOCK_FILE = "cpus.lock"
 # overlay state.
 _RAY_SANDBOX_DIR = "/tmp/ray/sandbox"
 
+# slirp4netns opens this device to make each network="public" sandbox's tap.
+_TUN_DEVICE = "/dev/net/tun"
+
 
 def runsc_env() -> Dict[str, str]:
     """The environment for runsc CLI subprocesses: GOMAXPROCS=2 unless set.
@@ -679,6 +682,16 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     "PATH. Install slirp4netns (distro package, or a static "
                     "build from github.com/rootless-containers/slirp4netns), "
                     "util-linux, and nftables on the node image."
+                )
+            if not os.path.exists(_TUN_DEVICE):
+                raise SandboxCreationError(
+                    f"network='public' needs {_TUN_DEVICE}, which slirp4netns opens "
+                    "for each sandbox, but this worker's container doesn't have it. "
+                    "Pass the device to the container (for Docker, "
+                    f"--device={_TUN_DEVICE}), or create it as root after the "
+                    f"container starts: mkdir -p {os.path.dirname(_TUN_DEVICE)} && "
+                    f"mknod {_TUN_DEVICE} c 10 200 && chmod 666 {_TUN_DEVICE}. A "
+                    "device created in the image is gone when the container starts."
                 )
 
     def _cgroup_manager_for(

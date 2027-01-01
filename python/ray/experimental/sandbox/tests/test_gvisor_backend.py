@@ -1754,6 +1754,21 @@ def test_create_sandbox_requires_netns_binaries(monkeypatch, binary):
     assert binary in str(err.value)
 
 
+def test_create_sandbox_requires_the_tun_device_for_public(monkeypatch):
+    """A worker without /dev/net/tun fails a public sandbox before the image
+    pull, with remediation, and still runs sandboxes without a network."""
+    monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(gvisor, "_TUN_DEVICE", "/no/such/tun")
+    backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
+    with pytest.raises(SandboxCreationError, match="mknod /no/such/tun c 10 200"):
+        backend.create_sandbox(_public_config())
+    # The recording image manager fails a pull with another error.
+    with pytest.raises(Exception, match="pull failed"):
+        backend.create_sandbox(
+            GVisorSandboxConfig(image="busybox:latest", network="none")
+        )
+
+
 def test_terminate_tree_kills_only_a_launch_process_that_hangs(monkeypatch):
     """The launch process shares its owner's process group, so teardown never
     signals a group. It reaps a launch process that exits on its own, and
@@ -1953,6 +1968,7 @@ def test_create_public_sandbox_installs_the_default_allowlist(tmp_path, monkeypa
         "ray.experimental.sandbox.backend.gvisor.shutil.which",
         lambda name: f"/usr/bin/{name}",
     )
+    monkeypatch.setattr(gvisor, "_TUN_DEVICE", os.devnull)
 
     class _Started(Exception):
         pass
@@ -2642,6 +2658,7 @@ def test_a_bad_node_default_resolver_fails_the_create_before_the_image_pull(
 ):
     monkeypatch.setenv("RAY_SANDBOX_DEFAULT_DNS", "127.0.0.53")
     monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(gvisor, "_TUN_DEVICE", os.devnull)
     backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
     # The recording image manager fails a pull with another error.
     with pytest.raises(SandboxCreationError, match="RAY_SANDBOX_DEFAULT_DNS"):
