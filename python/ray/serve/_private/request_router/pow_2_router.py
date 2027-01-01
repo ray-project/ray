@@ -86,21 +86,23 @@ class PowerOfTwoChoicesRequestRouter(
         # [0, n-1) and shift j up if j >= i. Every ordered pair (i, j) with i != j
         # has probability: Pr(i,j) = 1/n * 1/(n-1) = 1/(n(n-1))
         # This matches random.sample(k=2): uniform among all 2-permutations.
-        candidates = tuple(candidate_replica_ids)
-        n = len(candidates)
+        n = len(candidate_replica_ids)
         if n == 1:
-            chosen_ids = [candidates[0]]
-        elif n == 2:
-            # Randomize order to ensure fair selection when queue lengths are equal
-            if random.getrandbits(1):
-                chosen_ids = [candidates[0], candidates[1]]
-            else:
-                chosen_ids = [candidates[1], candidates[0]]
+            return [[self._replicas[next(iter(candidate_replica_ids))]]]
+        if n == 2:
+            # Randomize order to ensure fair selection when queue lengths are equal.
+            i = random.getrandbits(1)
+            j = 1 - i
         else:
             i = random.randrange(n)
             j = random.randrange(n - 1)
             if j >= i:
                 j += 1
-            chosen_ids = [candidates[i], candidates[j]]
 
-        return [[self._replicas[chosen_id] for chosen_id in chosen_ids]]
+        # The full candidate set and replica list are refreshed together on
+        # membership updates and actor death. Sample without copying all IDs.
+        if candidate_replica_ids is self._replica_id_set:
+            return [[self._replicas_list[i], self._replicas_list[j]]]
+
+        candidates = tuple(candidate_replica_ids)
+        return [[self._replicas[candidates[i]], self._replicas[candidates[j]]]]
