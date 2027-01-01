@@ -5,7 +5,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Callable,
     Collection,
@@ -17,6 +17,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    TypeVar,
 )
 
 from ray._private.protobuf_compat import message_to_dict
@@ -189,6 +190,15 @@ class SchedulingReply:
     infeasible_cluster_resource_constraints: List[ClusterResourceConstraint] = field(
         default_factory=list
     )
+    # Unmet demand that is feasible, but max_workers allows no more of the nodes that
+    # fit it.
+    capped_resource_requests: List[ResourceRequest] = field(default_factory=list)
+    capped_gang_resource_requests: List[GangResourceRequest] = field(
+        default_factory=list
+    )
+    capped_cluster_resource_constraints: List[ClusterResourceConstraint] = field(
+        default_factory=list
+    )
 
 
 class IResourceScheduler(ABC):
@@ -205,6 +215,10 @@ class IResourceScheduler(ABC):
         """
         pass
 
+
+_Demand = TypeVar(
+    "_Demand", ResourceRequest, GangResourceRequest, ClusterResourceConstraint
+)
 
 # Keep equal-valued but distinct request objects separate for placement.
 _RequestRun = Tuple[ResourceRequest, bytes, int]
@@ -1948,11 +1962,31 @@ class ResourceDemandScheduler(IResourceScheduler):
 
         cluster_resources = ctx.get_cluster_resources()
 
+        capped_node_types: Set[NodeType] = set()
+        infeasible_constraints, capped_constraints = self._split_capped(
+            ctx,
+            infeasible_constraints,
+            self._enforce_resource_constraints,
+            capped_node_types,
+        )
+        infeasible_gang_requests, capped_gang_requests = self._split_capped(
+            ctx,
+            infeasible_gang_requests,
+            self._sched_gang_resource_requests,
+            capped_node_types,
+        )
+        infeasible_requests, capped_requests = self._split_capped(
+            ctx, infeasible_requests, self._sched_resource_requests, capped_node_types
+        )
+
         # Compute the number of nodes to launch.
         reply = SchedulingReply(
             infeasible_resource_requests=infeasible_requests,
             infeasible_gang_resource_requests=infeasible_gang_requests,
             infeasible_cluster_resource_constraints=infeasible_constraints,
+            capped_resource_requests=capped_requests,
+            capped_gang_resource_requests=capped_gang_requests,
+            capped_cluster_resource_constraints=capped_constraints,
             to_launch=ctx.get_launch_requests(),
             to_ippr=ctx.get_ippr_requests(),
             to_terminate=ctx.get_terminate_requests(),
@@ -1967,12 +2001,81 @@ class ResourceDemandScheduler(IResourceScheduler):
                     infeasible_requests=infeasible_requests,
                     infeasible_gang_requests=infeasible_gang_requests,
                     infeasible_cluster_resource_constraints=infeasible_constraints,
+                    capped_node_types=capped_node_types,
                     cluster_resources=cluster_resources,
                 )
             except Exception:
                 logger.exception("Failed to emit event logs.")
 
         return reply
+
+    @staticmethod
+    def _split_capped(
+        ctx: "ResourceDemandScheduler.ScheduleContext",
+        unmet: List[_Demand],
+        schedule_fn: Callable[
+            ["ResourceDemandScheduler.ScheduleContext", List[_Demand]], List[_Demand]
+        ],
+        capped_node_types: Set[NodeType],
+    ) -> Tuple[List[_Demand], List[_Demand]]:
+        """Split unmet demand by whether only max_workers holds it back.
+
+        Args:
+            ctx: The schedule context.
+            unmet: The demand that ``schedule_fn`` could not schedule on ``ctx``.
+            schedule_fn: Schedules demand and returns the part that doesn't fit.
+            capped_node_types: Collects the node types that the capped demand needs.
+
+        Returns:
+            The infeasible demand and the capped demand.
+        """
+        if not unmet:
+            return [], []
+
+        def count_launches(ctx: "ResourceDemandScheduler.ScheduleContext") -> Counter:
+            return Counter(
+                node.node_type
+                for node in ctx.peek_nodes()
+                if node.status == SchedulingNodeStatus.TO_LAUNCH
+            )
+
+        def get_key(demand: _Demand) -> bytes:
+            if isinstance(demand, GangResourceRequest):
+                # `details` names the placement group and doesn't affect scheduling.
+                demand = GangResourceRequest(
+                    requests=demand.requests, bundle_selectors=demand.bundle_selectors
+                )
+            return demand.SerializeToString(deterministic=True)
+
+        # Try one of each distinct demand again, without the limits. Scaling max_workers
+        # leaves node types with max_workers=0 turned off, and is still a multiple of
+        # workers_per_replica.
+        keys = [get_key(demand) for demand in unmet]
+        configs = ctx.get_node_type_configs()
+        unlimited = copy.copy(ctx)
+        unlimited._max_num_nodes = None
+        unlimited._node_type_configs = {
+            node_type: replace(
+                config, max_worker_nodes=config.max_worker_nodes * 10**9
+            )
+            for node_type, config in configs.items()
+        }
+        unlimited.update(ctx.peek_nodes())
+        infeasible_keys = {
+            get_key(demand)
+            for demand in schedule_fn(unlimited, list(dict(zip(keys, unmet)).values()))
+        }
+        # A higher max_workers doesn't add head nodes.
+        capped_node_types.update(
+            node_type
+            for node_type in count_launches(unlimited) - count_launches(ctx)
+            if not configs[node_type].is_head_node_type
+        )
+
+        infeasible, capped = [], []
+        for key, demand in zip(keys, unmet):
+            (infeasible if key in infeasible_keys else capped).append(demand)
+        return infeasible, capped
 
     @staticmethod
     def _enforce_max_workers_per_type(

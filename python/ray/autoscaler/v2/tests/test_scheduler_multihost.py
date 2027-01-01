@@ -387,10 +387,16 @@ def assert_schedule(
             )
     if cause is not None:
         assert reply.to_terminate and all(r.cause == cause for r in reply.to_terminate)
+    # Both counts include demand that only max_workers holds back.
     if infeasible_gangs is not None:
-        assert len(reply.infeasible_gang_resource_requests) == infeasible_gangs
+        unmet = (
+            reply.infeasible_gang_resource_requests
+            + reply.capped_gang_resource_requests
+        )
+        assert len(unmet) == infeasible_gangs
     if infeasible_requests is not None:
-        assert len(reply.infeasible_resource_requests) == infeasible_requests
+        unmet = reply.infeasible_resource_requests + reply.capped_resource_requests
+        assert len(unmet) == infeasible_requests
     return reply
 
 

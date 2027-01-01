@@ -124,6 +124,28 @@ def test_log_scheduling_updates_without_cluster_shape():
     assert mock_logger.get_logs("debug") == []
 
 
+def test_max_workers_warning_is_logged_when_it_changes():
+    mock_logger = MockEventLogger(logger)
+    event_logger = AutoscalerEventLogger(mock_logger)
+
+    def update(capped_node_types):
+        mock_logger.get_logs("warning").clear()
+        event_logger.log_cluster_scheduling_update(
+            cluster_resources={"CPU": 5}, capped_node_types=capped_node_types
+        )
+        return mock_logger.get_logs("warning")
+
+    assert update({"b", "a"}) == [
+        "max_workers reached for node type(s) a, b, or for the whole cluster. Some "
+        "tasks, actors or placement groups wait for these nodes to free up. Increase "
+        "max_workers to add more nodes."
+    ]
+    assert update({"a", "b"}) == []
+    assert len(update({"a"})) == 1
+    assert update(set()) == []
+    assert len(update({"a"})) == 1
+
+
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):
         sys.exit(pytest.main(["-n", "auto", "--boxed", "-vs", __file__]))

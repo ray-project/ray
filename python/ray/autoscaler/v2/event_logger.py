@@ -1,6 +1,6 @@
 import logging
 from collections import defaultdict
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional
 
 from ray._private.event.event_logger import EventLoggerAdapter
 from ray.autoscaler.v2.utils import ResourceRequestUtil
@@ -26,6 +26,7 @@ class AutoscalerEventLogger:
     def __init__(self, logger: EventLoggerAdapter, log_cluster_shape: bool = True):
         self._logger = logger
         self._log_cluster_shape = log_cluster_shape
+        self._last_capped_node_types: Collection[str] = ()
 
     def log_cluster_scheduling_update(
         self,
@@ -37,6 +38,7 @@ class AutoscalerEventLogger:
         infeasible_cluster_resource_constraints: Optional[
             List[ClusterResourceConstraint]
         ] = None,
+        capped_node_types: Collection[str] = (),
     ) -> None:
         """Log updates to the autoscaler scheduling state.
 
@@ -45,6 +47,7 @@ class AutoscalerEventLogger:
         - an info log summarizing the cluster size after a resize (CPUs/GPUs/TPUs).
         - warnings describing infeasible single resource requests, infeasible gang
           (placement group) requests, and infeasible cluster resource constraints.
+        - a warning when max_workers starts to hold back demand.
 
         Args:
             cluster_resources: Mapping of resource name to total resources for the
@@ -58,6 +61,8 @@ class AutoscalerEventLogger:
                 be scheduled.
             infeasible_cluster_resource_constraints: Cluster-level resource
                 constraints that could not be satisfied.
+            capped_node_types: Node types that would fit the unmet demand, but that
+                max_workers allows no more nodes of.
 
         Returns:
             None
@@ -106,6 +111,21 @@ class AutoscalerEventLogger:
 
             self._logger.info(f"{log_str}.")
             self._logger.debug(f"Current cluster resources: {dict(cluster_resources)}.")
+
+        # Every update repeats the unmet demand, so log only when the types change. A
+        # cluster that doesn't autoscale has no max_workers to raise.
+        if (
+            self._log_cluster_shape
+            and capped_node_types
+            and capped_node_types != self._last_capped_node_types
+        ):
+            self._logger.warning(
+                "max_workers reached for node type(s) "
+                f"{', '.join(sorted(capped_node_types))}, or for the whole cluster. "
+                "Some tasks, actors or placement groups wait for these nodes to free "
+                "up. Increase max_workers to add more nodes."
+            )
+        self._last_capped_node_types = capped_node_types
 
         # Log any infeasible requests.
         if infeasible_requests:

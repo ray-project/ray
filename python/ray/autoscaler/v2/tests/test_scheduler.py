@@ -1158,7 +1158,7 @@ def test_multi_requests_fittable():
     reply = scheduler.schedule(request)
     to_launch, _ = _launch_and_terminate(reply)
     assert sorted(to_launch) == sorted({"type_2": 1})
-    assert len(reply.infeasible_resource_requests) == 1
+    assert len(reply.capped_resource_requests) == 1
 
 
 def test_multi_node_types_score():
@@ -1318,7 +1318,83 @@ def test_resource_constrains():
     reply = scheduler.schedule(request)
     to_launch, _ = _launch_and_terminate(reply)
     assert sorted(to_launch) == sorted({"type_cpu": 1})
-    assert len(reply.infeasible_cluster_resource_constraints) == 1
+    assert len(reply.capped_cluster_resource_constraints) == 1
+
+
+@pytest.mark.parametrize(
+    "max_gpu_nodes, max_num_nodes", [(1, None), (10, 2)], ids=["type", "cluster"]
+)
+def test_demand_over_max_workers_is_not_infeasible(max_gpu_nodes, max_num_nodes):
+    """Demand that only max_workers holds back is capped, not infeasible."""
+    mock_logger = MockEventLogger(logger)
+    scheduler = ResourceDemandScheduler(AutoscalerEventLogger(mock_logger))
+    gpu = ResourceRequestUtil.make({"GPU": 1})
+    head = ResourceRequestUtil.make({"head": 1})
+    too_big = ResourceRequestUtil.make({"GPU": 2})
+    turned_off = ResourceRequestUtil.make({"TPU": 1})
+
+    reply = scheduler.schedule(
+        sched_request(
+            node_type_configs={
+                name: NodeTypeConfig(
+                    name=name,
+                    resources=resources,
+                    min_worker_nodes=0,
+                    max_worker_nodes=max_worker_nodes,
+                    is_head_node_type=name == "head",
+                )
+                for name, resources, max_worker_nodes in [
+                    ("head", {"head": 1}, 1),
+                    ("gpu", {"GPU": 1}, max_gpu_nodes),
+                    ("tpu", {"TPU": 1}, 0),
+                ]
+            },
+            max_num_nodes=max_num_nodes,
+            resource_requests=[gpu, gpu, gpu, head, too_big, turned_off],
+            gang_resource_requests=[[gpu, gpu], [gpu, gpu, gpu], [too_big]],
+            cluster_resource_constraints=[gpu, gpu],
+            instances=[
+                make_autoscaler_instance(
+                    ray_node=NodeState(
+                        ray_node_type_name="head",
+                        available_resources={"head": 0},
+                        total_resources={"head": 1},
+                        node_id=b"r1",
+                    ),
+                    im_instance=Instance(
+                        instance_type="head",
+                        status=Instance.RAY_RUNNING,
+                        instance_id="1",
+                        node_id="r1",
+                        node_kind=NodeKind.HEAD,
+                    ),
+                )
+            ],
+        )
+    )
+
+    maps = ResourceRequestUtil.to_resource_maps
+    assert _launch_and_terminate(reply) == ({"gpu": 1}, [])
+    assert sorted(maps(reply.infeasible_resource_requests), key=str) == [
+        {"GPU": 2},
+        {"TPU": 1},
+    ]
+    assert [
+        maps(gang.requests) for gang in reply.infeasible_gang_resource_requests
+    ] == [[{"GPU": 2}]]
+    assert reply.infeasible_cluster_resource_constraints == []
+    # One of the three GPU tasks fits on the new node.
+    assert sorted(maps(reply.capped_resource_requests), key=str) == [
+        {"GPU": 1},
+        {"GPU": 1},
+        {"head": 1},
+    ]
+    capped_gangs = [maps(g.requests) for g in reply.capped_gang_resource_requests]
+    assert sorted(capped_gangs, key=len) == [[{"GPU": 1}] * 2, [{"GPU": 1}] * 3]
+    assert len(reply.capped_cluster_resource_constraints) == 1
+    # max_workers doesn't add head nodes, so the warning leaves the head type out.
+    warnings = "\n".join(mock_logger.get_logs("warning"))
+    assert "max_workers reached for node type(s) gpu, or for the" in warnings
 
 
 @pytest.mark.parametrize(
@@ -2232,12 +2308,15 @@ def test_bin_pack():
         reply = schedule(node_type_configs, {}, resource_requests, anti_affinity)
         if anti_affinity:
             infeasible = []
-            for r in reply.infeasible_gang_resource_requests:
+            for r in (
+                reply.infeasible_gang_resource_requests
+                + reply.capped_gang_resource_requests
+            ):
                 infeasible.append(ResourceRequestUtil.to_resource_maps(r.requests))
             return infeasible
         else:
             return ResourceRequestUtil.to_resource_maps(
-                reply.infeasible_resource_requests
+                reply.infeasible_resource_requests + reply.capped_resource_requests
             )
 
     assert bin_pack_residual({"type_1": {"CPU": 0}}, [{"GPU": 2}, {"GPU": 2}]) == [
@@ -2760,10 +2839,8 @@ def test_min_workers_and_others():
             max_nodes=max_nodes,
         )
         to_launch, _ = _launch_and_terminate(reply)
-        infeasible = ResourceRequestUtil.to_resource_maps(
-            reply.infeasible_resource_requests
-        )
-        return to_launch, infeasible
+        capped = ResourceRequestUtil.to_resource_maps(reply.capped_resource_requests)
+        return to_launch, capped
 
     assert get_nodes_for([{"GPU": 8}]) == ({"p2.8xlarge": 2}, [])
     assert get_nodes_for([{"GPU": 8}] * 2) == ({"p2.8xlarge": 2}, [])
@@ -3262,11 +3339,12 @@ def test_infeasible_shape_caching():
         reply = scheduler.schedule(request)
 
         # 1 task should be scheduled on the existing node. The other 999 fail.
-        assert len(reply.infeasible_resource_requests) == 999
+        assert len(reply.capped_resource_requests) == 999
 
         # Only the first copy takes the full placement path. The next capacity
-        # check fails and the remaining copies stay in the pending run.
-        assert mock_try_schedule.call_count == 1
+        # check fails and the remaining copies stay in the pending run. The check
+        # for max_workers then tries one copy for all 999.
+        assert mock_try_schedule.call_count == 2
 
 
 def test_infeasible_shape_caching_with_label_mutation():
@@ -4310,9 +4388,9 @@ class TestSchedulerPerformanceOptimizations:
         to_launch, _ = _launch_and_terminate(reply)
         # At max_worker_nodes, so nothing can be launched either way.
         assert to_launch == {}
-        # Only the 3 CPU requests are infeasible. The 2 zero-resource requests
+        # Only the 3 CPU requests are capped. The 2 zero-resource requests
         # must be placed on the existing nodes, not reported as unschedulable.
-        assert len(reply.infeasible_resource_requests) == 3
+        assert len(reply.capped_resource_requests) == 3
 
     def test_quick_reject_keeps_nodes_for_implicit_resource_requests(self):
         node_type_configs = {
@@ -4362,9 +4440,9 @@ class TestSchedulerPerformanceOptimizations:
         to_launch, _ = _launch_and_terminate(reply)
         # At max_worker_nodes, so nothing can be launched either way.
         assert to_launch == {}
-        # Only the 3 CPU requests are infeasible. The implicit-resource request
+        # Only the 3 CPU requests are capped. The implicit-resource request
         # must be placed on an existing node, not reported as unschedulable.
-        assert len(reply.infeasible_resource_requests) == 3
+        assert len(reply.capped_resource_requests) == 3
 
 
 class TestPrecomputeSerializeKeys:
@@ -5175,7 +5253,7 @@ def test_label_selector_fallback_reservation_permutations_and_contracts():
     )
     rep_crc_bad = scheduler.schedule(req_crc_bad)
     assert (
-        rep_crc_bad.infeasible_cluster_resource_constraints
+        rep_crc_bad.capped_cluster_resource_constraints
         == req_crc_bad.cluster_resource_constraints
     )
 
@@ -5337,7 +5415,7 @@ def test_label_selector_spread_anti_affinity_depletion():
             gang_resource_requests=[[spread_bundle, spread_bundle]],
         )
     )
-    assert len(reply_blocked.infeasible_gang_resource_requests) == 1
+    assert len(reply_blocked.capped_gang_resource_requests) == 1
 
 
 def test_label_selector_dynamic_anti_affinity_overlap():
@@ -5475,7 +5553,7 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         )
     )
     assert _launch_and_terminate(rep_cap)[0] == {"n1": 1}
-    assert rep_cap.infeasible_resource_requests == [req_u]
+    assert rep_cap.capped_resource_requests == [req_u]
 
     # Multi-pass attempts={} vs attempts=None equivalence with explicit placement check.
     req_anti_w = _req(
@@ -6466,14 +6544,14 @@ def test_single_host_leaving_node_excluded_from_non_queued_min_guard(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "is_queued,expected_term_id,expected_launch,expected_infeasible",
+    "is_queued,expected_term_id,expected_launch,expected_capped",
     [
         pytest.param(True, "q0", {"cpu": 1}, 0, id="queued_frees_slot"),
         pytest.param(False, "i-r0", {}, 1, id="running_holds_slot"),
     ],
 )
 def test_outdated_worker_slot_release_under_max_workers(
-    is_queued, expected_term_id, expected_launch, expected_infeasible
+    is_queued, expected_term_id, expected_launch, expected_capped
 ):
     """An outdated QUEUED worker frees its `max_worker_nodes=1` slot in the same
     tick, while an outdated RAY_RUNNING worker holds its slot until terminated."""
@@ -6511,7 +6589,7 @@ def test_outdated_worker_slot_release_under_max_workers(
         (expected_term_id, TerminationRequest.Cause.OUTDATED)
     ]
     assert {r.instance_type: r.count for r in reply.to_launch} == expected_launch
-    assert len(reply.infeasible_resource_requests) == expected_infeasible
+    assert len(reply.capped_resource_requests) == expected_capped
 
 
 def test_ippr_skips_to_terminate_nodes():
