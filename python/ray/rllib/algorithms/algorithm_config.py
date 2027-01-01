@@ -4017,9 +4017,9 @@ class AlgorithmConfig(_Config):
             seed: This argument, in conjunction with worker_index, sets the random
                 seed of each worker, so that identically configured trials have
                 identical results. This makes experiments reproducible. Training
-                environments get seeded once, on their first reset. Evaluation with
-                `evaluation_duration_unit="episodes"` seeds its environments each time
-                and always starts from the same states, unless you set
+                environments get seeded once, on their first reset. Evaluation with a
+                fixed number of episodes seeds its environments each time and always
+                starts from the same states, unless you set
                 `evaluation_config={"seed": None}`.
 
         Returns:
