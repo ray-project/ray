@@ -43,7 +43,14 @@ You can set the {warn_interval_env_var} environment variable to change the frequ
 """
 
 
+# Pydantic turns NaN and infinity into null by default, so a NaN score would come
+# back as None after a restore.
+_STATE_MODEL_CONFIG = {"ser_json_inf_nan": "constants"}
+
+
 class _TrainingResultState(BaseModel):
+    model_config = _STATE_MODEL_CONFIG
+
     # Increment version if the schema changes
     version: int = 0
     checkpoint_dir_name: str
@@ -51,6 +58,8 @@ class _TrainingResultState(BaseModel):
 
 
 class _CheckpointManagerState(BaseModel):
+    model_config = _STATE_MODEL_CONFIG
+
     ray_version: str = ray.__version__
     checkpoint_results: List[_TrainingResultState]
     checkpoint_report_indices: List[int]
@@ -381,7 +390,9 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
             timed_out_validation_checkpoint_dir_names=timed_out_validation_ckpt_dir_names,
             failed_validation_checkpoint_dir_names=failed_validation_ckpt_dir_names,
         )
-        return manager_snapshot.json()
+        # Pydantic < 2.7 ignores `ser_json_inf_nan` for dict values when it writes the
+        # JSON text itself, so let `json.dumps` write it.
+        return json.dumps(manager_snapshot.model_dump(mode="json"))
 
     def _load_state(self, json_state: str):
         """Load the checkpoint manager state from a JSON str."""
