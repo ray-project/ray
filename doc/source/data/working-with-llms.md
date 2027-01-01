@@ -462,7 +462,7 @@ To enable row-level fault tolerance, set the `should_continue_on_error` paramete
 :end-before: __row_level_fault_tolerance_config_example_end__
 ```
 
-A failed row skips `postprocess` and keeps its input columns, with the reason in `__inference_error__`. That column is empty for successful rows. Include an ID column in the input so that you can tell which rows to retry. For media failures, the reason leaves out the media URL because it can contain signed credentials.
+A failed row skips `postprocess` and keeps its input columns, with the reason in `__inference_error__`. That column is empty for successful rows. Include an ID column in the input so that you can tell which rows to retry. For media failures, `messages` comes back empty, and the reason leaves out the media URL because it can contain signed credentials.
 
 (actor-level-fault-tolerance)=
 
