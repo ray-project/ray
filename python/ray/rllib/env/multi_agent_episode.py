@@ -638,7 +638,10 @@ class MultiAgentEpisode:
                     truncated=_truncated,
                     extra_model_outputs=_extra_model_outputs,
                 )
-                # Update the env- to agent-step mapping.
+                # Update the env- to agent-step mapping. An agent that ends without an
+                # observation already has a skip tag for this env step -> Replace it.
+                if agent_id not in stepped_agent_ids:
+                    self.env_t_to_agent_t[agent_id].pop()
                 self.env_t_to_agent_t[agent_id].append(
                     len(sa_episode) + self.agent_t_started[agent_id]
                 )
