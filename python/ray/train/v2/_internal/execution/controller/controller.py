@@ -519,7 +519,11 @@ class TrainController:
 
         # Calculate num_slices for the worker group if using TPU.
         num_slices = 1
-        if scaling_config.use_tpu:
+        if (
+            scaling_config.use_tpu
+            and scaling_config.topology
+            and scaling_config.accelerator_type
+        ):
             num_slices = get_tpu_num_slices_for_workers(
                 topology=scaling_config.topology,
                 accelerator_type=scaling_config.accelerator_type,
@@ -543,6 +547,18 @@ class TrainController:
         )
 
     def _start(self):
+        # Revalidate serialized TPU geometry against the controller's effective
+        # RAY_TPU_RESOURCE_PER_CHIP before starting callbacks or scaling
+        # policies, because the driver may have had an unset or different value.
+        try:
+            self._train_run_context.scaling_config._validate_tpu_config(
+                allow_unset_core_fallback=False
+            )
+        except ValueError as e:
+            logger.error("Invalid TPU scaling configuration: %s", e)
+            self._state = ErroredState(training_failed_error=ControllerError(e))
+            return
+
         failure_result = self._run_controller_hook(
             "after_controller_start", self._train_run_context
         )

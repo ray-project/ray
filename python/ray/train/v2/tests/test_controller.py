@@ -1,10 +1,13 @@
 import asyncio
-from unittest.mock import create_autospec
+import pickle
+from unittest.mock import create_autospec, patch
 
 import pytest
 
 import ray
+from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray.train.backend import Backend, BackendConfig
+from ray.train.v2._internal.callbacks.metrics import ControllerMetricsCallback
 from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
 from ray.train.v2._internal.exceptions import (
     WorkerGroupStartupFailedError,
@@ -27,17 +30,21 @@ from ray.train.v2._internal.execution.controller.state import (
     ShuttingDownState,
     TrainControllerState,
 )
-from ray.train.v2._internal.execution.failure_handling import FailureDecision
+from ray.train.v2._internal.execution.failure_handling import (
+    DefaultFailurePolicy,
+    FailureDecision,
+)
 from ray.train.v2._internal.execution.preemption import PreemptionInfo
 from ray.train.v2._internal.execution.scaling_policy import (
     NoopDecision,
     ResizeDecision,
+    create_scaling_policy,
 )
 from ray.train.v2._internal.execution.worker_group import (
     WorkerGroupPollStatus,
     WorkerStatus,
 )
-from ray.train.v2.api.config import ScalingConfig
+from ray.train.v2.api.config import FailureConfig, ScalingConfig
 from ray.train.v2.api.exceptions import (
     ControllerError,
     PreemptionError,
@@ -1104,6 +1111,344 @@ async def test_abort_while_step_raises(monkeypatch):
     await asyncio.wait_for(run_task, timeout=5)
     assert isinstance(controller.get_state(), AbortedState)
     assert not callback.failure_decision_called
+
+
+def _set_optional_env(monkeypatch, key: str, value):
+    if value is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, value)
+
+
+async def _assert_controller_rejects_tpu_case(
+    monkeypatch,
+    *,
+    driver_env,
+    controller_env,
+    accelerator_type,
+    topology,
+    chips_per_vm,
+    resources_per_worker,
+    num_workers,
+    match,
+    expect_env_var_hint,
+):
+    _set_optional_env(monkeypatch, RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, driver_env)
+    driver_cfg = ScalingConfig(
+        num_workers=num_workers,
+        use_tpu=True,
+        accelerator_type=accelerator_type,
+        topology=topology,
+        chips_per_vm=chips_per_vm,
+        resources_per_worker=resources_per_worker,
+    )
+    controller_cfg = pickle.loads(pickle.dumps(driver_cfg))
+
+    _set_optional_env(monkeypatch, RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, controller_env)
+    policy = create_scaling_policy(pickle.loads(pickle.dumps(driver_cfg)))
+
+    with (
+        patch.object(
+            policy, "after_controller_start", wraps=policy.after_controller_start
+        ) as mock_start,
+        patch.object(
+            policy,
+            "make_decision_for_non_running_worker_group",
+            wraps=policy.make_decision_for_non_running_worker_group,
+        ) as mock_decide,
+        patch.object(
+            DummyWorkerGroup, "create", wraps=DummyWorkerGroup.create
+        ) as mock_create,
+    ):
+        controller = TrainController(
+            train_fn_ref=DummyObjectRefWrapper(lambda: None),
+            train_run_context=create_dummy_run_context(scaling_config=controller_cfg),
+            scaling_policy=policy,
+            failure_policy=DefaultFailurePolicy(FailureConfig()),
+            callbacks=[ControllerMetricsCallback()],
+        )
+        assert isinstance(controller.get_state(), ErroredState), (
+            driver_env,
+            controller_env,
+            accelerator_type,
+            topology,
+            resources_per_worker,
+            num_workers,
+            controller.get_state(),
+        )
+        await controller.run()
+
+    result = controller.get_result()
+    assert isinstance(result.error, ControllerError)
+    assert isinstance(result.error.controller_failure, ValueError)
+    with pytest.raises(ValueError, match=match):
+        raise result.error.controller_failure
+    has_hint = RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR in str(result.error.controller_failure)
+    assert has_hint is expect_env_var_hint, str(result.error.controller_failure)
+    mock_start.assert_not_called()
+    mock_decide.assert_not_called()
+    mock_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_controller_rejects_cross_env_tpu_worker_count_mismatch(monkeypatch):
+    """Controller rejects serialized TPU configs whose worker count mismatches its env."""
+    cases = [
+        # Unset driver defaults TPU=4, controller multiplier 2 expects 4 workers/slice.
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"CPU": 2},
+            2,
+            r"num_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            None,
+            2,
+            r"num_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"TPU": 4},
+            2,
+            r"num_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"CPU": 2},
+            (2, 2),
+            r"num_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"CPU": 2},
+            (2, 4),
+            r"min_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"CPU": 2},
+            (0, 2),
+            r"num_workers.*multiple of 4",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            {"TPU": 1},
+            8,
+            r"num_workers.*multiple of 16",
+            False,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V7X",
+            "2x2x1",
+            4,
+            None,
+            1,
+            r"num_workers.*multiple of 2",
+            False,
+        ),
+        # Single-core v6e rejects controller multiplier 2 even when TPU=4 divides 8.
+        (
+            None,
+            "2",
+            "TPU-V6E",
+            "2x4",
+            4,
+            None,
+            2,
+            r"RAY_TPU_RESOURCE_PER_CHIP \(2\).*logical TPU devices per host",
+            True,
+        ),
+        (
+            None,
+            "2",
+            "TPU-V6E",
+            "2x4",
+            4,
+            None,
+            4,
+            r"RAY_TPU_RESOURCE_PER_CHIP \(2\).*logical TPU devices per host",
+            True,
+        ),
+        # Invalid controller multiplier fails fast at startup.
+        (
+            None,
+            "0",
+            "TPU-V7X",
+            "2x2x2",
+            4,
+            None,
+            2,
+            r"RAY_TPU_RESOURCE_PER_CHIP must be a positive integer",
+            True,
+        ),
+    ]
+    for (
+        driver_env,
+        controller_env,
+        accelerator_type,
+        topology,
+        chips_per_vm,
+        resources_per_worker,
+        num_workers,
+        match,
+        expect_env_var_hint,
+    ) in cases:
+        await _assert_controller_rejects_tpu_case(
+            monkeypatch,
+            driver_env=driver_env,
+            controller_env=controller_env,
+            accelerator_type=accelerator_type,
+            topology=topology,
+            chips_per_vm=chips_per_vm,
+            resources_per_worker=resources_per_worker,
+            num_workers=num_workers,
+            match=match,
+            expect_env_var_hint=expect_env_var_hint,
+        )
+
+
+@pytest.mark.asyncio
+async def test_controller_rejects_unset_tpu_resource_per_chip_overflow(monkeypatch):
+    """Unset controller rejects driver-deferred TPU=8 requests with an env-var hint."""
+    cases = [
+        ("2x2x2", 2),
+        ("2x2x2", (2, 4)),
+        ("2x2x1", 1),
+    ]
+    for topology, num_workers in cases:
+        await _assert_controller_rejects_tpu_case(
+            monkeypatch,
+            driver_env=None,
+            controller_env=None,
+            accelerator_type="TPU-V7X",
+            topology=topology,
+            chips_per_vm=4,
+            resources_per_worker={"TPU": 8},
+            num_workers=num_workers,
+            match=r"must evenly divide the logical TPU devices per host \(4\)",
+            expect_env_var_hint=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_controller_rejects_explicit_one_tpu_overflow_without_hint(monkeypatch):
+    """Controller with explicit RAY_TPU_RESOURCE_PER_CHIP=1 rejects TPU=8 without hint."""
+    cases = [
+        ("2x2x2", (2, 4)),
+        ("2x2x1", 1),
+    ]
+    for topology, num_workers in cases:
+        await _assert_controller_rejects_tpu_case(
+            monkeypatch,
+            driver_env=None,
+            controller_env="1",
+            accelerator_type="TPU-V7X",
+            topology=topology,
+            chips_per_vm=4,
+            resources_per_worker={"TPU": 8},
+            num_workers=num_workers,
+            match=r"must evenly divide the logical TPU devices per host \(4\)",
+            expect_env_var_hint=False,
+        )
+
+
+def test_controller_accepts_valid_cross_env_tpu_configs(monkeypatch):
+    """Controller preserves Direction A, matched defaults, and full-slice sharing."""
+    cases = [
+        (None, "2", "TPU-V7X", "2x2x2", 4, {"TPU": 8}, 2),
+        (None, "2", "TPU-V7X", "2x2x2", 4, {"TPU": 8}, (2, 4)),
+        (None, "2", "TPU-V7X", "2x2x2", 4, {"TPU": 1}, 16),
+        (None, "2", "TPU-V7X", "2x2x2", 4, {"TPU": 1}, (16, 32)),
+        (None, "2", "TPU-V7X", "2x2x2", 4, {"CPU": 2}, 4),
+        (None, None, "TPU-V7X", "2x2x2", 4, None, 2),
+        ("1", "1", "TPU-V7X", "2x2x2", 4, None, 2),
+        ("2", "2", "TPU-V7X", "2x2x2", 4, None, 2),
+        (None, None, "TPU-V6E", "2x4", 4, {"CPU": 2}, 2),
+        (None, "2", "TPU-V7X", "2x2x1", 4, {"TPU": 8}, 1),
+        (None, "2", "TPU-V7X", "2x2x1", 4, None, 2),
+    ]
+    for (
+        driver_env,
+        controller_env,
+        accelerator_type,
+        topology,
+        chips_per_vm,
+        resources_per_worker,
+        num_workers,
+    ) in cases:
+        _set_optional_env(monkeypatch, RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, driver_env)
+        driver_cfg = ScalingConfig(
+            num_workers=num_workers,
+            use_tpu=True,
+            accelerator_type=accelerator_type,
+            topology=topology,
+            chips_per_vm=chips_per_vm,
+            resources_per_worker=resources_per_worker,
+        )
+        controller_cfg = pickle.loads(pickle.dumps(driver_cfg))
+
+        _set_optional_env(
+            monkeypatch, RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, controller_env
+        )
+        policy = create_scaling_policy(pickle.loads(pickle.dumps(driver_cfg)))
+
+        with patch.object(policy, "after_controller_start") as mock_start:
+            controller = TrainController(
+                train_fn_ref=DummyObjectRefWrapper(lambda: None),
+                train_run_context=create_dummy_run_context(
+                    scaling_config=controller_cfg
+                ),
+                scaling_policy=policy,
+                failure_policy=DefaultFailurePolicy(FailureConfig()),
+            )
+
+        assert isinstance(controller.get_state(), InitializingState), (
+            driver_env,
+            controller_env,
+            accelerator_type,
+            topology,
+            resources_per_worker,
+            num_workers,
+        )
+        assert controller.get_training_failed_error() is None
+        mock_start.assert_called_once()
 
 
 if __name__ == "__main__":

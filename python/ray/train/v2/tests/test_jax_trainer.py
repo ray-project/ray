@@ -1,7 +1,7 @@
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -13,7 +13,11 @@ from ray.train.v2._internal.constants import (
     is_v2_enabled,
 )
 from ray.train.v2.jax import JaxTrainer
-from ray.train.v2.jax.config import _setup_jax_distributed_environment
+from ray.train.v2.jax.config import (
+    JaxConfig,
+    _JaxBackend,
+    _setup_jax_distributed_environment,
+)
 
 assert is_v2_enabled()
 
@@ -1076,6 +1080,32 @@ def test_setup_jax_distributed_keeps_ray_assigned_gpus(
     )
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == ray_visible_devices
     assert init_args == [("127.0.0.1:1234", 2, 1, expected_local_device_ids)]
+
+
+def test_jax_backend_multislice_id_respects_chips_per_vm():
+    """Verify _JaxBackend.on_start assigns slice IDs using the TPU count resolved from chips_per_vm."""
+    # Real ScalingConfig: 4 workers across 2 two-VM v6e 2x4 slices -> [0, 0, 1, 1].
+    scaling_config = ScalingConfig(
+        num_workers=4,
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        topology="2x4",
+        chips_per_vm=4,
+    )
+    jax_wg = MagicMock()
+    jax_wg.__len__.return_value = 4
+    jax_wg._train_run_context = MagicMock(scaling_config=scaling_config)
+    jax_wg.get_worker_group_context.return_value = MagicMock(num_slices=2)
+    jax_wg.execute_single.return_value = ("10.0.0.1", 8476)
+
+    with patch("ray.train.v2.jax.config.ray.get", return_value=[]):
+        _JaxBackend().on_start(jax_wg, JaxConfig(use_tpu=True))
+
+    slice_ids = [
+        (call.args[0], call.kwargs["jax_env_vars"]["MEGASCALE_SLICE_ID"])
+        for call in jax_wg.execute_single_async.call_args_list
+    ]
+    assert slice_ids == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
 
 
 if __name__ == "__main__":
