@@ -930,7 +930,8 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
                 f"Can't sample with `min_batch_length_T={min_batch_length_T}`: it "
                 "needs an episode with more timesteps than that, but the longest "
                 f"episode in the buffer has {longest}. Reduce `min_batch_length_T` "
-                "(`burn_in_len` in the algorithm config) or collect longer episodes."
+                "(`burn_in_len` for DQN, `burnin_len` for MARWIL) or use longer "
+                "episodes."
             )
 
         B = 0
