@@ -364,6 +364,16 @@ class TestPrefixTreeMatch:
         assert matched_text == ""
         assert matched_tenants is None
 
+    def test_prefix_match_with_empty_available_tenants(self, tree: PrefixTree) -> None:
+        """An explicit empty available_tenants list must not fall back to all tenants."""
+        tree.add_tenants(["tenant_1"], 0)
+        tree.insert("apple", "tenant_1", 1)
+        assert tree.prefix_match("apple", available_tenants=[]) == ("", None)
+        assert tree.prefix_match("apple", available_tenants=None) == (
+            "apple",
+            ["tenant_1"],
+        )
+
 
 class TestPrefixTreeRemove:
     def test_remove_single_leaf_node_pruned(self, tree: PrefixTree) -> None:
@@ -696,6 +706,16 @@ class TestPrefixTreePrefixMatchOrSmallestTenants:
             assert tree.prefix_match_or_smallest_tenants(
                 text, match_rate_threshold=0.1, key_prefix=key_prefix
             ) == ["tenant_2"]
+
+    def test_empty_available_tenants_returns_none(self, tree: PrefixTree) -> None:
+        tree.add_tenants(["tenant_1"], 0)
+        tree.insert("hello", "tenant_1", 1)
+        assert (
+            tree.prefix_match_or_smallest_tenants(
+                "hello", available_tenants=[], match_rate_threshold=0.1
+            )
+            is None
+        )
 
 
 class TestPrefixTreeComprehensive:
