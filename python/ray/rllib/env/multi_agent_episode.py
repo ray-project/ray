@@ -1583,18 +1583,12 @@ class MultiAgentEpisode:
         agent_t_started = {}
         for aid, sa_episode in self.agent_episodes.items():
             mapping = self.env_t_to_agent_t[aid]
-            # If the (agent) timestep directly at the slice stop boundary is equal to
-            # the length of the single-agent episode of this agent -> Use the
-            # single-agent episode's terminated/truncated flags.
-            # If `stop` is already beyond this agent's single-agent episode, then we
-            # don't have to keep track of this: The MultiAgentEpisode initializer will
-            # automatically determine that this agent must be done (b/c it has no action
-            # following its final observation).
-            if (
-                stop < len(mapping)
-                and mapping[stop] != self.SKIP_ENV_TS_TAG
-                and len(sa_episode) == mapping[stop]
-            ):
+            # If the slice contains this agent's final observation -> Use the
+            # single-agent episode's terminated/truncated flags. Note that the mapping
+            # counts agent timesteps from the beginning of the episode, not from the
+            # beginning of this chunk.
+            final_agent_t = self.agent_t_started[aid] + len(sa_episode)
+            if sa_episode.is_done and final_agent_t in mapping[: stop + 1]:
                 terminateds[aid] = sa_episode.is_terminated
                 truncateds[aid] = sa_episode.is_truncated
             # Determine this agent's t_started.
