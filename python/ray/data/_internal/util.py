@@ -1264,7 +1264,7 @@ def make_async_gen(
         except InterruptedError:
             pass
 
-        except Exception as e:
+        except BaseException as e:
             logger.warning("Caught exception in filling worker!", exc_info=e)
             # In case of filling worker encountering an exception we have to propagate
             # it back to the (main) iterating thread. To achieve that we're traversing
@@ -1291,7 +1291,7 @@ def make_async_gen(
         except InterruptedError:
             pass
 
-        except Exception as e:
+        except BaseException as e:
             logger.warning("Caught exception in transforming worker!", exc_info=e)
             # NOTE: In this case we simply enqueue the exception rather than
             #       interrupting
@@ -1352,7 +1352,7 @@ def make_async_gen(
                 # NOTE: This is blocking!
                 item = output_queue.get()
 
-                if isinstance(item, Exception):
+                if isinstance(item, BaseException):
                     raise item
 
                 if item is SENTINEL:

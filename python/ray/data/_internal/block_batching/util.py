@@ -125,8 +125,10 @@ def iter_threaded(
                 slot_acquired = False
         except StopIteration:
             pass
-        except Exception as e:
-            # Handle errors in `fn` by propagating them to the consumer.
+        except BaseException as e:
+            # Handle errors in `fn` by propagating them to the consumer. An error that
+            # isn't an `Exception`, such as a panic in a Rust extension, would otherwise
+            # end this thread and look like the end of the data.
             if not stopped.is_set():
                 result_queue.put(e)
         finally:
@@ -151,7 +153,7 @@ def iter_threaded(
             item = result_queue.get()
             if item is _SENTINEL:
                 break
-            if isinstance(item, Exception):
+            if isinstance(item, BaseException):
                 raise item
             # Release one slot at yield time so a worker can run `fn` for the next item.
             slots.release()
@@ -175,7 +177,15 @@ class _MappingIterator(Iterator[O], Generic[I, O]):
         return self
 
     def __next__(self) -> O:
-        return self._transform_fn(next(self._input_iter))
+        item = next(self._input_iter)
+        try:
+            return self._transform_fn(item)
+        except StopIteration as e:
+            # Unconverted, it would look like the end of the data. Python converts it in
+            # generators for the same reason (PEP 479).
+            raise RuntimeError(
+                "The function applied to a batch raised StopIteration."
+            ) from e
 
 
 def _calculate_ref_hits(refs: List[ObjectRef[Any]]) -> Tuple[int, int, int]:

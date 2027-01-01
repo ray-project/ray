@@ -186,23 +186,34 @@ def test_finalize():
         assert batch.data == pa.table({"bar": [1] * 2})
 
 
+class Panic(BaseException):
+    """Like the errors of Rust extensions (PyO3), this isn't an ``Exception``."""
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("error_cls", [ValueError, Panic])
+@pytest.mark.parametrize("failing_arg", ["base_iterator", "fn"])
 @pytest.mark.parametrize("preserve_ordering", [True, False])
 @pytest.mark.parametrize("buffer_size", [0, 1, 2])
-def test_make_async_gen_fail(buffer_size: int, preserve_ordering):
+def test_make_async_gen_fail(
+    buffer_size: int, preserve_ordering, failing_arg, error_cls
+):
     """Tests that any errors raised in async threads are propagated to the main
     thread."""
 
     def gen(base_iterator):
-        raise ValueError("Fail")
+        yield from base_iterator
+        raise error_cls("Fail")
 
+    args = {"base_iterator": iter([1]), "fn": iter}
+    args[failing_arg] = gen if failing_arg == "fn" else gen([1])
     iterator = make_async_gen(
-        base_iterator=iter([1]),
-        fn=gen,
+        **args,
         preserve_ordering=preserve_ordering,
         buffer_size=buffer_size,
     )
 
-    with pytest.raises(ValueError) as e:
+    with pytest.raises(error_cls) as e:
         for _ in iterator:
             pass
 
