@@ -531,7 +531,9 @@ class MultiAgentEpisode:
                         # Prepend n skip tags to this agent's mapping + the initial [0].
                         assert agent_id not in self.env_t_to_agent_t
                         self.env_t_to_agent_t[agent_id].extend(
-                            [self.SKIP_ENV_TS_TAG] * self.env_t + [0]
+                            [self.SKIP_ENV_TS_TAG]
+                            * (self._len_lookback_buffers + len(self))
+                            + [0]
                         )
                         self.env_t_to_agent_t[
                             agent_id
@@ -844,13 +846,19 @@ class MultiAgentEpisode:
                 self.agent_episodes[agent_id] = other.agent_episodes[agent_id]
                 self.agent_t_started[agent_id] = other.agent_t_started[agent_id]
 
+                # If the agent joined in `other`, add skip tags for the steps of `self`.
                 # If agent only has the first reset observation then no episode exists but `env_t_to_agent_t` does
                 if agent_id not in self.env_t_to_agent_t:
-                    self.env_t_to_agent_t[agent_id] = other.env_t_to_agent_t[agent_id]
-                else:
-                    # For a cut episode, the first timestep is a copy of the last timestep from the previous episode
-                    for val in other.env_t_to_agent_t[agent_id][1:]:
-                        self.env_t_to_agent_t[agent_id].append(val)
+                    self.env_t_to_agent_t[agent_id].extend(
+                        [self.SKIP_ENV_TS_TAG]
+                        * (self._len_lookback_buffers + len(self) + 1)
+                    )
+                    self.env_t_to_agent_t[
+                        agent_id
+                    ].lookback = self._len_lookback_buffers
+                # For a cut episode, the first timestep is a copy of the last timestep from the previous episode
+                for val in other.env_t_to_agent_t[agent_id][1:]:
+                    self.env_t_to_agent_t[agent_id].append(val)
 
                 self._copy_hanging(agent_id, other)
 
