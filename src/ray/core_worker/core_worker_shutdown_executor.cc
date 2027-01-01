@@ -348,6 +348,9 @@ void CoreWorkerShutdownExecutor::DisconnectServices(
     return;
   }
 
+  if (core_worker->actor_resource_usage_recorder_ != nullptr) {
+    core_worker->actor_resource_usage_recorder_->Stop();
+  }
   core_worker->RecordMetrics();
 
   if (core_worker->options_.worker_type == WorkerType::DRIVER &&

@@ -361,6 +361,8 @@ int main(int argc, char *argv[]) {
       spill_manager_throughput_mb_gauge};
   ray::stats::Count memory_manager_worker_eviction_total_count =
       ray::raylet::GetMemoryManagerWorkerEvictionTotalCountMetric();
+  ray::stats::Histogram actor_memory_at_oom_kill_bytes_histogram =
+      ray::core::GetActorMemoryAtOomKillBytesHistogramMetric();
   ray::stats::Count node_manager_unexpected_worker_failure_total_count =
       ray::raylet::GetNodeManagerUnexpectedWorkerFailureTotalCountMetric();
   ray::stats::Gauge scheduler_tasks_gauge = ray::raylet::GetSchedulerTasksGaugeMetric();
@@ -1089,6 +1091,7 @@ int main(int argc, char *argv[]) {
         std::move(acceptor),
         std::move(socket),
         memory_manager_worker_eviction_total_count,
+        actor_memory_at_oom_kill_bytes_histogram,
         node_manager_unexpected_worker_failure_total_count,
         clock);
 

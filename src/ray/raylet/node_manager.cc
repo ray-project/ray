@@ -236,6 +236,7 @@ NodeManager::NodeManager(
     boost::asio::basic_socket_acceptor<local_stream_protocol> acceptor,
     local_stream_socket socket,
     ray::observability::MetricInterface &memory_manager_worker_eviction_total_count,
+    ray::observability::MetricInterface &actor_memory_at_oom_kill_bytes_histogram,
     ray::observability::MetricInterface
         &node_manager_unexpected_worker_failure_total_count,
     ClockInterface &clock)
@@ -281,6 +282,7 @@ NodeManager::NodeManager(
       global_gc_throttler_(RayConfig::instance().global_gc_min_interval_s() * 1e9, clock),
       memory_manager_worker_eviction_total_count_(
           memory_manager_worker_eviction_total_count),
+      actor_memory_at_oom_kill_bytes_histogram_(actor_memory_at_oom_kill_bytes_histogram),
       node_manager_unexpected_worker_failure_total_count_(
           node_manager_unexpected_worker_failure_total_count),
       cluster_resource_scheduler_(cluster_resource_scheduler),
@@ -3609,6 +3611,15 @@ KillWorkersCallback NodeManager::CreateKillWorkersCallback() {
                   1,
                   {{"Type", "MemoryManager.ActorEviction.Total"},
                    {"Name", ray_lease.GetLeaseSpecification().GetTaskName()}});
+              if (RayConfig::instance().enable_task_resource_usage() &&
+                  memory_used_bytes_at_death.has_value()) {
+                // The same name as the usage that the actor's worker records.
+                const std::string class_name =
+                    ray_lease.GetLeaseSpecification().FunctionDescriptor()->ClassName();
+                actor_memory_at_oom_kill_bytes_histogram_.Record(
+                    static_cast<double>(*memory_used_bytes_at_death),
+                    {{"Name", class_name.substr(class_name.find_last_of('.') + 1)}});
+              }
             }
           }
           ReleaseKillWorkerInProgress();

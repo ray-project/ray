@@ -56,6 +56,16 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "task_resource_usage_tracker_test",
+    srcs = ["task_resource_usage_tracker_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/core_worker/task_execution:task_resource_usage_tracker",
+        "@com_google_absl//absl/time",
+    ],
+)
+
+ray_cc_test(
     name = "task_receiver_test",
     srcs = ["task_receiver_test.cc"],
     tags = ["team:core"],
@@ -64,8 +74,10 @@ ray_cc_test(
         "//src/ray/common:test_utils",
         "//src/ray/core_worker/task_execution:common",
         "//src/ray/core_worker/task_execution:task_receiver",
+        "//src/ray/core_worker/task_execution:task_resource_usage_tracker",
         "//src/ray/core_worker_rpc_client:core_worker_client_interface",
         "//src/ray/observability:fake_ray_event_recorder",
         "//src/ray/util:time",
+        "@com_google_absl//absl/time",
     ],
 )

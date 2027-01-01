@@ -16,6 +16,7 @@ from ray._private import (
 )
 from ray._private.grpc_utils import init_grpc_channel
 from ray._private.state_api_test_utils import verify_failed_task
+from ray._private.telemetry.metric_cardinality import ACTOR_MEMORY_AT_OOM_KILL_METRIC
 from ray._private.test_utils import raw_metric_timeseries
 from ray._private.utils import get_used_memory
 from ray.util.state.state_manager import StateDataSourceClient
@@ -158,6 +159,47 @@ def test_restartable_actor_throws_oom_error(ray_with_memory_monitor, restartable
         value=2.0 if restartable else 1.0,
         timeseries=timeseries,
     )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" and sys.platform != "linux2",
+    reason="memory monitor is currently only supported on Linux",
+)
+def test_records_memory_of_actor_killed_by_memory_monitor(shutdown_only):
+    addr = ray.init(
+        num_cpus=1,
+        object_store_memory=100 * 1024 * 1024,
+        _system_config={
+            "memory_usage_threshold": memory_usage_threshold,
+            "memory_monitor_refresh_ms": memory_monitor_refresh_ms,
+            "metrics_report_interval_ms": 100,
+            "min_memory_free_bytes": -1,
+            "enable_task_resource_usage": True,
+        },
+    )
+    leaker = Leaker.options(max_restarts=0, max_task_retries=0).remote()
+    ray.get(leaker.get_actor_id.remote())
+    # The kill comes once the actor has used this much, or more.
+    bytes_to_threshold = get_additional_bytes_to_reach_memory_usage_pct(
+        memory_usage_threshold
+    )
+    bytes_to_alloc = get_additional_bytes_to_reach_memory_usage_pct(
+        memory_usage_threshold + 0.1
+    )
+    with pytest.raises(ray.exceptions.OutOfMemoryError):
+        ray.get(leaker.allocate.remote(bytes_to_alloc, memory_monitor_refresh_ms * 100))
+
+    timeseries = PrometheusTimeseries()
+
+    def recorded(suffix):
+        name = f"ray_{ACTOR_MEMORY_AT_OOM_KILL_METRIC}_{suffix}"
+        samples = raw_metric_timeseries(addr, timeseries).get(name, [])
+        return [s.value for s in samples if s.labels["Name"] == "Leaker"]
+
+    wait_for_condition(lambda: recorded("count") == [1], timeout=30)
+    (memory,) = recorded("sum")
+    # Other processes can free or use some memory in the meantime.
+    assert 0.8 * bytes_to_threshold < memory < 1.2 * bytes_to_alloc
 
 
 @pytest.mark.skipif(

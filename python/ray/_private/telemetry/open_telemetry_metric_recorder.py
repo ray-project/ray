@@ -3,7 +3,7 @@ import os
 import threading
 import time
 from collections import defaultdict
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 from urllib.parse import unquote
 
 from opentelemetry import metrics
@@ -14,11 +14,18 @@ from opentelemetry.sdk.resources import Resource
 import ray
 from ray._private.metrics_agent import Counter, Record
 from ray._private.telemetry.aggregated_histogram import (
+    TagKey,
     _AggregatedHistogram,
     _AggregatedHistogramProducer,
     _PrometheusMetricReader,
 )
-from ray._private.telemetry.metric_cardinality import MetricCardinality
+from ray._private.telemetry.metric_cardinality import (
+    MAX_TASK_RESOURCE_USAGE_SERIES,
+    RESOURCE_USAGE_METRICS,
+    TASK_OR_ACTOR_NAME_TAG_KEY,
+    TASK_RESOURCE_USAGE_OVERFLOW_NAME,
+    MetricCardinality,
+)
 from ray._private.telemetry.metric_types import MetricType
 
 logger = logging.getLogger(__name__)
@@ -88,6 +95,10 @@ class OpenTelemetryMetricRecorder:
         self._counter_observations_by_name = defaultdict(dict)
         self._sum_observations_by_name = defaultdict(dict)
         self._aggregated_histograms: Dict[str, _AggregatedHistogram] = {}
+        # Label sets with a series of their own in the task resource usage histograms.
+        # The histograms share it, so that they all give the same names a series.
+        self._admitted_task_usage_tag_keys: Set[TagKey] = set()
+        self._histogram_overflow_warned = False
         self._histogram_bucket_mismatch_warned = set()
         self._gauge_metric_ttl_s = self._resolve_gauge_ttl_seconds(
             gauge_metric_ttl_seconds
@@ -445,6 +456,7 @@ class OpenTelemetryMetricRecorder:
             high_cardinality_labels = (
                 MetricCardinality.get_high_cardinality_labels_to_drop(name)
             )
+            limit_series = name in RESOURCE_USAGE_METRICS
             for dp in data_points:
                 if not histogram.accepts(dp["explicit_bounds"], dp["bucket_counts"]):
                     if name not in self._histogram_bucket_mismatch_warned:
@@ -466,7 +478,47 @@ class OpenTelemetryMetricRecorder:
                     for k, v in dp["tags"].items()
                     if k not in high_cardinality_labels and v != ""
                 )
+                if limit_series:
+                    tag_key = self._admit_task_usage_tag_key(tag_key)
                 histogram.add(tag_key, dp["bucket_counts"], dp["sum"])
+
+    def _admit_task_usage_tag_key(self, tag_key: TagKey) -> TagKey:
+        """Returns the label set to add a data point of a task resource usage
+        histogram to.
+
+        The first MAX_TASK_RESOURCE_USAGE_SERIES - 1 label sets keep a series of their
+        own. Later ones are added to a series whose task name is
+        TASK_RESOURCE_USAGE_OVERFLOW_NAME, so the histograms never drop or reset a
+        series, which would make Prometheus see cumulative counts go back. Must be
+        called with _lock held.
+        """
+        if (
+            tag_key in self._admitted_task_usage_tag_keys
+            or dict(tag_key).get(TASK_OR_ACTOR_NAME_TAG_KEY)
+            == TASK_RESOURCE_USAGE_OVERFLOW_NAME
+        ):
+            return tag_key
+        if len(self._admitted_task_usage_tag_keys) < MAX_TASK_RESOURCE_USAGE_SERIES - 1:
+            self._admitted_task_usage_tag_keys.add(tag_key)
+            return tag_key
+        if not self._histogram_overflow_warned:
+            self._histogram_overflow_warned = True
+            logger.warning(
+                f"This node's metrics agent already records the resource usage of "
+                f"{MAX_TASK_RESOURCE_USAGE_SERIES - 1} task and actor class names, its limit "
+                "until it restarts, so it records new names as "
+                f'"{TASK_RESOURCE_USAGE_OVERFLOW_NAME}". Set '
+                "RAY_metric_cardinality_level=low to combine all names instead."
+            )
+        return frozenset(
+            (
+                k,
+                TASK_RESOURCE_USAGE_OVERFLOW_NAME
+                if k == TASK_OR_ACTOR_NAME_TAG_KEY
+                else v,
+            )
+            for k, v in tag_key
+        )
 
     def _snapshot_aggregated_histograms(self) -> Dict[str, _AggregatedHistogram]:
         """Returns copies of the aggregated histograms, for

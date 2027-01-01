@@ -518,12 +518,46 @@ CoreWorker::CoreWorker(
               args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
+    if (RayConfig::instance().enable_task_resource_usage()) {
+      // Otherwise every task would come back without usage, with nothing to say why.
+      if (!ReadProcessUsage().has_value()) {
+        RAY_LOG(WARNING) << "RAY_enable_task_resource_usage is set, but this worker "
+                            "can't read its resource usage, which only works on Linux. "
+                            "Its tasks won't report any.";
+      } else {
+        if (RayConfig::instance()
+                .kill_child_processes_on_worker_exit_with_raylet_subreaper()) {
+          RAY_LOG(WARNING)
+              << "RAY_enable_task_resource_usage is set, but with "
+                 "RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper "
+                 "the worker can't tell whether a task's child processes are "
+                 "running, so its tasks won't report CPU, memory or disk usage.";
+        }
+        task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
+        // A metric can't be moved, so each is created in place from its definition.
+        actor_resource_usage_recorder_ = std::make_unique<ActorResourceUsageRecorder>(
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorCpuCoresAvgHistogramMetric())),
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorCpuCoresPeakHistogramMetric())),
+            std::unique_ptr<ray::stats::Histogram>(
+                new ray::stats::Histogram(GetActorMemoryPeakBytesHistogramMetric())));
+        periodical_runner_->RunFnPeriodically(
+            [this] {
+              task_resource_usage_tracker_->Sample();
+              actor_resource_usage_recorder_->Sample();
+            },
+            TaskResourceUsageTracker::kSampleIntervalMs,
+            "CoreWorker.SampleTaskResourceUsage");
+      }
+    }
     task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
                                                     *task_event_buffer_,
                                                     *ray_task_event_recorder_,
                                                     execute_task,
                                                     *actor_task_execution_arg_waiter_,
-                                                    options_.initialize_thread_callback);
+                                                    options_.initialize_thread_callback,
+                                                    task_resource_usage_tracker_.get());
   }
 
   RegisterToGcs(options_.worker_launch_time_ms, options_.worker_launched_time_ms);
@@ -2866,6 +2900,21 @@ bool CoreWorker::IsTaskCanceled(const TaskID &task_id) const {
   return canceled_tasks_.find(task_id) != canceled_tasks_.end();
 }
 
+void CoreWorker::RestartTaskResourceUsage() {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->RestartTask();
+  }
+}
+
+void CoreWorker::SetTaskGpuUsage(double utilization_percent,
+                                 int64_t start_memory_bytes,
+                                 int64_t peak_memory_bytes) {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->SetGpuUsage(
+        utilization_percent, start_memory_bytes, peak_memory_bytes);
+  }
+}
+
 bool CoreWorker::AddObjectOutOfScopeOrFreedCallback(
     const ObjectID &object_id, const std::function<void(const ObjectID &)> &callback) {
   auto wrapped = [&object_freed_callback_service = object_freed_callback_service_,
@@ -3292,7 +3341,11 @@ Status CoreWorker::ExecuteTask(
   if (task_spec.IsActorCreationTask()) {
     task_type = TaskType::ACTOR_CREATION_TASK;
     SetActorId(task_spec.ActorCreationId());
-    task_counter_.BecomeActor(task_spec.FunctionDescriptor()->ClassName());
+    const std::string actor_class_name = task_spec.FunctionDescriptor()->ClassName();
+    task_counter_.BecomeActor(actor_class_name);
+    if (actor_resource_usage_recorder_ != nullptr) {
+      actor_resource_usage_recorder_->Start(actor_class_name);
+    }
     {
       auto self_actor_handle =
           std::make_unique<ActorHandle>(task_spec.GetSerializedActorHandle());

@@ -122,6 +122,9 @@ void ActorTaskSubmitter::SubmitActorCreationTask(TaskSpecification task_spec) {
           if (create_actor_status.ok() || create_actor_status.IsCreationTaskError()) {
             rpc::PushTaskReply push_task_reply;
             push_task_reply.mutable_borrowed_refs()->CopyFrom(reply.borrowed_refs());
+            if (reply.has_resource_usage()) {
+              *push_task_reply.mutable_resource_usage() = reply.resource_usage();
+            }
             if (create_actor_status.IsCreationTaskError()) {
               RAY_LOG(INFO).WithField(actor_id).WithField(task_id)
                   << "Actor creation failed and we will not be retrying the "

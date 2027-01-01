@@ -498,6 +498,9 @@ void GcsActorManager::HandleCreateActor(rpc::CreateActorRequest request,
         } else {
           reply->mutable_actor_address()->CopyFrom(actor->GetAddress());
           reply->mutable_borrowed_refs()->CopyFrom(task_reply.borrowed_refs());
+          if (task_reply.has_resource_usage()) {
+            *reply->mutable_resource_usage() = task_reply.resource_usage();
+          }
         }
 
         RAY_LOG(INFO).WithField(actor_id.JobId()).WithField(actor_id)

@@ -180,6 +180,10 @@ rpc::TaskEvents ConvertToTaskEvents(rpc::events::TaskLifecycleEvent &&event) {
       dst->set_stderr_end(src.stderr_end());
     }
   }
+  if (event.has_resource_usage()) {
+    *task_state_update->mutable_resource_usage() =
+        std::move(*event.mutable_resource_usage());
+  }
 
   for (const auto &state_transition : event.state_transitions()) {
     int64_t ns = ProtoTimestampToAbslTimeNanos(state_transition.timestamp());

@@ -293,7 +293,10 @@ java_proto_compile(
 
 java_proto_compile(
     name = "gcs_java_proto",
-    deps = ["@io_ray//src/ray/protobuf:gcs_proto"],
+    deps = [
+        "@io_ray//src/ray/protobuf:gcs_proto",
+        "@io_ray//src/ray/protobuf/public:task_resource_usage_proto",
+    ],
 )
 
 java_proto_compile(

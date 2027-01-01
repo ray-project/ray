@@ -481,6 +481,36 @@ TEST_F(GcsActorManagerTest, TestBasic) {
   RAY_CHECK_EQ(gcs_actor_manager_->CountFor(rpc::ActorTableData::DEAD, ""), 1);
 }
 
+TEST_F(GcsActorManagerTest, TestCreateActorReplyHasTheCreationTaskUsage) {
+  auto request =
+      GenRegisterActorRequest(JobID::FromInt(1), /*max_restarts=*/0, /*detached=*/false);
+  rpc::RegisterActorReply register_reply;
+  gcs_actor_manager_->HandleRegisterActor(
+      request, &register_reply, [](auto, auto, auto) {});
+  drain_io_context();
+
+  rpc::CreateActorRequest create_request;
+  create_request.mutable_task_spec()->CopyFrom(request.task_spec());
+  rpc::CreateActorReply create_reply;
+  bool replied = false;
+  gcs_actor_manager_->HandleCreateActor(
+      create_request, &create_reply, [&replied](Status status, auto, auto) {
+        replied = true;
+        ASSERT_TRUE(status.ok());
+      });
+  ASSERT_FALSE(fake_actor_scheduler_->actors.empty());
+  auto actor = fake_actor_scheduler_->actors.back();
+  fake_actor_scheduler_->actors.pop_back();
+  actor->UpdateAddress(RandomAddress());
+  rpc::PushTaskReply task_reply;
+  task_reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  gcs_actor_manager_->OnActorCreationSuccess(actor, task_reply);
+  drain_io_context();
+
+  ASSERT_TRUE(replied);
+  EXPECT_DOUBLE_EQ(create_reply.resource_usage().avg_cpu_cores(), 1.5);
+}
+
 TEST_F(GcsActorManagerTest, TestActorStateMetrics) {
   auto job_id = JobID::FromInt(1);
   auto registered_actor = RegisterActor(job_id);

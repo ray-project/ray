@@ -28,6 +28,36 @@ HIGH_CARDINALITY_COUNTER_METRICS: List[str] = [
     "task_retry_submissions",
     "object_recovery_attempts",
 ]
+# High-cardinality histogram metrics. The metrics agent adds up their buckets. Keep the
+# names in sync with src/ray/core_worker/metrics.h.
+TASK_RESOURCE_USAGE_METRICS: List[str] = [
+    "task_cpu_cores_avg",
+    "task_cpu_cores_peak",
+    "task_memory_growth_bytes",
+    "task_memory_peak_bytes",
+    "task_gpu_utilization_percent",
+    "task_gpu_memory_peak_bytes",
+]
+ACTOR_RESOURCE_USAGE_METRICS: List[str] = [
+    "actor_cpu_cores_avg",
+    "actor_cpu_cores_peak",
+    "actor_memory_peak_bytes",
+]
+# The raylet records this one, when it kills an actor because the node is low on memory.
+ACTOR_MEMORY_AT_OOM_KILL_METRIC = "actor_memory_at_oom_kill_bytes"
+RESOURCE_USAGE_METRICS: List[str] = [
+    *TASK_RESOURCE_USAGE_METRICS,
+    *ACTOR_RESOURCE_USAGE_METRICS,
+    ACTOR_MEMORY_AT_OOM_KILL_METRIC,
+]
+# How many label sets the metrics agent keeps for each of these metrics, at every
+# level, including the one for overflow. Every process that submits tasks can report
+# names of its own, so a node could collect any number. Tasks and actors share the
+# limit.
+MAX_TASK_RESOURCE_USAGE_SERIES = 500
+# The task name of the series that names beyond the limit are recorded under. Owners use
+# the same name, see kOtherName in src/ray/core_worker/task_resource_usage_metrics.h.
+TASK_RESOURCE_USAGE_OVERFLOW_NAME = "(other)"
 
 _CARDINALITY_LEVEL = None
 _HIGH_CARDINALITY_LABELS: Dict[str, List[str]] = {}
@@ -40,11 +70,14 @@ class MetricCardinality(str, Enum):
     of thousands of workers and millions of tasks.
 
     - LEGACY: Keep all labels. This was the default behavior before `recommended`.
+    The task and actor resource usage histograms still drop WorkerId: they're newer
+    than this level, and every process that submits tasks or runs an actor would add
+    series that never expire.
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
     behavior. Currently, this includes the following labels: WorkerId
-    - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors and
-    task retries.
+    - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors, task
+    retries and resource usage.
     """
 
     LEGACY = "legacy"
@@ -92,6 +125,7 @@ class MetricCardinality(str, Enum):
         return (
             list(HIGH_CARDINALITY_GAUGE_AGGREGATION.keys())
             + HIGH_CARDINALITY_COUNTER_METRICS
+            + RESOURCE_USAGE_METRICS
         )
 
     @staticmethod
@@ -108,9 +142,9 @@ class MetricCardinality(str, Enum):
             return _HIGH_CARDINALITY_LABELS[metric_name]
 
         cardinality_level = MetricCardinality.get_cardinality_level()
-        if (
+        if metric_name not in MetricCardinality.get_high_cardinality_metrics() or (
             cardinality_level == MetricCardinality.LEGACY
-            or metric_name not in MetricCardinality.get_high_cardinality_metrics()
+            and metric_name not in RESOURCE_USAGE_METRICS
         ):
             _HIGH_CARDINALITY_LABELS[metric_name] = []
             return []
@@ -120,6 +154,7 @@ class MetricCardinality(str, Enum):
             "tasks",
             "actors",
             "task_retry_submissions",
+            *RESOURCE_USAGE_METRICS,
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
         return _HIGH_CARDINALITY_LABELS[metric_name]

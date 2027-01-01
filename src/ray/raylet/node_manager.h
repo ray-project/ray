@@ -183,6 +183,7 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
       boost::asio::basic_socket_acceptor<local_stream_protocol> acceptor,
       local_stream_socket socket,
       ray::observability::MetricInterface &memory_manager_worker_eviction_total_count,
+      ray::observability::MetricInterface &actor_memory_at_oom_kill_bytes_histogram,
       ray::observability::MetricInterface
           &node_manager_unexpected_worker_failure_total_count,
       ClockInterface &clock);
@@ -1014,6 +1015,9 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   Throttler global_gc_throttler_;
 
   ray::observability::MetricInterface &memory_manager_worker_eviction_total_count_;
+
+  /// Recorded only if RAY_enable_task_resource_usage is on.
+  ray::observability::MetricInterface &actor_memory_at_oom_kill_bytes_histogram_;
 
   ray::observability::MetricInterface
       &node_manager_unexpected_worker_failure_total_count_;

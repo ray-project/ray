@@ -20,6 +20,7 @@ import "src/ray/protobuf/common.proto";
 import "src/ray/protobuf/gcs.proto";
 import "src/ray/protobuf/pubsub.proto";
 import "src/ray/protobuf/events_event_aggregator_service.proto";
+import "src/ray/protobuf/public/task_resource_usage.proto";
 
 message AddJobRequest {
   JobTableData data = 1;
@@ -408,6 +409,9 @@ message CreateActorReply {
   repeated ObjectReferenceCount borrowed_refs = 3;
   // The cause of this actor's death if creation was cancelled.
   optional ActorDeathCause death_cause = 4;
+  // What the actor's creation task used, if RAY_enable_task_resource_usage is on and
+  // the worker could measure it.
+  optional TaskResourceUsage resource_usage = 5;
 }
 
 message RegisterActorRequest {
