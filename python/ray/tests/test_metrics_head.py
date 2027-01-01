@@ -10,6 +10,7 @@ import pytest
 
 from ray._common.utils import get_default_ray_temp_dir
 from ray._private.ray_constants import SESSION_LATEST
+from ray._private.telemetry.metric_cardinality import TASK_RESOURCE_USAGE_METRICS
 from ray.dashboard.modules.metrics.dashboards.data_llm_dashboard_panels import (
     DATA_LLM_GRAFANA_PANELS,
     data_llm_dashboard_config,
@@ -327,6 +328,91 @@ def test_logical_npu_usage_panel():
     )
     assert 'resource="NPU"' in pending_target.expr
     assert "autoscaler_pending_resources" in pending_target.expr
+
+
+def test_task_resource_usage_panels():
+    """The queries that the task resource usage guide describes. The buckets aren't
+    wrapped in rate(), so that a short job's tasks count, and a percentile in the
+    highest bucket is hidden, because it would understate the value."""
+    row = next(
+        row for row in DEFAULT_GRAFANA_ROWS if row.title == "Task Resource Usage"
+    )
+    assert row.collapsed
+    panels = {panel.title: panel for panel in row.panels}
+
+    def queries(title):
+        return [
+            (target.legend, target.expr.format(global_filters='SessionName="s"'))
+            for target in panels[title].targets
+        ]
+
+    def mean(metric):
+        return (
+            f'sum(ray_{metric}_sum{{SessionName="s"}}) by (Name) / '
+            f'sum(ray_{metric}_count{{SessionName="s"}}) by (Name)'
+        )
+
+    def p95(metric, highest_bound=None):
+        quantile = (
+            f'histogram_quantile(0.95, sum(ray_{metric}_bucket{{SessionName="s"}}) '
+            "by (Name, le))"
+        )
+        # Utilization can't exceed its highest bucket, 100%.
+        return quantile if highest_bound is None else f"{quantile} < {highest_bound}"
+
+    def count(metric):
+        return f'sum(ray_{metric}_count{{SessionName="s"}}) by (Name)'
+
+    assert queries("Task CPU Cores Used") == [
+        ("Mean: {{Name}}", mean("task_cpu_cores_avg")),
+        ("p95 (estimate): {{Name}}", p95("task_cpu_cores_avg", 70)),
+        (
+            "p95 of the busiest second (estimate): {{Name}}",
+            p95("task_cpu_cores_peak", 70),
+        ),
+    ]
+    assert queries("Task Memory Used") == [
+        ("Mean peak: {{Name}}", mean("task_memory_peak_bytes")),
+        ("p95 peak (estimate): {{Name}}", p95("task_memory_peak_bytes", 512 * 2**30)),
+        (
+            "p95 growth (estimate): {{Name}}",
+            p95("task_memory_growth_bytes", 512 * 2**30),
+        ),
+    ]
+    assert queries("Task GPU Utilization") == [
+        ("Mean: {{Name}}", mean("task_gpu_utilization_percent")),
+        ("p95 (estimate): {{Name}}", p95("task_gpu_utilization_percent")),
+    ]
+    assert queries("Task GPU Memory Used") == [
+        ("Mean peak: {{Name}}", mean("task_gpu_memory_peak_bytes")),
+        (
+            "p95 peak (estimate): {{Name}}",
+            p95("task_gpu_memory_peak_bytes", 512 * 2**30),
+        ),
+    ]
+    assert queries("Ray OOM Kills (Tasks)") == [
+        (
+            "{{Name}}",
+            "sum(ray_memory_manager_worker_eviction_total"
+            '{Type="MemoryManager.TaskEviction.Total",SessionName="s"}) by (Name)',
+        )
+    ]
+    assert queries("Tasks Measured") == [
+        ("With average cores: {{Name}}", count("task_cpu_cores_avg")),
+        ("With busiest second: {{Name}}", count("task_cpu_cores_peak")),
+        ("With memory: {{Name}}", count("task_memory_peak_bytes")),
+        ("With GPUs: {{Name}}", count("task_gpu_utilization_percent")),
+    ]
+    # The metrics agent limits the series of every histogram that the panels show.
+    shown = {
+        name
+        for panel in row.panels
+        for target in panel.targets
+        for name in re.findall(
+            r"ray_(task_[a-z_]+?)_(?:sum|count|bucket)\b", target.expr
+        )
+    }
+    assert shown <= set(TASK_RESOURCE_USAGE_METRICS)
 
 
 def test_serve_dashboard_utilizes_global_filters():

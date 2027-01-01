@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -124,10 +125,16 @@ TEST_F(DirectTaskTransportTest, ActorCreationOk) {
   auto actor_id = ActorID::FromHex("f4ce02420592ca68c1738a0d01000000");
   auto creation_task_spec = GetActorCreationTaskSpec(actor_id);
   actor_task_submitter->SubmitActorCreationTask(creation_task_spec);
+  rpc::CreateActorReply reply;
+  reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
   gcs_client->fake_actor_accessor->async_create_actor_callback_(Status::OK(),
-                                                                rpc::CreateActorReply());
+                                                                std::move(reply));
   ASSERT_EQ(task_manager->complete_pending_task_calls.size(), 1);
   EXPECT_EQ(task_manager->complete_pending_task_calls[0], creation_task_spec.TaskId());
+  // The creation task's usage, which the GCS passes on from the actor's worker.
+  EXPECT_DOUBLE_EQ(
+      task_manager->complete_pending_task_replies[0].resource_usage().avg_cpu_cores(),
+      1.5);
 }
 
 TEST_F(DirectTaskTransportTest, ActorCreationFail) {

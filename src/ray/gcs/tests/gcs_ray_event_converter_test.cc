@@ -727,6 +727,22 @@ TEST(GcsRayEventConverterTest, TestConvertTaskLifecycleEventTaskLogInfo) {
   EXPECT_EQ(converted.stderr_end(), 40);
 }
 
+TEST(GcsRayEventConverterTest, TestConvertTaskLifecycleEventResourceUsage) {
+  rpc::events::AddEventsRequest request = MakeLifecycleEventRequest(1);
+  EXPECT_FALSE(ConvertSingleEvent(rpc::events::AddEventsRequest(request))
+                   .state_updates()
+                   .has_resource_usage());
+
+  request.mutable_events_data()
+      ->mutable_events(0)
+      ->mutable_task_lifecycle_event()
+      ->mutable_resource_usage()
+      ->set_avg_cpu_cores(1.5);
+  const rpc::TaskEvents task_event = ConvertSingleEvent(std::move(request));
+  EXPECT_EQ(task_event.state_updates().resource_usage().avg_cpu_cores(), 1.5);
+  EXPECT_FALSE(task_event.state_updates().resource_usage().has_peak_memory_bytes());
+}
+
 TEST(GcsRayEventConverterTest, TestConvertTaskLifecycleEventWithoutTaskLogInfo) {
   rpc::TaskEvents task_event = ConvertSingleEvent(MakeLifecycleEventRequest(1));
 
