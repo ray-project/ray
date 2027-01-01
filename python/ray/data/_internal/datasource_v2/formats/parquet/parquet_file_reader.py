@@ -65,6 +65,9 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     _resolve_leaf_column_indices,
     _resolve_read_columns,
     _row_group_uncompressed_size,
+    make_fragment_scan_options,
+    make_parquet_format,
+    parquet_file_kwargs,
     read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
@@ -330,6 +333,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         synthesized_columns: Sequence[SynthesizedColumn] = (),
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[Dict[str, Any]] = None,
+        fragment_scan_options: Optional[pds.ParquetFragmentScanOptions] = None,
         min_max_columns: Sequence[str] = (),
     ):
         """Initialize the Parquet reader.
@@ -387,6 +391,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         self._partition_parser = None
         self._target_block_size = target_block_size
         self._parquet_format_kwargs: Dict[str, Any] = parquet_format_kwargs or {}
+        self._fragment_scan_options = fragment_scan_options
         self._min_max_columns = tuple(min_max_columns)
         # Under a filter, the row groups of each file whose statistics may answer
         # ``min_max_columns``; set by each ``read``. ``None`` means all.
@@ -408,7 +413,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         kwargs = read_format_kwargs(
             kwargs=self._parquet_format_kwargs, pinned_schema=self._file_dataset_schema
         )
-        return pds.ParquetFileFormat(**kwargs)
+        return make_parquet_format(kwargs, self._fragment_scan_options)
 
     @override
     def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
@@ -809,8 +814,10 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         pf = pq.ParquetFile(
             fragment.path,
             filesystem=fragment.filesystem,  # pyrefly: ignore[unexpected-keyword]
-            coerce_int96_timestamp_unit=self._parquet_format_kwargs.get(
-                "coerce_int96_timestamp_unit"
+            **parquet_file_kwargs(
+                self._parquet_format_kwargs,
+                self._fragment_scan_options,
+                pinned_schema=self._file_dataset_schema,
             ),
         )
 
@@ -956,9 +963,11 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         # workloads that need a different point on the latency/memory-
         # peak curve.
         kwargs: dict = {
-            "fragment_scan_options": pds.ParquetFragmentScanOptions(
-                use_buffered_stream=True,
-                buffer_size=_PARQUET_FRAGMENT_BUFFER_SIZE,
+            "fragment_scan_options": make_fragment_scan_options(
+                self._parquet_format_kwargs,
+                self._fragment_scan_options,
+                default_use_buffered_stream=True,
+                default_buffer_size=_PARQUET_FRAGMENT_BUFFER_SIZE,
             ),
             "fragment_readahead": 1,
         }
@@ -1030,11 +1039,12 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
         filesystem = filesystem_for_sized_opens(self._filesystem or LocalFileSystem())
         retried_io_errors = DataContext.get_current().retried_io_errors
+        parquet_format = self._make_format()
 
         def _num_rows(path: str, file_size: Optional[int]) -> int:
             # A fragment, unlike ``pq.read_metadata``, takes the listing's
             # size, which spares the open a request for it (a HEAD on S3).
-            fragment = pds.ParquetFileFormat().make_fragment(
+            fragment = parquet_format.make_fragment(
                 path, filesystem=filesystem, file_size=file_size
             )
             # Getting the footer requires network calls, so it may fail with

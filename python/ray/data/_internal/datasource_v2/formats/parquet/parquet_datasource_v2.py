@@ -9,6 +9,7 @@ Constructed from `read_api.read_parquet` when
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 from pathlib import Path
 from threading import Lock
@@ -40,6 +41,8 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     check_for_legacy_tensor_type,
+    make_parquet_format,
+    resolve_parquet_options,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
@@ -68,6 +71,7 @@ from ray.data.datasource.path_util import _resolve_paths_and_filesystem
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
+    import pyarrow.dataset as pds
     import pyarrow.parquet
     from pyarrow.fs import FileSystem
 
@@ -88,14 +92,16 @@ def _read_parquet_metadata(
     size: Optional[int],
     *,
     context: Optional[DataContext] = None,
+    format_kwargs: Optional[Dict[str, Any]] = None,
+    fragment_scan_options: Optional["pds.ParquetFragmentScanOptions"] = None,
 ) -> "pyarrow.parquet.FileMetaData":
-    import pyarrow.dataset as pds
     import pyarrow.parquet as pq
+    from pyarrow.fs import LocalFileSystem
 
-    if filesystem is None:
+    if filesystem is None and not format_kwargs and fragment_scan_options is None:
         return pq.read_metadata(path)
-    filesystem = filesystem_for_sized_opens(filesystem)
-    fragment = pds.ParquetFileFormat().make_fragment(
+    filesystem = filesystem_for_sized_opens(filesystem or LocalFileSystem())
+    fragment = make_parquet_format(format_kwargs, fragment_scan_options).make_fragment(
         path, filesystem=filesystem, file_size=size
     )
     if context is None:
@@ -109,20 +115,51 @@ def _read_parquet_metadata(
 
 
 def _read_parquet_schema(
-    path: str, filesystem: "FileSystem", size: Optional[int]
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    *,
+    format_kwargs: Optional[Dict[str, Any]] = None,
+    fragment_scan_options: Optional["pds.ParquetFragmentScanOptions"] = None,
 ) -> pa.Schema:
-    if filesystem is None:
-        import pyarrow.parquet as pq
+    if not format_kwargs and fragment_scan_options is None:
+        if filesystem is None:
+            import pyarrow.parquet as pq
 
-        return pq.read_schema(path)
-    return _read_parquet_metadata(path, filesystem, size).schema.to_arrow_schema()
+            return pq.read_schema(path)
+        return _read_parquet_metadata(path, filesystem, size).schema.to_arrow_schema()
+
+    from pyarrow.fs import LocalFileSystem
+
+    fs = filesystem_for_sized_opens(filesystem or LocalFileSystem())
+    fragment = make_parquet_format(format_kwargs, fragment_scan_options).make_fragment(
+        path, filesystem=fs, file_size=size
+    )
+    context = DataContext.get_current()
+    return call_with_retry(
+        lambda: fragment.physical_schema,
+        description=f"read Parquet schema for {path}",
+        match=context.retried_io_errors,
+        max_attempts=context.io_retry_max_attempts,
+    )
 
 
 def _read_parquet_schema_metadata(
-    path: str, filesystem: "FileSystem", size: Optional[int]
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    *,
+    format_kwargs: Optional[Dict[str, Any]] = None,
+    fragment_scan_options: Optional["pds.ParquetFragmentScanOptions"] = None,
 ) -> bytes:
     output = pa.BufferOutputStream()
-    _read_parquet_metadata(path, filesystem, size).write_metadata_file(output)
+    _read_parquet_metadata(
+        path,
+        filesystem,
+        size,
+        format_kwargs=format_kwargs,
+        fragment_scan_options=fragment_scan_options,
+    ).write_metadata_file(output)
     return output.getvalue().to_pybytes()
 
 
@@ -245,11 +282,10 @@ class ParquetDatasourceV2(FileDataSourceV2):
             synthesized_columns.append(RowHashColumn())
         self._synthesized_columns = tuple(synthesized_columns)
         self._shuffle = shuffle
-        self._arrow_parquet_args = arrow_parquet_args or {}
-        # ``pds.ParquetFileFormat`` kwargs forwarded from the deprecated
-        # ``read_parquet(dataset_kwargs=...)`` arg. Spread into the format
-        # built by ``ParquetFileReader._make_format``.
-        self._parquet_format_kwargs = parquet_format_kwargs or {}
+        (
+            self._parquet_format_kwargs,
+            self._fragment_scan_options,
+        ) = resolve_parquet_options(arrow_parquet_args, parquet_format_kwargs)
         # User-supplied schema override. When set, ``infer_schema`` returns
         # it verbatim (plus partition/path augmentation) rather than reading
         # footers, and the scanner pins it on the pyarrow dataset so files
@@ -307,6 +343,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
             partitioning=self._partitioning,
             logical_schema=self._user_schema,
             format_kwargs=self._parquet_format_kwargs,
+            fragment_scan_options=self._fragment_scan_options,
             synthesized_columns=[c.name for c in self._synthesized_columns],
             retried_io_errors=ctx.retried_io_errors,
             io_retry_max_attempts=ctx.io_retry_max_attempts,
@@ -387,9 +424,17 @@ class ParquetDatasourceV2(FileDataSourceV2):
             # synthesized columns.
             schema = user_schema
         else:
+            format_kwargs = self._parquet_format_kwargs
+            fragment_scan_options = self._fragment_scan_options
 
             def _read_schema(path: str):
-                return _read_parquet_schema(path, filesystem, file_sizes[path])
+                return _read_parquet_schema(
+                    path,
+                    filesystem,
+                    file_sizes[path],
+                    format_kwargs=format_kwargs,
+                    fragment_scan_options=fragment_scan_options,
+                )
 
             schema = infer_schema_from_files(
                 sample_paths,
@@ -410,14 +455,28 @@ class ParquetDatasourceV2(FileDataSourceV2):
             or not len(sample)
         ):
             return self.infer_schema(sample)
+        if not self._parquet_format_kwargs and self._fragment_scan_options is None:
+            read_schema = _read_parquet_schema
+            read_schema_metadata = _read_parquet_schema_metadata
+        else:
+            read_schema = partial(
+                _read_parquet_schema,
+                format_kwargs=self._parquet_format_kwargs,
+                fragment_scan_options=self._fragment_scan_options,
+            )
+            read_schema_metadata = partial(
+                _read_parquet_schema_metadata,
+                format_kwargs=self._parquet_format_kwargs,
+                fragment_scan_options=self._fragment_scan_options,
+            )
         schema = infer_full_schema_from_files(
             sample,
             self._filesystem,
             format_name="Parquet",
-            read_schema=_read_parquet_schema,
+            read_schema=read_schema,
             ray_remote_args=ray_remote_args,
             supports_distributed_reads=self.supports_distributed_reads,
-            read_schema_metadata=_read_parquet_schema_metadata,
+            read_schema_metadata=read_schema_metadata,
             transform_schema=self._without_synthesized_columns,
         )
         if schema is None:
@@ -430,6 +489,8 @@ class ParquetDatasourceV2(FileDataSourceV2):
             type(self).infer_full_schema is ParquetDatasourceV2.infer_full_schema
             and type(self).infer_schema is ParquetDatasourceV2.infer_schema
             and self._user_schema is None
+            and not self._parquet_format_kwargs
+            and self._fragment_scan_options is None
             and _metadata_cache_enabled()
         )
 
@@ -553,6 +614,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
             ignore_prefixes=options.get("ignore_prefixes"),
             target_block_size=DataContext.get_current().target_max_block_size,
             parquet_format_kwargs=dict(self._parquet_format_kwargs),
+            fragment_scan_options=self._fragment_scan_options,
         )
 
 

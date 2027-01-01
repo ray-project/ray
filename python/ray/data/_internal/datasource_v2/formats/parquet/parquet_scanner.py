@@ -1,8 +1,11 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Type
 
 import pyarrow as pa
 from typing_extensions import override
+
+if TYPE_CHECKING:
+    import pyarrow.dataset as pds
 
 from ray.data._internal.datasource_v2.common.arrow_file_scanner import ArrowFileScanner
 from ray.data._internal.datasource_v2.common.file_pruners import (
@@ -73,9 +76,10 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
     # Extra kwargs forwarded to ``pds.ParquetFileFormat(**kwargs)`` inside
     # the per-task ``ParquetFileReader`` (e.g. ``coerce_int96_timestamp_unit``,
-    # ``pre_buffer``, ``dictionary_columns``). Carries the deprecated
-    # ``dataset_kwargs`` payload from ``read_parquet`` to the worker.
+    # ``pre_buffer``, ``dictionary_columns``). Carries PyArrow format and scan
+    # options from ``read_parquet`` to the worker.
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
+    fragment_scan_options: Optional["pds.ParquetFragmentScanOptions"] = None
     # Columns whose min and max the reader may answer from row group statistics.
     min_max_columns: Tuple[str, ...] = ()
     # The reader ``create_reader`` builds; a format whose files are Parquet
@@ -188,5 +192,6 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
             synthesized_columns=self.synthesized_columns,
             schema=self.schema,
             parquet_format_kwargs=dict(self.parquet_format_kwargs),
+            fragment_scan_options=self.fragment_scan_options,
             min_max_columns=self.min_max_columns,
         )
