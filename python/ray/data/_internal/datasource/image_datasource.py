@@ -114,14 +114,12 @@ class ImageDatasource(FileBasedDatasource):
     def _estimate_files_encoding_ratio(self) -> float:
         """Return an estimate of the image files encoding ratio."""
         start_time = time.perf_counter()
-        # Filter out empty file to avoid noise.
-        non_empty_path_and_size = list(
-            filter(lambda p: p[1] > 0, zip(self._paths(), self._file_sizes()))
-        )
-        num_files = len(non_empty_path_and_size)
+        # Leave out empty files to avoid noise, and files whose size is unknown.
+        file_sizes = [size for size in self._file_sizes() if size]
+        num_files = len(file_sizes)
         if num_files == 0:
             logger.warning(
-                "All input image files are empty. "
+                "All input image files are empty or have an unknown size. "
                 "Use on-disk file size to estimate images in-memory size."
             )
             return IMAGE_ENCODING_RATIO_ESTIMATE_DEFAULT
@@ -143,8 +141,7 @@ class ImageDatasource(FileBasedDatasource):
             height, width = self.size
             single_image_size = height * width * dimension
             total_estimated_size = single_image_size * num_files
-            total_file_size = sum(p[1] for p in non_empty_path_and_size)
-            ratio = total_estimated_size / total_file_size
+            ratio = total_estimated_size / sum(file_sizes)
         else:
             # TODO(chengsu): sample images to estimate data size
             ratio = IMAGE_ENCODING_RATIO_ESTIMATE_DEFAULT
