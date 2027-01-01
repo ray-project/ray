@@ -5,6 +5,7 @@ from functools import wraps
 from typing import AsyncIterator, Dict, List
 from unittest.mock import call, patch
 
+import numpy as np
 import pytest
 
 import ray
@@ -823,7 +824,12 @@ async def test_batch_generator_exceptions(error_type):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_token", [StopAsyncIteration, StopIteration])
-async def test_batch_generator_early_termination(stop_token):
+# A numpy array compares elementwise with `==`, so the sentinel check must not
+# truth-test the comparison.
+@pytest.mark.parametrize(
+    "to_output", [int, lambda id: np.full(2, id)], ids=["int", "ndarray"]
+)
+async def test_batch_generator_early_termination(stop_token, to_output):
     NUM_CALLERS = 4
 
     event = asyncio.Event()
@@ -835,15 +841,21 @@ async def test_batch_generator_early_termination(stop_token):
         for num_finished_callers in range(1, NUM_CALLERS + 1):
             event.clear()
             responses = [stop_token for _ in range(num_finished_callers)]
-            responses += [ids[idx] for idx in range(num_finished_callers, NUM_CALLERS)]
+            responses += [
+                to_output(ids[idx]) for idx in range(num_finished_callers, NUM_CALLERS)
+            ]
             yield responses
             await event.wait()
 
     ids = list(range(NUM_CALLERS))
     generators = [sequential_terminator(id) for id in ids]
     for id, generator in zip(ids, generators):
+        num_results = 0
         async for result in generator:
-            assert result == id
+            assert np.array_equal(result, to_output(id))
+            num_results += 1
+        # Caller `id` gets one result per iteration before it's terminated.
+        assert num_results == id
 
         # Each terminated caller frees the sequential_terminator to process
         # another iteration.
