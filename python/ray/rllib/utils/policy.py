@@ -12,7 +12,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray.cloudpickle as pickle
 from ray._common.deprecation import Deprecated
@@ -20,6 +19,7 @@ from ray.rllib.core.rl_module import validate_module_id
 from ray.rllib.models.preprocessors import ATARI_OBS_SHAPE
 from ray.rllib.policy.policy import PolicySpec
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, OldAPIStack
 from ray.rllib.utils.framework import try_import_tf
 from ray.rllib.utils.typing import (
@@ -63,6 +63,10 @@ def create_policy_for_framework(
         worker_index: Index of worker holding this policy. Default is 0.
         session_creator: An optional tf1.Session creation callable.
         seed: Optional random seed.
+
+    Returns:
+        The newly created Policy instance of the given `policy_class`, built within
+        the framework-specific context (for example, a tf1 graph and session).
     """
     from ray.rllib.algorithms.algorithm_config import AlgorithmConfig
 
@@ -252,6 +256,7 @@ def compute_log_likelihoods_from_input_dict(
     policy's `compute_log_likelihoods()` method
 
     Args:
+        policy: The Policy to compute the action log likelihoods for.
         batch: The SampleBatch or MultiAgentBatch to calculate action
             log likelihoods from. This batch/batches must contain OBS
             and ACTIONS keys.

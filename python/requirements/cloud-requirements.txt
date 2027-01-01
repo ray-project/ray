@@ -2,7 +2,8 @@ jupyterlab>=4.2.7
 ipywidgets
 google-cloud-storage
 grpcio>=1.66.1
-grpcio-tools>=1.62.3
+grpcio-tools>=1.62.3; python_version < '3.12'
+grpcio-tools>=1.62.3; python_version >= '3.12' and python_version < '3.15'
 pyyaml
 pyopenssl
 certifi
@@ -16,7 +17,7 @@ openlineage-python>=1.36.0
 boto3==1.29.7
 botocore==1.32.7
 aiohttp>=3.7.4.post0
-certifi>=2024.8.30
+certifi>=2026.10.19
 Click>=7.0
 colorama
 GitPython

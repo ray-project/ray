@@ -1,14 +1,30 @@
+from typing import cast
 from unittest.mock import MagicMock, patch
 
+import pyarrow as pa
 import pytest
 
 import ray
+from ray.actor import _ActorClassMethodMetadata
 from ray.core.generated import common_pb2
-from ray.data._internal.execution.interfaces import ExecutionResources
+from ray.data import TaskPoolStrategy
+from ray.data._internal import remote_fn
+from ray.data._internal.cluster_autoscaler import (
+    get_or_create_autoscaling_coordinator,
+)
+from ray.data._internal.execution.interfaces import ExecutionResources, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, BlockSlice
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.map_operator import (
+    get_safe_default_logical_memory,
+)
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
+from ray.data.block import Block, BlockMetadata
+from ray.types import ObjectRef
+from ray.util.placement_group import PlacementGroup
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 
 def test_min_max_resource_requirements(ray_start_regular_shared, restore_data_context):
@@ -123,6 +139,104 @@ def test_dynamic_remote_args_keep_operator_id_label(
     }
 
 
+def test_operators_with_same_remote_args_share_map_task(
+    ray_start_regular_shared, restore_data_context
+):
+    """The operator id must not be part of the `cached_remote_fn` cache key."""
+    data_context = ray.data.DataContext.get_current()
+
+    def make_op():
+        return TaskPoolMapOperator(
+            map_transformer=MagicMock(),
+            input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+            data_context=data_context,
+            ray_remote_args={"num_cpus": 1},
+        )
+
+    op1, op2 = make_op(), make_op()
+    assert op1.id != op2.id
+    assert op1._map_task is op2._map_task
+
+
+@pytest.mark.parametrize("isolate_workers", [False, True])
+def test_isolated_operators_share_map_task(
+    ray_start_regular_shared, restore_data_context, isolate_workers
+):
+    """The isolation `runtime_env` is per operator, so it must not be in the cache key."""
+    data_context = ray.data.DataContext.get_current()
+
+    def make_op():
+        return TaskPoolMapOperator(
+            map_transformer=MagicMock(),
+            input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+            data_context=data_context,
+            ray_remote_args={
+                "num_cpus": 1,
+                "runtime_env": {"env_vars": {"USER_VAR": "1"}},
+            },
+            isolate_workers=isolate_workers,
+        )
+
+    op1, op2 = make_op(), make_op()
+    assert op1._map_task is op2._map_task
+
+    env_vars = op1._get_dynamic_ray_remote_args()["runtime_env"]["env_vars"]
+    expected = {"USER_VAR": "1"}
+    if isolate_workers:
+        expected["__RAY_DATA_OPERATOR_ID"] = op1.id
+    assert env_vars == expected
+
+
+@pytest.mark.parametrize("runtime_env", [None, {"env_vars": None}])
+def test_isolate_workers_handles_none_runtime_env(
+    ray_start_regular_shared, restore_data_context, runtime_env
+):
+    """`runtime_env` or `env_vars` set to `None` is treated as empty."""
+    data_context = ray.data.DataContext.get_current()
+    op = TaskPoolMapOperator(
+        map_transformer=MagicMock(),
+        input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+        data_context=data_context,
+        ray_remote_args={"num_cpus": 1, "runtime_env": runtime_env},
+        isolate_workers=True,
+    )
+
+    env_vars = op._get_dynamic_ray_remote_args()["runtime_env"]["env_vars"]
+    assert env_vars == {"__RAY_DATA_OPERATOR_ID": op.id}
+
+
+@pytest.mark.parametrize("pipeline", ["map_batches", "take", "isolated_read"])
+def test_repeated_executions_do_not_grow_driver_caches(
+    ray_start_regular_shared, restore_data_context, pipeline
+):
+    """Running the same pipeline again must not add entries to driver-side caches."""
+    ray.data.DataContext.get_current().isolate_read_workers = (
+        pipeline == "isolated_read"
+    )
+
+    def run():
+        ds = ray.data.range(4, override_num_blocks=2).map_batches(
+            lambda batch: batch, compute=TaskPoolStrategy(size=1)
+        )
+        if pipeline == "take":
+            # Stops partway through a block, so the limit operator slices it.
+            ds.take(3)
+        else:
+            ds.take_all()
+
+    # The coordinator is created lazily on the first (throttled) resource request, so
+    # create it here instead of relying on the warm-up run to reach it.
+    get_or_create_autoscaling_coordinator()
+    run()
+    sizes = (len(remote_fn.CACHED_FUNCTIONS), len(_ActorClassMethodMetadata._cache))
+    for _ in range(5):
+        run()
+    assert (
+        len(remote_fn.CACHED_FUNCTIONS),
+        len(_ActorClassMethodMetadata._cache),
+    ) == sizes
+
+
 def _lineage_reconstruction_task(operator_id: str):
     task = common_pb2.LineageReconstructionTask()
     task.labels[TaskPoolMapOperator._OPERATOR_ID_LABEL_KEY] = operator_id
@@ -209,6 +323,83 @@ def test_extra_resource_usage_ignores_other_operators(
         return_value=task_infos,
     ):
         assert op.extra_resource_usage() == ExecutionResources(cpu=2, gpu=0)
+
+
+def _bundle(*estimates, num_rows=1, slices=None):
+    """A bundle with one block of ``num_rows`` rows per estimate, carrying it."""
+    blocks = tuple(
+        BlockEntry(
+            ref=cast(ObjectRef[Block], ray.put(pa.table({"id": [1] * num_rows}))),
+            metadata=BlockMetadata(
+                num_rows=num_rows,
+                size_bytes=1,
+                exec_stats=None,
+                consumer_memory_bytes=e,
+            ),
+        )
+        for e in estimates
+    )
+    return RefBundle(blocks=blocks, owns_blocks=True, schema=None, slices=slices)
+
+
+def _memory_estimating_op(data_context, ray_remote_args=None, **kwargs):
+    return TaskPoolMapOperator(
+        map_transformer=MagicMock(),
+        input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+        data_context=data_context,
+        ray_remote_args=ray_remote_args or {"num_cpus": 1},
+        memory_from_input_estimate=True,
+        **kwargs,
+    )
+
+
+def test_memory_from_input_estimate(ray_start_regular_shared, restore_data_context):
+    """A task asks for its input blocks' estimates summed, capped at the safe default
+    and at the node's memory, in place of the default memory; a memory the caller
+    set wins, and a task in a placement group asks for none."""
+    data_context = ray.data.DataContext.get_current()
+
+    def memory(op, *estimates):
+        bundle = _bundle(*estimates) if estimates else None
+        return op._get_dynamic_ray_remote_args(input_bundle=bundle).get("memory")
+
+    op = _memory_estimating_op(data_context)
+    node_memory = int(ray.cluster_resources()["memory"])
+    cap = min(get_safe_default_logical_memory(op._ray_remote_args), node_memory)
+    assert [memory(op, 100), memory(op, 50, 60)] == [100, 110]
+    assert memory(op, 10 * cap) == cap
+    # A safe default past the node's memory leaves the node's as the cap.
+    many_cpus_op = _memory_estimating_op(
+        data_context, ray_remote_args={"num_cpus": 10_000}
+    )
+    assert memory(many_cpus_op, 10 * node_memory) == node_memory
+    # A sliced block asks for its share of the rows.
+    sliced = _bundle(
+        100, num_rows=4, slices=(BlockSlice(start_offset=0, end_offset=1),)
+    )
+    assert op._get_dynamic_ray_remote_args(input_bundle=sliced)["memory"] == 25
+    # Without an estimate on every block, or without a bundle, the static args stand.
+    assert memory(op, 50, None) is None
+    assert memory(op) is None
+    # The per-task figure the resource manager admits tasks on stays static.
+    assert op.per_task_resource_allocation().memory == 0
+
+    # The default logical memory gives way to an estimate and stands without one.
+    op = _memory_estimating_op(data_context, default_logical_memory_enabled=True)
+    default = get_safe_default_logical_memory(op._ray_remote_args)
+    assert [memory(op, 100), memory(op, None)] == [100, default]
+    op = _memory_estimating_op(
+        data_context, ray_remote_args={"num_cpus": 1, "memory": 7}
+    )
+    assert memory(op, 100) == 7
+
+    # A placement group's bundles may hold no memory to give.
+    in_group = {
+        "num_cpus": 1,
+        "scheduling_strategy": PlacementGroupSchedulingStrategy(PlacementGroup.empty()),
+    }
+    op = _memory_estimating_op(data_context, ray_remote_args=in_group)
+    assert memory(op, 100) is None
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
-import tree  # pip install dm_tree
+from typing import Optional
+
 from typing_extensions import Self
 
 from ray.rllib.algorithms import Algorithm
 from ray.rllib.algorithms.algorithm_config import AlgorithmConfig, NotProvided
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.metrics import (
     ENV_RUNNER_RESULTS,
@@ -41,7 +43,12 @@ class VPGConfig(AlgorithmConfig):
         self.num_env_runners = 1
 
     @override(AlgorithmConfig)
-    def training(self, *, num_episodes_per_train_batch=NotProvided, **kwargs) -> Self:
+    def training(
+        self,
+        *,
+        num_episodes_per_train_batch: Optional[int] = NotProvided,
+        **kwargs,
+    ) -> Self:
         """Sets the training related configuration.
 
         Args:
@@ -51,6 +58,7 @@ class VPGConfig(AlgorithmConfig):
                 batch sizes (in timesteps) as well possibly causing slight learning
                 instabilities. However, for simplicity reasons, we stick to collecting
                 always exactly n episodes per training update.
+            **kwargs: Forwarded to the parent `AlgorithmConfig.training()` method.
 
         Returns:
             This updated AlgorithmConfig object.

@@ -1,6 +1,9 @@
 import asyncio
+import json
 import logging
 import os
+import shlex
+import shutil
 import tempfile
 from typing import List, Optional
 
@@ -8,7 +11,13 @@ from ray._private.authentication.authentication_token_setup import (
     _get_default_token_path,
 )
 from ray._private.authentication.authentication_utils import is_token_auth_enabled
-from ray._private.runtime_env.context import RuntimeEnvContext
+from ray._private.runtime_env.context import (
+    WORKER_CONTAINER_SESSION_LABEL,
+    RuntimeEnvContext,
+    check_run_options,
+    expand_run_option,
+    worker_container_name,
+)
 from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 
 default_logger = logging.getLogger(__name__)
@@ -67,6 +76,106 @@ with open('/shared/worker_path.txt', 'w') as f:
         return worker_path
 
 
+# Seconds to wait before each removal attempt, so the attempts run 0, 1, 10 and
+# 60 s after the timeout. The container can appear after the raylet kills its
+# podman client, because conmon outlives the client.
+_WORKER_CONTAINER_REMOVAL_DELAYS_S = (0, 1, 9, 50)
+
+
+async def _run_podman(args: List[str], logger: logging.Logger) -> Optional[bytes]:
+    """Returns podman's stdout, or None after logging a failure."""
+    cmd = ["podman", *args]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+    except OSError:
+        logger.exception("Failed to run %s", shlex.join(cmd))
+        return None
+    if process.returncode != 0:
+        logger.warning(
+            "%s failed with exit code %d: %s",
+            shlex.join(cmd),
+            process.returncode,
+            stderr.decode(errors="replace").strip(),
+        )
+        return None
+    return stdout
+
+
+async def _podman_rm(containers: List[str], logger: logging.Logger) -> None:
+    # Worker containers start with --stop-timeout 0, so -f kills them at once;
+    # `rm -t 0` needs Podman 4.0. --ignore makes a missing container exit 0.
+    await _run_podman(["rm", "-f", "--ignore", *containers], logger)
+
+
+async def remove_worker_container(worker_id: str, logger: logging.Logger) -> None:
+    """Removes the container of a worker that missed its registration timeout.
+
+    Args:
+        worker_id: The worker's hex ID.
+        logger: Logger for removal failures.
+    """
+    for delay_s in _WORKER_CONTAINER_REMOVAL_DELAYS_S:
+        await asyncio.sleep(delay_s)
+        await _podman_rm([worker_container_name(worker_id)], logger)
+
+
+async def remove_worker_containers_from_earlier_sessions(
+    session_name: str, logger: logging.Logger
+) -> None:
+    """Removes worker containers of other Ray sessions from Podman's store.
+
+    Podman keeps one container store per Unix user, and rootful Podman uses
+    root's store, so this also removes the worker containers of another Ray
+    cluster on this host that uses the same store.
+
+    Args:
+        session_name: The current session's name; its containers are kept.
+        logger: Logger for the removed containers and removal failures.
+    """
+    if shutil.which("podman") is None:
+        return
+    # Filtered here rather than with `rm --filter` (Podman 4.3) and `label!=`
+    # (Podman 4.8), which older Podman doesn't support.
+    listing = await _run_podman(
+        [
+            "ps",
+            "--all",
+            "--filter",
+            f"label={WORKER_CONTAINER_SESSION_LABEL}",
+            "--format",
+            "json",
+        ],
+        logger,
+    )
+    if listing is None:
+        return
+    try:
+        containers = json.loads(listing) or []
+    except ValueError:
+        logger.warning("Failed to parse the podman ps output: %r", listing[:200])
+        return
+    stale = [
+        container
+        for container in containers
+        if (container.get("Labels") or {}).get(WORKER_CONTAINER_SESSION_LABEL)
+        != session_name
+    ]
+    if not stale:
+        return
+    await _podman_rm([container["Id"] for container in stale], logger)
+    logger.info(
+        "Removed %d worker containers from other Ray sessions: %s",
+        len(stale),
+        ", ".join(
+            ",".join(container.get("Names") or []) or container["Id"]
+            for container in stale
+        ),
+    )
+
+
 def _modify_context_impl(
     image_uri: str,
     worker_path: str,
@@ -99,56 +208,53 @@ def _modify_context_impl(
         "--userns=keep-id",
     ]
 
-    # Environment variables to set in container
-    env_vars = dict()
+    # Ray-owned values for the container. The job's env_vars and the host's
+    # RAY_* vars are added when the worker is exec'd; see
+    # RuntimeEnvContext._exec_container_worker.
+    ray_container_env = dict()
 
-    # Propagate all host environment variables that have the prefix "RAY_"
-    # This should include RAY_RAYLET_PID
-    for env_var_name, env_var_value in os.environ.items():
-        if env_var_name.startswith("RAY_"):
-            env_vars[env_var_name] = env_var_value
-
-    # Support for runtime_env['env_vars']
-    env_vars.update(context.env_vars)
-
-    # Mount the token file rather than passing the token via --env, which is
-    # logged and visible in `ps`.
-    if is_token_auth_enabled() and "RAY_AUTH_TOKEN" not in env_vars:
+    # A token kept only in a file has no value in podman's environment to pass
+    # by name, so mount the file read-only. A token in RAY_AUTH_TOKEN reaches
+    # the container by name with the other RAY_* vars.
+    if (
+        is_token_auth_enabled()
+        and "RAY_AUTH_TOKEN" not in context.env_vars
+        and "RAY_AUTH_TOKEN" not in os.environ
+    ):
+        # Ignore the job's env_vars: a job-chosen path would mount any
+        # host file the Ray user can read into the container.
         token_path = os.path.abspath(
-            env_vars.get("RAY_AUTH_TOKEN_PATH") or _get_default_token_path()
+            os.environ.get("RAY_AUTH_TOKEN_PATH") or _get_default_token_path()
         )
         if os.path.isfile(token_path):
             container_command.extend(["-v", f"{token_path}:{token_path}:ro"])
-            env_vars["RAY_AUTH_TOKEN_PATH"] = token_path
+            ray_container_env["RAY_AUTH_TOKEN_PATH"] = token_path
 
-    # Set environment variables
-    for env_var_name, env_var_value in env_vars.items():
-        container_command.append("--env")
-        container_command.append(f"{env_var_name}='{env_var_value}'")
-
-    # The RAY_JOB_ID environment variable is needed for the default worker.
-    # It won't be set at the time setup() is called, but it will be set
-    # when worker command is executed, so we use RAY_JOB_ID=$RAY_JOB_ID
-    # for the container start command
-    container_command.append("--env")
-    container_command.append("RAY_JOB_ID=$RAY_JOB_ID")
-
-    if run_options:
-        container_command.extend(run_options)
+    run_options = list(run_options or [])
+    check_run_options(run_options, expanded=False)
+    # Expanded at exec time, but checked here so a malformed item fails
+    # runtime_env setup instead of every worker start.
+    for run_option in run_options:
+        expand_run_option(run_option, {})
     # TODO(chenk008): add resource limit
-    container_command.append("--entrypoint")
-    container_command.append("python")
-    container_command.append(image_uri)
 
     # Example:
     # podman run -v /tmp/ray:/tmp/ray
     # --cgroup-manager=cgroupfs --network=host --pid=host --ipc=host
-    # --userns=keep-id --env RAY_RAYLET_PID=23478 --env RAY_JOB_ID=$RAY_JOB_ID
-    # --entrypoint python rayproject/ray:nightly-py39
-    container_command_str = " ".join(container_command)
-    logger.info(f"Starting worker in container with prefix {container_command_str}")
+    # --userns=keep-id rayproject/ray:nightly-py39
+    logger.info(
+        "Starting worker in container with prefix %s %s",
+        shlex.join(container_command + run_options),
+        image_uri,
+    )
 
-    context.py_executable = container_command_str
+    context.container = {
+        "command": container_command,
+        "run_options": run_options,
+        "image": image_uri,
+        "entrypoint": "python",
+        "env_vars": ray_container_env,
+    }
 
 
 class ImageURIPlugin(RuntimeEnvPlugin):

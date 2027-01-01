@@ -1,4 +1,5 @@
 import collections
+import functools
 import logging
 import sys
 from dataclasses import dataclass
@@ -179,7 +180,9 @@ def _from_pandas_safe(df: "pandas.DataFrame") -> "pyarrow.Table":
     # If no object-dtype columns, use fast path with regular from_pandas()
     if not any(is_object_dtype(df[col].dtype) for col in df.columns):
         # Set `preserve_index=False` so that Arrow doesn't add a '__index_level_0__'
-        return pa.Table.from_pandas(df, preserve_index=False)
+        return _with_parsable_pandas_metadata(
+            pa.Table.from_pandas(df, preserve_index=False)
+        )
 
     # Convert column by column: object-dtype columns go through
     # convert_to_pyarrow_array (handles tensors, PIL images, arbitrary objects),
@@ -198,10 +201,50 @@ def _from_pandas_safe(df: "pandas.DataFrame") -> "pyarrow.Table":
     return pa.table(dict(zip(df.columns, arrays)), schema=pa.schema(fields))
 
 
+def _with_parsable_pandas_metadata(table: "pyarrow.Table") -> "pyarrow.Table":
+    """Returns ``table`` with every pandas dtype name in its metadata that pandas
+    cannot parse replaced by ``object``.
+
+    ``pa.Table.from_pandas`` records each column's pandas dtype as a string, and
+    ``to_pandas`` rebuilds the dtype from it when no types mapper covers the
+    column. pandas cannot parse the names of parametrized Arrow-backed dtypes,
+    such as ``list<item: int64>[pyarrow]``, and raises ``TypeError``.
+    """
+    metadata = table.schema.metadata
+    pandas_metadata = metadata.get(b"pandas") if metadata else None
+    if pandas_metadata is None:
+        return table
+    parsable = _parsable_pandas_metadata(pandas_metadata)
+    if parsable == pandas_metadata:
+        return table
+    return table.replace_schema_metadata({**metadata, b"pandas": parsable})
+
+
+@functools.lru_cache(maxsize=128)
+def _parsable_pandas_metadata(pandas_metadata: bytes) -> bytes:
+    """Rewrites unparsable ``numpy_type`` entries to ``object``. The same schema
+    recurs across batches, so the result is cached on the metadata bytes."""
+    import json
+
+    from pandas.api.types import pandas_dtype
+
+    document = json.loads(pandas_metadata)
+    changed = False
+    for column in document.get("columns", []):
+        dtype_name = column.get("numpy_type")
+        if not isinstance(dtype_name, str):
+            continue
+        try:
+            pandas_dtype(dtype_name)
+        except (TypeError, ValueError, NotImplementedError):
+            # What pandas raises for a dtype name it cannot parse.
+            column["numpy_type"] = "object"
+            changed = True
+    return json.dumps(document).encode() if changed else pandas_metadata
+
+
 class PandasRow(Mapping):
-    """
-    Row of a tabular Dataset backed by a Pandas DataFrame block.
-    """
+    """Row of a tabular Dataset backed by a Pandas DataFrame block."""
 
     def __init__(self, df: "pandas.DataFrame", row_idx: int):
         self._batch = df
@@ -324,12 +367,43 @@ class PandasBlockColumnAccessor(BlockColumnAccessor):
         return self._column.quantile(q=q)
 
     def value_counts(self) -> Optional[Dict[str, List]]:
-        value_counts = self._column.value_counts()
+        # `dropna=False` to match Arrow's `value_counts`, which counts nulls as
+        # values of their own; pandas drops them by default.
+        value_counts = self._column.value_counts(dropna=False)
         if len(value_counts) == 0:
             return None
+        index = value_counts.index
+        counts = value_counts.to_numpy()
+        # Missing entries are reported as a single canonical `None`, so that
+        # accumulators built from Arrow- and pandas-backed blocks merge on the
+        # same key. Which entries count as missing is dtype-dependent, so use
+        # pandas' own mask rather than testing each value: for an
+        # Arrow-backed column `NaN` is a real value distinct from null (as it
+        # is for Arrow's `value_counts`), while for a numpy or nullable column
+        # `NaN` is the missing marker and becomes null when the block is
+        # converted to Arrow.
+        missing = index.isna()
+        if index.dtype == object and missing.any() and not missing.all():
+            # Mirror `to_arrow` for object columns: a float `NaN` converts to a
+            # `double` NaN, a value distinct from null, so only pandas' own
+            # sentinels (`None`, `pd.NA`, `pd.NaT`) are missing. The exception
+            # is a column with no non-missing entry at all, which `to_arrow`
+            # coerces wholesale to Arrow `null`; `not missing.all()` excludes
+            # it. The index is deduplicated, so this visits at most a few
+            # entries.
+            missing = missing.copy()
+            for i in np.flatnonzero(missing):
+                if isinstance(index[i], (float, np.floating)):
+                    missing[i] = False
+        if not missing.any():
+            return {"values": index.tolist(), "counts": counts.tolist()}
+        # An object column reports each missing sentinel as its own entry, and
+        # `ValueCounter.combine` never merges duplicate keys already inside one
+        # accumulator, so fold them into one.
+        present = ~missing
         return {
-            "values": value_counts.index.tolist(),
-            "counts": value_counts.values.tolist(),
+            "values": index[present].tolist() + [None],
+            "counts": counts[present].tolist() + [int(counts[missing].sum())],
         }
 
     def hash(self) -> BlockColumn:
@@ -521,7 +595,7 @@ class PandasBlockAccessor(TableBlockAccessor):
             view = view.copy(deep=True)
         return view
 
-    def take(self, indices: List[int]) -> "pandas.DataFrame":
+    def take(self, indices: Union[List[int], np.ndarray]) -> "pandas.DataFrame":
         table = self._table.take(indices)
         table.reset_index(drop=True, inplace=True)
         return table
@@ -805,6 +879,36 @@ class PandasBlockAccessor(TableBlockAccessor):
 
         columns, ascending = sort_key.to_pandas_sort_args()
         return self._table.sort_values(by=columns, ascending=ascending)
+
+    def top_n(self, sort_key: "SortKey", limit: int) -> Block:
+        assert (
+            sort_key.get_columns()
+        ), f"Sorting columns couldn't be empty (got {sort_key.get_columns()})"
+        assert limit >= 0, limit
+
+        if limit == 0 or self._table.shape[0] == 0:
+            return self._table.iloc[:0]
+
+        result_size = min(limit, self._table.shape[0])
+        columns, ascending = sort_key.to_pandas_sort_args()
+
+        # Use row positions so duplicate/non-default indices survive the gather.
+        key_frame = self._table[columns].reset_index(drop=True)
+        if not key_frame.isnull().values.any() and len(set(ascending)) == 1:
+            try:
+                if ascending[0]:
+                    selected = key_frame.nsmallest(result_size, columns)
+                else:
+                    selected = key_frame.nlargest(result_size, columns)
+            except TypeError:
+                pass
+            else:
+                return self._table.iloc[selected.index]
+
+        indices = key_frame.sort_values(by=columns, ascending=ascending).index[
+            :result_size
+        ]
+        return self._table.iloc[indices]
 
     def sort_and_partition(
         self, boundaries: List[T], sort_key: "SortKey"

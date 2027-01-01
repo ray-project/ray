@@ -1,3 +1,4 @@
+import sys
 from collections import Counter
 
 import numpy as np
@@ -12,7 +13,9 @@ from ray.data.aggregate import (
     MissingValuePercentage,
     TopKUnique,
     Unique,
+    ValueCounter,
     ZeroPercentage,
+    _to_hashable,
 )
 from ray.data.tests.conftest import *  # noqa
 from ray.tests.conftest import *  # noqa
@@ -561,23 +564,70 @@ class TestUnique:
 
         assert Counter(result["unique(id)"]) == Counter(answer)
 
+    def test_unique_tensor_column(
+        self, ray_start_regular_shared_2_cpus, restore_data_context
+    ):
+        """Arrow has no `unique` kernel for extension types such as tensors, so
+        their values are collected in Python (each array is one value)."""
+        # One partial aggregate per block (Ray otherwise batches small inputs).
+        restore_data_context.shuffle_input_batch_bytes = 0
+        arrays = [np.array([1, 2]), np.array([3, 4]), np.array([1, 2])]
+        ds = ray.data.from_items([{"t": a} for a in arrays], override_num_blocks=3)
+
+        result = ds.aggregate(Unique(on="t"))
+
+        assert {tuple(value) for value in result["unique(t)"]} == {(1, 2), (3, 4)}
+
+    @pytest.mark.parametrize(
+        "encode_lists, expected",
+        [
+            pytest.param(None, {("a", "b"), ("c",)}, id="whole_lists"),
+            pytest.param(True, {"a", "b", "c"}, id="flattened"),
+        ],
+    )
+    def test_unique_list_column_without_polars(
+        self, monkeypatch, encode_lists, expected
+    ):
+        """Uniqueness of a list-typed column falls back to Python when the
+        optional `polars` package isn't installed."""
+        monkeypatch.setitem(sys.modules, "polars", None)  # `import polars` now fails
+        aggregator = Unique(on="t", encode_lists=encode_lists)
+        table = pa.table({"t": [["a", "b"], ["c"], ["a", "b"]]})
+
+        partial = _as_pylist(aggregator.aggregate_block(table))
+        merged = aggregator._combine_column(pa.chunked_array([pa.array([partial])]))
+
+        assert {_to_hashable(value) for value in _as_pylist(merged)} == expected
+
+    def test_unique_hash_mode_still_requires_polars(self, monkeypatch):
+        """HASH list encoding returns polars hashes, which a Python fallback can't
+        reproduce, so it keeps raising when `polars` isn't installed."""
+        monkeypatch.setitem(sys.modules, "polars", None)  # `import polars` now fails
+        aggregator = Unique(on="t", encode_lists=Unique.ListEncodingMode.HASH)
+        table = pa.table({"t": [["a", "b"], ["c"]]})
+
+        with pytest.raises(ImportError):
+            aggregator.aggregate_block(table)
+
+
+def _as_pylist(values):
+    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+        return values.to_pylist()
+    return values
+
 
 class TestTopKUnique:
     """Test cases for TopKUnique aggregation."""
 
     @pytest.fixture(autouse=True)
-    def force_per_block_partial_aggregation(self):
+    def force_per_block_partial_aggregation(self, restore_data_context):
         """Makes multi-block datasets produce one partial aggregate per block.
 
         By default Ray batches shuffle inputs into a single map task (up to
         ``shuffle_input_batch_bytes``), which reduces each group to one partial
         aggregate on small test data and leaves the cross-partial merge untested.
         """
-        ctx = ray.data.DataContext.get_current()
-        original = ctx.shuffle_input_batch_bytes
-        ctx.shuffle_input_batch_bytes = 1
-        yield
-        ctx.shuffle_input_batch_bytes = original
+        restore_data_context.shuffle_input_batch_bytes = 0
 
     def test_topk_unique_basic(self, ray_start_regular_shared_2_cpus):
         """Test basic exact top-k by global frequency."""
@@ -709,6 +759,19 @@ class TestTopKUnique:
         with pytest.raises(ValueError, match="`k` must be a positive integer"):
             TopKUnique(on="v", k=0)
 
+    def test_topk_unique_tensor_column(self, ray_start_regular_shared_2_cpus):
+        """Arrow has no `value_counts` kernel for extension types such as
+        tensors, so these are counted in Python (each array is one value)."""
+        arrays = [np.array([1, 2])] * 3 + [np.array([3, 4])] * 2 + [np.array([5, 6])]
+        ds = ray.data.from_items([{"t": a} for a in arrays], override_num_blocks=3)
+
+        result = ds.aggregate(TopKUnique(on="t", k=2))
+
+        assert [tuple(value) for value in result["topk_unique(t)"]] == [
+            (1, 2),
+            (3, 4),
+        ]
+
     # ----- Column-wise merge (VectorizedAggregateFnV2._combine_column) -----
 
     @staticmethod
@@ -720,10 +783,17 @@ class TestTopKUnique:
     @staticmethod
     def _as_counts(accumulator):
         """Order-insensitive {value: count} view (lists compare as tuples)."""
-        return {
-            tuple(v) if isinstance(v, list) else v: c
-            for v, c in zip(accumulator["values"], accumulator["counts"])
-        }
+        assert len(accumulator["values"]) == len(accumulator["counts"])
+        out = {}
+        for v, c in zip(accumulator["values"], accumulator["counts"]):
+            key = (
+                np.nan
+                if isinstance(v, float) and np.isnan(v)
+                else (tuple(v) if isinstance(v, list) else v)
+            )
+            assert key not in out, f"Duplicate key {key!r} in accumulator {accumulator}"
+            out[key] = c
+        return out
 
     @classmethod
     def _pairwise_merge(cls, agg, accumulators):
@@ -733,6 +803,11 @@ class TestTopKUnique:
                 merged = agg.combine(merged, accumulator)
         return merged
 
+    @pytest.mark.parametrize(
+        "agg",
+        [TopKUnique(on="v", k=2), ValueCounter(on="v")],
+        ids=["topk_unique", "value_counter"],
+    )
     @pytest.mark.parametrize(
         "blocks",
         [
@@ -754,8 +829,7 @@ class TestTopKUnique:
             ),
         ],
     )
-    def test_topk_unique_combine_column_matches_pairwise_combine(self, blocks):
-        agg = TopKUnique(on="v", k=2)
+    def test_topk_unique_combine_column_matches_pairwise_combine(self, agg, blocks):
         partials = [agg.aggregate_block(block) for block in blocks]
         # A null accumulator row (an empty group) must be tolerated.
         accumulators = [partials[0], None, *partials[1:]]
@@ -765,11 +839,15 @@ class TestTopKUnique:
 
         assert self._as_counts(vectorized) == self._as_counts(pairwise)
 
-    def test_topk_unique_combine_column_is_recombinable(self):
+    @pytest.mark.parametrize(
+        "agg",
+        [TopKUnique(on="v", k=1), ValueCounter(on="v")],
+        ids=["topk_unique", "value_counter"],
+    )
+    def test_topk_unique_combine_column_is_recombinable(self, agg):
         """The reduce side re-combines partially combined blocks (compaction)
         before finalizing, so `_combine_column` must keep counts and return a
         valid accumulator, not a pruned top-k."""
-        agg = TopKUnique(on="v", k=1)
         partials = [
             agg.aggregate_block(pa.table({"v": values}))
             for values in (
@@ -787,15 +865,21 @@ class TestTopKUnique:
 
         assert self._as_counts(compacted) == self._as_counts(one_shot)
         assert self._as_counts(one_shot) == {"a": 5, "b": 6, "c": 9, "d": 1}
-        assert agg.finalize(compacted) == ["c"]
+        if isinstance(agg, TopKUnique):
+            assert agg.finalize(compacted) == ["c"]
 
-    def test_topk_unique_combine_column_whole_list_fallback(self):
+    @pytest.mark.parametrize(
+        "agg",
+        [TopKUnique(on="t", k=1), ValueCounter(on="t")],
+        ids=["topk_unique", "value_counter"],
+    )
+    def test_topk_unique_combine_column_whole_list_fallback(self, agg):
         """Whole-list values can't be grouped by Arrow; the Python merge must
         produce the same counts."""
-        agg = TopKUnique(on="t", k=1)
+        topk = TopKUnique(on="t", k=1)
         accumulators = [
-            agg.aggregate_block(pa.table({"t": [["a", "b"], ["a", "b"], None]})),
-            agg.aggregate_block(pa.table({"t": [["c"], ["a", "b"], None]})),
+            topk.aggregate_block(pa.table({"t": [["a", "b"], ["a", "b"], None]})),
+            topk.aggregate_block(pa.table({"t": [["c"], ["a", "b"], None]})),
         ]
 
         merged = agg._combine_column(self._accumulator_column(accumulators))
@@ -875,6 +959,34 @@ class TestTopKUnique:
         assert len(result) == num_groups
         for row in result:
             assert row["topk_unique(v)"] == [f"top{row['g']}", "common"]
+
+    def test_value_counter_groupby_and_nan(
+        self, ray_start_regular_shared_2_cpus, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ray.data.DataContext.get_current(), "shuffle_input_batch_bytes", 0
+        )
+        data = [
+            {"g": "X", "v": float("nan")},
+            {"g": "X", "v": 1.0},
+            {"g": "Y", "v": 2.0},
+            {"g": "X", "v": float("nan")},
+            {"g": "X", "v": 1.0},
+            {"g": "Y", "v": float("nan")},
+        ]
+        ds = ray.data.from_items(data, override_num_blocks=2)
+
+        global_res = ds.aggregate(ValueCounter(on="v"))["value_counter(v)"]
+        assert self._as_counts(global_res) == {np.nan: 3, 1.0: 2, 2.0: 1}
+
+        grouped_res = ds.groupby("g").aggregate(ValueCounter(on="v")).take_all()
+        by_group = {
+            row["g"]: self._as_counts(row["value_counter(v)"]) for row in grouped_res
+        }
+        assert by_group == {
+            "X": {np.nan: 2, 1.0: 2},
+            "Y": {2.0: 1, np.nan: 1},
+        }
 
 
 if __name__ == "__main__":

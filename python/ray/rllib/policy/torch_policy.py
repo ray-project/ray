@@ -19,7 +19,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray
 from ray.rllib.models.catalog import ModelCatalog
@@ -29,7 +28,7 @@ from ray.rllib.models.torch.torch_modelv2 import TorchModelV2
 from ray.rllib.policy.policy import Policy, PolicyState
 from ray.rllib.policy.rnn_sequencing import pad_batch_to_sequences_of_same_size
 from ray.rllib.policy.sample_batch import SampleBatch
-from ray.rllib.utils import NullContextManager, force_list
+from ray.rllib.utils import NullContextManager, force_list, tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.error import ERR_MSG_TORCH_POLICY_CANNOT_SAVE_MODEL
 from ray.rllib.utils.framework import try_import_torch
@@ -691,7 +690,7 @@ class TorchPolicy(Policy):
 
         Raises:
             AssertionError: If the `stats_name` cannot be found in any one
-            of the tower's `tower_stats` dicts.
+                of the tower's `tower_stats` dicts.
         """
         data = []
         for tower in self.model_gpu_towers:
@@ -917,9 +916,25 @@ class TorchPolicy(Policy):
 
     @with_lock
     def _compute_action_helper(
-        self, input_dict, state_batches, seq_lens, explore, timestep
+        self,
+        input_dict: SampleBatch,
+        state_batches: List[TensorType],
+        seq_lens: Optional[TensorType],
+        explore: Optional[bool],
+        timestep: Optional[int],
     ):
         """Shared forward pass logic (w/ and w/o trajectory view API).
+
+        Args:
+            input_dict: The input tensor dict (already converted to torch tensors)
+                to compute actions for.
+            state_batches: List of RNN state input tensors (empty for non-RNNs).
+            seq_lens: Optional tensor holding the sequence lengths of `input_dict`
+                (only used for RNNs).
+            explore: Whether to sample actions from the action distribution (as
+                opposed to acting greedily). If None, use `self.config["explore"]`.
+            timestep: The current (sampling) timestep to pass to the Exploration
+                component. If None, use `self.global_timestep`.
 
         Returns:
             A tuple consisting of a) actions, b) state_out, c) extra_fetches.

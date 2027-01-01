@@ -140,7 +140,7 @@ void GcsNodeManager::HandleRegisterNode(rpc::RegisterNodeRequest request,
     }
 
     RAY_CHECK_LE(head_nodes.size(), 1UL);
-    if (head_nodes.size() == 1) {
+    if (head_nodes.size() == 1 && head_nodes[0] != node_id) {
       OnNodeFailure(head_nodes[0],
                     [this, node_id, node_info, on_done = std::move(on_done)]() {
                       gcs_table_storage_->NodeTable().Put(
@@ -865,6 +865,13 @@ void GcsNodeManager::Initialize(const GcsInitData &gcs_init_data) {
       dead_nodes_.emplace(node_id, std::make_shared<rpc::GcsNodeInfo>(node_info));
       sorted_dead_node_list_.emplace_back(node_id, node_info.end_time_ms());
     }
+    // Re-send every loaded node's state: an event emitted while the head's event
+    // aggregator was down (e.g. a DEAD event during head failover) was lost, and
+    // consumers only converge if they see the stored state again.
+    // shortcut: 2 events per node queue up before export starts, so above ~4000 alive
+    // nodes they overflow ray_event_recorder_max_queued_events (10000) and the oldest
+    // are dropped; pace the re-send against the recorder if clusters get that large.
+    WriteNodeExportEvent(node_info, /*is_register_event*/ true);
   }
   std::sort(
       sorted_dead_node_list_.begin(),

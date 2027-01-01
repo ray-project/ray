@@ -58,6 +58,16 @@ def parse_script_args():
         nargs="*",
         default=[],
     )
+    parser.add_argument(
+        "--exclude-nodes-with-actors",
+        action="store_true",
+        default=False,
+        help=(
+            "Only kill nodes that host no actor, so the Train workers and "
+            "controller and the dataset's split coordinator survive. Only lost "
+            "data then fails the workload."
+        ),
+    )
     return parser.parse_known_args()
 
 
@@ -93,6 +103,25 @@ def task_node_filter(task_names):
     return _task_node_filter
 
 
+def exclude_nodes_with_actors(kill_filter_fn):
+    def _actor_free_node_filter():
+        base_filter = kill_filter_fn()
+        # Read every round, since actors can start after the killer does.
+        actors = StateApiClient().list(
+            StateResource.ACTORS,
+            options=ListApiOptions(filters=[("state", "=", "ALIVE")], limit=10000),
+            raise_on_missing_output=False,
+        )
+        nodes_with_actors = {actor.node_id for actor in actors}
+
+        def _filter_fn(node):
+            return base_filter(node) and node["NodeID"] not in nodes_with_actors
+
+        return _filter_fn
+
+    return _actor_free_node_filter
+
+
 def get_chaos_killer(args):
     if args.chaos == "KillRaylet":
         return RayletKiller, task_node_filter(args.task_names)
@@ -113,6 +142,9 @@ def main():
     args, _ = parse_script_args()
     ray.init(address="auto")
     resource_killer_cls, kill_filter_fn = get_chaos_killer(args)
+    if args.exclude_nodes_with_actors:
+        assert args.chaos != "KillWorker", "--exclude-nodes-with-actors kills nodes."
+        kill_filter_fn = exclude_nodes_with_actors(kill_filter_fn)
 
     get_and_run_resource_killer(
         resource_killer_cls,

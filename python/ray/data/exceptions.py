@@ -3,7 +3,7 @@ from typing import Callable
 
 from ray.data._internal.logging import get_log_directory
 from ray.data.context import DataContext
-from ray.exceptions import UserCodeException
+from ray.exceptions import ObjectLostError, UserCodeException
 from ray.util import log_once
 from ray.util.annotations import DeveloperAPI
 from ray.util.rpdb import _is_ray_debugger_post_mortem_enabled
@@ -40,6 +40,37 @@ class ExecutionTimeoutError(Exception):
     progress for `DataContext.execution_no_progress_timeout_s`.
     This usually means a UDF is blocked, a task is stuck, or the cluster can
     no longer schedule work."""
+
+
+@DeveloperAPI
+class LineageReconstructionError(ObjectLostError):
+    """Raised when Ray Data lineage reconstruction can't recover a failed task.
+    Either reconstruction couldn't start, or, on the actor-only backend, the task ran
+    out of memory too many times in a row.
+
+    Args:
+        lost_error: The error of the failed task.
+        reason: Why reconstruction couldn't recover the task.
+
+    NOTE: This subclasses ``ObjectLostError`` so that callers catching a lost
+    object also catch this error.
+    """
+
+    def __init__(self, lost_error: Exception, reason: str):
+        super().__init__(
+            getattr(lost_error, "object_ref_hex", ""),
+            getattr(lost_error, "owner_address", None),
+            getattr(lost_error, "call_site", ""),
+        )
+        self.lost_error = lost_error
+        self.reason = reason
+
+    def __str__(self):
+        return (
+            f"{self.lost_error}\n\n"
+            "Ray Data lineage reconstruction couldn't recover from this error: "
+            f"{self.reason}"
+        )
 
 
 @DeveloperAPI

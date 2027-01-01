@@ -8,6 +8,7 @@ constructed.
 """
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional, Union
 
@@ -97,7 +98,9 @@ def _mk_partitioned_read_files(tmp_path: Path) -> ReadFiles:
 
 def test_construction_stores_schema_and_infer_schema_returns_it(tmp_path):
     op = _mk_read_files(tmp_path)
-    assert op.infer_schema().names == ["a", "b"]
+    schema = op.infer_schema()
+    assert schema is not None
+    assert schema.names == ["a", "b"]
 
 
 def test_input_dependency_is_list_files(tmp_path):
@@ -158,8 +161,18 @@ def _assert_pred_equals(
             col("a") > 0,
             col("country") == "US",
         ),
+        # The Parquet reader adds partition values before filtering, so a
+        # mixed ``OR`` is pushed with the data conjuncts.
+        (
+            True,
+            (col("a") > 0)
+            & (col("country") == "US")
+            & ((col("a") < 100) | (col("country") == "CA")),
+            (col("a") > 0) & ((col("a") < 100) | (col("country") == "CA")),
+            col("country") == "US",
+        ),
     ],
-    ids=["data_only", "partition_only", "mixed_and"],
+    ids=["data_only", "partition_only", "mixed_and", "and_with_mixed_or"],
 )
 def test_apply_predicate_splits_data_and_partition(
     tmp_path, partitioned, predicate, expected_data, expected_partition
@@ -180,22 +193,10 @@ def test_apply_predicate_splits_data_and_partition(
     assert orig_scanner.partition_predicate is None
 
 
-def test_apply_predicate_mixed_or_keeps_filter_above(tmp_path):
+def test_apply_predicate_keeps_mixed_or_above_without_flag(tmp_path, monkeypatch):
+    # A reader that can't filter on partition columns must not get a mixed OR.
+    monkeypatch.setattr(ParquetScanner, "reader_filters_partition_columns", False)
     op = _mk_partitioned_read_files(tmp_path)
-
-    # Mixed-column ``OR`` can't be safely split — neither bucket is
-    # populated, so ``apply_predicate`` returns ``self`` and the rule
-    # leaves the ``Filter`` above ``ReadFiles`` untouched.
-    result = op.apply_predicate((col("a") > 0) | (col("country") == "US"))
-    assert result is op
-
-
-def test_apply_predicate_mixed_and_with_unsplittable_residual(tmp_path):
-    op = _mk_partitioned_read_files(tmp_path)
-
-    # Top-level ``AND`` of one pure-data, one pure-partition, and one
-    # mixed-OR conjunct: the first two push, the OR stays as a residual
-    # ``Filter`` so we don't silently drop it.
     pure_data = col("a") > 0
     pure_partition = col("country") == "US"
     mixed_or = (col("a") < 100) | (col("country") == "CA")
@@ -209,9 +210,85 @@ def test_apply_predicate_mixed_and_with_unsplittable_residual(tmp_path):
     assert isinstance(new_scanner, ParquetScanner)
     _assert_pred_equals(new_scanner.predicate, pure_data)
     _assert_pred_equals(new_scanner.partition_predicate, pure_partition)
-    # The residual carried by the new Filter is exactly the mixed-OR
-    # conjunct that couldn't be pushed.
     _assert_pred_equals(result.predicate_expr, mixed_or)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("country") == "US",
+        col("a") > 1,
+        (col("country") == "US") & (col("a") > 1),
+        (col("country") == "US") | (col("a") > 1),
+    ],
+    ids=["partition", "data", "and", "mixed_or"],
+)
+def test_block_udf_keeps_post_read_predicates_above_the_read(tmp_path, predicate):
+    op = _mk_partitioned_read_files(tmp_path)
+    assert isinstance(op.scanner, ParquetScanner)
+    # An explicit read-stage predicate must survive the post-UDF barrier.
+    scanner, residual = op.scanner.push_filters(col("a") > 0)
+    assert residual is None
+    op = replace(op, scanner=scanner, block_udf=lambda table: table)
+
+    assert op.supports_predicate_pushdown() is False
+    assert op.apply_predicate(predicate) is op
+    assert op.scanner is scanner
+    _assert_pred_equals(scanner.predicate, col("a") > 0)
+    assert scanner.partition_predicate is None
+
+
+@pytest.mark.parametrize(
+    "predicate,expected_data,expected_partition",
+    [
+        (col("a") > 1, col("a") > 1, None),
+        (col("country") == "US", None, col("country") == "US"),
+    ],
+    ids=["unmodified_data_column", "unmodified_partition_column"],
+)
+def test_block_udf_allows_predicates_on_unmodified_columns(
+    tmp_path, predicate, expected_data, expected_partition
+):
+    op = _mk_partitioned_read_files(tmp_path)
+    op = replace(
+        op,
+        block_udf=lambda table: table,
+        block_udf_modified_columns={"b"},
+    )
+
+    assert op.supports_predicate_pushdown() is True
+    result = op.apply_predicate(predicate)
+
+    assert isinstance(result, ReadFiles) and result is not op
+    assert isinstance(result.scanner, ParquetScanner)
+    _assert_pred_equals(result.scanner.predicate, expected_data)
+    _assert_pred_equals(result.scanner.partition_predicate, expected_partition)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("b") == "x",
+        (col("a") > 1) & (col("b") == "x"),
+        (col("a") > 1) | (col("b") == "x"),
+    ],
+    ids=["modified_column", "mixed_and", "mixed_or"],
+)
+def test_block_udf_keeps_predicates_referencing_modified_columns_above_read(
+    tmp_path, predicate
+):
+    op = _mk_partitioned_read_files(tmp_path)
+    op = replace(
+        op,
+        block_udf=lambda table: table,
+        block_udf_modified_columns={"b"},
+    )
+
+    assert op.supports_predicate_pushdown() is True
+    assert op.apply_predicate(predicate) is op
+    assert isinstance(op.scanner, ParquetScanner)
+    assert op.scanner.predicate is None
+    assert op.scanner.partition_predicate is None
 
 
 if __name__ == "__main__":

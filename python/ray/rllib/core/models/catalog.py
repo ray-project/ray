@@ -1,11 +1,10 @@
 import dataclasses
 import enum
 import functools
-from typing import Optional
+from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
-import tree
 from gymnasium.spaces import Box, Dict, Discrete, MultiDiscrete, Tuple
 
 from ray._common.deprecation import DEPRECATED_VALUE, deprecation_warning
@@ -20,6 +19,7 @@ from ray.rllib.core.models.configs import (
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.models.preprocessors import Preprocessor, get_preprocessor
 from ray.rllib.models.utils import get_filter_config
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     OverrideToImplementCustomLogic,
     OverrideToImplementCustomLogic_CallToSuperRecommended,
@@ -88,7 +88,7 @@ class Catalog:
         action_space: gym.Space,
         model_config_dict: dict,
         # deprecated args.
-        view_requirements=DEPRECATED_VALUE,
+        view_requirements: Any = DEPRECATED_VALUE,
     ):
         """Initializes a Catalog with a default encoder config.
 
@@ -97,6 +97,8 @@ class Catalog:
             action_space: The action space of the environment.
             model_config_dict: The model config that specifies things like hidden
                 dimensions and activations functions to use in this Catalog.
+            view_requirements: Deprecated. Do not use. Passing anything other than
+                the default raises an error.
         """
         if view_requirements != DEPRECATED_VALUE:
             deprecation_warning(old="Catalog(view_requirements=..)", error=True)
@@ -377,7 +379,7 @@ class Catalog:
         observation_space: gym.Space,
         model_config_dict: dict,
         # deprecated args.
-        view_requirements=DEPRECATED_VALUE,
+        view_requirements: Any = DEPRECATED_VALUE,
     ) -> ModelConfig:
         """Returns a tokenizer config for the given space.
 
@@ -394,6 +396,12 @@ class Catalog:
         Args:
             observation_space: The observation space to use.
             model_config_dict: The model config to use.
+            view_requirements: Deprecated. Do not use. Passing anything other than
+                the default raises an error.
+
+        Returns:
+            The ModelConfig of the encoder to use as a tokenizer, built from the
+            given `model_config_dict` with `use_lstm` and `use_attention` disabled.
         """
         if view_requirements != DEPRECATED_VALUE:
             deprecation_warning(old="Catalog(view_requirements=..)", error=True)

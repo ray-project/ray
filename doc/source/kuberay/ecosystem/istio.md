@@ -72,7 +72,7 @@ In this mode, you _must_ disable the KubeRay init container injection by setting
 
 ```bash
 # Set ENABLE_INIT_CONTAINER_INJECTION=false on the KubeRay operator.
-helm upgrade kuberay-operator kuberay/kuberay-operator --version 1.7.0 \
+helm upgrade kuberay-operator kuberay/kuberay-operator --version 1.8.0 -n ray-system \
   --set env\[0\].name=ENABLE_INIT_CONTAINER_INJECTION \
   --set-string env\[0\].value=false
 
@@ -164,7 +164,7 @@ spec:
 EOF
 ```
 
-Note that this Headless Service manifest _must_ list _all_ the ports used by Ray explicitly, including _all_ worker ports. See [Configuring Ray](https://docs.ray.io/en/latest/ray-core/configure.html#all-nodes) for more details on the ports required by Ray.
+Note that this Headless Service manifest _must_ list _all_ the ports used by Ray explicitly, including _all_ worker ports. See [Configuring Ray](../../core/configure.md#all-nodes) for more details on the ports required by Ray.
 
 :::{note}
 Kubernetes Service doesn't support specifying ports in ranges. You _must_ set them one by one.

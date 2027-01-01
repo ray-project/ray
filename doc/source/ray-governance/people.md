@@ -29,6 +29,7 @@ This page lists the key people involved in the governance and maintenance of the
 - Balaji Veeramani ([GitHub](https://github.com/bveeramani/))
 - Chen Shen ([GitHub](https://github.com/scv119/))
 - Cheng Su ([GitHub](https://github.com/c21/))
+- Chi-Sheng Liu ([GitHub](https://github.com/MortalHappiness/))
 - Cindy Zhang ([GitHub](https://github.com/zcin/))
 - Clark Zinzow ([GitHub](https://github.com/clarkzinzow/))
 - Cuong Nguyen ([GitHub](https://github.com/can-anyscale/))
@@ -51,6 +52,7 @@ This page lists the key people involved in the governance and maintenance of the
 - Jian Xiao ([GitHub](https://github.com/jianoaix/))
 - Joshua Lee ([GitHub](https://github.com/Sparks0219/))
 - Jun Gong ([GitHub](https://github.com/gjoliver/))
+- Justin Hsu ([GitHub](https://github.com/iamjustinhsu/))
 - Justin Yu ([GitHub](https://github.com/justinvyu/))
 - Kai Fricke ([GitHub](https://github.com/krfricke/))
 - Kai Yang ([GitHub](https://github.com/kfstorm/))
@@ -59,6 +61,7 @@ This page lists the key people involved in the governance and maintenance of the
 - Kristian Hartikainen ([GitHub](https://github.com/hartikainen/))
 - Lars-Simon Zehnder ([GitHub](https://github.com/simonsays1980/))
 - Lonnie Liu ([GitHub](https://github.com/aslonnie/))
+- Mark Towers ([GitHub](https://github.com/pseudo-rnd-thoughts/))
 - Matthew Deng ([GitHub](https://github.com/matthewdeng/))
 - Max Pumperla ([GitHub](https://github.com/maxpumperla/))
 - Melih Elibol ([GitHub](https://github.com/elibol/))
@@ -72,6 +75,7 @@ This page lists the key people involved in the governance and maintenance of the
 - Rui Qiao ([GitHub](https://github.com/ruisearch42/))
 - Ruiyang Wang ([GitHub](https://github.com/rynewang/))
 - Ryan O'Leary ([GitHub](https://github.com/ryanaoleary/))
+- Sai Miduthuri ([GitHub](https://github.com/sai-miduthuri/))
 - Sampan Nayak ([GitHub](https://github.com/sampan-s-nayak/))
 - SangBin Cho ([GitHub](https://github.com/rkooo567/))
 - Scott Lee ([GitHub](https://github.com/scottjlee/))
@@ -94,6 +98,7 @@ This page lists the key people involved in the governance and maintenance of the
 
 ## Technical Steering Committee
 
+- Andrew Sy Kim
 - Edward Oakes
 - Ion Stoica*
 - Philipp Moritz*

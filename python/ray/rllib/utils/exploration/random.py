@@ -1,12 +1,11 @@
 from typing import Optional, Union
 
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Discrete, MultiDiscrete, Space
 
 from ray.rllib.models.action_dist import ActionDistribution
 from ray.rllib.models.modelv2 import ModelV2
-from ray.rllib.utils import force_tuple
+from ray.rllib.utils import force_tuple, tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.exploration.exploration import Exploration
 from ray.rllib.utils.framework import TensorType, try_import_tf, try_import_torch
@@ -34,7 +33,9 @@ class Random(Exploration):
 
         Args:
             action_space: The gym action space used by the environment.
+            model: The policy's model.
             framework: One of None, "tf", "torch".
+            **kwargs: Forwarded to the parent `Exploration` constructor.
         """
         super().__init__(
             action_space=action_space, model=model, framework=framework, **kwargs

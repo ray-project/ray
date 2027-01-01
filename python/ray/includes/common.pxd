@@ -350,6 +350,11 @@ cdef extern from "ray/common/ray_object.h" nogil:
         CRayObject(const shared_ptr[CBuffer] &data,
                    const shared_ptr[CBuffer] &metadata,
                    const c_vector[CObjectReference] &nested_refs)
+        CRayObject(const shared_ptr[CBuffer] &data,
+                   const shared_ptr[CBuffer] &metadata,
+                   const c_vector[CObjectReference] &nested_refs,
+                   c_bool copy_data)
+        const c_vector[CObjectReference] &GetNestedRefs() const
         c_bool HasData() const
         c_bool HasMetadata() const
         const size_t DataSize() const
@@ -403,6 +408,18 @@ cdef extern from "ray/core_worker/common.h" nogil:
                      CLabelSelector label_selector,
                      optional[c_string] tensor_transport,
                      c_vector[CFallbackOption] fallback_strategy)
+        CTaskOptions(c_string name, int num_returns,
+                     unordered_map[c_string, double] &resources,
+                     c_string concurrency_group_name,
+                     int64_t generator_backpressure_num_objects,
+                     int64_t num_objects_per_yield,
+                     c_string serialized_runtime_env,
+                     c_bool enable_task_events,
+                     const unordered_map[c_string, c_string] &labels,
+                     CLabelSelector label_selector,
+                     optional[c_string] tensor_transport,
+                     c_vector[CFallbackOption] fallback_strategy,
+                     c_bool consume_once)
 
     cdef cppclass CActorCreationOptions "ray::core::ActorCreationOptions":
         CActorCreationOptions()

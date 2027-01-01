@@ -25,7 +25,6 @@
 #include "ray/common/id.h"
 #include "ray/common/ray_config.h"
 #include "ray/util/clock.h"
-#include "src/ray/protobuf/gcs.pb.h"
 #include "src/ray/protobuf/public/runtime_environment.pb.h"
 
 namespace ray {
@@ -54,7 +53,6 @@ class RuntimeEnvAgentClient {
       // Not using typedef to avoid conflict with agent_manager.h
       std::function<std::shared_ptr<boost::asio::deadline_timer>(
           std::function<void()>, uint32_t delay_ms)> delay_executor,
-      std::function<void(const rpc::NodeDeathInfo &)> shutdown_raylet_gracefully,
       ClockInterface &clock,
       uint32_t agent_register_timeout_ms =
           RayConfig::instance().agent_register_timeout_ms(),
@@ -69,19 +67,49 @@ class RuntimeEnvAgentClient {
   /// \param[in] serialized_runtime_env The runtime
   /// environment serialized in JSON as from `RuntimeEnv::Serialize` method.
   /// \param[in] callback The callback function.
+  /// \param[in] source_process The caller identifier (e.g., "raylet" or
+  /// "raylet_eager_install").
   virtual void GetOrCreateRuntimeEnv(const JobID &job_id,
                                      const std::string &serialized_runtime_env,
                                      const rpc::RuntimeEnvConfig &runtime_env_config,
-                                     GetOrCreateRuntimeEnvCallback callback) = 0;
+                                     GetOrCreateRuntimeEnvCallback callback,
+                                     const std::string &source_process) = 0;
+
+  void GetOrCreateRuntimeEnv(const JobID &job_id,
+                             const std::string &serialized_runtime_env,
+                             const rpc::RuntimeEnvConfig &runtime_env_config,
+                             GetOrCreateRuntimeEnvCallback callback) {
+    GetOrCreateRuntimeEnv(job_id,
+                          serialized_runtime_env,
+                          runtime_env_config,
+                          std::move(callback),
+                          "raylet");
+  }
 
   /// Request agent to decrease the runtime env reference. This API is not idempotent. The
   /// client automatically retries on network errors.
   /// \param[in] serialized_runtime_env The runtime environment serialized in JSON as from
   /// `RuntimeEnv::Serialize` method.
   /// \param[in] callback The callback function.
-  virtual void DeleteRuntimeEnvIfPossible(
-      const std::string &serialized_runtime_env,
-      DeleteRuntimeEnvIfPossibleCallback callback) = 0;
+  /// \param[in] source_process The caller identifier (e.g., "raylet" or
+  /// "raylet_eager_install").
+  virtual void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                          DeleteRuntimeEnvIfPossibleCallback callback,
+                                          const std::string &source_process) = 0;
+
+  void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                  DeleteRuntimeEnvIfPossibleCallback callback) {
+    DeleteRuntimeEnvIfPossible(serialized_runtime_env, std::move(callback), "raylet");
+  }
+
+  /// Asks the agent to remove the container of a worker that missed its registration
+  /// timeout, if the worker was started in one. Doesn't wait for the removal. The
+  /// client automatically retries on network errors.
+  /// \param[in] worker_id The worker whose container to remove.
+  /// \param[in] serialized_runtime_env The runtime environment the worker was started
+  /// with, serialized in JSON as from `RuntimeEnv::Serialize` method.
+  virtual void RemoveWorkerContainer(const WorkerID &worker_id,
+                                     const std::string &serialized_runtime_env) = 0;
 
   // NOTE: The service has another method `GetRuntimeEnvsInfo` but nobody in raylet uses
   // it.

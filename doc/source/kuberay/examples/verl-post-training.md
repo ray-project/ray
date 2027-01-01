@@ -7,7 +7,7 @@ myst:
 (kuberay-verl)=
 # Reinforcement Learning with Human Feedback (RLHF) for LLMs with verl on KubeRay
 
-[verl](https://github.com/volcengine/verl) is an open-source framework that provides a flexible, efficient, and production-ready RL training library for large language models (LLMs). This guide demonstrates Proximal Policy Optimization (PPO) training on the GSM8K dataset with verl for `Qwen2.5-0.5B-Instruct` on KubeRay.
+[verl](https://github.com/verl-project/verl) is an open-source framework that provides a flexible, efficient, and production-ready RL training library for large language models (LLMs). This guide demonstrates Proximal Policy Optimization (PPO) training on the GSM8K dataset with verl for `Qwen2.5-0.5B-Instruct` on KubeRay.
 
 * To make it easier to follow, this guide launches a single-node RayCluster with 4 GPUs. You can easily use KubeRay to launch a multi-node RayCluster to train larger models.
 * You can also use the [RayJob CRD](kuberay-rayjob-quickstart) for production use cases.
@@ -39,12 +39,12 @@ Follow the instructions in [KubeRay operator](kuberay-operator-deploy) to instal
 # Step 3: Create a RayCluster
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/ray-project/kuberay/master/ray-operator/config/samples/ray-cluster.verl.yaml
+kubectl apply -f https://raw.githubusercontent.com/kuberay-project/kuberay/master/ray-operator/config/samples/ray-cluster.verl.yaml
 ```
 
 # Step 4: Install verl in the head Pod
 
-Log in to the head Pod and install verl. The verl community doesn't provide images with verl installed ([verl#2222](https://github.com/volcengine/verl/issues/2222)) at the moment.
+Log in to the head Pod and install verl. The verl community doesn't provide images with verl installed ([verl#2222](https://github.com/verl-project/verl/issues/2222)) at the moment.
 
 ```sh
 # Log in to the head Pod.
@@ -52,7 +52,7 @@ export HEAD_POD=$(kubectl get pods --selector=ray.io/node-type=head -o custom-co
 kubectl exec -it $HEAD_POD -- bash
 
 # Follow the instructions in https://verl.readthedocs.io/en/latest/start/install.html#install-from-docker-image to install verl.
-git clone https://github.com/volcengine/verl && cd verl
+git clone https://github.com/verl-project/verl && cd verl
 pip3 install -e .[vllm]
 ```
 
@@ -146,5 +146,5 @@ It's not necessary to wait for all steps to complete. You can stop the job if yo
 # Step 8: Clean up
 
 ```sh
-kubectl delete -f https://raw.githubusercontent.com/ray-project/kuberay/master/ray-operator/config/samples/ray-cluster.verl.yaml
+kubectl delete -f https://raw.githubusercontent.com/kuberay-project/kuberay/master/ray-operator/config/samples/ray-cluster.verl.yaml
 ```

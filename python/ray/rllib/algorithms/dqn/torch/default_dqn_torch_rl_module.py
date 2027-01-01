@@ -1,7 +1,5 @@
 from typing import Dict, Union
 
-import tree
-
 from ray.rllib.algorithms.dqn.default_dqn_rl_module import (
     ATOMS,
     QF_LOGITS,
@@ -18,6 +16,7 @@ from ray.rllib.core.models.base import ENCODER_OUT, Encoder, Model
 from ray.rllib.core.rl_module.apis.q_net_api import QNetAPI
 from ray.rllib.core.rl_module.rl_module import RLModule
 from ray.rllib.core.rl_module.torch.torch_rl_module import TorchRLModule
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.typing import TensorStructType, TensorType

@@ -38,8 +38,8 @@ spec:
     server: https://kubernetes.default.svc
     namespace: ray-cluster
   source:
-    repoURL: https://github.com/ray-project/kuberay
-    targetRevision: v1.7.0  # update this as necessary
+    repoURL: https://github.com/kuberay-project/kuberay
+    targetRevision: v1.8.0  # update this as necessary
     path: helm-chart/kuberay-operator/crds
   syncPolicy:
     automated:
@@ -87,8 +87,8 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/ray-project/kuberay
-    targetRevision: v1.7.0  # update this as necessary
+    repoURL: https://github.com/kuberay-project/kuberay
+    targetRevision: v1.8.0  # update this as necessary
     path: helm-chart/kuberay-operator
     helm:
       skipCrds: true   # CRDs are already installed in Step 1
@@ -162,7 +162,7 @@ spec:
   source:
     repoURL: https://ray-project.github.io/kuberay-helm/
     chart: ray-cluster
-    targetRevision: "1.7.0"
+    targetRevision: "1.8.0"
     helm:
       releaseName: raycluster
       valuesObject:
@@ -400,8 +400,8 @@ spec:
     server: https://kubernetes.default.svc
     namespace: ray-cluster
   source:
-    repoURL: https://github.com/ray-project/kuberay
-    targetRevision: v1.7.0  # update this as necessary
+    repoURL: https://github.com/kuberay-project/kuberay
+    targetRevision: v1.8.0  # update this as necessary
     path: helm-chart/kuberay-operator/crds
   syncPolicy:
     automated:
@@ -421,8 +421,8 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/ray-project/kuberay
-    targetRevision: v1.7.0  # update this as necessary
+    repoURL: https://github.com/kuberay-project/kuberay
+    targetRevision: v1.8.0  # update this as necessary
     path: helm-chart/kuberay-operator
     helm:
       skipCrds: true   # CRDs are installed in the first Application
@@ -458,7 +458,7 @@ spec:
   source:
     repoURL: https://ray-project.github.io/kuberay-helm/
     chart: ray-cluster
-    targetRevision: "1.7.0"
+    targetRevision: "1.8.0"
     helm:
       releaseName: raycluster  # this affects the ignoreDifferences field
       valuesObject:

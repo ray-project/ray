@@ -92,8 +92,7 @@ class SortKey:
 
 
 class SortTaskSpec(ExchangeTaskSpec):
-    """
-    The implementation for distributed sort tasks.
+    """The implementation for distributed sort tasks.
 
     The algorithm is similar to [External Merge Sort]
     (https://en.wikipedia.org/wiki/External_sorting).
@@ -169,8 +168,7 @@ class SortTaskSpec(ExchangeTaskSpec):
         sample_bar: Optional[ProgressBar] = None,
         label_selector: Optional[Dict[str, str]] = None,
     ) -> List[T]:
-        """
-        Return (num_reducers - 1) items in ascending order from the blocks that
+        """Return (num_reducers - 1) items in ascending order from the blocks that
         partition the domain into ranges with approximately equally many elements.
         Each boundary item is a tuple of a form (col1_value, col2_value, ...).
         """
@@ -223,8 +221,38 @@ class SortTaskSpec(ExchangeTaskSpec):
             builder.add_block(sample)
         samples_table = builder.build()
         samples_dict = BlockAccessor.for_block(samples_table).to_numpy(columns=columns)
+        sample_columns = tuple(samples_dict.values())
+        descending = sort_key.get_descending()
+
+        # Keep the samples columnar for native numeric sorts, materializing only
+        # the chosen boundaries. Leave NaNs and other dtypes on the existing path
+        # so their ordering follows Python's original comparison rules.
+        if (
+            sample_columns
+            and len(sample_columns) == len(descending)
+            and all(
+                col.ndim == 1
+                and (
+                    col.dtype.kind in "biu"
+                    or (col.dtype.kind == "f" and not np.isnan(col).any())
+                )
+                for col in sample_columns
+            )
+        ):
+            # Complement integers to reverse their order without overflow.
+            sort_columns = [
+                col if not desc else (-col if col.dtype.kind == "f" else ~col)
+                for col, desc in zip(sample_columns, descending)
+            ]
+            # lexsort is stable and uses its last key as the primary key.
+            order = np.lexsort(sort_columns[::-1])
+            return [
+                tuple(col[i] for col in sample_columns)
+                for i in order[_boundary_indices(len(order), num_reducers)]
+            ]
+
         # This zip does the transposition from list of column values to list of tuples.
-        samples_list = list(zip(*samples_dict.values()))
+        samples_list = list(zip(*sample_columns))
 
         def is_na(x):
             # Check if x is None or NaN. Type casting to np.array first to avoid
@@ -239,20 +267,23 @@ class SortTaskSpec(ExchangeTaskSpec):
         # To allow multi-directional sort, we utilize Python's stable sort: we
         # sort several times with different directions. We do this in reverse, so
         # that the last key we sort by is the primary sort key passed by the user.
-        for i, desc in list(enumerate(sort_key.get_descending()))[::-1]:
+        for i, desc in list(enumerate(descending))[::-1]:
             # Sort the list, but Nones should be NULL_SENTINEL to ensure safe sorting.
             samples_list.sort(
                 key=lambda sample: NULL_SENTINEL if is_na(sample[i]) else sample[i],
                 reverse=desc,
             )
 
-        # Each boundary corresponds to a quantile of the data.
-        quantile_indices = [
-            int(q * (len(samples_list) - 1))
-            for q in np.linspace(0, 1, num_reducers + 1)
+        return [
+            samples_list[i] for i in _boundary_indices(len(samples_list), num_reducers)
         ]
-        # Exclude the first and last quantiles because they're 0 and 1.
-        return [samples_list[i] for i in quantile_indices[1:-1]]
+
+
+def _boundary_indices(num_samples: int, num_reducers: int) -> List[int]:
+    # Keep the quantile calculation shared and exclude the two endpoints.
+    return [
+        int(q * (num_samples - 1)) for q in np.linspace(0, 1, num_reducers + 1)[1:-1]
+    ]
 
 
 def _sample_block(block: Block, n_samples: int, sort_key: SortKey) -> Block:

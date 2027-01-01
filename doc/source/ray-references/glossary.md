@@ -82,24 +82,27 @@ Batch format
     {meth}`Dataset.map_batches() <ray.data.Dataset.map_batches>` to specify the
     batch type.
 
-    ```{doctest}
-    >>> import ray  # doctest: +SKIP
-    >>> dataset = ray.data.range(15)  # doctest: +SKIP
-    >>> next(iter(dataset.iter_batches(batch_format="numpy", batch_size=5)))  # doctest: +SKIP
+    ```{testcode}
+    import ray
+
+    dataset = ray.data.range(15, override_num_blocks=1)
+    print(next(iter(dataset.iter_batches(batch_format="numpy", batch_size=5))))
+    print(next(iter(dataset.iter_batches(batch_format="pandas", batch_size=5))))
+    print(next(iter(dataset.iter_batches(batch_format="pyarrow", batch_size=5))))
+    ```
+
+    ```{testoutput}
     {'id': array([0, 1, 2, 3, 4])}
-    >>> next(iter(dataset.iter_batches(batch_format="pandas", batch_size=5)))  # doctest: +SKIP
        id
     0   0
     1   1
     2   2
     3   3
     4   4
-    >>> next(iter(dataset.iter_batches(batch_format="pyarrow", batch_size=5)))  # doctest: +SKIP
     pyarrow.Table
     id: int64
     ----
-    id: [[0],[1],...,[3],[4]]
-
+    id: [[0,1,2,3,4]]
     ```
 
     To learn more about batch formats, read
@@ -239,7 +242,8 @@ Fault tolerance
 
 Framework
     The deep-learning framework used for the model(s), loss(es), and optimizer(s)
-    inside an RLlib Algorithm. RLlib currently supports PyTorch and TensorFlow.
+    inside an RLlib Algorithm. On the new API stack, which is the default, RLlib
+    supports only PyTorch. The old API stack also supports TensorFlow.
 
 GCS / Global Control Service
     Centralized metadata server for a Ray cluster. It runs on the Ray head node

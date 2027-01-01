@@ -116,7 +116,7 @@ class RemoteFunction:
         # When gpu is used, set the task non-recyclable by default.
         # https://github.com/ray-project/ray/issues/29624 for more context.
         # Note: Ray task worker process is not being reused when nsight
-        # profiler is running, as nsight/rocprof-sys generate report
+        # profiler is running, as nsight/rocprof-sys/cnperf generate report
         # once the process exit.
         num_gpus = self._default_options.get("num_gpus") or 0
         if (
@@ -126,6 +126,11 @@ class RemoteFunction:
                 s in (self._default_options.get(s) or {})
                 for s in ["nsight", "rocprof-sys"]
             ]
+        ):
+            self._default_options["max_calls"] = 1
+        elif any(
+            s in (self._default_options.get("runtime_env") or {})
+            for s in ("cnperf", "_cnperf")
         ):
             self._default_options["max_calls"] = 1
 
@@ -183,6 +188,10 @@ class RemoteFunction:
         self.remote = _remote_proxy
 
     def __call__(self, *args, **kwargs):
+        """Raise a TypeError, because remote functions can't be called directly.
+
+        Call ``.remote()`` on the function instead.
+        """
         raise TypeError(
             "Remote functions cannot be called directly. Instead "
             f"of running '{self._function_name}()', "
@@ -343,8 +352,7 @@ class RemoteFunction:
 
             @DeveloperAPI
             def bind(self, *args, **kwargs):
-                """
-                For Ray DAG building that creates static graph from decorated
+                """For Ray DAG building that creates static graph from decorated
                 class or functions.
                 """
                 from ray.dag.function_node import FunctionNode
@@ -575,8 +583,7 @@ class RemoteFunction:
 
     @DeveloperAPI
     def bind(self, *args, **kwargs):
-        """
-        For Ray DAG building that creates static graph from decorated
+        """For Ray DAG building that creates static graph from decorated
         class or functions.
         """
 

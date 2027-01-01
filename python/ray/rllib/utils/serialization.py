@@ -26,6 +26,11 @@ def convert_numpy_to_python_primitives(obj: Any):
 
     Args:
         obj: The object to convert.
+
+    Returns:
+        The object with all contained numpy scalars/arrays recursively converted
+        into their python primitive equivalents (dicts, tuples and lists are
+        traversed).
     """
     if isinstance(obj, dict):
         return {
@@ -72,7 +77,9 @@ def _serialize_ndarray(array: np.ndarray) -> str:
 def _deserialize_ndarray(b64_string: str) -> np.ndarray:
     """Unpack b64 escaped string into numpy ndarray.
 
-    This function assumes the unescaped bytes are of npy format.
+    This function assumes the unescaped bytes are of npy format. Only arrays
+    with a plain (non-object) dtype are supported, which covers every array
+    written by `_serialize_ndarray` in RLlib.
 
     Args:
         b64_string: Base64 escaped string.
@@ -81,7 +88,7 @@ def _deserialize_ndarray(b64_string: str) -> np.ndarray:
         numpy ndarray.
     """
     return np.load(
-        io.BytesIO(zlib.decompress(base64.b64decode(b64_string))), allow_pickle=True
+        io.BytesIO(zlib.decompress(base64.b64decode(b64_string))), allow_pickle=False
     )
 
 
@@ -218,7 +225,7 @@ def gym_space_from_dict(d: Dict) -> gym.spaces.Space:
     """De-serialize a dict into gym Space.
 
     Args:
-        str: serialized JSON str.
+        d: The serialized gym space (as returned by `gym_space_to_dict`).
 
     Returns:
         De-serialized gym space.
@@ -336,7 +343,7 @@ def check_if_args_kwargs_serializable(args: Sequence[Any], kwargs: Dict[str, Any
         kwargs: keyword arguments to be checked.
 
     Raises:
-        NoteSerializable if either args are kwargs are not serializable
+        NotSerializable: If either `args` or `kwargs` are not serializable
             by ray.
     """
     for arg in args:

@@ -69,6 +69,7 @@ ray_cc_test(
     srcs = [
         "gcs_server_rpc_test.cc",
     ],
+    auth_token = True,
     data = [
         "//:redis-cli",
         "//:redis-server",
@@ -77,6 +78,7 @@ ray_cc_test(
         "TEST_REDIS_SERVER_EXEC_PATH": "$(rootpath //:redis-server)",
         "TEST_REDIS_CLIENT_EXEC_PATH": "$(rootpath //:redis-cli)",
     },
+    shard_count = 4,
     tags = [
         "no_tsan",
         "no_windows",
@@ -84,10 +86,18 @@ ray_cc_test(
     ],
     visibility = ["//visibility:private"],
     deps = [
+        "//:hiredis",
+        "//src/ray/common:ray_config",
         "//src/ray/common:test_utils",
         "//src/ray/gcs:gcs_server_lib",
+        "//src/ray/gcs/leader_election",
         "//src/ray/observability:fake_metric",
-        "@com_github_grpc_grpc//src/proto/grpc/health/v1:health_proto",
+        "//src/ray/protobuf:ray_syncer_cc_grpc",
+        "//src/ray/rpc/authentication:authentication_token_loader",
+        "@com_github_grpc_grpc//src/proto/grpc/health/v1:health_cc_grpc",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
     ],
 )
 
@@ -122,6 +132,7 @@ ray_cc_test(
     srcs = [
         "gcs_health_check_manager_test.cc",
     ],
+    auth_token = True,
     tags = [
         "no_windows",
         "team:core",
@@ -300,7 +311,9 @@ ray_cc_test(
         ":gcs_table_storage_test_lib",
         "//src/ray/common:test_utils",
         "//src/ray/gcs:gcs_table_storage",
+        "//src/ray/gcs/store_client:observable_store_client",
         "//src/ray/gcs/store_client/tests:store_client_test_lib",
+        "//src/ray/observability:fake_metric",
         "//src/ray/util:clock",
     ],
 )

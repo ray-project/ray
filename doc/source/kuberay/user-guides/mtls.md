@@ -32,9 +32,9 @@ Install the KubeRay operator by following [Deploy a KubeRay operator](../getting
 helm repo add kuberay https://ray-project.github.io/kuberay-helm/
 helm repo update
 
-# Install KubeRay operator v1.7.0 with the RayClusterMTLS feature gate enabled
+# Install KubeRay operator v1.8.0 with the RayClusterMTLS feature gate enabled
 helm install kuberay-operator kuberay/kuberay-operator \
-  --version 1.7.0 \
+  --version 1.8.0 \
   --set "featureGates[0].name=RayClusterMTLS" \
   --set "featureGates[0].enabled=true"
 ```
@@ -91,7 +91,7 @@ spec:
 Or apply this upstream sample directly:
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/ray-project/kuberay/master/ray-operator/config/samples/ray-cluster.mtls.yaml
+kubectl apply -f https://raw.githubusercontent.com/kuberay-project/kuberay/master/ray-operator/config/samples/ray-cluster.mtls.yaml
 ```
 
 ## What the operator creates
@@ -178,4 +178,4 @@ spec:
     mode: DenyAllIngress
 ```
 
-`spec.networkPolicy` also requires the `RayClusterNetworkPolicy` feature gate on the operator. See the [KubeRay API reference](https://ray-project.github.io/kuberay/reference/api/#networkpolicyconfig) for `NetworkPolicyConfig` field details.
+`spec.networkPolicy` also requires the `RayClusterNetworkPolicy` feature gate on the operator. See the [KubeRay API reference](https://kuberay-project.github.io/kuberay/reference/api/#networkpolicyconfig) for `NetworkPolicyConfig` field details.

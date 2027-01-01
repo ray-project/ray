@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import ray
 from ray._common.utils import binary_to_hex
-from ray._raylet import GcsClient
+from ray._raylet import IMPLICIT_RESOURCE_PREFIX, GcsClient
 from ray.autoscaler._private import constants
 from ray.autoscaler._private.util import (
     format_pg,
@@ -49,8 +49,7 @@ from ray.experimental.internal_kv import internal_kv_get_gcs_client
 
 
 def _count_by(data: Any, key: str) -> Dict[str, int]:
-    """
-    Count the number of items by the given key.
+    """Count the number of items by the given key.
 
     Args:
         data: the data to be counted
@@ -67,14 +66,11 @@ def _count_by(data: Any, key: str) -> Dict[str, int]:
 
 
 class ProtobufUtil:
-    """
-    A utility class for protobuf objects.
-    """
+    """A utility class for protobuf objects."""
 
     @staticmethod
     def to_dict(proto: Any) -> Dict[str, Any]:
-        """
-        Convert a protobuf object to a dict.
+        """Convert a protobuf object to a dict.
 
         This is a slow conversion, and should only be used for debugging or
         latency insensitve code.
@@ -95,8 +91,7 @@ class ProtobufUtil:
 
     @staticmethod
     def to_dict_list(protos: List[Any]) -> List[Dict[str, Any]]:
-        """
-        Convert a list of protobuf objects to a list of dicts.
+        """Convert a list of protobuf objects to a list of dicts.
 
         Args:
             protos: the list of protobuf objects
@@ -108,14 +103,10 @@ class ProtobufUtil:
 
 
 class ResourceRequestUtil(ProtobufUtil):
-    """
-    A utility class for resource requests, autoscaler.proto.ResourceRequest
-    """
+    """A utility class for resource requests, autoscaler.proto.ResourceRequest"""
 
     class PlacementConstraintType(Enum):
-        """
-        The affinity type for the resource request.
-        """
+        """The affinity type for the resource request."""
 
         ANTI_AFFINITY = "ANTI_AFFINITY"
         AFFINITY = "AFFINITY"
@@ -124,8 +115,7 @@ class ResourceRequestUtil(ProtobufUtil):
     def group_by_count(
         requests: List[ResourceRequest],
     ) -> List[ResourceRequestByCountProto]:
-        """
-        Aggregate resource requests by shape.
+        """Aggregate resource requests by shape.
         Args:
             requests: the list of resource requests
         Returns:
@@ -148,8 +138,7 @@ class ResourceRequestUtil(ProtobufUtil):
     def ungroup_by_count(
         requests_by_count: List[ResourceRequestByCountProto],
     ) -> List[ResourceRequest]:
-        """
-        Flatten the resource requests by count to resource requests.
+        """Flatten the resource requests by count to resource requests.
         Args:
             requests_by_count: the resource requests by count
         Returns:
@@ -165,8 +154,7 @@ class ResourceRequestUtil(ProtobufUtil):
     def to_resource_map(
         request: ResourceRequest,
     ) -> Dict[str, float]:
-        """
-        Convert the resource request by count to resource map.
+        """Convert the resource request by count to resource map.
         Args:
             request: the resource request
         Returns:
@@ -181,8 +169,7 @@ class ResourceRequestUtil(ProtobufUtil):
     def to_resource_maps(
         requests: List[ResourceRequest],
     ) -> List[Dict[str, float]]:
-        """
-        Convert the resource requests by count to resource map.
+        """Convert the resource requests by count to resource map.
         Args:
             requests: the resource requests
         Returns:
@@ -196,8 +183,7 @@ class ResourceRequestUtil(ProtobufUtil):
         constraints: Optional[List[Tuple[PlacementConstraintType, str, str]]] = None,
         label_selectors: Optional[List[List[Tuple[str, int, List[str]]]]] = None,
     ) -> ResourceRequest:
-        """
-        Make a resource request from the given resources map.
+        """Make a resource request from the given resources map.
         Args:
             resources_map: Mapping of resource names to quantities.
             constraints: Placement constraints. Each tuple is (constraint_type,
@@ -255,11 +241,63 @@ class ResourceRequestUtil(ProtobufUtil):
         return request
 
     @staticmethod
+    def collect_unique_resource_shapes(
+        requests: List[ResourceRequest],
+    ) -> List[Dict[str, float]]:
+        """Collect unique resource shapes from all requests for feasibility checks.
+
+        Returns a deduplicated list of resource bundles (shapes). Each shape is a
+        dict mapping resource names to their required amounts. Used by
+        `can_fit_any_request` to perform per-shape AND checks.
+        """
+        seen = set()
+        shapes = []
+        for r in requests:
+            bundle = {k: v for k, v in r.resources_bundle.items() if v > 0}
+            # An empty shape ({}) fits on any node, so keep it as a shape:
+            # dropping it would let the pre-filter reject nodes that could
+            # actually schedule zero-resource requests.
+            key = frozenset(bundle.items())
+            if key not in seen:
+                seen.add(key)
+                shapes.append(bundle)
+        return shapes
+
+    @staticmethod
+    def can_fit_any_request(
+        available: Dict[str, float],
+        resource_shapes: List[Dict[str, float]],
+    ) -> bool:
+        """Quick pre-check: can this node possibly fit any pending request?
+
+        Returns False only when the node definitely cannot schedule any request.
+        For each unique request shape, checks that ALL resource dimensions are
+        satisfied simultaneously (AND within a shape, OR across shapes).
+
+        This is a conservative check (no false negatives): it ignores placement
+        constraints and labels, so if it returns True the node may or may not
+        actually fit a request (try_schedule decides precisely).
+
+        Runs in O(S * D) where S is the number of unique shapes (typically small)
+        and D is the number of resource dimensions per shape (typically 2-4).
+        """
+        if not resource_shapes:
+            return True
+
+        for shape in resource_shapes:
+            if all(
+                available.get(k, 1.0 if k.startswith(IMPLICIT_RESOURCE_PREFIX) else 0.0)
+                >= v
+                for k, v in shape.items()
+            ):
+                return True
+        return False
+
+    @staticmethod
     def combine_requests_with_affinity(
         resource_requests: List[ResourceRequest],
     ) -> List[ResourceRequest]:
-        """
-        Combine the resource requests with affinity constraints
+        """Combine the resource requests with affinity constraints
         into the same request. This is so that requests with affinity
          constraints could be considered and placed together.
 
@@ -339,8 +377,7 @@ class ResourceRequestUtil(ProtobufUtil):
     def _label_selector_key(
         label_selectors: List[LabelSelector],
     ) -> Tuple:
-        """
-        Convert label selectors into a hashable form for grouping.
+        """Convert label selectors into a hashable form for grouping.
         This is used for gang requests with identical label_selectors.
         """
         result = []
@@ -359,10 +396,7 @@ class ResourceRequestUtil(ProtobufUtil):
 
 
 class ClusterStatusFormatter:
-    """
-    A formatter to format the ClusterStatus into a string.
-
-    """
+    """A formatter to format the ClusterStatus into a string."""
 
     @classmethod
     def format(cls, data: ClusterStatus, verbose: bool = False) -> str:
@@ -741,8 +775,7 @@ class ClusterStatusParser:
 
     @classmethod
     def _parse_stats(cls, reply: GetClusterStatusReply, stats: Stats) -> Stats:
-        """
-        Parse the stats from the get cluster status reply.
+        """Parse the stats from the get cluster status reply.
         Args:
             reply: the get cluster status reply
             stats: the stats
@@ -764,8 +797,7 @@ class ClusterStatusParser:
     def _parse_resource_demands(
         cls, state: ClusterResourceState
     ) -> List[ResourceDemand]:
-        """
-        Parse the resource demands from the cluster resource state.
+        """Parse the resource demands from the cluster resource state.
         Args:
             state: the cluster resource state
         Returns:
@@ -817,8 +849,7 @@ class ClusterStatusParser:
         cls,
         requests: List[ResourceRequest],
     ) -> List[ResourceRequestByCount]:
-        """
-        Aggregate resource requests by shape.
+        """Aggregate resource requests by shape.
         Args:
             requests: the list of resource requests
         Returns:
@@ -839,8 +870,7 @@ class ClusterStatusParser:
     def _parse_node_resource_usage(
         cls, node_state: NodeState, usage: Dict[str, ResourceUsage]
     ) -> Dict[str, ResourceUsage]:
-        """
-        Parse the node resource usage from the node state.
+        """Parse the node resource usage from the node state.
         Args:
             node_state: the node state
             usage: the usage dict to be updated. This is a dict of
@@ -874,8 +904,7 @@ class ClusterStatusParser:
         cls,
         state: ClusterResourceState,
     ) -> List[ResourceUsage]:
-        """
-        Parse the cluster resource usage from the cluster resource state.
+        """Parse the cluster resource usage from the cluster resource state.
         Args:
             state: the cluster resource state
         Returns:
@@ -897,8 +926,7 @@ class ClusterStatusParser:
         cls,
         state: ClusterResourceState,
     ) -> Tuple[List[NodeInfo], List[NodeInfo]]:
-        """
-        Parse the node info from the cluster resource state.
+        """Parse the node info from the cluster resource state.
         Args:
             state: the cluster resource state
         Returns:
@@ -964,8 +992,7 @@ class ClusterStatusParser:
     def _parse_launch_requests(
         cls, state: AutoscalingState
     ) -> Tuple[List[LaunchRequest], List[LaunchRequest]]:
-        """
-        Parse the launch requests from the autoscaling state.
+        """Parse the launch requests from the autoscaling state.
         Args:
             state: the autoscaling state, empty if there's no autoscaling state
                 being reported.
@@ -1003,8 +1030,7 @@ class ClusterStatusParser:
 
     @classmethod
     def _parse_pending(cls, state: AutoscalingState) -> List[NodeInfo]:
-        """
-        Parse the pending requests/nodes from the autoscaling state.
+        """Parse the pending requests/nodes from the autoscaling state.
         Args:
             state: the autoscaling state, empty if there's no autoscaling state
                 being reported.
@@ -1032,8 +1058,7 @@ cached_is_autoscaler_v2 = None
 def is_autoscaler_v2(
     fetch_from_server: bool = False, gcs_client: Optional[GcsClient] = None
 ) -> bool:
-    """
-    Check if the autoscaler is v2 from reading GCS internal KV.
+    """Check if the autoscaler is v2 from reading GCS internal KV.
 
     If the method is called multiple times, the result will be cached in the module.
 
@@ -1082,8 +1107,7 @@ def is_autoscaler_v2(
 
 
 def is_head_node(node_state: NodeState) -> bool:
-    """
-    Check if the node is a head node from the node state.
+    """Check if the node is a head node from the node state.
 
     Args:
         node_state: the node state

@@ -10,10 +10,11 @@ srcs:
   - ci/suppress_output
   - python/requirements.txt
   - python/requirements_compiled.txt
+  - python/requirements_compiled_py$PYTHON_VERSION.txt
   - python/setup.py
   - python/LICENSE.txt
   - python/ray/_version.py
-  - README.rst
+  - README.md
 build_args:
   - PYTHON_VERSION
   - EXTRA_DEPENDENCY

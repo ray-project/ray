@@ -174,7 +174,7 @@ class LSTMContainingRLModuleWithTargetNetwork(
 
         import numpy as np
         import gymnasium as gym
-        import tree
+        from ray.rllib.utils import tree
         import torch
         from ray.rllib.core.columns import Columns
 

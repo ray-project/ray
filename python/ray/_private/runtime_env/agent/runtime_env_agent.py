@@ -7,7 +7,7 @@ import traceback
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 import ray
 import ray._private.runtime_env.agent.runtime_env_consts as runtime_env_consts
@@ -16,10 +16,15 @@ from ray._private.ray_constants import (
     DEFAULT_RUNTIME_ENV_TIMEOUT_SECONDS,
 )
 from ray._private.ray_logging import setup_component_logger
+from ray._private.runtime_env.agent.fork_server_manager import ForkServerManager
+from ray._private.runtime_env.cnperf import CNPerfPlugin
 from ray._private.runtime_env.conda import CondaPlugin
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.runtime_env.default_impl import get_image_uri_plugin_cls
-from ray._private.runtime_env.image_uri import ContainerPlugin
+from ray._private.runtime_env.image_uri import (
+    ContainerPlugin,
+    remove_worker_container,
+)
 from ray._private.runtime_env.java_jars import JavaJarsPlugin
 from ray._private.runtime_env.nsight import NsightPlugin
 from ray._private.runtime_env.pip import PipPlugin
@@ -30,6 +35,7 @@ from ray._private.runtime_env.plugin import (
 )
 from ray._private.runtime_env.py_executable import PyExecutablePlugin
 from ray._private.runtime_env.py_modules import PyModulesPlugin
+from ray._private.runtime_env.redaction import redact_serialized_runtime_env
 from ray._private.runtime_env.rocprof_sys import RocProfSysPlugin
 from ray._private.runtime_env.uv import UvPlugin
 from ray._private.runtime_env.working_dir import WorkingDirPlugin
@@ -212,8 +218,7 @@ class SetupLoggerFactory:
 
 
 class ReferenceTable:
-    """
-    The URI reference table which is used for GC.
+    """The URI reference table which is used for GC.
     When the reference count is decreased to zero,
     the URI should be removed from this table and
     added to cache if needed.
@@ -263,12 +268,18 @@ class ReferenceTable:
         return unused_uris
 
     def _increase_reference_for_runtime_env(self, serialized_env: str):
-        default_logger.debug(f"Increase reference for runtime env {serialized_env}.")
+        default_logger.debug(
+            f"Increase reference for runtime env "
+            f"{redact_serialized_runtime_env(serialized_env)}."
+        )
         self._runtime_env_reference[serialized_env] += 1
 
     def _decrease_reference_for_runtime_env(self, serialized_env: str):
         """Decrease reference count for the given [serialized_env]. Throw exception if we cannot decrement reference."""
-        default_logger.debug(f"Decrease reference for runtime env {serialized_env}.")
+        redacted_serialized_env = redact_serialized_runtime_env(serialized_env)
+        default_logger.debug(
+            f"Decrease reference for runtime env {redacted_serialized_env}."
+        )
         unused = False
         if self._runtime_env_reference[serialized_env] > 0:
             self._runtime_env_reference[serialized_env] -= 1
@@ -276,12 +287,15 @@ class ReferenceTable:
                 unused = True
                 del self._runtime_env_reference[serialized_env]
         else:
-            default_logger.warning(f"Runtime env {serialized_env} does not exist.")
+            default_logger.warning(
+                f"Runtime env {redacted_serialized_env} does not exist."
+            )
             raise ValueError(
-                f"{serialized_env} cannot decrement reference since the reference count is 0"
+                f"{redacted_serialized_env} cannot decrement "
+                "reference since the reference count is 0"
             )
         if unused:
-            default_logger.info(f"Unused runtime env {serialized_env}.")
+            default_logger.info(f"Unused runtime env {redacted_serialized_env}.")
             self._unused_runtime_env_callback(serialized_env)
 
     def increase_reference(
@@ -328,6 +342,12 @@ class RuntimeEnvAgent:
         temp_dir: str,
         address: str,
         runtime_env_agent_port: int,
+        workers_cgroup_path: str = "",
+        disable_worker_fork_server: bool = False,
+        worker_stdout_fd: Optional[int] = None,
+        worker_stderr_fd: Optional[int] = None,
+        session_dir: Optional[str] = None,
+        node_id: Optional[str] = None,
     ):
         """Initialize the runtime env agent.
 
@@ -340,6 +360,19 @@ class RuntimeEnvAgent:
             address: IP address that the agent is listening on, used for logging.
             runtime_env_agent_port: Port that the agent is listening on, used for
                 logging.
+            workers_cgroup_path: Path to the node's ``user/workers`` cgroup v2 leaf
+                when resource isolation is enabled, or empty string otherwise.
+            disable_worker_fork_server: If True, disables worker fork servers even when
+                ``RAY_enable_worker_fork_server`` is set.
+            worker_stdout_fd: Optional pre-PipeLogger stdout file descriptor preserved
+                when ``RAY_LOG_TO_STDERR`` is enabled for forked workers.
+            worker_stderr_fd: Optional pre-PipeLogger stderr file descriptor preserved
+                when ``RAY_LOG_TO_STDERR`` is enabled for forked workers.
+            session_dir: Optional Ray session directory used to place fork server
+                sockets under ``<session_dir>/sockets``; defaults to the parent of
+                ``runtime_env_dir`` when omitted.
+            node_id: Optional hex node ID used to scope fork server socket paths per
+                node; falls back to ``RAY_NODE_ID`` when omitted.
         """
         super().__init__()
 
@@ -371,6 +404,8 @@ class RuntimeEnvAgent:
         # to prevent multiple concurrent installs of the same env.
         self._env_locks: Dict[str, asyncio.Lock] = dict()
         self._gcs_client = gcs_client
+        # Holds container removal tasks so they aren't garbage collected.
+        self._container_removal_tasks: Set[asyncio.Task] = set()
 
         self._pip_plugin = PipPlugin(self._runtime_env_dir)
         self._uv_plugin = UvPlugin(self._runtime_env_dir)
@@ -388,6 +423,7 @@ class RuntimeEnvAgent:
         # and unify with nsight and other profilers.
         self._nsight_plugin = NsightPlugin(self._runtime_env_dir)
         self._rocprof_sys_plugin = RocProfSysPlugin(self._runtime_env_dir)
+        self._cnperf_plugin = CNPerfPlugin(self._runtime_env_dir)
         self._image_uri_plugin = get_image_uri_plugin_cls()(temp_dir)
 
         # TODO(architkulkarni): "base plugins" and third-party plugins should all go
@@ -404,9 +440,11 @@ class RuntimeEnvAgent:
             self._container_plugin,
             self._nsight_plugin,
             self._rocprof_sys_plugin,
+            self._cnperf_plugin,
             self._image_uri_plugin,
         ]
         self._plugin_manager = RuntimeEnvPluginManager()
+        custom_plugin_names = frozenset(self._plugin_manager.plugins.keys())
         for plugin in self._base_plugins:
             self._plugin_manager.add_plugin(plugin)
 
@@ -427,6 +465,28 @@ class RuntimeEnvAgent:
             self._logger.warning(f"Failed to get node IP address, using fallback: {e}")
             self._node_prefix = "[Node unknown] "
 
+        sockets_parent = (
+            os.path.abspath(session_dir)
+            if session_dir
+            else os.path.dirname(os.path.abspath(self._runtime_env_dir))
+        )
+        self._fork_server_manager = ForkServerManager(
+            sockets_dir=os.path.join(sockets_parent, "sockets"),
+            logs_dir=self._logging_params.get("log_dir"),
+            logger=self._logger,
+            uris_parser=self.uris_parser,
+            pypath_plugins=(self._working_dir_plugin, self._py_modules_plugin),
+            custom_plugin_names=custom_plugin_names,
+            env_cache_contains=lambda env: env in self._env_cache,
+            workers_cgroup_path=workers_cgroup_path,
+            disable_fork_server=disable_worker_fork_server,
+            worker_stdout_fd=worker_stdout_fd,
+            worker_stderr_fd=worker_stderr_fd,
+            node_id=node_id,
+        )
+        for plugin_ctx in self._plugin_manager.plugins.values():
+            self._fork_server_manager.wrap_uri_cache(plugin_ctx.uri_cache)
+
     def uris_parser(self, runtime_env: RuntimeEnv):
         result = list()
         for name, plugin_setup_context in self._plugin_manager.plugins.items():
@@ -443,8 +503,10 @@ class RuntimeEnvAgent:
     def unused_runtime_env_processor(self, unused_runtime_env: str) -> None:
         def delete_runtime_env():
             del self._env_cache[unused_runtime_env]
+            self._fork_server_manager.on_env_cache_evicted(unused_runtime_env)
             self._logger.info(
-                "Runtime env %s removed from env-level cache.", unused_runtime_env
+                "Runtime env %s removed from env-level cache.",
+                redact_serialized_runtime_env(unused_runtime_env),
             )
 
         if unused_runtime_env in self._env_cache:
@@ -459,16 +521,67 @@ class RuntimeEnvAgent:
                 delete_runtime_env()
 
     async def GetOrCreateRuntimeEnv(self, request):
+        # Log only this copy: the serialized env carries `env_vars` values.
+        redacted_serialized_env = redact_serialized_runtime_env(
+            request.serialized_runtime_env
+        )
         self._logger.debug(
             f"Got request from {request.source_process} to increase "
-            "reference for runtime env: "
-            f"{request.serialized_runtime_env}."
+            f"reference for runtime env: {redacted_serialized_env}."
         )
+        is_raylet_worker_request = request.source_process == "raylet"
+        request_start = time.monotonic()
+
+        def _get_setup_timeout_seconds(
+            runtime_env_config: RuntimeEnvConfig,
+        ) -> Optional[int]:
+            return (
+                None
+                if runtime_env_config["setup_timeout_seconds"] == -1
+                else runtime_env_config["setup_timeout_seconds"]
+            )
+
+        async def _attach_fork_server_socket(
+            base_context_str: str,
+            budget_start: float,
+            timeout_seconds: Optional[int],
+        ) -> str:
+            if not (is_raylet_worker_request and self._fork_server_manager.enabled):
+                return base_context_str
+            deadline = (
+                None if timeout_seconds is None else budget_start + timeout_seconds
+            )
+            ctx = RuntimeEnvContext.deserialize(base_context_str)
+            ctx.fork_server_socket_path = (
+                await self._fork_server_manager.resolve_socket(
+                    serialized_env,
+                    runtime_env,
+                    ctx,
+                    self._logger,
+                    setup_deadline=deadline,
+                )
+            )
+            return (
+                ctx.serialize()
+                if ctx.fork_server_socket_path is not None
+                else base_context_str
+            )
+
+        def _recover_failed_ref() -> None:
+            nonlocal raylet_ref_held, ref_table_held
+            if raylet_ref_held:
+                self._fork_server_manager.on_raylet_ref_removed(serialized_env)
+                raylet_ref_held = False
+            if ref_table_held:
+                ref_table_held = False
+                self._reference_table.decrease_reference(
+                    runtime_env, serialized_env, request.source_process
+                )
 
         async def _setup_runtime_env(
             runtime_env: RuntimeEnv,
             runtime_env_config: RuntimeEnvConfig,
-        ):
+        ) -> RuntimeEnvContext:
             log_files = runtime_env_config.get("log_files", [])
             # Use a separate logger scoped to this setup. Its file handles are
             # released when the setup exits (on success, failure, timeout, and
@@ -476,7 +589,7 @@ class RuntimeEnvAgent:
             with self._setup_logger_factory.setup_logger(
                 request.job_id.decode(), log_files
             ) as per_job_logger:
-                context = RuntimeEnvContext(env_vars=runtime_env.env_vars())
+                context = RuntimeEnvContext(env_vars=dict(runtime_env.env_vars()))
 
                 # Warn about unrecognized fields in the runtime env.
                 for name, _ in runtime_env.plugins():
@@ -519,34 +632,24 @@ class RuntimeEnvAgent:
                             await create_for_plugin_if_needed(
                                 runtime_env, plugin, uri_cache, context, per_job_logger
                             )
+
                 return context
 
         async def _create_runtime_env_with_retry(
             runtime_env: RuntimeEnv,
-            setup_timeout_seconds: int,
+            setup_timeout_seconds: Optional[int],
             runtime_env_config: RuntimeEnvConfig,
-        ) -> Tuple[bool, str, str]:
-            """Create runtime env with retry times. This function won't raise exceptions.
-
-            Args:
-                runtime_env: The instance of RuntimeEnv class.
-                setup_timeout_seconds: The timeout of runtime environment creation for
-                    each attempt.
-                runtime_env_config: The configuration for the runtime environment.
-
-            Returns:
-                Tuple[bool, str, str]: A tuple containing:
-                    - result (bool): Whether the creation was successful
-                    - runtime_env_context (str): The serialized context if successful, None otherwise
-                    - error_message (str): Error message if failed, None otherwise
-            """
+        ) -> Tuple[bool, Optional[str], Optional[str], float]:
+            """Create runtime env with retry times. This function won't raise exceptions."""
             self._logger.info(
-                f"Creating runtime env: {serialized_env} with timeout "
+                f"Creating runtime env: {redacted_serialized_env} "
+                f"with timeout "
                 f"{setup_timeout_seconds} seconds."
             )
             num_retries = runtime_env_consts.RUNTIME_ENV_RETRY_TIMES
             error_message = None
-            serialized_context = None
+            base_serialized_context = None
+            attempt_start = time.monotonic()
             for i in range(num_retries):
                 # Only sleep when retrying.
                 if i != 0:
@@ -555,17 +658,21 @@ class RuntimeEnvAgent:
                     )
 
                 try:
+                    attempt_start = time.monotonic()
                     runtime_env_setup_task = _setup_runtime_env(
                         runtime_env, runtime_env_config
                     )
                     runtime_env_context = await asyncio.wait_for(
                         runtime_env_setup_task, timeout=setup_timeout_seconds
                     )
-                    serialized_context = runtime_env_context.serialize()
+                    runtime_env_context.fork_server_socket_path = None
+                    base_serialized_context = runtime_env_context.serialize()
                     error_message = None
                     break
                 except Exception as e:
-                    err_msg = f"Failed to create runtime env {serialized_env}."
+                    err_msg = (
+                        "Failed to create runtime env " f"{redacted_serialized_env}."
+                    )
                     self._logger.exception(err_msg)
                     error_message = "".join(
                         traceback.format_exception(type(e), e, e.__traceback__)
@@ -588,21 +695,16 @@ class RuntimeEnvAgent:
                     "runtime_env creation failed %d times, giving up.",
                     num_retries,
                 )
-                return False, None, error_message
+                return False, None, error_message, attempt_start
             else:
-                self._logger.info(
-                    "Successfully created runtime env: %s, context: %s",
-                    serialized_env,
-                    serialized_context,
-                )
-                return True, serialized_context, None
+                return True, base_serialized_context, None, attempt_start
 
         try:
             serialized_env = request.serialized_runtime_env
             runtime_env = RuntimeEnv.deserialize(serialized_env)
         except Exception as e:
             self._logger.exception(
-                "[Increase] Failed to parse runtime env: " f"{serialized_env}"
+                f"[Increase] Failed to parse runtime env: {redacted_serialized_env}"
             )
 
             error_message = "".join(
@@ -618,102 +720,129 @@ class RuntimeEnvAgent:
         self._reference_table.increase_reference(
             runtime_env, serialized_env, request.source_process
         )
+        ref_table_held = True
+        raylet_ref_held = is_raylet_worker_request
+        if is_raylet_worker_request:
+            self._fork_server_manager.on_raylet_ref_added(serialized_env)
 
         if serialized_env not in self._env_locks:
             # async lock to prevent the same env being concurrently installed
             self._env_locks[serialized_env] = asyncio.Lock()
 
-        async with self._env_locks[serialized_env]:
-            if serialized_env in self._env_cache:
-                serialized_context = self._env_cache[serialized_env]
-                result = self._env_cache[serialized_env]
-                if result.success:
-                    context = result.result
-                    self._logger.info(
-                        "Runtime env already created "
-                        f"successfully. Env: {serialized_env}, "
-                        f"context: {context}"
-                    )
-                    return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
-                        status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK,
-                        serialized_runtime_env_context=context,
-                    )
+        try:
+            async with self._env_locks[serialized_env]:
+                if serialized_env in self._env_cache:
+                    result = self._env_cache[serialized_env]
+                    if result.success:
+                        base_serialized_context = result.result
+                        budget_start = request_start
+                        setup_timeout_seconds = _get_setup_timeout_seconds(
+                            RuntimeEnvConfig.from_proto(request.runtime_env_config)
+                        )
+                        from_cache = True
+                    else:
+                        error_message = result.result
+                        self._logger.info(
+                            "Runtime env already failed. "
+                            f"Env: {redacted_serialized_env}, "
+                            f"err: {error_message}"
+                        )
+                        _recover_failed_ref()
+                        return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
+                            status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
+                            error_message=f"{self._node_prefix}{error_message}",
+                        )
                 else:
-                    error_message = result.result
-                    self._logger.info(
-                        "Runtime env already failed. "
-                        f"Env: {serialized_env}, "
-                        f"err: {error_message}"
+                    if SLEEP_FOR_TESTING_S:
+                        self._logger.info(f"Sleeping for {SLEEP_FOR_TESTING_S}s.")
+                        time.sleep(int(SLEEP_FOR_TESTING_S))
+
+                    runtime_env_config = RuntimeEnvConfig.from_proto(
+                        request.runtime_env_config
                     )
-                    # Recover the reference.
-                    self._reference_table.decrease_reference(
-                        runtime_env, serialized_env, request.source_process
-                    )
-                    return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
-                        status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
-                        error_message=f"{self._node_prefix}{error_message}",
+                    # According to `asyncio.wait_for`, None disables timeout logic.
+                    setup_timeout_seconds = _get_setup_timeout_seconds(
+                        runtime_env_config
                     )
 
-            if SLEEP_FOR_TESTING_S:
-                self._logger.info(f"Sleeping for {SLEEP_FOR_TESTING_S}s.")
-                time.sleep(int(SLEEP_FOR_TESTING_S))
+                    start = time.perf_counter()
+                    (
+                        successful,
+                        base_serialized_context,
+                        error_message,
+                        budget_start,
+                    ) = await _create_runtime_env_with_retry(
+                        runtime_env,
+                        setup_timeout_seconds,
+                        runtime_env_config,
+                    )
+                    creation_time_ms = int(
+                        round((time.perf_counter() - start) * 1000, 0)
+                    )
+                    if not successful:
+                        _recover_failed_ref()
+                    # Add the base (source-agnostic) context to env cache.
+                    self._env_cache[serialized_env] = CreatedEnvResult(
+                        successful,
+                        base_serialized_context if successful else error_message,
+                        creation_time_ms,
+                    )
+                    if not successful:
+                        return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
+                            status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
+                            error_message=f"{self._node_prefix}{error_message}",
+                        )
+                    from_cache = False
 
-            runtime_env_config = RuntimeEnvConfig.from_proto(request.runtime_env_config)
-
-            # accroding to the document of `asyncio.wait_for`,
-            # None means disable timeout logic
-            setup_timeout_seconds = (
-                None
-                if runtime_env_config["setup_timeout_seconds"] == -1
-                else runtime_env_config["setup_timeout_seconds"]
+            # Resolve the fork server outside asyncio.wait_for and _env_locks while the
+            # raylet manager reference is held.
+            reply_serialized_context = await _attach_fork_server_socket(
+                base_serialized_context, budget_start, setup_timeout_seconds
             )
-
-            start = time.perf_counter()
-            (
-                successful,
-                serialized_context,
-                error_message,
-            ) = await _create_runtime_env_with_retry(
-                runtime_env,
-                setup_timeout_seconds,
-                runtime_env_config,
-            )
-            creation_time_ms = int(round((time.perf_counter() - start) * 1000, 0))
-            if not successful:
-                # Recover the reference.
-                self._reference_table.decrease_reference(
-                    runtime_env, serialized_env, request.source_process
+            if from_cache:
+                self._logger.info(
+                    "Runtime env already created "
+                    f"successfully. Env: {redacted_serialized_env}, "
+                    f"context: {redact_serialized_runtime_env(reply_serialized_context)}"
                 )
-            # Add the result to env cache.
-            self._env_cache[serialized_env] = CreatedEnvResult(
-                successful,
-                serialized_context if successful else error_message,
-                creation_time_ms,
-            )
-            # Reply the RPC
+            else:
+                self._logger.info(
+                    "Successfully created runtime env: %s, context: %s",
+                    redacted_serialized_env,
+                    redact_serialized_runtime_env(reply_serialized_context),
+                )
+            raylet_ref_held = False
+            ref_table_held = False
             return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
-                status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
-                if successful
-                else runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
-                serialized_runtime_env_context=serialized_context,
-                error_message=f"{self._node_prefix}{error_message}"
-                if not successful
-                else "",
+                status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK,
+                serialized_runtime_env_context=reply_serialized_context,
             )
+        except BaseException:
+            try:
+                _recover_failed_ref()
+            except Exception:
+                self._logger.warning(
+                    "Failed to recover runtime env reference after error for %s.",
+                    redacted_serialized_env,
+                    exc_info=True,
+                )
+            raise
 
     async def DeleteRuntimeEnvIfPossible(self, request):
+        # Log only this copy: the serialized env carries `env_vars` values.
+        redacted_serialized_env = redact_serialized_runtime_env(
+            request.serialized_runtime_env
+        )
         self._logger.info(
             f"Got request from {request.source_process} to decrease "
-            "reference for runtime env: "
-            f"{request.serialized_runtime_env}."
+            f"reference for runtime env: {redacted_serialized_env}."
         )
 
         try:
             runtime_env = RuntimeEnv.deserialize(request.serialized_runtime_env)
         except Exception as e:
             self._logger.exception(
-                "[Decrease] Failed to parse runtime env: "
-                f"{request.serialized_runtime_env}"
+                f"[Decrease] Failed to parse runtime env: {redacted_serialized_env}"
             )
 
             error_message = "".join(
@@ -723,6 +852,13 @@ class RuntimeEnvAgent:
             return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                 status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
                 error_message=f"{self._node_prefix}{error_message}",
+            )
+
+        # Drop the fork server ref before decrease_reference so a ReferenceTable
+        # underflow cannot leak a live fork server.
+        if request.source_process == "raylet":
+            self._fork_server_manager.on_raylet_ref_removed(
+                request.serialized_runtime_env
             )
 
         try:
@@ -736,6 +872,34 @@ class RuntimeEnvAgent:
             )
 
         return runtime_env_agent_pb2.DeleteRuntimeEnvIfPossibleReply(
+            status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
+        )
+
+    async def RemoveWorkerContainer(self, request):
+        """Starts removing the container of a worker that missed its timeout.
+
+        Replies without waiting for the removal, which retries for a minute.
+        """
+        try:
+            # from_hex returns the nil ID instead of raising on a malformed hex string.
+            worker_id = ray.WorkerID.from_hex(request.worker_id)
+            if worker_id.is_nil():
+                raise ValueError(f"Malformed worker ID {request.worker_id!r}.")
+            worker_id = worker_id.hex()
+            runtime_env = RuntimeEnv.deserialize(request.serialized_runtime_env)
+        except Exception as e:
+            return runtime_env_agent_pb2.RemoveWorkerContainerReply(
+                status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
+                error_message=f"{self._node_prefix}Invalid request: {e}",
+            )
+
+        if runtime_env.image_uri() or runtime_env.py_container_image():
+            self._logger.info("Removing the container of worker %s.", worker_id)
+            task = asyncio.create_task(remove_worker_container(worker_id, self._logger))
+            self._container_removal_tasks.add(task)
+            task.add_done_callback(self._container_removal_tasks.discard)
+
+        return runtime_env_agent_pb2.RemoveWorkerContainerReply(
             status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
         )
 

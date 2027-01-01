@@ -22,6 +22,14 @@ the {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.restore_from_path` met
 
 A checkpoint is a directory on disk or some [PyArrow](https://arrow.apache.org/)-supported cloud location, such as [GCS](https://cloud.google.com/storage) or [S3](https://aws.amazon.com/de/s3/). It contains architecture information, such as the class and the constructor arguments for creating a new instance, a `pickle` or `msgpack` file with state information, and a human-readable `metadata.json` file with information about the Ray version, git commit, and checkpoint version.
 
+(rllib-checkpoints-untrusted)=
+
+:::{warning}
+Restore only checkpoints that you trust. RLlib checkpoints contain `pickle` files, and loading a `pickle` file runs any Python code that it contains. {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.from_checkpoint` and {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.restore_from_path` load these files. If another party wrote or modified a checkpoint, restoring it runs that party's code in your process with your permissions. Don't restore from a path that other parties can write to, such as a shared directory or bucket, or from a checkpoint that you downloaded from a source you don't trust.
+
+Checkpoints in `msgpack` format need the same care. They still contain a `class_and_ctor_args.pkl` file, which `from_checkpoint` loads with `pickle`.
+:::
+
 You can generate a new {py:class}`~ray.rllib.algorithms.algorithm.Algorithm` instance or other subcomponent, such as an {py:class}`~ray.rllib.core.rl_module.rl_module.RLModule`, from an existing checkpoint using the {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.from_checkpoint` method. For example, you can deploy a previously trained {py:class}`~ray.rllib.core.rl_module.rl_module.RLModule`, without any of the other RLlib components, into production.
 
 ```{figure} images/checkpointing/from_checkpoint.svg
@@ -130,7 +138,7 @@ ppo.stop()
 ::::
 
 :::{note}
-When running your experiments with [Ray Tune](https://docs.ray.io/en/latest/tune/index.html), Tune calls the {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.save_to_path` method automatically on the {py:class}`~ray.rllib.algorithms.algorithm.Algorithm` instance, whenever the training iteration matches the checkpoint frequency configured through Tune. By default, Tune creates these checkpoints in `~/ray_results/[your experiment name]/[Tune trial name]/checkpoint_[sequence number]`.
+When running your experiments with [Ray Tune](../tune/index.md), Tune calls the {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.save_to_path` method automatically on the {py:class}`~ray.rllib.algorithms.algorithm.Algorithm` instance, whenever the training iteration matches the checkpoint frequency configured through Tune. By default, Tune creates these checkpoints in `~/ray_results/[your experiment name]/[Tune trial name]/checkpoint_[sequence number]`.
 :::
 
 

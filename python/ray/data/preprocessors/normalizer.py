@@ -124,21 +124,28 @@ class Normalizer(SerializablePreprocessorBase):
 
     @property
     def columns(self) -> List[str]:
+        """The columns to scale to unit norm."""
         return self._columns
 
     @property
     def norm(self) -> str:
+        """The norm to use: ``"l1"``, ``"l2"``, or ``"max"``."""
         return self._norm
 
     @property
     def output_columns(self) -> List[str]:
+        """The names of the transformed columns.
+
+        Same as ``columns`` if you didn't set ``output_columns``.
+        """
         return self._output_columns
 
     def _transform_pandas(self, df: pd.DataFrame):
         columns = df.loc[:, self._columns]
         column_norms = self._norm_fns[self._norm](columns)
+        safe_norms = column_norms.where(column_norms != 0, 1)
 
-        df[self._output_columns] = columns.div(column_norms, axis=0)
+        df[self._output_columns] = columns.div(safe_norms, axis=0)
         return df
 
     def __repr__(self):

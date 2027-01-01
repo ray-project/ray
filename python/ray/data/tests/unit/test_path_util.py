@@ -4,16 +4,19 @@ import pyarrow
 import pyarrow.fs
 import pytest
 from fsspec.implementations.http import HTTPFileSystem
+from fsspec.implementations.memory import MemoryFileSystem
 from pyarrow.fs import FSSpecHandler, PyFileSystem
 
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource.path_util import (
     _has_file_extension,
     _is_filesystem_compatible_with_scheme,
+    _is_http_filesystem,
     _is_local_windows_path,
     _resolve_paths_and_filesystem,
     _resolve_single_path_with_fallback,
     _rewrite_azure_blob_https_url,
+    _unwrap_protocol,
 )
 from ray.util.annotations import RayDeprecationWarning
 
@@ -53,6 +56,83 @@ def test_resolve_http_paths(filesystem):
     assert isinstance(resolve_filesystem, pyarrow.fs.PyFileSystem)
     assert isinstance(resolve_filesystem.handler, pyarrow.fs.FSSpecHandler)
     assert isinstance(resolve_filesystem.handler.fs, HTTPFileSystem)
+
+
+@pytest.fixture(params=["module_not_found", "cannot_import_name"])
+def unimportable_http_filesystem(request, monkeypatch):
+    """Make ``from fsspec.implementations.http import HTTPFileSystem`` fail.
+
+    fsspec's HTTP module imports aiohttp, which ``ray[data]`` doesn't install.
+    Without aiohttp, the import raises ``ModuleNotFoundError``; when several
+    threads import the module at once, it can instead raise
+    ``ImportError: cannot import name 'HTTPFileSystem'``.
+    """
+    import sys
+    import types
+
+    if request.param == "module_not_found":
+        broken = None
+    else:
+        broken = types.ModuleType("fsspec.implementations.http")
+    monkeypatch.setitem(sys.modules, "fsspec.implementations.http", broken)
+    with pytest.raises(ImportError):
+        from fsspec.implementations.http import HTTPFileSystem  # noqa: F401
+
+
+@pytest.mark.parametrize(
+    "filesystem",
+    [
+        pyarrow.fs.LocalFileSystem(),
+        RetryingPyFileSystem.wrap(pyarrow.fs.LocalFileSystem(), retryable_errors=[]),
+        PyFileSystem(FSSpecHandler(MemoryFileSystem())),
+    ],
+    ids=["local", "retrying_local", "fsspec_memory"],
+)
+def test_is_http_filesystem_when_http_filesystem_unimportable(
+    unimportable_http_filesystem, filesystem
+):
+    assert not _is_http_filesystem(filesystem)
+
+
+def test_resolve_local_path_when_http_filesystem_unimportable(
+    unimportable_http_filesystem, tmp_path
+):
+    path = str(tmp_path / "data.parquet")
+    resolved_paths, filesystem = _resolve_paths_and_filesystem(path)
+    assert resolved_paths == [path]
+    assert isinstance(filesystem, pyarrow.fs.LocalFileSystem)
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("hdfs://namenode.example/path/file", "/path/file"),
+        ("hdfs://namenode.example/path/file;param?query=value", "/path/file;param"),
+        ("viewfs://cluster/path/file", "/path/file"),
+        ("viewfs://cluster/path/file;param?query=value", "/path/file;param"),
+        ("s3://bucket/path/file", "bucket/path/file"),
+        ("gs://bucket/path/file", "bucket/path/file"),
+        ("abfs://container/path/file", "container/path/file"),
+        ("file:///path/file", "/path/file"),
+        ("https://example.com/path/file", "example.com/path/file"),
+    ],
+)
+def test_unwrap_protocol(path: str, expected: str) -> None:
+    assert _unwrap_protocol(path) == expected
+
+
+def test_resolve_hdfs_uri_with_explicit_filesystem() -> None:
+    class HdfsMemoryFileSystem(MemoryFileSystem):
+        protocol = "hdfs"
+
+    resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
+        paths="hdfs://namenode.example/path/file",
+        filesystem=HdfsMemoryFileSystem(),
+    )
+
+    assert resolved_paths == ["/path/file"]
+    assert isinstance(resolved_filesystem, PyFileSystem)
+    assert isinstance(resolved_filesystem.handler.fs, HdfsMemoryFileSystem)
 
 
 @pytest.mark.parametrize(

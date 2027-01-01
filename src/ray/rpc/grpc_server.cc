@@ -14,12 +14,11 @@
 
 #include "ray/rpc/grpc_server.h"
 
-#include <grpcpp/ext/channelz_service_plugin.h>
-#include <grpcpp/ext/proto_server_reflection_plugin.h>
 #include <grpcpp/impl/service_type.h>
 
 #include <algorithm>
 #include <boost/asio/detail/socket_holder.hpp>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,8 +39,6 @@ void GrpcServer::Init() {
   // Enable built in health check implemented by gRPC:
   //   https://github.com/grpc/grpc/blob/master/doc/health-checking.md
   grpc::EnableDefaultHealthCheckService(true);
-  grpc::reflection::InitProtoReflectionServerBuilderPlugin();
-  grpc::channelz::experimental::InitChannelzService();
 }
 
 void GrpcServer::Shutdown() {
@@ -71,6 +68,13 @@ void GrpcServer::Run() {
   // (default behavior in grpc), we may see multiple workers listen on the same port and
   // the requests sent to this port may be handled by any of the workers.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+  // gRPC >= 1.60 cancels an incoming call that waits more than 30s (the default) for
+  // the server to request it from the completion queue. Ray's servers apply
+  // backpressure by letting calls wait, and callers such as PinObjectIDs treat
+  // CANCELLED as final, so a busy raylet would silently drop them. Keep the old
+  // behavior of waiting indefinitely.
+  builder.AddChannelArgument(GRPC_ARG_SERVER_MAX_UNREQUESTED_TIME_IN_SERVER_SECONDS,
+                             std::numeric_limits<int>::max());
   builder.AddChannelArgument(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH,
                              RayConfig::instance().max_grpc_message_size());
   builder.AddChannelArgument(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH,

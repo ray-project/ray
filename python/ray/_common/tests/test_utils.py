@@ -15,7 +15,9 @@ import pytest
 
 from ray._common.utils import (
     _BACKGROUND_TASKS,
+    add_exception_note,
     env_bool,
+    env_tuple,
     get_cgroup_aware_swap_memory,
     get_or_create_event_loop,
     get_system_memory,
@@ -56,6 +58,30 @@ class TestGetOrCreateEventLoop:
             assert loop is not None, "new event loop should be created."
 
 
+class TestAddExceptionNote:
+    """Tests for the add_exception_note utility function."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="add_note is Python 3.11+")
+    def test_note_survives_pickling(self):
+        import ray.cloudpickle as pickle
+
+        exc = OSError(2, "No such file or directory")
+        add_exception_note(exc, "some context")
+
+        rebuilt = pickle.loads(pickle.dumps(exc))
+        assert type(rebuilt) is type(exc)
+        assert str(rebuilt) == "[Errno 2] No such file or directory"
+        assert rebuilt.__notes__ == ["some context"]
+
+    @pytest.mark.skipif(sys.version_info >= (3, 11), reason="Python 3.10 only")
+    def test_noop_on_python_310(self):
+        exc = ValueError("boom")
+        add_exception_note(exc, "some context")
+
+        assert exc.args == ("boom",)
+        assert not hasattr(exc, "__notes__")
+
+
 class TestEnvBool:
     """Tests for the env_bool utility function."""
 
@@ -85,6 +111,32 @@ class TestEnvBool:
         monkeypatch.delenv(self._KEY, raising=False)
         assert env_bool(self._KEY, False) is False
         assert env_bool(self._KEY, True) is True
+
+
+class TestEnvTuple:
+    """Tests for the env_tuple utility function."""
+
+    _KEY = "_RAY_TEST_ENV_TUPLE"
+
+    @pytest.mark.parametrize(
+        "env_value, expected",
+        [
+            (None, ("default",)),
+            ('["a", "HTTP (429|503)"]', ("a", "HTTP (429|503)")),
+            ("[]", ()),
+        ],
+    )
+    def test_env_tuple_values(self, env_value, expected, monkeypatch):
+        monkeypatch.delenv(self._KEY, raising=False)
+        if env_value is not None:
+            monkeypatch.setenv(self._KEY, env_value)
+        assert env_tuple(self._KEY, ("default",)) == expected
+
+    @pytest.mark.parametrize("env_value", ["", "not-json", "{}", '"a"', '["a", 1]'])
+    def test_env_tuple_invalid(self, env_value, monkeypatch):
+        monkeypatch.setenv(self._KEY, env_value)
+        with pytest.raises(ValueError, match=self._KEY):
+            env_tuple(self._KEY, ())
 
 
 @pytest.mark.asyncio

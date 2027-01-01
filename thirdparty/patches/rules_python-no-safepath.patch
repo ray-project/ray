@@ -1,0 +1,13 @@
+--- a/python/private/python_bootstrap_template.txt
++++ b/python/private/python_bootstrap_template.txt
+@@ -495,10 +495,6 @@
+   if runfiles_envkey:
+     new_env[runfiles_envkey] = runfiles_envvalue
+ 
+-  # Don't prepend a potentially unsafe path to sys.path
+-  # See: https://docs.python.org/3.11/using/cmdline.html#envvar-PYTHONSAFEPATH
+-  new_env['PYTHONSAFEPATH'] = '1'
+-
+   main_filename = os.path.join(module_space, main_rel_path)
+   main_filename = GetWindowsPathWithUNCPrefix(main_filename)
+   assert os.path.exists(main_filename), \

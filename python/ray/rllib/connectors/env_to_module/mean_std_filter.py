@@ -2,11 +2,11 @@ from typing import Any, Collection, Dict, List, Optional, Union
 
 import gymnasium as gym
 import numpy as np
-import tree
 from gymnasium.spaces import Discrete, MultiDiscrete
 
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core.rl_module.rl_module import RLModule
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.filter import MeanStdFilter as _MeanStdFilter, RunningStat
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space
@@ -84,6 +84,7 @@ class MeanStdFilter(ConnectorV2):
                 incoming sample (with each `__call__()`) or not. You should set this to
                 False if you would like to perform inference in a production
                 environment, without continuing to "learn" stats from new data.
+            **kwargs: Forward API-compatibility kwargs.
         """
         super().__init__(**kwargs)
 
