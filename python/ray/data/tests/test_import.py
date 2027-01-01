@@ -37,5 +37,17 @@ assert not loaded, loaded
     run_string_as_driver(script)
 
 
+def test_import_does_not_load_duckdb():
+    script = """
+import sys
+
+import ray.data
+
+# Dataset.map_sql imports DuckDB, an optional dependency, when it's called.
+assert "duckdb" not in sys.modules
+"""
+    run_string_as_driver(script)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

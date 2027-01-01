@@ -109,6 +109,7 @@ from ray.data._internal.usage.util import record_operators_usage
 from ray.data._internal.util import (
     AllToAllAPI,
     ConsumptionAPI,
+    _check_import,
     _validate_min_bytes_per_file_args,
     _validate_rows_per_file_args,
     create_streaming_split_dataset,
@@ -1038,6 +1039,90 @@ class Dataset:
         )
         logical_plan = LogicalPlan(map_batches_op, self.context)
         return Dataset._from_parent(self, logical_plan)
+
+    @PublicAPI(api_group=BT_API_GROUP, stability="alpha")
+    def map_sql(
+        self,
+        query: str,
+        *,
+        batch_size: Union[int, None, Literal["auto"]] = None,
+        compute: Optional[ComputeStrategy] = None,
+        num_cpus: Optional[float] = None,
+        memory: Optional[float] = None,
+    ) -> "Dataset":
+        """Run a DuckDB SQL query on each batch of the dataset.
+
+        The query reads the batch from a view named ``batch``, and its result
+        becomes the output batch. It must be one ``SELECT`` statement in
+        `DuckDB's SQL dialect <https://duckdb.org/docs/stable/sql/introduction>`_.
+        ``map_sql`` needs DuckDB: install it with ``pip install duckdb``.
+
+        .. note::
+
+            Like :meth:`~Dataset.map_batches`, ``map_sql`` sees one batch at a
+            time. ``GROUP BY``, ``ORDER BY``, ``LIMIT``, ``DISTINCT``, and window
+            functions apply to each batch separately, so their results depend
+            on where the batches split. To run SQL over the whole dataset, use
+            ``ray.data.sql``.
+
+        DuckDB decides the output column types. It returns timestamps with a
+        time zone in UTC. ``map_sql`` doesn't support columns with Arrow
+        extension types, such as tensors, because DuckDB returns them as plain
+        lists: select the columns the query needs first.
+
+        Examples:
+
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"name": "Luna", "age": 4},
+            ...     {"name": "Rory", "age": 14},
+            ...     {"name": "Scout", "age": 9},
+            ... ])
+            >>> ds.map_sql(
+            ...     "SELECT upper(name) AS name, age * 7 AS dog_years "
+            ...     "FROM batch WHERE age > 5"
+            ... ).show()
+            {'name': 'RORY', 'dog_years': 98}
+            {'name': 'SCOUT', 'dog_years': 63}
+
+            An aggregate runs once per batch.
+
+            >>> ds = ray.data.range(10, override_num_blocks=1)
+            >>> ds.map_sql("SELECT count(*) AS n FROM batch", batch_size=4).take_all()
+            [{'n': 4}, {'n': 4}, {'n': 2}]
+
+        Args:
+            query: A DuckDB ``SELECT`` statement that reads from the ``batch``
+                view.
+            batch_size: The number of rows in each batch. ``None``, the default,
+                makes each block one batch, and ``"auto"`` picks the size from
+                the size of the rows. A batch can be smaller than
+                ``batch_size``.
+            compute: The compute strategy. By default, Ray Data runs as many
+                tasks as the cluster's resources allow. Use
+                ``ray.data.TaskPoolStrategy(size=n)`` to run at most ``n`` tasks
+                at once.
+            num_cpus: The number of CPUs to reserve for each task, 1 by
+                default. DuckDB runs one thread for each reserved CPU.
+            memory: The heap memory in bytes to reserve for each task.
+
+        Returns:
+            A new :class:`Dataset` with each batch replaced by the query's
+            result.
+        """
+        _check_import(self, module="duckdb", package="duckdb")
+        from ray.data._internal.map_sql import map_sql, validate_query
+
+        validate_query(query)
+        return self.map_batches(
+            map_sql,
+            batch_size=batch_size,
+            compute=compute,
+            batch_format="pyarrow",
+            fn_args=(query,),
+            num_cpus=num_cpus,
+            memory=memory,
+        )
 
     @PublicAPI(api_group=EXPRESSION_API_GROUP, stability="alpha")
     def with_columns(

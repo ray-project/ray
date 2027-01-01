@@ -488,6 +488,8 @@ docutils==0.19
     # via -r python/requirements/lint-requirements.txt
 draccus==0.10.0
     # via lerobot
+duckdb==2.0.1
+    # via -r python/requirements/ml/data-test-requirements.txt
 dulwich==0.24.1
     # via comet-ml
 einops==0.8.2
