@@ -940,44 +940,56 @@ class RDTManager:
 
         # For remaining objects, trigger fetches.
         fetch_requests: Dict[str, "FetchRequest"] = {}
-        for object_id in object_ids:
-            if object_id in result:
-                continue
-            assert self.is_managed_object(
-                object_id
-            ), f"No metadata found for {object_id}"
+        try:
+            for object_id in object_ids:
+                if object_id in result:
+                    continue
+                assert self.is_managed_object(
+                    object_id
+                ), f"No metadata found for {object_id}"
 
-            fetch_requests[object_id] = self._trigger_fetch(object_id, use_object_store)
-
-        # Wait for all in-flight fetches to complete.
-        while fetch_requests:
-            object_id, fetch_request = fetch_requests.popitem()
-            remaining = deadline - time.time()
-            if remaining < 0:
-                if user_timeout_is_smaller:
-                    # User passed a timeout to ray.get that expired.
-                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
-                else:
-                    # Object fetch timeout expired. Throw an error in case we
-                    # hung.
-                    raise ObjectFetchTimedOutError(
-                        object_ref_hex=object_id,
-                        owner_address="",
-                        call_site="",
-                    )
-            try:
-                result[object_id] = self._wait_fetch(
-                    object_id, fetch_request, timeout=remaining
+                fetch_requests[object_id] = self._trigger_fetch(
+                    object_id, use_object_store
                 )
-            except (TimeoutError, GetTimeoutError):
-                if user_timeout_is_smaller:
-                    raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
-                else:
-                    raise ObjectFetchTimedOutError(
-                        object_ref_hex=object_id,
-                        owner_address="",
-                        call_site="",
+
+            # Wait for all in-flight fetches to complete.
+            while fetch_requests:
+                object_id, fetch_request = fetch_requests.popitem()
+                remaining = deadline - time.time()
+                if remaining < 0:
+                    if user_timeout_is_smaller:
+                        # User passed a timeout to ray.get that expired.
+                        raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                    else:
+                        # Object fetch timeout expired. Throw an error in case we
+                        # hung.
+                        raise ObjectFetchTimedOutError(
+                            object_ref_hex=object_id,
+                            owner_address="",
+                            call_site="",
+                        )
+                try:
+                    result[object_id] = self._wait_fetch(
+                        object_id, fetch_request, timeout=remaining
                     )
+                except (TimeoutError, GetTimeoutError) as e:
+                    # Its frames hold the request that timed out.
+                    e.__traceback__ = None
+                    if user_timeout_is_smaller:
+                        raise GetTimeoutError(f"ray.get timed out after {timeout}s.")
+                    else:
+                        raise ObjectFetchTimedOutError(
+                            object_ref_hex=object_id,
+                            owner_address="",
+                            call_site="",
+                        )
+        except BaseException:
+            # The traceback keeps this frame's variables alive. Drop the requests and
+            # the received tensors so that a retry can use the memory they hold.
+            fetch_requests.clear()
+            fetch_request = None
+            result.clear()
+            raise
         return result
 
     def queue_or_free_object_primary_copy(self, object_id: str):
