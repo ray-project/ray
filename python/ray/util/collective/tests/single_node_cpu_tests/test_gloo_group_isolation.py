@@ -1,3 +1,4 @@
+import socket
 import time
 
 import pytest
@@ -5,9 +6,11 @@ import torch
 import torch.distributed as dist
 
 import ray
+import ray.experimental.internal_kv as internal_kv
 import ray.util.collective as col
 from ray.util.collective.collective_group.torch_gloo_collective_group import (
     TorchGLOOGroup as GLOOGroup,
+    get_master_address_metadata_key,
 )
 from ray.util.collective.types import Backend, ReduceOp
 
@@ -162,6 +165,24 @@ def test_complex_tensors(ray_start_single_node):
         [first, total, total, first, second, first],
         [first, total, second, first, second, first],
     ]
+
+
+def test_stale_rendezvous_address(ray_start_single_node):
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        closed_port = sock.getsockname()[1]
+    internal_kv._internal_kv_put(
+        get_master_address_metadata_key("group"),
+        f"{ray.util.get_node_ip_address()}:{closed_port}",
+    )
+    a, b = Worker.remote(), Worker.remote()
+    ray.get([a.__ray_ready__.remote(), b.__ray_ready__.remote()])
+
+    late = b.init_gloo_group.remote(2, 1, "group")
+    # Give rank 1 time to read the address before rank 0 replaces it.
+    ray.wait([late], timeout=2)
+    first = a.init_gloo_group.remote(2, 0, "group")
+    assert ray.get([first, late], timeout=30) == [True, True]
 
 
 def test_failure_when_initializing(shutdown_only):

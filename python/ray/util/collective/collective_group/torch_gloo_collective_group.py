@@ -66,6 +66,15 @@ def get_address_and_port() -> Tuple[str, int]:
     return addr, port
 
 
+def _is_listening(address: bytes) -> bool:
+    host, port = address.decode().rsplit(":", 1)
+    try:
+        with socket.create_connection((host, int(port)), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 class TorchGLOOGroup(BaseGroup):
     def __init__(
         self,
@@ -136,7 +145,8 @@ class TorchGLOOGroup(BaseGroup):
     ) -> None:
         """Rendezvous: ensure a MASTER_ADDR:MASTER_PORT is published in internal_kv.
 
-        Rank 0 publishes the address and port, other ranks wait for it.
+        Rank 0 publishes the address and port, other ranks wait until it is
+        listening there, as an earlier setup that died can leave its address behind.
         """
         metadata_key = get_master_address_metadata_key(group_name)
         if rank == 0:
@@ -147,7 +157,7 @@ class TorchGLOOGroup(BaseGroup):
             deadline_s = time.time() + (gloo_timeout / 1000.0 if gloo_timeout else 30.0)
             while True:
                 meta = internal_kv._internal_kv_get(metadata_key)
-                if meta is not None:
+                if meta is not None and _is_listening(meta):
                     break
                 if time.time() > deadline_s:
                     raise TimeoutError(
