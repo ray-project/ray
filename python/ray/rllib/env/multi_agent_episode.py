@@ -2554,6 +2554,16 @@ class MultiAgentEpisode:
                 # the env_t_to_agent_t mappings.
                 _ignore_last_ts=ignore_last_ts,
             )
+            # Convert absolute agent_t to buffer position (including lookback offset).
+            # Formula: buffer_pos = agent_t - agent_t_started + lookback
+            offset = sa_episode.observations.lookback - self.agent_t_started[agent_id]
+            if isinstance(agent_indices, list):
+                agent_indices = [
+                    index + offset if index != self.SKIP_ENV_TS_TAG else index
+                    for index in agent_indices
+                ]
+            elif agent_indices != self.SKIP_ENV_TS_TAG:
+                agent_indices += offset
             inf_lookback_buffer, agent_indices = self._get_inf_lookback_buffer_or_dict(
                 agent_id,
                 what,
@@ -2561,17 +2571,7 @@ class MultiAgentEpisode:
                 hanging_val,
                 filter_for_skip_indices=agent_indices,
             )
-            # Convert absolute agent_t to buffer position (including lookback offset).
-            # Formula: buffer_pos = agent_t - agent_t_started + lookback
-            lookback = sa_episode.observations.lookback
             if isinstance(agent_indices, list):
-                agent_indices = [
-                    index - self.agent_t_started[agent_id] + lookback
-                    if index != self.SKIP_ENV_TS_TAG
-                    else index
-                    for index in agent_indices
-                ]
-
                 agent_values = self._get_single_agent_data_by_env_step_indices(
                     what=what,
                     agent_id=agent_id,
@@ -2584,11 +2584,6 @@ class MultiAgentEpisode:
                 if len(agent_values) > 0:
                     ret[agent_id] = agent_values
             else:
-                if agent_indices != self.SKIP_ENV_TS_TAG:
-                    agent_indices = (
-                        agent_indices - self.agent_t_started[agent_id] + lookback
-                    )
-
                 agent_values = self._get_single_agent_data_by_index(
                     what=what,
                     inf_lookback_buffer=inf_lookback_buffer,
