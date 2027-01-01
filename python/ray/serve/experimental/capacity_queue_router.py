@@ -220,22 +220,28 @@ class CapacityQueueRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                     capacity_depleted_attempt = 0
                     return replica
 
-                # Replica not found — release token and wait for replica update.
-                # This happens during replica transitions when the CQ knows about
-                # a new replica before the local router does. Without waiting,
-                # the CQ fast path creates a hot loop returning the same unknown
-                # replica.
                 logger.debug(
                     f"CapacityQueue returned unknown replica {acquired_replica_id}; "
-                    "releasing token and waiting for replica update."
+                    "releasing token before retrying."
                 )
                 self._safe_release(acquired_replica_id)
                 acquired_replica_id = None
 
-                # Wait for the router's local replica state to be updated via long polling.
-                # This ensures we don't create a hot loop when the queue is ahead of us.
+                # The CQ and router receive replica updates independently. If the
+                # CQ is ahead, wake on the local update. If the router is ahead,
+                # only the CQ may get another update, so retry with backoff when
+                # there are local replicas to route to.
                 self._replicas_updated_event.clear()
-                await self._replicas_updated_event.wait()
+                timeout_s = (
+                    self._compute_backoff_s(capacity_depleted_attempt)
+                    if self._replicas
+                    else None
+                )
+                try:
+                    async with asyncio.timeout(timeout_s):
+                        await self._replicas_updated_event.wait()
+                except asyncio.TimeoutError:
+                    capacity_depleted_attempt += 1
         except asyncio.CancelledError:
             # If cancelled after acquiring a token but before storing it in
             # _pending_tokens, release it to avoid leaking capacity.

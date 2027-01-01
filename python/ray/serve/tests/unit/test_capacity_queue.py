@@ -5,12 +5,19 @@ from unittest.mock import Mock
 
 import pytest
 
-from ray.serve._private.common import DeploymentID
+from ray.serve._private.common import (
+    DeploymentHandleSource,
+    DeploymentID,
+    RequestMetadata,
+)
+from ray.serve._private.request_router import PendingRequest
+from ray.serve._private.test_utils import FakeRunningReplica
 from ray.serve.experimental.capacity_queue import (
     CapacityQueue,
     CapacityQueueStats,
     ReplicaCapacityInfo,
 )
+from ray.serve.experimental.capacity_queue_router import CapacityQueueRouter
 
 
 def _get_raw_class():
@@ -602,6 +609,62 @@ class TestReplicaLifecycleOnDeploymentTargetUpdate:
         # Next acquire must go to r1 (no phantom r2)
         token = await queue.acquire(timeout_s=1.0)
         assert token == "r1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "router_first,cancel",
+        [(True, False), (False, False), (False, True)],
+    )
+    async def test_router_recovers_from_unknown_replica(self, router_first, cancel):
+        """Either long-poll subscriber can learn about a replacement first."""
+        old, new = FakeRunningReplica("old"), FakeRunningReplica("new")
+        old.set_queue_len_response(0)
+        new.set_queue_len_response(0)
+        # If the router is behind, its update should wake it before backoff expires.
+        backoff_s = 0.01 if router_first else 60
+        router = CapacityQueueRouter(
+            deployment_id=new.replica_id.deployment_id,
+            handle_source=DeploymentHandleSource.REPLICA,
+            initial_backoff_s=backoff_s,
+            max_backoff_s=backoff_s,
+        )
+        router.initialize_state(capacity_queue_actor_name="cq", max_fault_retries=1)
+        router.update_replicas([new if router_first else old])
+        queue = _create_queue()
+        queue.register_replica("old" if router_first else "new", 1)
+        released = asyncio.Event()
+
+        def release(replica_id):
+            queue.release(replica_id)
+            released.set()
+
+        router._capacity_queue = Mock()
+        router._capacity_queue.acquire.remote = queue.acquire
+        router._capacity_queue.release.remote = release
+        request = PendingRequest(
+            args=[], kwargs={}, metadata=RequestMetadata("req", "internal")
+        )
+        task = asyncio.create_task(router._choose_replica_for_request(request))
+        await asyncio.wait_for(released.wait(), timeout=2)
+
+        # Deliver only the missing update, after the first grant is returned.
+        if router_first:
+            queue._update_deployment_targets(self._make_target_info([("new", 1)]))
+        else:
+            router.update_replicas([new])
+
+        if cancel:
+            # Cancellation in the same loop turn as the update must win.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await asyncio.wait_for(task, timeout=2) is new
+
+        stats = queue.get_stats()
+        assert stats.total_releases == 1
+        assert stats.total_acquires == (1 if cancel else 2)
+        assert stats.total_in_flight == (0 if cancel else 1)
 
 
 class TestTokenTTL:
