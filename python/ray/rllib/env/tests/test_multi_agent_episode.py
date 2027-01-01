@@ -3417,6 +3417,30 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check((a0.rewards, a1.rewards), ([], []))
         check((a0.is_done, a1.is_done), (False, False))
 
+    def test_slice_with_hanging_array_values(self):
+        """Slicing must keep one row per step for an agent with a hanging action."""
+        # The agents act in turns. a1's last action (5) waits for a1's next observation.
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0})
+        outs = np.arange(12, dtype=np.float32).reshape(6, 2)
+        for t in range(6):
+            episode.add_env_step(
+                observations={f"a{(t + 1) % 2}": t + 1},
+                actions={f"a{t % 2}": outs[t] + 100},
+                rewards={f"a{t % 2}": 1.0},
+                extra_model_outputs={f"a{t % 2}": {"action_dist_inputs": outs[t]}},
+            )
+        episode.to_numpy()
+
+        slice_ = episode[:5]
+        for agent_id, steps in {"a0": [0, 2], "a1": [1, 3]}.items():
+            sa_episode = slice_.agent_episodes[agent_id]
+            check(sa_episode.get_actions(slice(0, 2)), outs[steps] + 100)
+            check(
+                sa_episode.get_extra_model_outputs("action_dist_inputs", slice(0, 2)),
+                outs[steps],
+            )
+
     def test_get_return(self):
         # Generate an empty episode and ensure that the return is zero.
         episode = MultiAgentEpisode()

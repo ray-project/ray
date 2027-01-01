@@ -503,6 +503,20 @@ class TestInfiniteLookbackBuffer(unittest.TestCase):
                 batch_([self.buffer_0, self.buffer_0]),
             )
 
+    def test_get_with_added_last_ts_value(self):
+        """The added value must count as one more item, even if it's an array."""
+        items = [self.buffer_0, self.buffer_1, self.buffer_2, self.buffer_3]
+        for finalize in [False, True]:
+            buffer = InfiniteLookbackBuffer(data=items[:3], lookback=1)
+            if finalize:
+                buffer.finalize()
+            for i in range(3):
+                check(buffer.get(i, _add_last_ts_value=self.buffer_3), items[i + 1])
+            check(
+                buffer.get(slice(0, 3), _add_last_ts_value=self.buffer_3),
+                batch(items[1:]) if finalize else items[1:],
+            )
+
     def test_set(self):
         buffer = InfiniteLookbackBuffer(
             data=[0, 1, 2, 3, 4, 5, 6, 7],

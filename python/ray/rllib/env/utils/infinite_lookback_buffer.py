@@ -440,12 +440,12 @@ class InfiniteLookbackBuffer:
         if _add_last_ts_value is not None:
             if self.finalized:
                 data_to_use = tree.map_structure(
-                    lambda s, t: np.append(s, t),
+                    lambda s, last: np.append(s, [last], axis=0),
                     data_to_use.copy(),
                     _add_last_ts_value,
                 )
             else:
-                data_to_use = np.append(data_to_use.copy(), _add_last_ts_value)
+                data_to_use = [*data_to_use, _add_last_ts_value]
 
         slice_, slice_len, fill_left_count, fill_right_count = self._interpret_slice(
             slice_,
@@ -593,7 +593,9 @@ class InfiniteLookbackBuffer:
         if _add_last_ts_value is not None:
             if self.finalized:
                 data_to_use = tree.map_structure(
-                    lambda s, last: np.append(s, last), data_to_use, _add_last_ts_value
+                    lambda s, last: np.append(s, [last], axis=0),
+                    data_to_use,
+                    _add_last_ts_value,
                 )
             else:
                 data_to_use = data_to_use.copy()
