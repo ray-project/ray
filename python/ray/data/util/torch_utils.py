@@ -175,9 +175,10 @@ def _convert_column_to_torch_tensor(
             pin_memory=pin_memory,
         )
     except Exception as e:
+        dtype = dtypes.get(col_name) if isinstance(dtypes, dict) else dtypes
         raise ValueError(
             f"Failed to convert column {col_name} to a Torch Tensor of dtype "
-            f"{dtypes}. See above exception chain for the exact failure."
+            f"{dtype}. See above exception chain for the exact failure."
         ) from e
 
 
