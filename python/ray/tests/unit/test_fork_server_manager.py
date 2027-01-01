@@ -3,15 +3,18 @@
 import asyncio
 import logging
 import os
+import runpy
 import sys
 import tempfile
 import time
 from pathlib import Path
-from types import SimpleNamespace
-from typing import List, Optional, Sequence, Set, Tuple
+from types import ModuleType, SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 import pytest
+from aiohttp import web
 
+import ray._private.runtime_env.agent.fork_server_manager as fork_server_manager_mod
 from ray._private.runtime_env.agent.fork_server_manager import (
     ForkServerManager,
     _expand_env_vars_snapshot,
@@ -1008,6 +1011,381 @@ def test_delete_runtime_env_stops_fork_server_when_ref_table_raises(
     finally:
         asyncio.set_event_loop(None)
         loop.close()
+
+
+def _run_in_new_loop(coro_fn):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro_fn(loop))
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
+def _round_trip_runtime_env(
+    env_vars: Dict[str, str],
+    *,
+    preload_modules: Optional[List[str]] = None,
+    command_prefix: Optional[List[str]] = None,
+    py_executable: Optional[str] = None,
+) -> Tuple[str, RuntimeEnv, RuntimeEnvContext]:
+    """Serializes through RuntimeEnv (sorted keys) and RuntimeEnvContext."""
+    fields: Dict[str, Any] = {"env_vars": env_vars}
+    if preload_modules is not None:
+        fields["preload_modules"] = preload_modules
+    if py_executable is not None:
+        fields["py_executable"] = py_executable
+    serialized = RuntimeEnv(_validate=False, **fields).serialize()
+    env = RuntimeEnv.deserialize(serialized)
+    ctx = RuntimeEnvContext.deserialize(
+        RuntimeEnvContext(
+            command_prefix=command_prefix or [],
+            env_vars=dict(env.env_vars()),
+            py_executable=env.py_executable(),
+        ).serialize()
+    )
+    return serialized, env, ctx
+
+
+@pytest.mark.parametrize(
+    "py_executable,command_prefix,expect_baked",
+    [
+        ("python3", None, True),
+        ("'python3'", None, True),
+        ("/usr/bin/python3", ["conda", "run"], True),
+        ("/usr/bin/python3", None, False),
+        ("'/usr/bin/python3'", None, False),
+        ("./python3", None, False),
+        ("bin/python3", None, False),
+        ("", None, False),
+        (None, None, False),
+    ],
+)
+def test_build_spec_bakes_path_only_for_prefix_or_bare_py_executable(
+    monkeypatch, short_tmp_dir, py_executable, command_prefix, expect_baked
+):
+    """PATH is baked pre-fork for command_prefix or bare py_executable (incl. quoted)."""
+    monkeypatch.setenv("PATH", "/usr/bin")
+    mgr, _ = _make_manager(monkeypatch, short_tmp_dir, max_active=0)
+    try:
+        log = logging.getLogger("test_bare_py_exec")
+        _, env1, ctx1 = _round_trip_runtime_env(
+            {"PATH": "/opt/py1/bin:${PATH}"},
+            command_prefix=command_prefix,
+            py_executable=py_executable,
+        )
+        _, env2, ctx2 = _round_trip_runtime_env(
+            {"PATH": "/opt/py2/bin:${PATH}"},
+            command_prefix=command_prefix,
+            py_executable=py_executable,
+        )
+        key1, fs_ctx1, _, keys1 = mgr._build_spec(env1, ctx1, log)
+        key2, _, _, keys2 = mgr._build_spec(env2, ctx2, log)
+        if expect_baked:
+            assert key1 != key2
+            assert keys1 == ("PATH",) and keys2 == ("PATH",)
+            assert fs_ctx1 is not None
+            assert fs_ctx1.env_vars["PATH"] == "/opt/py1/bin:/usr/bin"
+        else:
+            assert key1 == key2
+            assert "PATH" not in keys1
+            if not py_executable:
+                assert key1 is None
+    finally:
+        mgr.shutdown()
+
+
+@pytest.mark.parametrize(
+    "env_vars,preload_modules,command_prefix,py_executable,expected",
+    [
+        # Bypass cases (names preserved under RuntimeEnv sorted JSON serialization).
+        ({"RAY_TAG": "${RAY_JOB_ID}"}, None, None, None, False),
+        ({"RAY_TAG": "$RAY_JOB_ID"}, None, None, None, False),
+        ({"A_FOO": "${RAY_JOB_ID}", "RAY_BAR": "${A_FOO}"}, None, None, None, False),
+        (
+            {"A_FOO": "${RAY_JOB_ID}", "RAY_JOB_ID": "fixed", "RAY_TAG": "${A_FOO}"},
+            None,
+            None,
+            None,
+            False,
+        ),
+        ({"RAY_BAR": "${RAY_JOB_ID}", "RAY_JOB_ID": "fixed"}, None, None, None, False),
+        ({"RAY_JOB_ID": "${RAY_JOB_ID}-suffix"}, None, None, None, False),
+        ({"PYTHONPATH": "/app/${RAY_JOB_ID}"}, ["json"], None, None, False),
+        ({"PATH": "/opt/${RAY_JOB_ID}/bin"}, None, ["conda", "run"], None, False),
+        ({"PATH": "/opt/${RAY_JOB_ID}/bin"}, None, None, "python3", False),
+        # Allow cases (alphabetical keys preserve intended order after serialization).
+        ({"MY_VAR": "${RAY_JOB_ID}"}, None, None, None, True),
+        ({"RAY_JOB_ID": "literal", "RAY_TAG": "${RAY_JOB_ID}"}, None, None, None, True),
+        (
+            {"A_FOO": "clean", "RAY_JOB_ID": "${A_FOO}", "RAY_TAG": "${RAY_JOB_ID}"},
+            None,
+            None,
+            None,
+            True,
+        ),
+        ({"RAY_BAR": "${Z_FOO}", "Z_FOO": "${RAY_JOB_ID}"}, None, None, None, True),
+        ({"RAY_BAR": "${RAY_JOB_ID_EXTRA}"}, None, None, None, True),
+        ({"PYTHONPATH": "/app/${RAY_JOB_ID}"}, None, None, None, True),
+        ({"PATH": "/opt/${RAY_JOB_ID}/bin"}, None, None, None, True),
+        ({"RAY_BAR": "${RAY_RAYLET_PID}"}, None, None, None, True),
+        ({"GRPC_POLL_STRATEGY": "epoll1"}, None, None, None, True),
+    ],
+)
+def test_worker_only_env_var_eligibility(
+    monkeypatch,
+    short_tmp_dir,
+    env_vars,
+    preload_modules,
+    command_prefix,
+    py_executable,
+    expected,
+):
+    """Pre-fork refs to worker-only vars bypass; post-fork and earlier overrides stay eligible."""
+    monkeypatch.setenv("RAY_RAYLET_PID", "12345")
+    mgr, _ = _make_manager(monkeypatch, short_tmp_dir, max_active=0)
+    try:
+        _, env, ctx = _round_trip_runtime_env(
+            env_vars,
+            preload_modules=preload_modules,
+            command_prefix=command_prefix,
+            py_executable=py_executable,
+        )
+        assert mgr._should_use_fork_server(env, ctx) is expected
+    finally:
+        mgr.shutdown()
+
+
+def test_worker_only_env_var_bypass_logs_once_and_preserves_values(
+    monkeypatch, short_tmp_dir, caplog
+):
+    """Worker-only bypass logs key names once without values; RAY_RAYLET_PID stays reusable."""
+    monkeypatch.setenv("RAY_RAYLET_PID", "12345")
+
+    async def _body(_loop):
+        mgr, created = _make_manager(monkeypatch, short_tmp_dir)
+        try:
+            await asyncio.sleep(0.05)
+            log = logging.getLogger("test_worker_only_e2e")
+            ser, env, ctx = _round_trip_runtime_env(
+                {"RAY_TAG": "secret_tok_${RAY_JOB_ID}"}
+            )
+            mgr.on_raylet_ref_added(ser)
+            with caplog.at_level(logging.INFO, logger=log.name):
+                assert await mgr.resolve_socket(ser, env, ctx, log) is None
+                assert await mgr.resolve_socket(ser, env, ctx, log) is None
+            assert len(created) == 1
+            msgs = [
+                r.message
+                for r in caplog.records
+                if "worker-only environment variables" in r.message
+            ]
+            assert len(msgs) == 1
+            assert "RAY_TAG" in msgs[0]
+            assert "secret_tok_" not in msgs[0]
+
+            # Post-fork ref reuses fs_0; agent-shared RAY_RAYLET_PID expands cleanly.
+            ser_ok, env_ok, ctx_ok = _round_trip_runtime_env(
+                {"MY_VAR": "${RAY_JOB_ID}"}
+            )
+            assert await mgr.resolve_socket(ser_ok, env_ok, ctx_ok, log) == (
+                created[0].socket_path
+            )
+            ser_pid, env_pid, ctx_pid = _round_trip_runtime_env(
+                {"RAY_BAR": "${RAY_RAYLET_PID}"}
+            )
+            mgr.on_raylet_ref_added(ser_pid)
+            assert await mgr.resolve_socket(ser_pid, env_pid, ctx_pid, log) is not None
+            assert created[1].context is not None
+            assert created[1].context.env_vars["RAY_BAR"] == "12345"
+        finally:
+            mgr.shutdown()
+
+    _run_in_new_loop(_body)
+
+
+def test_clean_stop_healthy_uptime_reset_and_boundaries(monkeypatch, short_tmp_dir):
+    """Clean stop after healthy uptime clears failures; short and dead stops keep/increment."""
+
+    async def _body(_loop):
+        mgr, created = _make_manager(
+            monkeypatch, short_tmp_dir, healthy_uptime_s=10.0, max_restarts=5
+        )
+        try:
+            log = logging.getLogger("test_clean_stop_uptime")
+            env = RuntimeEnv(_validate=False, preload_modules=["json"])
+            ser = env.serialize()
+            ctx = RuntimeEnvContext()
+
+            async def _start() -> _FakeForkServer:
+                mgr.on_raylet_ref_added(ser)
+                assert await mgr.resolve_socket(ser, env, ctx, log) is not None
+                return created[-1]
+
+            (await _start()).process.returncode = -11
+            fs_key = mgr._env_to_fs_key[ser]
+            mgr.on_raylet_ref_removed(ser)
+            assert fs_key is not None and mgr._failures[fs_key].count == 1
+
+            healthy = await _start()
+            healthy.ready_at = time.monotonic() - 11.0
+            mgr.on_raylet_ref_removed(ser)
+            assert healthy.stopped is True and fs_key not in mgr._failures
+
+            (await _start()).process.returncode = -11
+            mgr.on_raylet_ref_removed(ser)
+            short = await _start()
+            short.ready_at = time.monotonic() - 1.0
+            mgr.on_raylet_ref_removed(ser)
+            assert short.stopped is True and mgr._failures[fs_key].count == 1
+
+            (await _start()).process.returncode = -9
+            mgr.on_raylet_ref_removed(ser)
+            assert mgr._failures[fs_key].count == 2
+        finally:
+            mgr.shutdown()
+
+    _run_in_new_loop(_body)
+
+
+def test_main_app_runner_shutdown_runs_before_reap_cancellation(
+    monkeypatch, short_tmp_dir
+):
+    """main.py registers on_shutdown so AppRunner shuts down servers before task cancel."""
+    events: List[str] = []
+
+    def _run_case(loop: asyncio.AbstractEventLoop) -> None:
+        mgr, created = _make_manager(
+            monkeypatch,
+            short_tmp_dir,
+            spawn_factory=lambda **kw: _FakeForkServer(**kw, stop_immediately=False),
+        )
+        orig_shutdown = mgr.shutdown
+        monkeypatch.setattr(
+            mgr, "shutdown", lambda: (events.append("shutdown"), orig_shutdown())[1]
+        )
+        fake_agent_mod: Any = ModuleType("runtime_env_agent")
+        fake_agent_mod.RuntimeEnvAgent = lambda **_kw: SimpleNamespace(
+            _fork_server_manager=mgr, _logger=logging.getLogger("test_main_shutdown")
+        )
+
+        def _fake_run_app(app, *, sock=None, loop=None, **_kw):
+            if sock is not None:
+                sock.close()
+            assert loop is not None
+
+            async def _exercise():
+                runner = web.AppRunner(app, handle_signals=False)
+                await runner.setup()
+                env = RuntimeEnv(_validate=False, preload_modules=["json"])
+                ser = env.serialize()
+                mgr.on_raylet_ref_added(ser)
+                assert (
+                    await mgr.resolve_socket(
+                        ser, env, RuntimeEnvContext(), logging.getLogger("test_main")
+                    )
+                    is not None
+                )
+                srv = created[-1]
+                mgr.on_raylet_ref_removed(ser)
+                reap_task = mgr._reaping[cast(Any, srv)]
+                reap_task.add_done_callback(
+                    lambda _t: events.append(f"reap_done:{mgr._shutting_down}")
+                )
+                await asyncio.sleep(0)
+                await runner.cleanup()
+                assert mgr._shutting_down is True
+                assert srv.finish_stop_force == [True]
+                if not reap_task.done():
+                    reap_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reap_task
+                assert events == ["shutdown", "reap_done:True"]
+                orig_shutdown()
+                assert srv.finish_stop_force == [True]
+
+            loop.run_until_complete(_exercise())
+
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setitem(sys.modules, "runtime_env_agent", fake_agent_mod)
+        for target, value in (
+            ("ray._common.utils.get_or_create_event_loop", lambda: loop),
+            (
+                "ray._private.logging_utils.redirect_stdout_stderr_if_needed",
+                lambda *_a, **_kw: None,
+            ),
+            (
+                "ray._private.process_watcher.create_check_raylet_task",
+                lambda *_a, **_kw: None,
+            ),
+            ("ray._raylet.GcsClient", lambda **_kw: SimpleNamespace()),
+            ("ray._raylet.setproctitle", lambda *_a, **_kw: None),
+            ("ray._raylet.persist_port", lambda *_a, **_kw: None),
+        ):
+            monkeypatch.setattr(target, value)
+        monkeypatch.setattr(web, "run_app", _fake_run_app)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "main.py",
+                "--node-id=deadbeef",
+                "--node-ip-address=127.0.0.1",
+                "--runtime-env-agent-port=0",
+                f"--session-dir={short_tmp_dir / 'session'}",
+                "--gcs-address=127.0.0.1:6379",
+                "--cluster-id-hex=01",
+                f"--runtime-env-dir={short_tmp_dir / 'runtime_resources'}",
+                "--logging-rotate-bytes=1024",
+                "--logging-rotate-backup-count=1",
+                f"--log-dir={short_tmp_dir / 'logs'}",
+                f"--temp-dir={short_tmp_dir / 'tmp'}",
+                "--disable-worker-fork-server",
+            ],
+        )
+        try:
+            runpy.run_path(
+                str(Path(fork_server_manager_mod.__file__).with_name("main.py")),
+                run_name="__main__",
+            )
+        finally:
+            orig_shutdown()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        _run_case(loop)
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        asyncio.set_event_loop(None)
+        loop.close()
+
+    disabled_mgr, _ = _make_manager(
+        monkeypatch, short_tmp_dir, disable_fork_server=True
+    )
+    disabled_mgr.shutdown()
+    assert disabled_mgr._shutting_down is True
+
+
+def test_disabled_manager_ref_tracking_is_noop(monkeypatch, short_tmp_dir):
+    """Disabled manager ignores raylet ref add/remove without writing _raylet_env_refs."""
+    mgr, created = _make_manager(monkeypatch, short_tmp_dir, disable_fork_server=True)
+    assert mgr.enabled is False and created == []
+    env_str = '{"env_vars": {"A": "1"}}'
+    mgr.on_raylet_ref_added(env_str)
+    assert mgr._raylet_env_refs == {}
+    mgr.on_raylet_ref_removed(env_str)
+    assert mgr._raylet_env_refs == {}
 
 
 if __name__ == "__main__":
