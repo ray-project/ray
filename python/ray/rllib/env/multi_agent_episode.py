@@ -565,8 +565,9 @@ class MultiAgentEpisode:
                     # duplicate the previous one (this is a technical "fix" to properly
                     # complete the single agent episode; this last observation is never
                     # used for learning anyway).
-                    _observation = sa_episode._last_added_observation
-                    _infos = sa_episode._last_added_infos
+                    if agent_id in self.agent_episodes:
+                        _observation = sa_episode.get_observations(-1)
+                        _infos = sa_episode.get_infos(-1)
                 # Agent is still alive.
                 # [previous obs] [action] (hanging) ...
                 else:
@@ -609,8 +610,9 @@ class MultiAgentEpisode:
                     # duplicate the previous one (this is a technical "fix" to properly
                     # complete the single agent episode; this last observation is never
                     # used for learning anyway).
-                    _observation = sa_episode._last_added_observation
-                    _infos = sa_episode._last_added_infos
+                    if agent_id in self.agent_episodes:
+                        _observation = sa_episode.get_observations(-1)
+                        _infos = sa_episode.get_infos(-1)
                     # `_action` is already `get` above. We don't need to pop out from
                     # the cache as it gets wiped out anyway below b/c the agent is
                     # done.
