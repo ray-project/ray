@@ -85,23 +85,8 @@ class TorchGLOOGroup(BaseGroup):
     ):
         super().__init__(world_size, rank, group_name)
 
-        # Rendezvous: ensure an address and a port are published in internal_kv.
-        self._rendezvous(group_name, rank, gloo_timeout)
-
-        metadata_key = get_master_address_metadata_key(group_name)
-        try:
-            metadata = internal_kv._internal_kv_get(metadata_key)
-        except ValueError:
-            raise RuntimeError(
-                f"TorchGLOOGroup expected metadata in internal_kv with name `{metadata_key}`. "
-                "TorchGLOOGroup should not be instantiated directly. "
-                "Use ray.experimental.collective.create_collective_group to create a group."
-            )
-        if metadata is None:
-            raise RuntimeError(
-                f"Missing rendezvous metadata for group `{group_name}` under key `{metadata_key}`."
-            )
-        master_addr, master_port = metadata.decode().rsplit(":", 1)
+        address = self._rendezvous(group_name, rank, gloo_timeout)
+        master_addr, master_port = address.rsplit(":", 1)
 
         # Each group gets a process group of its own. A process has only one default
         # process group, whose ranks are those of the first group, or of the user's
@@ -117,8 +102,9 @@ class TorchGLOOGroup(BaseGroup):
             self._store, rank, world_size, default_pg_timeout
         )
 
-        # All ranks have joined the store by now, so all have read the metadata.
+        # All ranks have joined the store by now, so all have read the address.
         if rank == 0:
+            metadata_key = get_master_address_metadata_key(group_name)
             try:
                 internal_kv._internal_kv_del(metadata_key)
             except Exception as e:
@@ -142,23 +128,24 @@ class TorchGLOOGroup(BaseGroup):
 
     def _rendezvous(
         self, group_name: str, rank: int, gloo_timeout: Optional[int]
-    ) -> None:
-        """Rendezvous: ensure a MASTER_ADDR:MASTER_PORT is published in internal_kv.
+    ) -> str:
+        """Return rank 0's "address:port", which it publishes in internal_kv.
 
-        Rank 0 publishes the address and port, other ranks wait until it is
-        listening there, as an earlier setup that died can leave its address behind.
+        Other ranks wait until rank 0 is listening there, as an earlier setup that
+        died can leave its address behind.
         """
         metadata_key = get_master_address_metadata_key(group_name)
         if rank == 0:
             addr, port = get_address_and_port()
             internal_kv._internal_kv_put(metadata_key, f"{addr}:{port}")
+            return f"{addr}:{port}"
         else:
             # Wait until rank 0 publishes the metadata or timeout.
             deadline_s = time.time() + (gloo_timeout / 1000.0 if gloo_timeout else 30.0)
             while True:
                 meta = internal_kv._internal_kv_get(metadata_key)
                 if meta is not None and _is_listening(meta):
-                    break
+                    return meta.decode()
                 if time.time() > deadline_s:
                     raise TimeoutError(
                         f"Timed out waiting for GLOO rendezvous metadata for group '{group_name}'."

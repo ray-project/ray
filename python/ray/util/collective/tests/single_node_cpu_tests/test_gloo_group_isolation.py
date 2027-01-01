@@ -17,9 +17,6 @@ from ray.util.collective.types import Backend, ReduceOp
 
 @ray.remote
 class Worker:
-    def __init__(self):
-        pass
-
     def init_gloo_group(
         self, world_size: int, rank: int, group_name: str, gloo_timeout: int = 30000
     ):
@@ -107,6 +104,13 @@ def _broadcast(workers, name):
     )
 
 
+def _send_recv(workers, name):
+    """Rank 0 sends 3 to rank 1."""
+    sender, receiver = workers
+    refs = [sender.send.remote(name, 1, 3), receiver.recv.remote(name, 0)]
+    return ray.get(refs, timeout=30)
+
+
 @pytest.mark.parametrize("destroy_first", [False, True])
 def test_groups_with_other_ranks_in_one_process(ray_start_single_node, destroy_first):
     workers = [Worker.remote() for _ in range(2)]
@@ -117,8 +121,10 @@ def test_groups_with_other_ranks_in_one_process(ray_start_single_node, destroy_f
 
     _init_group(workers[::-1], "second")
     assert _broadcast(workers[::-1], "second") == [10, 10]
+    assert _send_recv(workers[::-1], "second") == [None, 3]
     if not destroy_first:
         assert _broadcast(workers, "first") == [10, 10]
+        assert _send_recv(workers, "first") == [None, 3]
 
 
 def test_groups_with_other_members_in_one_process(ray_start_single_node):
@@ -140,18 +146,6 @@ def test_group_next_to_torch_distributed(ray_start_single_node, tmp_path):
     )
     _init_group([c, a], "group")
     assert _broadcast([c, a], "group") == [10, 10]
-
-
-def test_groups_with_different_rank_order(ray_start_single_node):
-    a, b = Worker.remote(), Worker.remote()
-    _init_group([a, b], "first")
-    _init_group([b, a], "second")
-
-    for name, root, other in [("first", a, b), ("second", b, a)]:
-        assert _broadcast([root, other], name) == [10, 10], name
-
-        refs = [root.send.remote(name, 1, 3), other.recv.remote(name, 0)]
-        assert ray.get(refs, timeout=30) == [None, 3], name
 
 
 def test_complex_tensors(ray_start_single_node):
