@@ -405,10 +405,8 @@ class SACConfig(AlgorithmConfig):
         ):
             raise ValueError(
                 f"Your `rollout_fragment_length` ({self.rollout_fragment_length}) is "
-                f"smaller than needed for `n_step` ({self.n_step})! If `n_step` is "
-                f"an integer try setting `rollout_fragment_length={self.n_step}`. If "
-                "`n_step` is a tuple, try setting "
-                f"`rollout_fragment_length={self.n_step[1]}`."
+                f"smaller than needed for `n_step` ({self.n_step})! Try setting "
+                f"`rollout_fragment_length={min_rollout_fragment_length}`."
             )
 
         if self.use_state_preprocessor != DEPRECATED_VALUE:
