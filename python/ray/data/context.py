@@ -561,6 +561,13 @@ DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING: bool = env_bool(
     "RAY_DATA_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING", True
 )
 
+# Reconstruct a task that runs out of memory at most this many times in a row, so
+# that a task that always runs out of memory can't loop forever. 0 turns this off.
+# Applies only to the actor-only backend.
+DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES: int = env_integer(
+    "RAY_DATA_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES", 2
+)
+
 
 DEFAULT_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO: float = env_float(
     "RAY_DATA_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO", 2.0
@@ -814,6 +821,10 @@ class DataContext:
         target_min_block_size: Ray Data avoids creating blocks smaller than this
             size in bytes on read. This takes precedence over
             ``read_op_min_num_blocks``.
+        unknown_file_size_estimate_bytes: Estimated decoded bytes per file when
+            a V2 round-robin reader has no size estimate. Set a positive number
+            of bytes to override the datasource default. ``None`` uses that default
+            (64 MiB unless the datasource specifies its own).
         streaming_read_buffer_size: Buffer size when doing streaming reads from local or
             remote storage.
         enable_pandas_block: Whether pandas block format is enabled.
@@ -1146,6 +1157,11 @@ class DataContext:
             tasks Ray Core runs to reconstruct lost objects toward an operator's
             reported resource usage. When disabled, those tasks occupy resources
             that backpressure doesn't know about.
+        lineage_reconstruction_max_consecutive_oom_retries: How many times in a
+            row Ray Data reconstructs a task that runs out of memory before the
+            task fails. Any other outcome of the task resets the count. Set to 0
+            to fail the task the first time. Applies only to the actor-only
+            backend with Ray Data lineage reconstruction. Default is 2.
         enforce_schemas: Whether to enforce schema consistency across dataset operations.
         pandas_block_ignore_metadata: Whether to ignore pandas metadata when converting
             between Arrow and pandas formats for better type inference.
@@ -1414,6 +1430,9 @@ class DataContext:
     enable_lineage_reconstruction_resource_accounting: bool = (
         DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING
     )
+    lineage_reconstruction_max_consecutive_oom_retries: int = (
+        DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES
+    )
 
     enforce_schemas: bool = DEFAULT_ENFORCE_SCHEMAS
 
@@ -1453,6 +1472,7 @@ class DataContext:
     object_store_memory_pressure_fraction: Optional[
         float
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
+    unknown_file_size_estimate_bytes: Optional[float] = None
 
     def __post_init__(self):
         if self.io_retry_max_attempts < 1:
