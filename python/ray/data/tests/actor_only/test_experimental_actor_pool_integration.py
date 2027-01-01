@@ -230,7 +230,6 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         actor_location=node_id,
         max_num_output_bytes=250,
         max_num_outputs=2,
-        max_tasks_in_flight=4,
         latest_task_submission_ts=0,
         status=ActorStatus.ACTIVE,
     )

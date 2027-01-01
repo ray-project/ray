@@ -12,7 +12,7 @@ import json
 import re
 import tarfile
 from functools import partial
-from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple, Union
 
 from ray.data._internal.datasource_v2.common.image_utils import _ALLOWED_PIL_FORMATS
 from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
@@ -32,7 +32,7 @@ WEBDATASET_READ_CHUNK_SIZE = 512
 _ALLOWED_WEBDATASET_PIL_FORMATS = _ALLOWED_PIL_FORMATS + ["PPM"]
 
 
-def _base_plus_ext(path: str):
+def _base_plus_ext(path: str) -> Tuple[Optional[str], Optional[str]]:
     """Split off all file extensions.
 
     Returns base, allext.
@@ -41,7 +41,9 @@ def _base_plus_ext(path: str):
         path: path with extensions
 
     Returns:
-        str: path with all extensions removed
+        Tuple[Optional[str], Optional[str]]: the base (path with all
+        extensions removed) and the joined extension string, or
+        ``(None, None)`` when the path has no extension.
     """
     match = re.match(r"^((?:.*/|)[^.]+)[.]([^/]*)$", path)
     if not match:
@@ -49,7 +51,7 @@ def _base_plus_ext(path: str):
     return match.group(1), match.group(2)
 
 
-def _valid_sample(sample: Optional[Dict[str, Any]]):
+def _valid_sample(sample: Optional[Dict[str, Any]]) -> bool:
     """Check whether a sample is valid.
 
     Args:
@@ -95,7 +97,7 @@ def _apply_list(
     return sample
 
 
-def _check_suffix(suffix: str, suffixes: Optional[Union[list, Callable]]):
+def _check_suffix(suffix: str, suffixes: Optional[Union[list, Callable]]) -> bool:
     """Check whether a suffix is valid.
 
     Suffixes can be either None (=accept everything), a callable,
@@ -175,7 +177,7 @@ def _group_by_keys(
     suffixes: Optional[Union[list, Callable]] = None,
     meta: Optional[dict] = None,
 ) -> Iterator[Dict[str, Any]]:
-    """Return function over iterator that groups key, value pairs into samples.
+    """Yield samples by grouping an iterator of fname/data pairs by sample key.
 
     Also called by the legacy ``WebDatasetDatasource``.
 
@@ -248,7 +250,7 @@ def _default_decoder(
     format: Optional[Union[bool, str]] = True,
     allow_unsafe: bool = False,
     expand_grayscale: bool = False,
-):
+) -> Dict[str, Any]:
     """A default decoder for webdataset.
 
     Also called by the legacy ``WebDatasetDatasource``.
