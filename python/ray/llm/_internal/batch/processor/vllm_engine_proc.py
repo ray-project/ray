@@ -192,6 +192,7 @@ def build_vllm_engine_processor(
                     model_config_kwargs=model_config_kwargs,
                     chat_template_content_format=prepare_multimodal_stage_cfg.chat_template_content_format,
                     apply_sys_msg_formatting=prepare_multimodal_stage_cfg.apply_sys_msg_formatting,
+                    should_continue_on_error=config.should_continue_on_error,
                 ),
                 map_batches_kwargs=build_cpu_stage_map_kwargs(
                     prepare_multimodal_stage_cfg

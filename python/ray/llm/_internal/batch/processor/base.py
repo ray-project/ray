@@ -157,11 +157,12 @@ class OfflineProcessorConfig(ProcessorConfig):
     )
     should_continue_on_error: bool = Field(
         default=False,
-        description="If True, continue processing when inference fails for a row "
-        "instead of raising an exception. Failed rows will have a non-empty "
-        "'__inference_error__' column containing the error message, and other "
+        description="If True, continue processing when inference fails for a row, "
+        "or when the row's multimodal input can't be prepared, instead of raising "
+        "an exception. Failed rows will have a non-empty '__inference_error__' "
+        "column containing the error message. After an inference error, other "
         "output columns will be empty strings. Error rows bypass postprocess. "
-        "If False (default), any inference error will raise an exception.",
+        "If False (default), any of these errors will raise an exception.",
     )
 
     # Nested stage configuration (bool | dict | typed config).
