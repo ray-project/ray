@@ -725,7 +725,9 @@ def test_wanted_change_keeps_a_blocked_op_that_feeds_a_starving_op(
         {producer: (0.1, 0.85, 0.05), consumer: (0.5, 0, consumer_starved)},
         edge_shares={
             (producer, consumer): EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=0.85, producer_obp_consumer_idle=0
+                producer_obp_consumer_full=0.85,
+                producer_obp_consumer_idle=0,
+                producer_obp_consumer_queue_full=0.85,
             )
         },
     )

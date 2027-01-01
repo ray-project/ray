@@ -577,6 +577,7 @@ py_test_module_list(
         "test_reconstruction_stress.py",
         "test_reconstruction_stress_spill.py",
         "test_reference_counting.py",
+        "test_runtime_env_cnperf.py",
         "test_runtime_env_fork_process.py",
         "test_runtime_env_get_wheel_names.py",
         "test_runtime_env_py_executable.py",
@@ -807,6 +808,10 @@ py_test_module_list(
 
 py_test_module_list(
     size = "medium",
+    data = [
+        "//python/ray/autoscaler/aws:example",
+        "//python/ray/autoscaler/aws:test_configs",
+    ],
     files = [
         "test_autoscaler.py",
         "test_autoscaler_auth_token.py",
