@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gymnasium as gym
+import numpy as np
 import pytest
 
 import ray
@@ -199,6 +200,39 @@ class TestOfflinePreLearner:
         # Assert that we have sampled episodes.
         assert len(episodes) == 10
         assert isinstance(episodes[0], SingleAgentEpisode)
+
+    @pytest.mark.parametrize("done_key", [Columns.TERMINATEDS, "dones", "done"])
+    def test_offline_prelearner_map_done_column(self, base_config, done_key):
+        """Tests reading the schema from the docs, with a single `done` column."""
+        batch = {
+            "o_t": np.zeros((3, 4), np.float32),
+            "a_t": np.array([0, 1, 0]),
+            "r_t": np.ones(3),
+            "o_tp1": np.ones((3, 4), np.float32),
+            "d_t": np.array([False, False, True]),
+            "i_t": np.array([{}, {}, {}]),
+            "logprobs_t": np.zeros(3),
+        }
+        schema = {
+            Columns.OBS: "o_t",
+            Columns.ACTIONS: "a_t",
+            Columns.REWARDS: "r_t",
+            Columns.NEXT_OBS: "o_tp1",
+            Columns.INFOS: "i_t",
+            done_key: "d_t",
+        }
+        base_config.offline_data(input_read_schema=schema, input_compress_columns=[])
+        prelearner = OfflinePreLearner(
+            config=base_config, module_spec=base_config.get_multi_rl_module_spec()
+        )
+        episodes = prelearner._map_to_episodes(batch)["episodes"]
+        assert [eps.is_terminated for eps in episodes] == [False, False, True]
+        assert not any(eps.is_truncated for eps in episodes)
+        assert set(episodes[0].extra_model_outputs) == {"logprobs_t"}
+
+        del batch["d_t"]
+        with pytest.raises(ValueError, match="no column .* whether an episode"):
+            prelearner._map_to_episodes(batch)
 
     @pytest.mark.parametrize("data_path", [SAMPLE_BATCH_DATA_PATH, EPISODES_DATA_PATH])
     def test_offline_prelearner_validate_deprecated_map_args(

@@ -46,6 +46,7 @@ SCHEMA = {
     # TODO (simon): Add remove as soon as we are new stack only.
     "agent_index": "agent_index",
     "dones": "dones",
+    "done": "done",
     "unroll_id": "unroll_id",
 }
 
@@ -339,6 +340,23 @@ class OfflinePreLearner:
             kwargs, self.config
         )
 
+        # Old `gym` data has one `done` flag instead of `terminated` and `truncated`.
+        terminated_column = next(
+            (
+                schema[key]
+                for key in (Columns.TERMINATEDS, "dones", "done")
+                if schema.get(key) in batch
+            ),
+            None,
+        )
+        if terminated_column is None:
+            raise ValueError(
+                "The offline data has no column that tells whether an episode "
+                f"terminated. Name it `{schema[Columns.TERMINATEDS]}` or map it with "
+                "`config.offline_data(input_read_schema={Columns.TERMINATEDS: ..})`. "
+                f"The data has the columns {list(batch)}."
+            )
+
         episodes = []
         for i, obs in enumerate(batch[schema[Columns.OBS]]):
             if is_multi_agent:
@@ -389,11 +407,7 @@ class OfflinePreLearner:
                         else batch[schema[Columns.ACTIONS]][i]
                     ],
                     rewards=[batch[schema[Columns.REWARDS]][i]],
-                    terminated=batch[
-                        schema[Columns.TERMINATEDS]
-                        if schema[Columns.TERMINATEDS] in batch
-                        else "dones"
-                    ][i],
+                    terminated=batch[terminated_column][i],
                     truncated=batch[schema[Columns.TRUNCATEDS]][i]
                     if schema[Columns.TRUNCATEDS] in batch
                     else False,
