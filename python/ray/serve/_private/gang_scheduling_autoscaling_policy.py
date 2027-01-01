@@ -29,6 +29,7 @@ class GangSchedulingAutoscalingPolicy:
         self._gang_size = gang_size
 
     def __call__(self, ctx: AutoscalingContext) -> Tuple[int, Dict[str, Any]]:
+        original_ctx = ctx
         # Preserve the base policy's final logical 1 -> 0 transition.
         if (
             ctx.config is not None
@@ -40,7 +41,12 @@ class GangSchedulingAutoscalingPolicy:
 
         num_replicas, policy_state = self._base_scaling_policy(ctx)
 
-        if self._gang_size > 1 and num_replicas > 0:
-            num_replicas = math.ceil(num_replicas / self._gang_size) * self._gang_size
+        if ctx._desired_num_replicas is not None:
+            original_ctx._desired_num_replicas = self._align(ctx._desired_num_replicas)
 
-        return num_replicas, policy_state
+        return self._align(num_replicas), policy_state
+
+    def _align(self, num_replicas: int) -> int:
+        if self._gang_size > 1 and num_replicas > 0:
+            return math.ceil(num_replicas / self._gang_size) * self._gang_size
+        return num_replicas

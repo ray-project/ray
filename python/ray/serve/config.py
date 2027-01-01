@@ -141,6 +141,8 @@ class AutoscalingContext:
         self.target_num_replicas = (
             target_num_replicas  #: Target number of replicas set by the autoscaler.
         )
+        # Keep demand local to this iteration, separate from persistent policy state.
+        self._desired_num_replicas: Optional[int] = None
         self.running_replicas = (
             running_replicas  #: List of currently running replica IDs.
         )
