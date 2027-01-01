@@ -535,7 +535,7 @@ class TestMultiAgentEpisode(unittest.TestCase):
                 rewards={"a0": -1.0, "a1": 1.0} if t == 6 else {},
                 terminateds={"__all__": t == 6},
             )
-        check(episode.get_actions(-1), {"a1": 6})
+        self.assertEqual(episode.get_actions(-1), {"a1": 6})
 
         for start, actions in [
             (0, {"a0": [1, 3, 5], "a1": [2, 4, 6]}),
