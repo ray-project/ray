@@ -280,7 +280,10 @@ def prepare_data_loader(
         ...         ...
 
     Args:
-        data_loader: The DataLoader to prepare.
+        data_loader: The DataLoader to prepare. If it uses
+            `multiprocessing_context="spawn"`, define its dataset, `collate_fn` and
+            `worker_init_fn` in a module that the training workers can import, not in
+            the training script.
         add_dist_sampler: Whether to add a DistributedSampler to
             the provided DataLoader.
         move_to_device: If set, automatically move the data
@@ -352,7 +355,7 @@ def prepare_data_loader(
                 logger.warning(
                     f"The {loader.sampler.__class__.__name__} will be overwritten "
                     "with a DistributedSampler. You can disable this by setting "
-                    "`with_sampler` to False in `prepare_data_loader`."
+                    "`add_dist_sampler` to False in `prepare_data_loader`."
                 )
 
             data_loader_args = {
@@ -366,8 +369,15 @@ def prepare_data_loader(
                 "timeout": loader.timeout,
                 "worker_init_fn": worker_init_fn,
                 "generator": generator,
+                "multiprocessing_context": loader.multiprocessing_context,
+                "prefetch_factor": loader.prefetch_factor,
+                "persistent_workers": loader.persistent_workers,
+                "pin_memory_device": loader.pin_memory_device,
                 "sampler": DistributedSampler(loader.dataset, shuffle=shuffle),
             }
+            # PyTorch 2.6 added `in_order`.
+            if hasattr(loader, "in_order"):
+                data_loader_args["in_order"] = loader.in_order
             return DataLoader(**data_loader_args)
 
         data_loader = with_sampler(data_loader)

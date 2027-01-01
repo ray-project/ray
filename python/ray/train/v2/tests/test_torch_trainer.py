@@ -1,3 +1,4 @@
+import os
 from collections import namedtuple
 
 import pytest
@@ -298,6 +299,39 @@ def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
     )
     with pytest.raises(WorkerGroupError, match="custom `batch_sampler`"):
         trainer.fit()
+
+
+def test_prepare_data_loader_keeps_worker_settings(ray_start_4_cpus):
+    """prepare_data_loader must not reset how the DataLoader runs its workers."""
+
+    class WorkerPidDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, idx):
+            return os.getpid()
+
+    def train_func():
+        data_loader = torch.utils.data.DataLoader(
+            WorkerPidDataset(),
+            num_workers=1,
+            multiprocessing_context="fork",
+            persistent_workers=True,
+            prefetch_factor=4,
+            in_order=False,
+        )
+        prepared = ray.train.torch.prepare_data_loader(
+            data_loader, move_to_device=False
+        )
+        assert isinstance(prepared.sampler, torch.utils.data.DistributedSampler)
+        for name in ("multiprocessing_context", "prefetch_factor", "in_order"):
+            assert getattr(prepared, name) == getattr(data_loader, name), name
+        # The same worker process serves every epoch.
+        pids = {int(pid) for _ in range(2) for pid in prepared}
+        assert len(pids) == 1, pids
+
+    trainer = TorchTrainer(train_func, scaling_config=ScalingConfig(num_workers=2))
+    trainer.fit()
 
 
 def test_prepare_data_loader_keeps_namedtuple_batches(ray_start_4_cpus):
