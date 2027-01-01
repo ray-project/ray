@@ -117,7 +117,10 @@ class _SGLangScoreTask(_SGLangTask):
         cls,
         config: "SGLangEngineProcessorConfig",
         stage_cfg: TokenizerStageConfig,
+        add_special_tokens: bool = True,
     ) -> StatefulStage:
+        # `add_special_tokens` is unused: the score tokenize stage chooses it per
+        # text to match SGLang's `Engine.score`.
         from ray.llm._internal.batch.stages import SGLangScoreTokenizeStage
 
         kwargs = dict(
