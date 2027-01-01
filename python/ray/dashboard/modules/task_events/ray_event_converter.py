@@ -130,6 +130,8 @@ def _convert_task_lifecycle_event(event) -> gcs_pb2.TaskEvents:
         state_update.actor_repr_name = event.actor_repr_name
     if event.HasField("task_log_info"):
         _convert_task_log_info(event.task_log_info, state_update.task_log_info)
+    if event.HasField("resource_usage"):
+        state_update.resource_usage.CopyFrom(event.resource_usage)
 
     for transition in event.state_transitions:
         ts = transition.timestamp

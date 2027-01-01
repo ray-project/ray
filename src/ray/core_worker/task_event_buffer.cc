@@ -133,6 +133,10 @@ void TaskStatusEvent::ToRpcTaskEvents(rpc::TaskEvents *rpc_task_events) {
   if (state_update_->is_debugger_paused.has_value()) {
     dst_state_update->set_is_debugger_paused(state_update_->is_debugger_paused.value());
   }
+
+  if (state_update_->resource_usage != nullptr) {
+    *dst_state_update->mutable_resource_usage() = *state_update_->resource_usage;
+  }
 }
 
 void TaskStatusEvent::ToRpcTaskExportEvents(
@@ -188,6 +192,9 @@ void TaskStatusEvent::ToRpcTaskExportEvents(
   if (state_update_->is_debugger_paused.has_value()) {
     dst_state_update->set_is_debugger_paused(state_update_->is_debugger_paused.value());
   }
+
+  // resource_usage is left out on purpose. The export API keeps its own copy of each
+  // message, as it does for the task log info above, so adding it is a separate change.
 }
 
 void TaskStatusEvent::PopulateRpcRayEventBaseFields(

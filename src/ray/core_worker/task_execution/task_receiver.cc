@@ -260,6 +260,13 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
 
 void TaskReceiver::ExecuteTask(TaskToExecute &task) {
   TaskExecutionResult result;
+  // Actors are left out because an actor's process does more than run the current method,
+  // so its usage can't be attributed to that method.
+  const bool track_usage =
+      resource_usage_tracker_ != nullptr && task.TaskSpec().IsNormalTask();
+  if (track_usage) {
+    resource_usage_tracker_->StartTask();
+  }
   auto status = task_handler_(task.TaskSpec(),
                               std::move(task.resource_ids()),
                               &result.return_objects,
@@ -270,6 +277,11 @@ void TaskReceiver::ExecuteTask(TaskToExecute &task) {
                               &result.is_retryable_error,
                               &result.actor_repr_name,
                               &result.application_error);
+  if (track_usage) {
+    if (auto usage = resource_usage_tracker_->FinishTask(); usage.has_value()) {
+      *task.reply()->mutable_resource_usage() = *std::move(usage);
+    }
+  }
 
   HandleTaskExecutionResult(
       status, task.TaskSpec(), result, task.send_reply_callback(), task.reply());

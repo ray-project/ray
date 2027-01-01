@@ -838,6 +838,15 @@ class TaskState(StateSchema):
     #: starts/finishes.
     #: None if the task is from a concurrent actor (e.g. async actor or threaded actor)
     task_log_info: Optional[dict] = state_column(detail=True, filterable=False)
+    #: The CPU, memory and disk that the task used, measured for the whole worker
+    #: process. The keys are ``avg_cpu_cores`` and ``peak_cpu_cores``, the average
+    #: number of cores over the whole task and over its busiest second, as floats, and
+    #: ``start_memory_bytes``, ``peak_memory_bytes``, ``disk_read_bytes`` and
+    #: ``disk_write_bytes``, as ints. A missing key means that the value couldn't be
+    #: measured. Only available with ``detail=True``, for normal tasks that ran on Linux
+    #: for at least 100 ms, and only if ``RAY_enable_task_resource_usage=1`` is set on
+    #: every node. Not available for an attempt that Ray retried or killed.
+    resource_usage: Optional[dict] = state_column(detail=True, filterable=False)
     #: Task error detail info.
     error_message: Optional[str] = state_column(detail=True, filterable=False)
     # Is task paused by the debugger
@@ -1675,6 +1684,7 @@ def protobuf_to_task_state_dict(message: TaskEvents) -> dict:
                 "actor_repr_name",
                 "worker_pid",
                 "is_debugger_paused",
+                "resource_usage",
             ],
         ),
     ]
@@ -1688,6 +1698,13 @@ def protobuf_to_task_state_dict(message: TaskEvents) -> dict:
         for field in ("stdout_start", "stdout_end", "stderr_start", "stderr_end"):
             if field in task_log_info:
                 task_log_info[field] = int(task_log_info[field])
+
+    if task_state["resource_usage"]:
+        # MessageToDict renders int64 as strings.
+        task_state["resource_usage"] = {
+            key: int(value) if key.endswith("_bytes") else value
+            for key, value in task_state["resource_usage"].items()
+        }
 
     task_state["creation_time_ms"] = None
     task_state["start_time_ms"] = None
