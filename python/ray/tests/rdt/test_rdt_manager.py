@@ -34,6 +34,13 @@ class _TrackedFetchRequest(FetchRequest):
         _PipelineCheckingTransport.deleted_requests.add(self.obj_id)
 
 
+class _TrackedTensor(str):
+    """Fake tensor that records when it is deleted."""
+
+    def __del__(self):
+        _PipelineCheckingTransport.deleted_tensors.add(str(self))
+
+
 class _PipelineCheckingTransport(TensorTransportManager):
     """Fake one-sided transport that records the order of fetch/wait calls.
 
@@ -50,6 +57,7 @@ class _PipelineCheckingTransport(TensorTransportManager):
     wait_error: type = RuntimeError
     wait_delay: float = 0
     deleted_requests: set = set()
+    deleted_tensors: set = set()
     cleanup_should_fail = False
 
     def tensor_transport_backend(self) -> str:
@@ -80,7 +88,9 @@ class _PipelineCheckingTransport(TensorTransportManager):
         target_buffers=None,
     ) -> FetchRequest:
         self.__class__.call_log.append(("fetch", obj_id))
-        return _TrackedFetchRequest(obj_id=obj_id, tensors=[f"val:{obj_id}"])
+        return _TrackedFetchRequest(
+            obj_id=obj_id, tensors=[_TrackedTensor(f"val:{obj_id}")]
+        )
 
     def wait_fetch_complete(
         self, fetch_request: FetchRequest, timeout: float = -1
@@ -177,6 +187,7 @@ def clear_call_log():
     _PipelineCheckingTransport.wait_error = RuntimeError
     _PipelineCheckingTransport.wait_delay = 0
     _PipelineCheckingTransport.deleted_requests.clear()
+    _PipelineCheckingTransport.deleted_tensors.clear()
     _PipelineCheckingTransport.cleanup_should_fail = False
 
 
@@ -348,22 +359,26 @@ def test_fetch_requests_deleted_on_exception():
     "wait_error, raised, released",
     [
         # The transport releases a request that fails, so only its siblings are left.
-        (RuntimeError, RuntimeError, {"obj1", "obj2"}),
+        (RuntimeError, RuntimeError, {"obj1", "obj3"}),
         (TimeoutError, GetTimeoutError, {"obj1", "obj2", "obj3"}),
     ],
 )
 def test_fetch_requests_deleted_while_handling_the_error(wait_error, raised, released):
-    """A retry in an ``except`` block doesn't compete with the failed requests."""
+    """A retry in an ``except`` block doesn't compete with the failed batch."""
     object_ids = ["obj1", "obj2", "obj3"]
     manager = _build_manager(object_ids)
-    # Requests are waited on from last to first.
-    _PipelineCheckingTransport.fail_on_wait.add("obj3")
+    # Requests are waited on from last to first, so obj3 is received and obj1 is still
+    # in flight.
+    _PipelineCheckingTransport.fail_on_wait.add("obj2")
     _PipelineCheckingTransport.wait_error = wait_error
 
     try:
         manager.fetch_and_get_rdt_objects(object_ids, timeout=10)
     except raised:
         assert _PipelineCheckingTransport.deleted_requests == released
+        assert _PipelineCheckingTransport.deleted_tensors == {
+            f"val:{object_id}" for object_id in released
+        }
     else:
         pytest.fail("the get did not fail")
 

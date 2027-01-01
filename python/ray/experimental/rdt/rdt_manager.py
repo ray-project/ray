@@ -983,11 +983,13 @@ class RDTManager:
                             owner_address="",
                             call_site="",
                         )
-        finally:
-            # If this raises, the traceback keeps the frame's variables alive. Drop
-            # the requests so that a retry can use the memory they hold.
+        except BaseException:
+            # The traceback keeps this frame's variables alive. Drop the requests and
+            # the received tensors so that a retry can use the memory they hold.
             fetch_requests.clear()
             fetch_request = None
+            result.clear()
+            raise
         return result
 
     def queue_or_free_object_primary_copy(self, object_id: str):
