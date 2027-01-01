@@ -199,6 +199,70 @@ class TestSingleAgentEnvRunner(unittest.TestCase):
         )
         self.assertTrue(any(e.t_started > 0 for e in episodes))
 
+    def test_sample_num_episodes_per_env(self):
+        """Tests whether envs with short episodes don't play more of them."""
+
+        class FixedLengthEnv(gym.Env):
+            """Observes its own index. Its episodes take 1 + 5 * index timesteps."""
+
+            action_space = gym.spaces.Discrete(2)
+            observation_space = gym.spaces.Discrete(3)
+
+            def __init__(self, index):
+                self.index = index
+
+            def reset(self, *, seed=None, options=None):
+                self.t = 0
+                return self.index, {}
+
+            def step(self, action):
+                self.t += 1
+                if self.index == 2 and self.t in fail_at:
+                    fail_at.remove(self.t)
+                    raise ValueError("Simulated env error!")
+                return self.index, 1.0, self.t > 5 * self.index, False, {}
+
+        fail_at = []
+        started = []
+        ended = []
+        config = (
+            AlgorithmConfig()
+            .environment(
+                lambda cfg: gym.vector.SyncVectorEnv(
+                    [lambda i=i: FixedLengthEnv(i) for i in range(cfg["num_envs"])]
+                )
+            )
+            .env_runners(
+                num_envs_per_env_runner=3, gym_env_vectorize_mode="vector_entry_point"
+            )
+            .callbacks(
+                on_episode_start=lambda episode, **kw: started.append(episode.id_),
+                on_episode_end=lambda episode, **kw: ended.append(episode.id_),
+            )
+            .fault_tolerance(restart_failed_sub_environments=True)
+        )
+        env_runner = SingleAgentEnvRunner(config=config)
+
+        # Also try fewer episodes than envs, and a number that isn't divisible by 3.
+        for num_episodes, expected in ((1, [0]), (3, [0, 1, 2]), (5, [0, 0, 1, 1, 2])):
+            ended.clear()
+            episodes = env_runner.sample(num_episodes=num_episodes, random_actions=True)
+            env_indices = [int(eps.get_observations(0)) for eps in episodes]
+            self.assertEqual(sorted(env_indices), expected)
+            # Each returned episode has one start and one end. Ignored episodes don't
+            # reach `on_episode_end` and the metrics.
+            self.assertTrue(all(started.count(eps.id_) == 1 for eps in episodes))
+            self.assertEqual(ended, [eps.id_ for eps in episodes])
+            metrics = env_runner.get_metrics()
+            self.assertEqual(metrics["num_episodes"].peek(), num_episodes)
+
+        # The next call doesn't continue ignored episodes, even after a failed step.
+        fail_at.append(3)
+        env_runner.sample(num_episodes=3, random_actions=True)
+        self.assertEqual(fail_at, [])
+        episodes = env_runner.sample(num_timesteps=3, random_actions=True)
+        self.assertTrue(all(started.count(eps.id_) == 1 for eps in episodes))
+
     def test_sample_with_env_error(self):
         config = (
             AlgorithmConfig()

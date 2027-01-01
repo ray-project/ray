@@ -176,10 +176,10 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                 Note that only one of `num_timesteps` or `num_episodes` may be provided.
                 Since we sample from envs in parallel, the number of returned timesteps
                 will be between num_timesteps and num_timesteps + num_envs_per_env_runner - 1.
-            num_episodes: The minimum number of episodes to sample during this call.
+            num_episodes: The number of episodes to sample during this call.
                 Note that only one of `num_timesteps` or `num_episodes` may be provided.
-                Since we sample from envs in parallel, the number of returned episodes
-                will be between num_episodes and num_episodes + num_envs_per_env_runner - 1.
+                Each env plays an equal share of the episodes, no matter how long they
+                take. Additional episodes of envs that finish early are ignored.
             explore: If True, will use the RLModule's `forward_exploration()`
                 method to compute actions. If False, will use the RLModule's
                 `forward_inference()` method. If None (default), will use the `explore`
@@ -277,6 +277,7 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                     num_episodes=num_episodes,
                     explore=explore,
                     random_actions=random_actions,
+                    equal_episodes_per_env=True,
                 )
             # For complete episodes mode, sample as long as the number of timesteps
             # done is smaller than the `train_batch_size`.
@@ -311,11 +312,19 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
         explore: bool,
         random_actions: bool = False,
         force_reset: bool = False,
+        equal_episodes_per_env: bool = False,
     ) -> List[SingleAgentEpisode]:
         """Helper method to sample n timesteps or m episodes."""
         ts = 0
         eps = 0
         done_episodes_to_return: List[SingleAgentEpisode] = []
+
+        # The number of episodes that each env may still finish. Without a limit, short
+        # episodes are overrepresented, because they are the first to finish.
+        episodes_left = [float("inf")] * self.num_envs
+        if equal_episodes_per_env:
+            per_env, remainder = divmod(num_episodes, self.num_envs)
+            episodes_left = [per_env + (i < remainder) for i in range(self.num_envs)]
 
         # Have to reset the env (on all vector sub_envs).
         if force_reset or num_episodes is not None or self._needs_initial_reset:
@@ -383,6 +392,8 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
             if results == ENV_STEP_FAILURE:
                 ts = 0
                 self._reset_envs_and_episodes(explore)
+                # The next call still has to reset the envs after `num_episodes`.
+                self._needs_initial_reset = num_episodes is not None
                 continue
 
             observations, rewards, terminateds, truncateds, infos = results
@@ -441,6 +452,12 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                 )
 
             for env_index in range(self.num_envs):
+                # Ignore all episodes after this env's share.
+                if episodes_left[env_index] == 0:
+                    if self._ongoing_episodes[env_index].is_done:
+                        self._new_episode(env_index, self._ongoing_episodes)
+                    continue
+
                 # Call `on_episode_start()` callback (always after reset).
                 if env_index in call_on_episode_start:
                     self._make_on_episode_callback(
@@ -455,6 +472,7 @@ class SingleAgentEnvRunner(EnvRunner, Checkpointable):
                 # Episode is done.
                 if self._ongoing_episodes[env_index].is_done:
                     eps += 1
+                    episodes_left[env_index] -= 1
 
                     # Make the `on_episode_end` callbacks (before finalizing the episode
                     # object).
