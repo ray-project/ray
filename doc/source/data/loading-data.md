@@ -1252,6 +1252,32 @@ timestamp_type  int32
 headers         map<string, binary>
 ```
 
+### Read Kafka continuously
+
+To keep reading messages as they arrive, set `trigger="continuous"`. Every `poll_interval_s` seconds, which defaults to 1, Ray Data checks each partition for new messages and reads them. The read starts at `start_offset` and doesn't end on its own: stop it with {meth}`~ray.data.Dataset.limit`, by breaking out of the loop that iterates over the dataset, or by stopping the job.
+
+```python
+import json
+
+import ray
+
+ds = ray.data.read_kafka(
+    topics="events",
+    bootstrap_servers="localhost:9092",
+    trigger="continuous",
+)
+ds = ds.map(lambda row: json.loads(row["value"]))
+
+# Write each batch of new messages to Parquet files until you stop the job.
+ds.write_parquet("s3://my-bucket/events")
+```
+
+A continuous read supports operations that handle each block on its own, such as {meth}`~ray.data.Dataset.map_batches` and {meth}`~ray.data.Dataset.filter`, and writes to files or to Kafka. Other operations raise an error unless a {meth}`~ray.data.Dataset.limit` comes before them. That includes every operation that needs the whole dataset, such as {meth}`~ray.data.Dataset.sort`, {meth}`~ray.data.Dataset.groupby`, {meth}`~ray.data.Dataset.count`, and {meth}`~ray.data.Dataset.materialize`. So do sinks that commit once all data is written, such as Iceberg and Delta Lake.
+
+To get each block as soon as Ray Data reads it, iterate with `iter_batches(batch_size=None, prefetch_batches=0)`. With prefetching on, the iterator holds the newest block back until the next one arrives, which can take as long as the topic stays quiet.
+
+Ray Data keeps each partition's next offset in the driver's memory. Each new iteration over the dataset starts again at `start_offset`, and so does a job that restarts after the driver fails. Continuous reads need `DataContext.use_datasource_v2`, which is on by default.
+
 (creating-synthetic-data)=
 
 ## Create synthetic data

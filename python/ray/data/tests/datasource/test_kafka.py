@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import ray
+from ray.data import Datasink
 from ray.data._internal.datasource.kafka_datasink import KafkaDatasink
-from ray.data._internal.datasource.kafka_datasource import (
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
     KafkaAuthConfig,
     _build_consumer_config_for_read,
     _datetime_to_ms,
@@ -281,11 +282,53 @@ def test_read_kafka_datetime_validation():
         )
 
 
+def test_kafka_auth_config_repr_hides_credentials():
+    auth = KafkaAuthConfig(
+        sasl_plain_username="reader",
+        sasl_plain_password="sasl-secret",
+        sasl_oauth_token_provider="token-secret",
+        ssl_password="ssl-secret",
+    )
+    assert "secret" not in repr(auth)
+
+
+# The V1 reader connects to Kafka when the dataset is created.
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_exported_args_hide_credentials(
+    ray_start_regular_shared, datasource_v2
+):
+    from ray.data._internal.metadata_exporter import sanitize_for_struct
+
+    ds = ray.data.read_kafka(
+        topics="t",
+        bootstrap_servers="localhost:9092",
+        consumer_config={"sasl.password": "consumer-secret"},
+    )
+    read_op = ds._logical_plan.dag
+    exported = [
+        sanitize_for_struct(op._get_args(), 1000)
+        for op in (read_op, *read_op.input_dependencies)
+    ]
+    assert "consumer-secret" not in str(exported)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_v2_warns_that_override_num_blocks_is_ignored(
+    ray_start_regular_shared, datasource_v2, caplog, propagate_logs
+):
+    ray.data.read_kafka(
+        topics="t", bootstrap_servers="localhost:9092", override_num_blocks=4
+    )
+    assert "`override_num_blocks` argument is ignored" in caplog.text
+
+
 # Integration Tests (require Kafka container)
 
 
-def test_read_kafka_basic(bootstrap_server, kafka_producer, ray_start_regular_shared):
-    topic = "test-basic"
+def test_read_kafka_basic(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    topic = f"test-basic-{datasource_v2}"
 
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
@@ -338,13 +381,14 @@ def test_read_kafka_with_offsets(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     total_messages,
     start_offset,
     end_offset,
     expected_count,
     test_id,
 ):
-    topic = f"test-{test_id}"
+    topic = f"test-{test_id}-{datasource_v2}"
 
     for i in range(total_messages):
         message = {"id": i, "value": f"message-{i}"}
@@ -364,11 +408,11 @@ def test_read_kafka_with_offsets(
 
 
 def test_read_kafka_multiple_partitions(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-multi-partition"
+    topic = f"test-multi-partition-{datasource_v2}"
 
     # Create topic with 3 partitions
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
@@ -396,10 +440,10 @@ def test_read_kafka_multiple_partitions(
 
 
 def test_read_kafka_multiple_topics(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic1 = "test-multi-topic-1"
-    topic2 = "test-multi-topic-2"
+    topic1 = f"test-multi-topic-1-{datasource_v2}"
+    topic2 = f"test-multi-topic-2-{datasource_v2}"
 
     # Send messages to topic1
     for i in range(50):
@@ -426,9 +470,9 @@ def test_read_kafka_multiple_topics(
 
 
 def test_read_kafka_with_message_headers(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic = "test-headers"
+    topic = f"test-headers-{datasource_v2}"
 
     for i in range(10):
         message = {"id": i, "value": f"message-{i}"}
@@ -470,12 +514,13 @@ def test_read_kafka_offset_exceeds_available_messages(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     start_offset,
     end_offset,
     expected_count,
     test_id,
 ):
-    topic = f"test-offset-timeout-{test_id}"
+    topic = f"test-offset-timeout-{test_id}-{datasource_v2}"
 
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
@@ -499,9 +544,9 @@ def test_read_kafka_offset_exceeds_available_messages(
 
 
 def test_read_kafka_default_no_timeout(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
-    topic = "test-default-no-timeout"
+    topic = f"test-default-no-timeout-{datasource_v2}"
 
     for i in range(50):
         message = {"id": i, "value": f"message-{i}"}
@@ -523,7 +568,9 @@ def test_read_kafka_default_no_timeout(
     assert len(records) == 50
 
 
-def test_read_kafka_invalid_topic(bootstrap_server, ray_start_regular_shared):
+def test_read_kafka_invalid_topic(
+    bootstrap_server, ray_start_regular_shared, datasource_v2
+):
     with pytest.raises(ValueError, match="has no partitions or doesn't exist"):
         ds = ray.data.read_kafka(
             topics=["non-existent-topic"],
@@ -556,11 +603,13 @@ def test_read_kafka_invalid_offsets(
     bootstrap_server,
     kafka_producer,
     ray_start_regular_shared,
+    datasource_v2,
     start_offset,
     end_offset,
     expected_error,
     topic,
 ):
+    topic = f"{topic}-{datasource_v2}"
     for i in range(100):
         message = {"id": i, "value": f"message-{i}"}
         kafka_producer.produce(topic, value=message)
@@ -578,10 +627,10 @@ def test_read_kafka_invalid_offsets(
 
 
 def test_read_kafka_with_datetime_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test reading Kafka messages using datetime-based start and end offsets."""
-    topic = "test-datetime-offsets"
+    topic = f"test-datetime-offsets-{datasource_v2}"
 
     now = datetime.now(timezone.utc)
     time_before = now - timedelta(hours=1)
@@ -604,10 +653,10 @@ def test_read_kafka_with_datetime_offsets(
 
 
 def test_read_kafka_datetime_partial_range(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test that only messages within the datetime range are returned."""
-    topic = "test-datetime-partial-range"
+    topic = f"test-datetime-partial-range-{datasource_v2}"
 
     # Kafka's default 7-day retention can delete older messages mid-test.
     now = datetime.now(timezone.utc)
@@ -660,10 +709,10 @@ def test_read_kafka_datetime_partial_range(
 
 
 def test_read_kafka_datetime_after_all_messages(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test datetime start_offset after all messages returns 0 rows."""
-    topic = "test-datetime-after-all"
+    topic = f"test-datetime-after-all-{datasource_v2}"
 
     kafka_producer.produce(topic, value={"id": 0})
     kafka_producer.flush()
@@ -682,10 +731,10 @@ def test_read_kafka_datetime_after_all_messages(
 
 
 def test_read_kafka_datetime_before_all_messages(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Test datetime end_offset before all messages returns 0 rows."""
-    topic = "test-datetime-before-all"
+    topic = f"test-datetime-before-all-{datasource_v2}"
 
     kafka_producer.produce(topic, value={"id": 0})
     kafka_producer.flush()
@@ -1282,10 +1331,10 @@ def test_per_partition_end_offset_invalid_values(end_offset, expected_error):
 
 
 def test_per_partition_start_offset_non_existent_partition(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition dict referencing a non-existent partition raises ValueError."""
-    topic = "test-per-partition-bad-partition"
+    topic = f"test-per-partition-bad-partition-{datasource_v2}"
 
     for i in range(10):
         message = {"id": i, "value": f"message-{i}"}
@@ -1306,12 +1355,12 @@ def test_per_partition_start_offset_non_existent_partition(
 
 
 def test_per_partition_start_offset_specific_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition start_offset reads correct slice from each partition."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-start-offset"
+    topic = f"test-per-partition-start-offset-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
@@ -1339,12 +1388,12 @@ def test_per_partition_start_offset_specific_offsets(
 
 
 def test_per_partition_end_offset_specific_offsets(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Per-partition end_offset reads correct slice from each partition."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-end-offset"
+    topic = f"test-per-partition-end-offset-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
@@ -1372,12 +1421,12 @@ def test_per_partition_end_offset_specific_offsets(
 
 
 def test_per_partition_start_offset_fallback_to_earliest(
-    bootstrap_server, kafka_producer, ray_start_regular_shared
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
 ):
     """Partitions not listed in per-partition dict fall back to 'earliest'."""
     from confluent_kafka.admin import AdminClient, NewTopic
 
-    topic = "test-per-partition-fallback"
+    topic = f"test-per-partition-fallback-{datasource_v2}"
 
     admin_client = AdminClient({"bootstrap.servers": bootstrap_server})
     topic_config = NewTopic(topic, num_partitions=2, replication_factor=1)
@@ -1402,6 +1451,287 @@ def test_per_partition_start_offset_fallback_to_earliest(
 
     records = ds.take_all()
     assert len(records) == 80
+
+
+# Continuous reads (trigger="continuous") run only on DataSource V2. Tests that
+# iterate while they produce turn prefetching off: a prefetching iterator holds
+# the newest block back until the next one arrives.
+
+
+def _produce(producer, topic, ids, partition=None):
+    kwargs = {} if partition is None else {"partition": partition}
+    for i in ids:
+        producer.produce(topic, value={"id": i}, **kwargs)
+    producer.flush()
+
+
+def _read_continuously(bootstrap_server, topic, **kwargs):
+    return ray.data.read_kafka(
+        topics=topic,
+        bootstrap_servers=bootstrap_server,
+        trigger="continuous",
+        poll_interval_s=0.1,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        pytest.param(
+            {"poll_interval_s": 1.0},
+            "applies only to trigger='continuous'",
+            id="interval_with_once",
+        ),
+        pytest.param(
+            {"trigger": "continuous", "poll_interval_s": 0},
+            "must be positive",
+            id="zero_interval",
+        ),
+        pytest.param(
+            {"trigger": "continuous", "end_offset": 100},
+            "has no end_offset",
+            id="end_offset",
+        ),
+        pytest.param(
+            {"trigger": "continuous", "timeout_ms": 1000},
+            "can't use timeout_ms",
+            id="timeout_ms",
+        ),
+        pytest.param(
+            {"trigger": "always"}, "must be 'once' or 'continuous'", id="trigger"
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_invalid_arguments(kwargs, match, datasource_v2):
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_kafka(topics="t", bootstrap_servers="localhost:9092", **kwargs)
+
+
+@pytest.mark.parametrize("datasource_v2", [False], indirect=True)
+def test_read_kafka_continuous_needs_datasource_v2(datasource_v2):
+    with pytest.raises(ValueError, match="needs DataContext.use_datasource_v2"):
+        ray.data.read_kafka(
+            topics="t", bootstrap_servers="localhost:9092", trigger="continuous"
+        )
+
+
+class _CommitAtEndDatasink(Datasink):
+    def write(self, blocks, ctx):
+        pass
+
+
+@pytest.mark.parametrize(
+    "consume,match",
+    [
+        pytest.param(lambda ds: ds.sort("offset").take(1), "Sort isn't", id="sort"),
+        # Union streams its inputs, but it isn't a per-block operation.
+        pytest.param(lambda ds: ds.union(ds).take(1), "Union isn't", id="union"),
+        pytest.param(lambda ds: ds.count(), "Count isn't", id="count"),
+        pytest.param(lambda ds: ds.materialize(), "needs every row", id="materialize"),
+        pytest.param(lambda ds: ds.take_all(), "needs every row", id="take_all"),
+        pytest.param(lambda ds: ds.to_pandas(), "needs every row", id="to_pandas"),
+        pytest.param(
+            lambda ds: ds.to_pandas_refs(), "needs every row", id="to_pandas_refs"
+        ),
+        pytest.param(
+            lambda ds: ds.to_numpy_refs(), "needs every row", id="to_numpy_refs"
+        ),
+        pytest.param(
+            lambda ds: ds.write_datasink(_CommitAtEndDatasink()),
+            "commits once all data is written",
+            id="commit_at_end_sink",
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_rejects_what_needs_all_input(
+    ray_start_regular_shared, datasource_v2, consume, match
+):
+    ds = _read_continuously("localhost:9092", "t")
+    with pytest.raises(ValueError, match=match):
+        consume(ds)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_rejects_checkpointing(
+    ray_start_regular_shared, datasource_v2, restore_data_context, tmp_path
+):
+    from ray.data.checkpoint import CheckpointConfig
+
+    restore_data_context.checkpoint_config = CheckpointConfig(
+        id_column="offset", checkpoint_path=str(tmp_path)
+    )
+    ds = _read_continuously("localhost:9092", "t")
+    with pytest.raises(ValueError, match="checkpointing doesn't support continuous"):
+        ds.take(1)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_reads_messages_as_they_arrive(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    topic = "test-continuous-arrive"
+    _produce(kafka_producer, topic, range(30))
+    _wait_for_watermark(bootstrap_server, topic, 30)
+
+    offsets = []
+    ds = _read_continuously(bootstrap_server, topic)
+    for batch in ds.limit(50).iter_batches(batch_size=None, prefetch_batches=0):
+        if len(offsets) < 30 <= len(offsets) + len(batch["offset"]):
+            _produce(kafka_producer, topic, range(30, 50))
+        offsets.extend(batch["offset"].tolist())
+
+    assert sorted(offsets) == list(range(50))
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_reads_new_partitions(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    from confluent_kafka import Producer
+    from confluent_kafka.admin import AdminClient, NewPartitions
+
+    topic = "test-continuous-new-partition"
+    _produce(kafka_producer, topic, range(10))
+    _wait_for_watermark(bootstrap_server, topic, 10)
+
+    rows = []
+    ds = _read_continuously(bootstrap_server, topic)
+    for batch in ds.limit(20).iter_batches(batch_size=None, prefetch_batches=0):
+        if not rows:
+            admin = AdminClient({"bootstrap.servers": bootstrap_server})
+            admin.create_partitions([NewPartitions(topic, 2)])[topic].result()
+            producer = Producer({"bootstrap.servers": bootstrap_server})
+            for i in range(10):
+                producer.produce(topic, value=b"new", partition=1)
+            producer.flush()
+        rows.extend(zip(batch["partition"].tolist(), batch["offset"].tolist()))
+
+    assert sorted(rows) == [(p, o) for p in (0, 1) for o in range(10)]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_waits_out_a_quiet_topic(
+    bootstrap_server,
+    kafka_producer,
+    ray_start_regular_shared,
+    datasource_v2,
+    restore_data_context,
+):
+    import threading
+
+    # A quiet topic isn't a hang, however long it stays quiet.
+    restore_data_context.execution_no_progress_timeout_s = 1
+    topic = "test-continuous-quiet"
+    _produce(kafka_producer, topic, [0])
+    _wait_for_watermark(bootstrap_server, topic, 1)
+    later = threading.Timer(3, _produce, args=(kafka_producer, topic, [1]))
+    later.start()
+
+    ds = _read_continuously(bootstrap_server, topic, start_offset=1)
+    rows = ds.limit(1).take_all()
+    later.join()
+
+    assert [row["offset"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_limit_ends_the_read(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    topic = "test-continuous-limit"
+    _produce(kafka_producer, topic, range(10))
+    _wait_for_watermark(bootstrap_server, topic, 10)
+
+    ds = _read_continuously(bootstrap_server, topic).limit(10).materialize()
+
+    assert sorted(ds.to_pandas()["offset"]) == list(range(10))
+
+
+def _run_until_source_deleted(bootstrap_server, topic, consume, done):
+    """Run ``consume`` in threads until ``done()``, then delete ``topic``, which
+    is the only way a continuous read ends without a limit, and return the
+    errors the threads raised."""
+    import threading
+
+    from confluent_kafka.admin import AdminClient
+
+    errors = []
+
+    def run(fn):
+        try:
+            fn()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(fn,)) for fn in consume]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 60
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    admin = AdminClient({"bootstrap.servers": bootstrap_server})
+    admin.delete_topics([topic])[topic].result()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads)
+    return errors
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_write_runs_until_the_read_fails(
+    bootstrap_server,
+    kafka_producer,
+    kafka_consumer,
+    ray_start_regular_shared,
+    datasource_v2,
+):
+    source, sink = "test-continuous-write-source", "test-continuous-write-sink"
+    _produce(kafka_producer, source, range(20))
+    _wait_for_watermark(bootstrap_server, source, 20)
+
+    ds = _read_continuously(bootstrap_server, source).select_columns(["offset"])
+    written = []
+
+    def write():
+        ds.write_kafka(topic=sink, bootstrap_servers=bootstrap_server)
+
+    def done():
+        written[:] = consume_messages(kafka_consumer, sink, 20, timeout=1)
+        return len(written) >= 20
+
+    errors = _run_until_source_deleted(bootstrap_server, source, [write], done)
+
+    assert sorted(json.loads(m.value())["offset"] for m in written) == list(range(20))
+    assert len(errors) == 1 and "doesn't exist" in str(errors[0])
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_kafka_continuous_streaming_split(
+    bootstrap_server, kafka_producer, ray_start_regular_shared, datasource_v2
+):
+    topic = "test-continuous-split"
+    _produce(kafka_producer, topic, range(20))
+    _wait_for_watermark(bootstrap_server, topic, 20)
+
+    offsets = []
+
+    def consume(split):
+        for batch in split.iter_batches(batch_size=None, prefetch_batches=0):
+            offsets.extend(batch["offset"].tolist())
+
+    splits = _read_continuously(bootstrap_server, topic).streaming_split(2)
+    errors = _run_until_source_deleted(
+        bootstrap_server,
+        topic,
+        [lambda split=split: consume(split) for split in splits],
+        lambda: len(offsets) >= 20,
+    )
+
+    assert sorted(offsets) == list(range(20))
+    assert errors and all("doesn't exist" in str(e) for e in errors)
 
 
 if __name__ == "__main__":

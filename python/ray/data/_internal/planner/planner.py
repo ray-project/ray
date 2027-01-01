@@ -28,6 +28,9 @@ from ray.data._internal.execution.operators.join import (
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.mix_operator import MixOperator
 from ray.data._internal.execution.operators.output_splitter import OutputSplitter
+from ray.data._internal.execution.operators.poll_files_operator import (
+    PollFilesOperator,
+)
 from ray.data._internal.execution.operators.union_operator import UnionOperator
 from ray.data._internal.execution.operators.zip_operator import ZipOperator
 from ray.data._internal.logical.interfaces import (
@@ -49,6 +52,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     ListFiles,
     Mix,
+    PollFiles,
     Project,
     Read,
     ReadFiles,
@@ -136,6 +140,13 @@ def plan_mix_op(logical_op, physical_children, data_context):
 def plan_union_op(_, physical_children, data_context):
     assert len(physical_children) >= 2
     return UnionOperator(data_context, *physical_children)
+
+
+def plan_poll_files_op(logical_op: PollFiles, physical_children, data_context):
+    assert len(physical_children) == 0
+    return PollFilesOperator(
+        data_context, logical_op.file_indexer, logical_op.poll_interval_s
+    )
 
 
 def plan_limit_op(logical_op, physical_children, data_context):
@@ -344,6 +355,7 @@ class Planner:
         Read: plan_read_op,
         ReadFiles: plan_read_files_op,
         ListFiles: plan_list_files_op,
+        PollFiles: plan_poll_files_op,
         InputData: plan_input_data_op,
         Write: plan_write_op,
         AbstractFrom: plan_from_op,

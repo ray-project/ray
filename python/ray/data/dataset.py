@@ -4725,6 +4725,7 @@ class Dataset:
             :meth:`~Dataset.take`
                 Call this method to return a specific number of rows.
         """
+        self._raise_if_unbounded("take_all()")
         output = []
         for row in self.iter_rows():
             output.append(row)
@@ -6992,6 +6993,17 @@ class Dataset:
                     )
                     return
 
+            from ray.data._internal.logical.continuous_read import is_unbounded
+
+            if is_unbounded(write_op):
+                # A continuous read never ends, so the write never completes:
+                # run it until it fails or is stopped, and keep no write
+                # results, which would pile up.
+                self._write_ds = Dataset._from_parent(self, logical_plan)
+                for _ in self._write_ds.iter_internal_ref_bundles():
+                    pass
+                return
+
             self._write_ds = Dataset._from_parent(self, logical_plan).materialize()
 
             iter_, stats, _ = self._write_ds._execute_to_iterator()
@@ -7681,6 +7693,7 @@ class Dataset:
         .. _pandas DataFrame: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html
         .. _Series: https://pandas.pydata.org/docs/reference/api/pandas.Series.html
         """  # noqa: E501
+        self._raise_if_unbounded("to_dask()")
         import dask
         import dask.dataframe as dd
         import pandas as pd
@@ -7831,6 +7844,7 @@ class Dataset:
 
         .. _SparkSession: https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html
         """  # noqa: E501
+        self._raise_if_unbounded("to_spark()")
         import raydp
 
         schema = self.schema()
@@ -7873,6 +7887,7 @@ class Dataset:
             ValueError: if the number of rows in the :class:`~ray.data.Dataset` exceeds
                 ``limit``.
         """
+        self._raise_if_unbounded("to_pandas()")
         if limit is not None:
             count = self.count()
             if count > limit:
@@ -7961,6 +7976,7 @@ class Dataset:
         Returns:
             A list of remote pandas DataFrames created from this dataset.
         """
+        self._raise_if_unbounded("to_pandas_refs()")
 
         block_to_df = cached_remote_fn(_block_to_df)
         label_selector = self.context.execution_options.label_selector
@@ -8001,6 +8017,7 @@ class Dataset:
         Returns:
             A list of remote NumPy ndarrays created from this dataset.
         """
+        self._raise_if_unbounded("to_numpy_refs()")
         block_to_ndarray = cached_remote_fn(_block_to_ndarray)
         label_selector = self.context.execution_options.label_selector
         if label_selector:
@@ -8699,6 +8716,15 @@ class Dataset:
             return DatasetStats(metadata={}, parent=None)
         return self._in_stats
 
+    def _raise_if_unbounded(self, action: str) -> None:
+        from ray.data._internal.logical.continuous_read import is_unbounded
+
+        if is_unbounded(self._logical_plan.dag):
+            raise ValueError(
+                f"{action} needs every row of a continuous read, which never ends. "
+                "Call limit() first, or iterate over or write the dataset instead."
+            )
+
     def _execute_dag(
         self,
         executor: "Executor",
@@ -8710,8 +8736,10 @@ class Dataset:
         `_execute()` (which drains the iterator into a single RefBundle) and
         `_build_bundle_iterator()` (which streams the iterator to the caller).
         """
+        from ray.data._internal.logical.continuous_read import check_unbounded_plan
         from ray.data._internal.logical.optimizers import get_execution_plan
 
+        check_unbounded_plan(self._logical_plan)
         record_operators_usage(self._logical_plan.dag)
 
         # Enforce ordering for plans that require it (Zip, Sort). Do this before
@@ -8748,6 +8776,7 @@ class Dataset:
         the current logical plan; otherwise runs the StreamingExecutor end-to-end,
         captures stats and memory-spill metrics, and writes them back to the cache.
         """
+        self._raise_if_unbounded("Materializing it")
         if not ray.available_resources().get("CPU"):
             if log_once("cpu_warning"):
                 logger.warning(

@@ -45,11 +45,7 @@ from ray.data._internal.datasource.json_datasource import (
     ArrowJSONDatasource,
     PandasJSONDatasource,
 )
-from ray.data._internal.datasource.kafka_datasource import (
-    KafkaAuthConfig,
-    KafkaDatasource,
-    PerPartitionOffsets,
-)
+from ray.data._internal.datasource.kafka_datasource import KafkaDatasource
 from ray.data._internal.datasource.lance_datasource import LanceDatasource
 from ray.data._internal.datasource.lerobot_datasource import (
     LeRobotDatasource,
@@ -78,9 +74,13 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
     HiveReadSpec,
 )
+from ray.data._internal.datasource_v2.formats.kafka.kafka_utils import (
+    KafkaAuthConfig,
+    PerPartitionOffsets,
+)
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
-from ray.data._internal.logical.interfaces import LogicalPlan
+from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
     FromBlocks,
@@ -88,6 +88,7 @@ from ray.data._internal.logical.operators import (
     FromNumpy,
     FromPandas,
     ListFiles,
+    PollFiles,
     Read,
     ReadFiles,
 )
@@ -521,6 +522,7 @@ def _read_datasource_v2(
     block_udf: Optional[Callable[[Any], Any]] = None,
     block_udf_modified_columns: Optional[Set[str]] = None,
     sample_all_files_for_schema: bool = False,
+    poll_interval_s: Optional[float] = None,
     # Advanced Ray remote parameters
     label_selector: Optional[Dict[str, str]] = None,
     fallback_strategy: Optional[List[Dict[str, Any]]] = None,
@@ -544,6 +546,10 @@ def _read_datasource_v2(
 
     Schema inference samples up to 16 files by default. The opt-in full-schema
     path retains the discovered file infos so ``ListFiles`` reads that same set.
+
+    With ``poll_interval_s`` set, the read is continuous: a :class:`PollFiles`
+    op takes the place of ``ListFiles`` and lists new data with the indexer's
+    ``list_new`` every ``poll_interval_s`` seconds, without end.
 
     This function is the whole framework <-> datasource contract: every
     attribute it reads is declared on ``DataSourceV2`` or, behind the one
@@ -761,17 +767,27 @@ def _read_datasource_v2(
             else shuffle
         )
 
-    list_files_op = ListFiles(
-        paths=list(datasource.paths),
-        file_indexer=indexer,
-        filesystem=filesystem,
-        source_paths=list(source_paths),
-        prelisted_file_infos=prelisted_file_infos,
-        file_partitioner=partitioner,
-        file_extensions=file_extensions,
-        partition_filter=partition_filter,
-        shuffle_config_factory=_shuffle_config_factory,
-    )
+    source_op: LogicalOperator
+    if poll_interval_s is not None:
+        from ray.data._internal.datasource_v2.interfaces.continuous_listing import (
+            SupportsContinuousListing,
+        )
+
+        if not isinstance(indexer, SupportsContinuousListing):
+            raise ValueError(f"{datasource.name} doesn't support continuous reads.")
+        source_op = PollFiles(file_indexer=indexer, poll_interval_s=poll_interval_s)
+    else:
+        source_op = ListFiles(
+            paths=list(datasource.paths),
+            file_indexer=indexer,
+            filesystem=filesystem,
+            source_paths=list(source_paths),
+            prelisted_file_infos=prelisted_file_infos,
+            file_partitioner=partitioner,
+            file_extensions=file_extensions,
+            partition_filter=partition_filter,
+            shuffle_config_factory=_shuffle_config_factory,
+        )
 
     compute_strategy = get_compute_strategy_for_read_api(compute, concurrency)
 
@@ -785,7 +801,7 @@ def _read_datasource_v2(
         compute=compute_strategy,
         block_udf=block_udf,
         block_udf_modified_columns=block_udf_modified_columns,
-        input_dependencies=[list_files_op],
+        input_dependencies=[source_op],
     )
 
     stats = DatasetStats(metadata={"ReadFiles": []}, parent=None)
@@ -7322,7 +7338,8 @@ def read_kafka(
     topics: Union[str, List[str]],
     *,
     bootstrap_servers: Union[str, List[str]],
-    trigger: Literal["once"] = "once",
+    trigger: Literal["once", "continuous"] = "once",
+    poll_interval_s: Optional[float] = None,
     start_offset: Union[
         int, datetime, Literal["earliest"], PerPartitionOffsets
     ] = "earliest",
@@ -7345,10 +7362,20 @@ def read_kafka(
 ) -> Dataset:
     """Read data from Kafka topics.
 
-    This function supports bounded reads from Kafka topics, reading messages
-    between a start and end offset. Only the "once" trigger is
-    supported for now, which performs a single bounded read. Currently we only
-    have one read task for each partition.
+    With ``trigger="once"``, the default, this function reads the messages
+    between a start and an end offset, with one read task for each partition.
+
+    With ``trigger="continuous"``, the read doesn't end. Every
+    ``poll_interval_s`` seconds, Ray Data lists the messages that arrived since
+    the last poll and reads them, from ``start_offset`` on. The read stops at a
+    :meth:`~ray.data.Dataset.limit`, when you stop iterating, or when the job
+    stops. It supports only operations that handle each block on its own, plus
+    writes to files or Kafka. Offsets live in the driver's memory: each new
+    iteration, and each restart after a driver failure, starts again at
+    ``start_offset``. Continuous reads need ``DataContext.use_datasource_v2``,
+    which is the default. To get each block as soon as it's read, iterate with
+    ``iter_batches(batch_size=None, prefetch_batches=0)``: a prefetching
+    iterator holds the newest block back until the next one arrives.
 
     Examples:
         >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -7382,13 +7409,24 @@ def read_kafka(
         ...     end_offset="latest",
         ... )
 
+        >>> # Read new messages as they arrive, and stop after 10,000
+        >>> ds = ray.data.read_kafka(
+        ...     topics="my-topic",
+        ...     bootstrap_servers="localhost:9092",
+        ...     trigger="continuous",
+        ... )
+        >>> for batch in ds.limit(10_000).iter_batches():
+        ...     print(len(batch["value"]))
+
     Args:
         topics: Kafka topic name(s) to read from. Can be a single topic name
             or a list of topic names.
         bootstrap_servers: Kafka broker addresses. Can be a single string or
             a list of strings.
-        trigger: Trigger mode for reading. Only "once" is supported, which
-            performs a single bounded read.
+        trigger: ``"once"`` reads up to ``end_offset`` and ends.
+            ``"continuous"`` keeps reading new messages and never ends on its own.
+        poll_interval_s: How often a continuous read checks for new messages,
+            in seconds. Defaults to 1. Only for ``trigger="continuous"``.
         start_offset: Starting position for reading. Can be:
 
             - int: Offset number
@@ -7418,11 +7456,14 @@ def read_kafka(
         override_num_blocks: Override the number of output blocks from all read tasks.
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources. You shouldn't manually set this
-            value in most cases.
+            value in most cases. Ignored, with a warning, when
+            ``DataContext.use_datasource_v2`` is set (the default): one task reads
+            each partition, and output blocks follow Ray's block-sizing policy.
         timeout_ms: Optional timeout in milliseconds for every read task to poll until reaching end_offset.
             If None (default), no task-level timeout is applied and each read task
             will poll until it reaches end_offset. If set, the read task will stop
             polling after the timeout and return the messages it has read so far.
+            Only for ``trigger="once"``.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -7450,8 +7491,66 @@ def read_kafka(
         ValueError: If invalid parameters are provided.
         ImportError: If confluent-kafka is not installed.
     """  # noqa: E501
-    if trigger != "once":
-        raise ValueError(f"Only trigger='once' is supported. Got trigger={trigger!r}")
+    if trigger not in ("once", "continuous"):
+        raise ValueError(
+            f"trigger must be 'once' or 'continuous'. Got trigger={trigger!r}"
+        )
+    if trigger == "once" and poll_interval_s is not None:
+        raise ValueError("poll_interval_s applies only to trigger='continuous'.")
+    if trigger == "continuous":
+        if poll_interval_s is None:
+            poll_interval_s = 1.0
+        if poll_interval_s <= 0:
+            raise ValueError(f"poll_interval_s must be positive. Got {poll_interval_s}")
+        if end_offset != "latest":
+            raise ValueError(
+                "A continuous read has no end_offset; leave it at 'latest'. "
+                f"Got end_offset={end_offset!r}"
+            )
+        if timeout_ms is not None:
+            raise ValueError(
+                "A continuous read can't use timeout_ms: a read task that stops "
+                "early would skip the rest of its offsets. "
+                f"Got timeout_ms={timeout_ms!r}"
+            )
+        if not DataContext.get_current().use_datasource_v2:
+            raise ValueError(
+                "trigger='continuous' needs DataContext.use_datasource_v2 to be True."
+            )
+
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.kafka.kafka_datasource_v2 import (
+            KafkaDatasourceV2,
+        )
+
+        if override_num_blocks is not None:
+            logger.warning(
+                "The `override_num_blocks` argument is ignored when reading Kafka "
+                "through DataSource V2. One task reads each partition, and output "
+                "blocks follow Ray's normal block-sizing policy."
+            )
+        return _read_datasource_v2(
+            KafkaDatasourceV2(
+                topics=topics,
+                bootstrap_servers=bootstrap_servers,
+                start_offset=start_offset,
+                end_offset=end_offset,
+                kafka_auth_config=kafka_auth_config,
+                consumer_config=consumer_config,
+                timeout_ms=timeout_ms,
+            ),
+            poll_interval_s=poll_interval_s,
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+        )
 
     return ray.data.read_datasource(
         KafkaDatasource(

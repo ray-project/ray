@@ -9,6 +9,9 @@ from ray.data._internal.execution.operators.base_physical_operator import (
 from ray.data._internal.execution.operators.hash_shuffle import (
     HashShufflingOperatorBase,
 )
+from ray.data._internal.execution.operators.poll_files_operator import (
+    PollFilesOperator,
+)
 from ray.data._internal.execution.streaming_executor_state import (
     Topology,
 )
@@ -70,8 +73,13 @@ class NoProgressGuard:
         # implement a no-progress check. Since we're deprecating both of them in favor
         # of the V2 hash shuffle implementation around Ray 2.60, we don't bother
         # supporting them.
+        #
+        # A continuous read (PollFilesOperator) waits for new data for as long as
+        # its source is quiet, which isn't a hang.
         if any(
-            isinstance(op, (AllToAllOperator, HashShufflingOperatorBase))
+            isinstance(
+                op, (AllToAllOperator, HashShufflingOperatorBase, PollFilesOperator)
+            )
             for op in self._topology
         ):
             return False
