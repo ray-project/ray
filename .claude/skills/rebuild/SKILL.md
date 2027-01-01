@@ -51,7 +51,7 @@ bazel run //:gen_ray_pkg
 ```bash
 bazel build //src/ray/raylet:raylet          # Raylet only
 bazel build //src/ray/gcs:gcs_server         # GCS server only
-bazel build //src/ray/core_worker:core_worker # Core worker only
+bazel build //src/ray/core_worker:core_worker_lib # Core worker only
 bazel build //:ray_pkg                       # All C++ and Cython
 ```
 
