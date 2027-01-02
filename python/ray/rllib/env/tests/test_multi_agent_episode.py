@@ -3464,6 +3464,43 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check(episode.get_terminateds(), {"a0": True, "a1": True, "__all__": True})
         check(episode.get_truncateds(), {"a0": False, "a1": False, "__all__": False})
 
+    def test_agent_joins_after_cut(self):
+        """Tests that an agent that joins after a cut is at the correct env steps."""
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0})
+        for t in range(1, 7):
+            # a1 joins at t=4 and acts from then on.
+            acting = ["a0", "a1"] if t > 4 else ["a0"]
+            episode.add_env_step(
+                observations=dict.fromkeys(["a0", "a1"] if t >= 4 else ["a0"], t),
+                actions=dict.fromkeys(acting, t),
+                rewards=dict.fromkeys(acting, t),
+            )
+            if t == 3:
+                first_chunk = episode
+                episode = episode.cut(len_lookback_buffer=1)
+
+        actions = [{"a0": 4}, {"a0": 5, "a1": 5}, {"a0": 6, "a1": 6}]
+        self.assertEqual(episode.get_actions(slice(0, 3), return_list=True), actions)
+        first_chunk.concat_episode(episode)
+        self.assertEqual(
+            first_chunk.get_actions(slice(3, 6), return_list=True), actions
+        )
+
+        # a1 waits for its next observation during a cut without lookback buffer.
+        episode = MultiAgentEpisode()
+        episode.add_env_reset(observations={"a0": 0, "a1": 0})
+        for t, observing in [(1, ["a0", "a1"]), (2, ["a0"]), (3, ["a0", "a1"])]:
+            acting = ["a0", "a1"] if t < 3 else ["a0"]
+            episode.add_env_step(
+                observations=dict.fromkeys(observing, t),
+                actions=dict.fromkeys(acting, t),
+                rewards=dict.fromkeys(acting, t),
+            )
+            if t == 2:
+                episode = episode.cut()
+        self.assertEqual(episode.get_observations(1), {"a0": 3, "a1": 3})
+
     def test_len(self):
         # Generate an empty episode and ensure that `len()` raises an error.
         episode = MultiAgentEpisode()
