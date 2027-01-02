@@ -125,6 +125,8 @@ class HAProxyMetricsCollector:
     ) -> None:
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._socket_path: Optional[str] = None
+        self._attach_task: Optional[asyncio.Task] = None
+        self._bind_gen: int = 0
 
         # Source for the node-level poll loop (process count + target mismatch).
         self._haproxy_api = haproxy_api
@@ -470,9 +472,23 @@ class HAProxyMetricsCollector:
         """
         self.start_node_metrics_polling(loop, poll_interval_s)
         os.makedirs(os.path.dirname(cast(str, metrics_socket_path)), exist_ok=True)
-        return loop.create_task(
+        if self._attach_task is not None and not self._attach_task.done():
+            self._attach_task.cancel()
+        self._attach_task = loop.create_task(
             self.bind_and_attach(cast(str, metrics_socket_path), loop=loop)
         )
+        return self._attach_task
+
+    def _close_dgram(self) -> None:
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+        if self._socket_path is not None:
+            try:
+                os.unlink(self._socket_path)
+            except FileNotFoundError:
+                pass
+            self._socket_path = None
 
     async def bind_and_attach(
         self,
@@ -490,11 +506,13 @@ class HAProxyMetricsCollector:
         first. On failure, the collector is left in an unbound state and
         `close()` is still safe to call.
         """
-        if self._transport is not None:
-            self.close()
+        self._close_dgram()
 
         if loop is None:
             loop = asyncio.get_event_loop()
+
+        self._bind_gen += 1
+        bind_gen = self._bind_gen
 
         try:
             os.unlink(socket_path)
@@ -502,18 +520,33 @@ class HAProxyMetricsCollector:
             pass
 
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        bound = False
         try:
             sock.bind(socket_path)
+            bound = True
+            self._socket_path = socket_path
             # HAProxy runs as this user; no one else may send metric lines.
             os.chmod(socket_path, 0o600)
             transport, _ = await loop.create_datagram_endpoint(
                 lambda: _DatagramHandler(self), sock=sock
             )
-        except Exception:
+        except BaseException:
             sock.close()
+            if bound and self._bind_gen == bind_gen:
+                try:
+                    os.unlink(socket_path)
+                except FileNotFoundError:
+                    pass
+                if self._socket_path == socket_path:
+                    self._socket_path = None
             raise
 
-        self._socket_path = socket_path
+        if self._bind_gen != bind_gen:
+            # close() or a newer bind_and_attach() ran while
+            # create_datagram_endpoint() was suspended; drop this transport.
+            transport.close()
+            return
+
         self._transport = transport
 
     def close(self) -> None:
@@ -524,18 +557,15 @@ class HAProxyMetricsCollector:
         bound or started polling. The metric objects survive close — they
         are owned by Ray's metric registry, not this instance.
         """
+        self._bind_gen += 1
+        if self._attach_task is not None:
+            if not self._attach_task.done():
+                self._attach_task.cancel()
+            self._attach_task = None
         if self._node_metrics_task is not None:
             self._node_metrics_task.cancel()
             self._node_metrics_task = None
-        if self._transport is not None:
-            self._transport.close()
-            self._transport = None
-        if self._socket_path is not None:
-            try:
-                os.unlink(self._socket_path)
-            except FileNotFoundError:
-                pass
-            self._socket_path = None
+        self._close_dgram()
 
 
 class _DatagramHandler(asyncio.DatagramProtocol):
