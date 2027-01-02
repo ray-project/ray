@@ -733,6 +733,232 @@ async def test_close_is_idempotent_and_safe_without_bind() -> None:
 
 
 @pytest.mark.asyncio
+async def test_close_during_bind_does_not_resurrect_transport(tmp_path) -> None:
+    """If close() runs while bind_and_attach() is suspended in
+    create_datagram_endpoint(), the transport must be closed instead of
+    attached (no fd/reader leak)."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock_path = str(tmp_path / "metrics.sock")
+    loop = asyncio.get_running_loop()
+    orig_create = loop.create_datagram_endpoint
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    created_transports = []
+
+    async def delayed_create(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        transport, protocol = await orig_create(*args, **kwargs)
+        created_transports.append(transport)
+        return transport, protocol
+
+    loop.create_datagram_endpoint = delayed_create
+    try:
+        bind_task = asyncio.create_task(collector.bind_and_attach(sock_path, loop=loop))
+        await entered.wait()
+        collector.close()
+        resume.set()
+        await bind_task
+
+        assert collector._transport is None
+        assert collector._socket_path is None
+        assert len(created_transports) == 1
+        assert created_transports[0].is_closing()
+        assert not os.path.exists(sock_path)
+    finally:
+        loop.create_datagram_endpoint = orig_create
+        collector.close()
+
+
+@pytest.mark.asyncio
+async def test_close_immediately_after_start_cancels_pending_bind(tmp_path) -> None:
+    """Calling close() right after start() (before the scheduled bind task
+    runs) must cancel the bind so no socket or transport is created."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock_path = tmp_path / "subdir" / "metrics.sock"
+    loop = asyncio.get_running_loop()
+    attach_task = collector.start(
+        loop,
+        poll_interval_s=10.0,
+        metrics_socket_path=str(sock_path),
+    )
+    collector.close()
+    with pytest.raises(asyncio.CancelledError):
+        await attach_task
+
+    assert collector._transport is None
+    assert collector._socket_path is None
+    assert not sock_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_bind_failure_after_socket_bind_unlinks_socket_file(tmp_path) -> None:
+    """If create_datagram_endpoint() raises after sock.bind(), the socket
+    file must be unlinked instead of left behind on disk."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock_path = str(tmp_path / "metrics.sock")
+    loop = asyncio.get_running_loop()
+    orig_create = loop.create_datagram_endpoint
+
+    async def failing_create(*args, **kwargs):
+        raise RuntimeError("simulated endpoint failure")
+
+    loop.create_datagram_endpoint = failing_create
+    try:
+        with pytest.raises(RuntimeError, match="simulated endpoint failure"):
+            await collector.bind_and_attach(sock_path, loop=loop)
+
+        assert collector._transport is None
+        assert collector._socket_path is None
+        assert not os.path.exists(sock_path)
+    finally:
+        loop.create_datagram_endpoint = orig_create
+        collector.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_bind_closes_socket_and_unlinks(tmp_path) -> None:
+    """Cancelling bind_and_attach() while suspended after sock.bind() must
+    close the bound socket fd, unlink the socket file, and leave collector
+    state clean without requiring close()."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock_path = str(tmp_path / "metrics.sock")
+    loop = asyncio.get_running_loop()
+    orig_create = loop.create_datagram_endpoint
+    entered = asyncio.Event()
+    captured_socks = []
+
+    async def blocking_create(*args, **kwargs):
+        captured_socks.append(kwargs["sock"])
+        entered.set()
+        await asyncio.Future()
+
+    loop.create_datagram_endpoint = blocking_create
+    try:
+        bind_task = asyncio.create_task(collector.bind_and_attach(sock_path, loop=loop))
+        await entered.wait()
+        assert os.path.exists(sock_path)
+
+        bind_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bind_task
+
+        assert len(captured_socks) == 1
+        assert captured_socks[0].fileno() == -1
+        assert collector._transport is None
+        assert collector._socket_path is None
+        assert not os.path.exists(sock_path)
+    finally:
+        loop.create_datagram_endpoint = orig_create
+        collector.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_bind_supersedes_earlier_transport(tmp_path) -> None:
+    """A newer bind_and_attach() supersedes an in-flight bind so the stale
+    transport is closed instead of leaking or overwriting the newer one."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock1 = str(tmp_path / "metrics1.sock")
+    sock2 = str(tmp_path / "metrics2.sock")
+    loop = asyncio.get_running_loop()
+    orig_create = loop.create_datagram_endpoint
+    first_entered = asyncio.Event()
+    resume_first = asyncio.Event()
+    created = []
+
+    async def gated_create(*args, **kwargs):
+        if not first_entered.is_set():
+            first_entered.set()
+            await resume_first.wait()
+        transport, protocol = await orig_create(*args, **kwargs)
+        created.append(transport)
+        return transport, protocol
+
+    loop.create_datagram_endpoint = gated_create
+    try:
+        first_task = asyncio.create_task(collector.bind_and_attach(sock1, loop=loop))
+        await first_entered.wait()
+
+        # Second bind supersedes the first.
+        await collector.bind_and_attach(sock2, loop=loop)
+        newer_transport = collector._transport
+        assert newer_transport is not None
+        assert collector._socket_path == sock2
+
+        # Resuming the superseded bind must close its transport and keep sock2.
+        resume_first.set()
+        await first_task
+
+        assert collector._transport is newer_transport
+        assert collector._socket_path == sock2
+        assert not newer_transport.is_closing()
+        assert len(created) == 2
+        stale_transport = created[1]
+        assert stale_transport.is_closing()
+        assert os.path.exists(sock2)
+    finally:
+        loop.create_datagram_endpoint = orig_create
+        collector.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_start_then_close_cancels_all_binds(tmp_path) -> None:
+    """Calling start() twice before close() cancels both pending bind tasks."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock1 = tmp_path / "s1" / "metrics.sock"
+    sock2 = tmp_path / "s2" / "metrics.sock"
+    loop = asyncio.get_running_loop()
+    t1 = collector.start(loop, poll_interval_s=10.0, metrics_socket_path=str(sock1))
+    t2 = collector.start(loop, poll_interval_s=10.0, metrics_socket_path=str(sock2))
+    collector.close()
+
+    for task in (t1, t2):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert collector._transport is None
+    assert collector._socket_path is None
+    assert not sock1.exists()
+    assert not sock2.exists()
+
+
+@pytest.mark.asyncio
+async def test_bind_and_attach_can_rebind_after_close(tmp_path) -> None:
+    """Calling close() does not permanently prevent a subsequent bind_and_attach()."""
+    collector = HAProxyMetricsCollector(
+        haproxy_api=_FakeHAProxyApi(), node_id="test-node"
+    )
+    sock1 = str(tmp_path / "metrics1.sock")
+    sock2 = str(tmp_path / "metrics2.sock")
+    loop = asyncio.get_running_loop()
+    try:
+        await collector.bind_and_attach(sock1, loop=loop)
+        assert os.path.exists(sock1)
+        collector.close()
+        assert not os.path.exists(sock1)
+
+        await collector.bind_and_attach(sock2, loop=loop)
+        assert collector._transport is not None
+        assert collector._socket_path == sock2
+        assert os.path.exists(sock2)
+    finally:
+        collector.close()
+    assert not os.path.exists(sock2)
+
+
+@pytest.mark.asyncio
 async def test_bind_replaces_existing_socket_file(tmp_path) -> None:
     """Stale socket file from a crashed predecessor should not block bind."""
     sock_path = tmp_path / "metrics.sock"
