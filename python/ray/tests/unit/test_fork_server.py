@@ -442,5 +442,108 @@ def test_fork_server_end_to_end(monkeypatch, tmp_path, request):
         sigterm_server.stop()
 
 
+def test_fork_server_stdio_plumbing_and_startup_warnings(tmp_path):
+    """Preload warnings go to setup_log_path; forked workers use worker_stdout/err FDs."""
+    probe_code = """
+import os, sys
+import ray._private.workers.default_worker as default_worker
+
+def _emit_and_exit():
+    print(f"OUT:{os.path.basename(sys.argv[0])}", flush=True)
+    print("ERR:worker_stderr", file=sys.stderr, flush=True)
+    os._exit(0)
+
+default_worker.initialize_default_worker = _emit_and_exit
+"""
+    (tmp_path / "stdio_probe.py").write_text(probe_code)
+    setup_log = tmp_path / "logs" / "fork_server_test.log"
+    out_file = tmp_path / "container.out"
+    err_file = tmp_path / "container.err"
+
+    out_fd = os.open(str(out_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    err_fd = os.open(str(err_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    ctx = RuntimeEnvContext(
+        env_vars={"PYTHONPATH": f"{tmp_path}{os.pathsep}${{PYTHONPATH}}"}
+    )
+    server = None
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="rfs_") as sock_dir:
+        sock_path = os.path.join(sock_dir, "fs_stdio")
+        try:
+            server = ForkServerProcess(
+                sock_path,
+                preload_modules=["stdio_probe", "nonexistent_preload_xyz_42"],
+                context=ctx,
+                logs_dir=str(tmp_path / "logs"),
+                setup_log_path=str(setup_log),
+                worker_stdout_fd=out_fd,
+                worker_stderr_fd=err_fd,
+            )
+            assert "nonexistent_preload_xyz_42" in setup_log.read_text()
+
+            msg, fds = _request(
+                sock_path, b'{"args":[],"env":{},"runtime_env_vars":{}}\n'
+            )
+            assert json.loads(msg)["pid"] > 0
+            assert len(fds) == 1
+            try:
+                assert _wait_pipe_eof(fds[0], timeout_s=5.0)
+            finally:
+                os.close(fds[0])
+
+            assert "OUT:default_worker.py" in out_file.read_text()
+            assert "ERR:worker_stderr" in err_file.read_text()
+        finally:
+            if server is not None:
+                server.stop()
+            os.close(out_fd)
+            os.close(err_fd)
+
+
+def test_prepare_child_environment_skips_pre_fork_env_keys(monkeypatch, tmp_path):
+    """Vars already expanded before exec are not expanded a second time post-fork."""
+    user_dir = str(tmp_path / "user")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/lib:/base/lib")
+    monkeypatch.setenv("PYTHONPATH", user_dir)
+    monkeypatch.setattr(sys, "path", ["", user_dir, "/other"])
+    monkeypatch.setattr(sys, "argv", ["fork_server.py"])
+
+    _prepare_child_environment(
+        {},
+        {},
+        [],
+        {
+            "LD_LIBRARY_PATH": "/opt/lib:${LD_LIBRARY_PATH}",
+            "PYTHONPATH": user_dir,
+            "EXTRA": "ok",
+        },
+        plugin_py_dirs=(),
+        cluster_py_dirs=("/cluster",),
+        pre_fork_env_keys=("LD_LIBRARY_PATH", "PYTHONPATH"),
+    )
+
+    assert os.environ["LD_LIBRARY_PATH"] == "/opt/lib:/base/lib"
+    assert os.environ["PYTHONPATH"] == user_dir
+    assert "/cluster" not in sys.path
+    assert os.environ["EXTRA"] == "ok"
+
+
+def test_fork_server_context_passed_via_env_not_cmdline():
+    """Serialized context env_vars stay out of argv and are popped before exec."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="rfs_ctx_") as sock_dir:
+        sock_path = os.path.join(sock_dir, "fs_ctx")
+        ctx = RuntimeEnvContext(env_vars={"RAY_TEST_SECRET": "topsecret_val"})
+        server = ForkServerProcess(sock_path, context=ctx)
+        try:
+            assert all("topsecret_val" not in str(a) for a in server.process.args)
+            with open(f"/proc/{server.process.pid}/cmdline", "rb") as f:
+                assert b"topsecret_val" not in f.read()
+            with open(f"/proc/{server.process.pid}/environ", "rb") as f:
+                environ = f.read()
+            assert b"RAY_TEST_SECRET=topsecret_val" in environ
+            assert b"RAY_SERIALIZED_RUNTIME_ENV_CONTEXT=" not in environ
+        finally:
+            server.stop()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

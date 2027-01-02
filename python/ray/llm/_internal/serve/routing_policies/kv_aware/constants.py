@@ -16,6 +16,40 @@ KV_TOKEN_KEY_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-token-key"
 # to LLMRouter.
 KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 
+# P/D: header the router stamps on every request it sends to a decode replica.
+# It carries prefill's KV transfer params (base64 JSON), or is empty when the
+# router didn't run prefill and decode should serve the whole request.
+KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
+
+# How each P/D stage's selection service costs a replica. The lowest cost wins.
+# - Prefill: queued prefill tokens plus the request's uncached tokens. The scale
+#   makes them outweigh the replica's booked KV blocks, which only break ties.
+# - Decode: booked KV blocks only. Decode pulls the prompt's KV from prefill, so
+#   the prompt adds no prefill load, and cache overlap earns no credit unless the
+#   decode config sets kv_overlap_score_credit (see SCORING_WEIGHT_KWARG_ENV).
+# The selection service reads its router config from DYN_ROUTER_* env vars once,
+# at construction, and takes these knobs from nowhere else.
+# TODO(https://github.com/ai-dynamo/dynamo/issues/21232): Pass these to
+# SelectionService directly once it accepts a router config.
+# TODO(https://github.com/ai-dynamo/dynamo/issues/21282): Turn off active-block
+# tracking for prefill instead of scaling its load once SelectionService honors
+# that.
+PREFILL_SELECTION_SVC_ENV = {
+    "DYN_ROUTER_PREFILL_LOAD_SCALE": "1000000",
+}
+DECODE_SELECTION_SVC_ENV = {
+    "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0",
+    "DYN_ROUTER_ASSUME_KV_REUSE": "false",
+    "DYN_ROUTER_TRACK_PREFILL_TOKENS": "false",
+}
+
+# request_router_kwargs that set a deployment's scoring weights, and the
+# selection service variable each one sets. They override the stage's defaults.
+SCORING_WEIGHT_KWARG_ENV = {
+    "kv_overlap_score_credit": "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT",
+    "active_request_weight": "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT",
+}
+
 # Prompt-token channel resource bounds. Sending is best effort: if a ZMQ
 # pipe is unavailable or backed up, the router omits the token key and the
 # engine falls back to normal tokenization.
@@ -68,7 +102,8 @@ DEFAULT_SESSION_AFFINITY_TTL_S = 1800.0
 SESSION_AFFINITY_MODE = "soft"
 
 # routing_stats keys for an LLMRouter's replica mesh endpoint and an LLMServer's
-# lifecycle event endpoint.
+# lifecycle event endpoint. The mesh key is suffixed with the tracked
+# deployment's app and name, since a P/D router has one mesh per stage.
 KV_REPLICA_SYNC_METADATA_KEY = "kv_replica_sync_metadata"
 KV_LIFECYCLE_METADATA_KEY = "kv_lifecycle_metadata"
 

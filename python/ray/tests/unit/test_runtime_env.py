@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import pytest
 
 import ray
 import ray._private.ray_constants as ray_constants
+from ray._private.runtime_env import context
 from ray._private.runtime_env.uri_cache import URICache
 from ray._private.runtime_env.utils import (
     SubprocessCalledProcessError,
@@ -20,6 +22,7 @@ from ray._private.runtime_env.utils import (
 from ray._private.test_utils import (
     chdir,
 )
+from ray.core.generated.common_pb2 import Language
 from ray.runtime_env import RuntimeEnv
 from ray.runtime_env.runtime_env import (
     RuntimeEnvConfig,
@@ -534,6 +537,26 @@ def test_runtime_env_interface():
 
     runtime_env.pop("container")
     assert runtime_env.to_dict() == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses os.execvp.")
+@pytest.mark.parametrize(
+    "java_jars, expected",
+    [
+        ([], "/ray/jars/*"),
+        (["/a", "/b"], "/ray/jars/*:/a/*:/a:/b/*:/b"),
+    ],
+)
+def test_java_worker_classpath(monkeypatch, java_jars, expected):
+    """An empty classpath entry would put the current directory on the classpath."""
+    monkeypatch.setattr(context, "get_ray_jars_dir", lambda: "/ray/jars")
+    execvp = mock.MagicMock()
+    monkeypatch.setattr(context.os, "execvp", execvp)
+
+    context.RuntimeEnvContext(java_jars=java_jars).exec_worker(["Main"], Language.JAVA)
+
+    command = shlex.split(execvp.call_args.kwargs["args"][-1])
+    assert command[command.index("-cp") + 1] == expected
 
 
 if __name__ == "__main__":
