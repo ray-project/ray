@@ -139,6 +139,8 @@ class TestSAC(unittest.TestCase):
                 replay_buffer_config={
                     "type": "MultiAgentPrioritizedEpisodeReplayBuffer",
                     "capacity": 1000,
+                    "alpha": 0.6,
+                    "beta": 0.4,
                 },
                 num_steps_sampled_before_learning_starts=0,
                 train_batch_size_per_learner=16,
