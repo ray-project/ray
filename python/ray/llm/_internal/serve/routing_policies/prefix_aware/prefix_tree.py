@@ -570,16 +570,15 @@ class PrefixTree:
         curr_node: Node = self.root
         i: int = 0
         text_len: int = len(matched_text)
-        best_node: Optional[Node] = None
         while i < text_len:
             child = curr_node.edge_label_to_child.get(matched_text[i])
             if child is None or not child.text:
                 return None
             curr_node = child
             i += len(child.text)
-            if best_node is None and i >= min_depth:
-                best_node = curr_node
-        return best_node if best_node is not None else curr_node
+            if i >= min_depth:
+                return curr_node
+        return curr_node
 
     def prefix_match_or_smallest_tenants(
         self,
