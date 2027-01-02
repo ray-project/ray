@@ -77,7 +77,7 @@ OVERVIEW_AND_HEALTH_PANELS = [
             ),
             # GPU
             Target(
-                expr='sum(ray_node_gpus_utilization{{instance=~"$Instance",{global_filters}}}) / on() (sum(ray_node_gpus_available{{instance=~"$Instance",{global_filters}}}) or vector(0))',
+                expr='avg(ray_node_gpus_utilization{{instance=~"$Instance",{global_filters}}})',
                 legend="GPU (physical)",
             ),
             # Ascend NPU AI Core
