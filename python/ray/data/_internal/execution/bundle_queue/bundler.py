@@ -21,7 +21,7 @@ class PendingBundleState:
 
     num_rows: int
     size_bytes: int
-    num_bundles: int
+    num_bundles: int = 0
 
 
 class RebundlingStrategy(abc.ABC):
