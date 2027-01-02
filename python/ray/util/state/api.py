@@ -478,7 +478,9 @@ class StateApiClient(SubmissionClient):
         Args:
             resource: Resource names, i.e. 'jobs', 'actors', 'nodes',
                 see `StateResource` for details.
-            options: List options. See `ListApiOptions` for details.
+            options: List options. For both ``=`` and ``!=``, the server parses
+                numeric and boolean filter values using the column type, even
+                for optional columns. See `ListApiOptions` for details.
             raise_on_missing_output: When True, raise an exception if the output
                 is incomplete. Output can be incomplete if
                 (1) there's a partial network failure when the source is distributed.
@@ -805,7 +807,8 @@ def list_actors(
         address: Ray bootstrap address, could be `auto`, `localhost:6379`.
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
-            the filter value. E.g., `("id", "=", "abcd")`
+            the filter value. For example, ``("pid", "!=", 123)`` excludes
+            actors with process ID 123.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -853,7 +856,8 @@ def list_placement_groups(
         address: Ray bootstrap address, could be `auto`, `localhost:6379`.
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
-            the filter value. E.g., `("state", "=", "abcd")`
+            the filter value. For example, ``("is_detached", "!=", True)``
+            excludes detached placement groups.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -898,6 +902,7 @@ def list_nodes(
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
             the filter value. E.g., `("node_name", "=", "abcd")`
+            Both ``IS_HEAD_NODE`` and ``is_head_node`` accept boolean values.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -987,7 +992,8 @@ def list_workers(
         address: Ray bootstrap address, could be `auto`, `localhost:6379`.
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
-            the filter value. E.g., `("is_alive", "=", "True")`
+            the filter value. For example, ``("debugger_port", "!=", 5678)``
+            excludes workers using debugger port 5678.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -1032,7 +1038,8 @@ def list_tasks(
         address: Ray bootstrap address, could be `auto`, `localhost:6379`.
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
-            the filter value. E.g., `("is_alive", "=", "True")`
+            the filter value. For example, ``("worker_pid", "!=", 123)``
+            excludes tasks running on a worker with process ID 123.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -1078,6 +1085,7 @@ def list_objects(
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
             the filter value. E.g., `("ip", "=", "0.0.0.0")`
+            Both ``PID`` and ``pid`` accept integer values.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.
@@ -1123,6 +1131,7 @@ def list_runtime_envs(
             If None, it will be resolved automatically from an initialized ray.
         filters: List of tuples of filter key, predicate (=, or !=), and
             the filter value. E.g., `("node_id", "=", "abcdef")`
+            Both ``SUCCESS`` and ``success`` accept boolean values.
             String filter values are case-insensitive.
         limit: Max number of entries returned by the state backend.
         timeout: Max timeout value for the state APIs requests made.

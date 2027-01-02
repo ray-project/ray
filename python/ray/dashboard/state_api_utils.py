@@ -1,6 +1,6 @@
 import dataclasses
 from dataclasses import asdict, fields
-from typing import Awaitable, Callable, List, Tuple
+from typing import Awaitable, Callable, List, Optional, Tuple
 
 import aiohttp.web
 
@@ -113,11 +113,22 @@ def summary_options_from_req(req: aiohttp.web.Request) -> SummaryApiOptions:
     return SummaryApiOptions(timeout=timeout, filters=filters, summary_by=summary_by)
 
 
+class _InvalidFilterValue(ValueError):
+    """A filter value could not be converted to the column's scalar type."""
+
+
 async def handle_summary_api(
     summary_fn: Callable[[SummaryApiOptions], SummaryApiResponse],
     req: aiohttp.web.Request,
 ):
-    result = await summary_fn(option=summary_options_from_req(req))
+    try:
+        result = await summary_fn(option=summary_options_from_req(req))
+    except _InvalidFilterValue as e:
+        return do_reply(
+            status_code=HTTPStatusCode.BAD_REQUEST,
+            error_message=str(e),
+            result=None,
+        )
     return do_reply(
         status_code=HTTPStatusCode.OK,
         error_message="",
@@ -125,49 +136,65 @@ async def handle_summary_api(
     )
 
 
+_OPTIONAL_FILTER_TYPES = {
+    Optional[int]: int,
+    Optional[float]: float,
+    Optional[bool]: bool,
+}
+
+
 def convert_filters_type(
     filter: List[Tuple[str, PredicateType, SupportedFilterType]],
     schema: StateSchema,
 ) -> List[Tuple[str, PredicateType, SupportedFilterType]]:
-    """Convert the given filter's type to SupportedFilterType.
+    """Convert filter values to the scalar types declared by the state schema.
 
-    This method is necessary because click can only accept a single type
-    for its tuple (which is string in this case).
+    Both the CLI and SDK send filter values as HTTP query strings. Convert
+    them before applying either predicate, even for nullable columns.
 
     Args:
-        filter: A list of filter which is a tuple of (key, val).
+        filter: A list of (key, predicate, value) tuples.
         schema: The state schema. It is used to infer the type of the column for filter.
 
     Returns:
         A new list of filters with correct types that match the schema.
     """
+    if not filter:
+        return []
+
     new_filter = []
+    filterable_columns = schema.filterable_columns()
     if dataclasses.is_dataclass(schema):
+        # Keep all fields so existing scalar validation runs before row matching.
         schema = {field.name: field.type for field in fields(schema)}
     else:
         schema = schema.schema_dict()
 
     for col, predicate, val in filter:
-        if col in schema:
-            column_type = schema[col]
+        column_type = schema.get(col)
+        if isinstance(val, str) and col.lower() in filterable_columns:
+            # Only parse text for optional fields. Direct manager calls can
+            # supply numbers that must be compared without coercion.
+            column_type = schema.get(col.lower())
+            column_type = _OPTIONAL_FILTER_TYPES.get(column_type, column_type)
+        if column_type is not None:
             try:
-                isinstance(val, column_type)
+                already_typed = isinstance(val, column_type)
             except TypeError:
                 # Calling `isinstance` to the Literal type raises a TypeError.
                 # Ignore this case.
                 pass
             else:
-                if isinstance(val, column_type):
+                if already_typed:
                     # Do nothing.
                     pass
                 elif column_type is int or column_type == "integer":
                     try:
                         val = convert_string_to_type(val, int)
                     except ValueError:
-                        raise ValueError(
-                            f"Invalid filter `--filter {col} {val}` for a int type "
-                            "column. Please provide an integer filter "
-                            f"`--filter {col} [int]`"
+                        raise _InvalidFilterValue(
+                            f"Invalid filter `--filter '{col}{predicate}{val}'`. "
+                            f"Expected an integer, e.g. `--filter '{col}{predicate}123'`."
                         )
                 elif column_type is float or column_type == "number":
                     try:
@@ -176,20 +203,17 @@ def convert_filters_type(
                             float,
                         )
                     except ValueError:
-                        raise ValueError(
-                            f"Invalid filter `--filter {col} {val}` for a float "
-                            "type column. Please provide an integer filter "
-                            f"`--filter {col} [float]`"
+                        raise _InvalidFilterValue(
+                            f"Invalid filter `--filter '{col}{predicate}{val}'`. "
+                            f"Expected a float, e.g. `--filter '{col}{predicate}1.5'`."
                         )
                 elif column_type is bool or column_type == "boolean":
                     try:
                         val = convert_string_to_type(val, bool)
                     except ValueError:
-                        raise ValueError(
-                            f"Invalid filter `--filter {col} {val}` for a boolean "
-                            "type column. Please provide "
-                            f"`--filter {col} [True|true|1]` for True or "
-                            f"`--filter {col} [False|false|0]` for False."
+                        raise _InvalidFilterValue(
+                            f"Invalid filter `--filter '{col}{predicate}{val}'`. "
+                            "Expected True, true, 1, False, false, or 0."
                         )
         new_filter.append((col, predicate, val))
     return new_filter
