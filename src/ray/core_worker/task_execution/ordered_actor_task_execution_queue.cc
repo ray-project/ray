@@ -210,6 +210,9 @@ void OrderedActorTaskExecutionQueue::RemovePendingAttemptLocked(const TaskID &ta
   auto it = pending_task_id_to_state.find(task_id);
   RAY_CHECK(it != pending_task_id_to_state.end())
       << "Task " << task_id << " left the queue more times than it was enqueued.";
+  RAY_CHECK_GT(it->second.num_pending_attempts, 0)
+      << "Task " << task_id
+      << " has invalid pending attempts count: " << it->second.num_pending_attempts;
   if (--it->second.num_pending_attempts == 0) {
     pending_task_id_to_state.erase(it);
   }
