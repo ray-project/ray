@@ -121,7 +121,7 @@ TEST(ActorHandleTest, NamedLookupDiscardsUnparseableSerializedHandle) {
   // Append a truncated length-delimited field (field 1 declaring 127 bytes with 0 bytes
   // left) after the valid serialized handle. ParseFromString fails only at the trailing
   // bytes, so the parsed fields survive in the message unless the failure path ignores
-  // and clears it.
+  // it.
   std::string corrupted = task_spec.actor_creation_task_spec().serialized_actor_handle();
   corrupted.append("\x0a\x7f", 2);
   rpc::ActorHandle probe;

@@ -87,8 +87,6 @@ rpc::ActorHandle CreateInnerActorHandleFromActorData(
   if (!serialized_handle.empty()) {
     parsed_created_handle = created_handle.ParseFromString(serialized_handle);
     if (!parsed_created_handle) {
-      // A failed parse leaves the message partially populated, so drop it.
-      created_handle.Clear();
       // Rate limited: the name cache is only populated on first task submission, so a
       // worker that only looks the actor up reparses on every call.
       RAY_LOG_EVERY_MS(WARNING, 60000).WithField(actor_id)
