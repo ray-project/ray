@@ -1328,24 +1328,24 @@ TEST_F(CoreWorkerTest, HandleGetObjectStatusPlasmaFreedObjectStillAnswered) {
   request.set_object_id(object_id.Binary());
   request.set_owner_worker_id(core_worker_->GetWorkerID().Binary());
 
-  std::promise<Status> promise;
-  auto future = promise.get_future();
-  rpc::GetObjectStatusReply reply;
+  auto promise = std::make_shared<std::promise<Status>>();
+  auto future = promise->get_future();
+  auto reply = std::make_shared<rpc::GetObjectStatusReply>();
 
   core_worker_->HandleGetObjectStatus(
       request,
-      &reply,
-      [&promise](Status s, std::function<void()>, std::function<void()>) {
-        promise.set_value(s);
+      reply.get(),
+      [promise, reply](Status s, std::function<void()>, std::function<void()>) {
+        promise->set_value(s);
       });
 
   // poll_one rather than run_one: a regression fails here instead of blocking forever.
   ASSERT_TRUE(io_service_.poll_one());
   ASSERT_TRUE(future.get().ok());
-  EXPECT_EQ(reply.status(), rpc::GetObjectStatusReply::CREATED);
+  EXPECT_EQ(reply->status(), rpc::GetObjectStatusReply::CREATED);
   // The borrower is pointed at plasma.
-  EXPECT_TRUE(reply.object().data().empty());
-  EXPECT_EQ(reply.object().metadata(),
+  EXPECT_TRUE(reply->object().data().empty());
+  EXPECT_EQ(reply->object().metadata(),
             std::to_string(static_cast<int>(rpc::ErrorType::OBJECT_IN_PLASMA)));
 }
 
