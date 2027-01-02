@@ -1,11 +1,23 @@
 import json
 import logging
 from http.client import RemoteDisconnected
+from typing import Dict
 
 from ray.autoscaler.node_provider import NodeProvider
 from ray.autoscaler.tags import TAG_RAY_CLUSTER_NAME
+from ray.exceptions import AuthenticationError
 
 logger = logging.getLogger(__name__)
+
+_REQUEST_TIMEOUT_S = 60
+
+
+def _get_auth_headers() -> Dict[str, str]:
+    from ray._raylet import AuthenticationTokenLoader
+
+    return AuthenticationTokenLoader.instance().get_token_for_http_header(
+        ignore_auth_mode=True
+    )
 
 
 class CoordinatorSenderNodeProvider(NodeProvider):
@@ -25,6 +37,7 @@ class CoordinatorSenderNodeProvider(NodeProvider):
     def _get_http_response(self, request):
         headers = {
             "Content-Type": "application/json",
+            **_get_auth_headers(),
         }
         request_message = json.dumps(request).encode()
         http_coordinator_address = "http://" + self.coordinator_address
@@ -37,7 +50,7 @@ class CoordinatorSenderNodeProvider(NodeProvider):
                 http_coordinator_address,
                 data=request_message,
                 headers=headers,
-                timeout=None,
+                timeout=_REQUEST_TIMEOUT_S,
             )
         except (RemoteDisconnected, ConnectionError):
             logger.exception(
@@ -56,6 +69,18 @@ class CoordinatorSenderNodeProvider(NodeProvider):
             )
             raise
 
+        if r.status_code in (401, 403):
+            problem = (
+                "requires an auth token, but this machine has none"
+                if r.status_code == 401
+                else "rejected this machine's auth token"
+            )
+            raise AuthenticationError(
+                f"The coordinator server at {self.coordinator_address} {problem}. "
+                "Put the coordinator server's token in ~/.ray/auth_token, or set "
+                "RAY_AUTH_TOKEN_PATH to a file that holds it."
+            )
+        r.raise_for_status()
         response = r.json()
         return response
 

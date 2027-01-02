@@ -2,7 +2,8 @@ cloud_id: {{env["ANYSCALE_CLOUD_ID"]}}
 region: us-west-2
 
 advanced_configurations_json:
-    IamInstanceProfile: {"Name": "ray-autoscaler-v1"}
+    # The same profile as AWS_INSTANCE_PROFILE in launch_and_verify_cluster.py.
+    IamInstanceProfile: {"Name": "ray-cluster-launcher-test"}
 
 head_node_type:
     name: head_node

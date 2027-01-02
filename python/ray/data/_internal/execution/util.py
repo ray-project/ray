@@ -1,4 +1,8 @@
+import enum
+import logging
 import pickle
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import GeneratorType
@@ -22,6 +26,8 @@ if TYPE_CHECKING:
     from ray._raylet import StreamingGeneratorStats
     from ray.data._internal.execution.interfaces import RefBundle
     from ray.data.block import BlockMetadataWithSchema
+
+logger = logging.getLogger(__name__)
 
 
 def merge_label_selector(
@@ -174,3 +180,101 @@ def make_callable_class_single_threaded(callable_cls: CallableClass) -> Callable
             return iterate()
 
     return _SingleThreadedWrapper
+
+
+class _Stop(enum.Enum):
+    """Queued in place of a call to make a ``FireAndForgetRunner`` thread return."""
+
+    STOP = enum.auto()
+
+
+class FireAndForgetRunner:
+    """Runs calls on a background daemon thread, one at a time in order,
+    so the caller doesn't wait for them.
+
+    The thread starts on the first ``submit`` and stops on ``shutdown``, which
+    the owner must call. ``shutdown`` is final: the thread runs the calls already
+    queued and stops, and a later ``submit`` drops its call.
+
+    NOTE:
+        - Head-of-line blocking can be an issue, however, it is made simple for now.
+        - Any functions that don't release the GIL don't benefit from the background thread.
+        - Never capture an ``ObjectRef`` or ``RefBundle``: that would delay freeing the
+        block.
+        - A call that raises is logged and dropped.
+    """
+
+    def __init__(self, name: str) -> None:
+        """Create a runner; its thread starts on the first ``submit``.
+
+        Args:
+            name: Name of the background thread.
+        """
+        self._name = name
+        self._queue: "queue.SimpleQueue[Callable[[], None] | _Stop]" = (
+            queue.SimpleQueue()
+        )
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._shut_down = False
+
+    def submit(self, fn: Callable[[], None]) -> None:
+        """Queue ``fn`` to run on the background thread.
+
+        After ``shutdown``, drop ``fn`` instead.
+
+        Args:
+            fn: The call to run. Its return value is ignored.
+        """
+        with self._lock:
+            if self._shut_down:
+                logger.debug("%s: dropped a call submitted after shutdown.", self._name)
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name=self._name, daemon=True
+                )
+                self._thread.start()
+            # Queue under the lock so a concurrent shutdown can't put the stop
+            # marker ahead of this call.
+            self._queue.put(fn)
+
+    def shutdown(self, timeout: Optional[float] = None) -> None:
+        """Stop the thread after it runs the calls already queued.
+
+        Only the first call has an effect.
+
+        Args:
+            timeout: Seconds to wait for the thread to stop. ``None`` waits
+                until it stops. When the wait times out, the thread keeps
+                running the queued calls and stops after them.
+        """
+        with self._lock:
+            if self._shut_down:
+                return
+            self._shut_down = True
+            thread = self._thread
+            if thread is None:
+                return
+            self._queue.put(_Stop.STOP)
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                "%s: background calls didn't finish within %ss.",
+                self._name,
+                timeout,
+            )
+
+    def _run(self) -> None:
+        while True:
+            fn = self._queue.get()
+            if fn is _Stop.STOP:
+                return
+            try:
+                fn()
+            except Exception:
+                logger.warning(
+                    "%s: a background call failed.", self._name, exc_info=True
+                )
+            # Drop the call and what it captures now, not when the next arrives.
+            del fn

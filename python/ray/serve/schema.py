@@ -1776,6 +1776,16 @@ class TargetGroup(BaseModel):
         description="Whether the ingress routes requests to other applications' "
         "replicas. HTTP target groups only.",
     )
+    is_router_application_target: bool = Field(
+        False,
+        description="Whether only router applications route requests to this "
+        "application, so it has no public route. HTTP target groups only.",
+    )
+    router_route_timeout_s: Optional[float] = Field(
+        None,
+        description="How long the proxy waits for a router application's routing "
+        "decision. None uses the proxy's default. HTTP target groups only.",
+    )
 
 
 @PublicAPI(stability="alpha")
