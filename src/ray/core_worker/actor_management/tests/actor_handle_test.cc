@@ -74,6 +74,7 @@ TEST(ActorHandleTest, NamedLookupPreservesEnableTensorTransport) {
   const ActorHandle from_lookup(actor_table_data, task_spec);
 
   EXPECT_TRUE(from_lookup.EnableTensorTransport());
+  EXPECT_EQ(from_lookup.MaxPendingCalls(), -1);
   // The fields this path already carried must keep coming from the GCS data.
   EXPECT_EQ(from_lookup.GetActorID(), kActorId);
   EXPECT_EQ(from_lookup.GetName(), "actor_name");
@@ -108,6 +109,7 @@ TEST(ActorHandleTest, NamedLookupToleratesMissingSerializedHandle) {
 
   const ActorHandle from_lookup(actor_table_data, task_spec);
   EXPECT_FALSE(from_lookup.EnableTensorTransport());
+  EXPECT_EQ(from_lookup.MaxPendingCalls(), 0);
   EXPECT_EQ(from_lookup.GetActorID(), kActorId);
 }
 
@@ -115,11 +117,16 @@ TEST(ActorHandleTest, NamedLookupToleratesMissingSerializedHandle) {
 TEST(ActorHandleTest, NamedLookupDiscardsUnparseableSerializedHandle) {
   auto created = CreatedHandle(/*enable_tensor_transport=*/true, /*max_pending_calls=*/7);
   auto [actor_table_data, task_spec] = NamedLookupResult(created);
-  // max_pending_calls=7 and enable_tensor_transport=true, then a length-delimited field
-  // declaring 127 bytes it does not have. ParseFromString fails only at the last field,
-  // so the first two survive in the message unless the failure path clears it.
-  task_spec.mutable_actor_creation_task_spec()->set_serialized_actor_handle(
-      std::string("\x68\x07\x80\x01\x01\x0a\x7f", 7));
+  // Append a truncated length-delimited field (field 1 declaring 127 bytes with 0 bytes
+  // left) after the valid serialized handle. ParseFromString fails only at the trailing
+  // bytes, so the parsed fields survive in the message unless the failure path clears it.
+  std::string corrupted = task_spec.actor_creation_task_spec().serialized_actor_handle();
+  corrupted.append("\x0a\x7f", 2);
+  rpc::ActorHandle probe;
+  ASSERT_FALSE(probe.ParseFromString(corrupted));
+  ASSERT_TRUE(probe.enable_tensor_transport());
+  ASSERT_EQ(probe.max_pending_calls(), 7);
+  task_spec.mutable_actor_creation_task_spec()->set_serialized_actor_handle(corrupted);
 
   const ActorHandle from_lookup(actor_table_data, task_spec);
   EXPECT_FALSE(from_lookup.EnableTensorTransport());
