@@ -3,6 +3,7 @@ import multiprocessing
 import os
 import shutil
 import signal
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -1196,6 +1197,47 @@ def test_report_checkpoint_upload_fn(tmp_path):
     assert load_dict_checkpoint(result.checkpoint) == {
         "checkpoint_key": "checkpoint_value"
     }
+
+
+def test_report_async_keeps_metrics_from_the_call(tmp_path):
+    """Changing the metrics after `report` returns must not change what is stored."""
+
+    def train_fn():
+        metrics_changed = threading.Event()
+
+        def checkpoint_upload_fn(checkpoint, checkpoint_dir_name):
+            assert metrics_changed.wait(timeout=60)
+            full_checkpoint_path = (
+                ray.train.get_context()
+                .get_storage()
+                .build_checkpoint_path_from_name(checkpoint_dir_name)
+            )
+            shutil.copytree(checkpoint.path, full_checkpoint_path)
+            return Checkpoint.from_directory(full_checkpoint_path)
+
+        metrics = {"loss": 1.0, "per_class": {"cat": 1.0}}
+        with create_dict_checkpoint({}) as checkpoint:
+            ray.train.report(
+                metrics=metrics,
+                checkpoint=checkpoint,
+                checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
+                checkpoint_upload_fn=checkpoint_upload_fn,
+            )
+            metrics["loss"] = 2.0
+            metrics["per_class"]["cat"] = 2.0
+            metrics_changed.set()
+
+            (reported,) = ray.train.get_all_reported_checkpoints(
+                consistency_mode=CheckpointConsistencyMode.COMMITTED
+            )
+        assert reported.metrics == {"loss": 1.0, "per_class": {"cat": 1.0}}
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        scaling_config=ScalingConfig(num_workers=1),
+        run_config=RunConfig(storage_path=str(tmp_path)),
+    )
+    trainer.fit()
 
 
 def test_checkpoint_upload_fn_returns_checkpoint(tmp_path):

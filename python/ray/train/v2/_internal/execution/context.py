@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import sys
@@ -480,6 +481,10 @@ class TrainContext:
                     "to Python objects (ex: `.numpy()`, `.item()`, etc.) "
                     "or save tensors as part of the checkpoint files instead."
                 )
+
+        # The report leaves this process after the call returns, so keep the metrics
+        # as they are now in case the training function reuses the dict.
+        metrics = copy.deepcopy(metrics)
 
         if validation and not self.has_validation_fn:
             raise ValueError(
