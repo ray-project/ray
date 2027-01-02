@@ -154,7 +154,7 @@ void OrderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
                              group_state_in.pending_retry_tasks.end(),
                              [&task_id, attempt_number](const TaskToExecute &queued) {
                                return queued.TaskID() == task_id &&
-                                      queued.TaskSpec().AttemptNumber() == attempt_number;
+                                      queued.AttemptNumber() == attempt_number;
                              });
             if (it != group_state_in.pending_retry_tasks.end()) {
               ready_task = &*it;
