@@ -149,6 +149,9 @@ class _ListNamespace:
         Null, empty, and all-null lists produce null. Elements must be scalar
         types supported by Arrow's grouped aggregation.
 
+        Returns:
+            An expression that computes the minimum for each list.
+
         Example:
             >>> from ray.data.expressions import col
             >>> expr = col("scores").list.min()
@@ -160,6 +163,9 @@ class _ListNamespace:
 
         Null, empty, and all-null lists produce null. Elements must be scalar
         types supported by Arrow's grouped aggregation.
+
+        Returns:
+            An expression that computes the maximum for each list.
 
         Example:
             >>> from ray.data.expressions import col
