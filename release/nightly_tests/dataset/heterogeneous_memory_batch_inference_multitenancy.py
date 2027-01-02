@@ -29,6 +29,7 @@ Sequence:
 """
 
 import argparse
+import collections
 import os
 import threading
 import time
@@ -49,14 +50,30 @@ MAX_OVERHEAD = 0.25
 
 # Operator-name prefixes set by Ray Data on tasks for this pipeline:
 #   ray.data.range -> "Read*", map_batches(...) -> "MapBatches(...)",
-#   write_datasink(...) -> "Write*". Exhaustive for this pipeline; extend
-#   if the pipeline ever adds shuffles / aggregates / repartitions.
-DATA_TASK_NAME_PREFIXES = ("MapBatches(", "Read", "Write", "map", "reduce")
+#   write_datasink(...) -> "Write*", random_shuffle() -> "DiskRandomShuffle*"
+#   on the disk shuffle or "map" / "reduce" on the object store. Exhaustive for
+#   this pipeline; extend if it ever adds aggregates / repartitions.
+DATA_TASK_NAME_PREFIXES = (
+    "MapBatches(",
+    "Read",
+    "Write",
+    "DiskRandomShuffle",
+    "map",
+    "reduce",
+)
 
-# Upper bound on tasks fetched via list_tasks. We print the scanned count
-# so the operator can spot truncation. Going above this limit gives
-# RayStateApiException. When I ran this release test I saw 16081 tasks.
-LIST_TASKS_LIMIT = 20_000
+# Zero-CPU functions the disk shuffle runs to manage its files: a file server on
+# each mapper node, and a cleanup task on every live node. They're pinned with node
+# affinity rather than a label selector, so there's no selector to compare with the
+# node's label. Cleanup does reach the other tenant's nodes; see
+# https://github.com/ray-project/ray/issues/69301.
+SHUFFLE_HELPER_PREFIXES = ("ShuffleFileServer.", "_cleanup_shuffle_dir")
+
+# Upper bound on tasks fetched via list_tasks, which raises RayStateApiException
+# if the cluster has more. A run has about 21,000. Keep this in sync with
+# RAY_MAX_LIMIT_FROM_API_SERVER and RAY_MAX_LIMIT_FROM_DATA_SOURCE in
+# release_data_tests.yaml, which cap what the state API accepts and returns.
+LIST_TASKS_LIMIT = 50_000
 
 
 def run_pipeline(subcluster: str, args: argparse.Namespace) -> None:
@@ -141,7 +158,9 @@ def verify_placement() -> dict:
     tasks_on_labeled = 0
     tasks_on_head = 0
     tasks_unscheduled = 0
+    tasks_shuffle_helpers = 0
     total_tasks = 0
+    tasks_by_function = collections.Counter()
 
     for t in list_tasks(detail=True, limit=LIST_TASKS_LIMIT):
         # A task with no node assignment never ran, so its placement says
@@ -151,6 +170,11 @@ def verify_placement() -> dict:
             tasks_unscheduled += 1
             continue
         total_tasks += 1
+        function_name = t.func_or_class_name or ""
+        tasks_by_function[function_name] += 1
+        if function_name.startswith(SHUFFLE_HELPER_PREFIXES):
+            tasks_shuffle_helpers += 1
+            continue
         node_sc = node_subcluster.get(t.node_id)
         if node_sc in SUBCLUSTERS:
             tasks_on_labeled += 1
@@ -168,8 +192,11 @@ def verify_placement() -> dict:
         f"Placement: scanned {total_tasks} scheduled tasks "
         f"(limit={LIST_TASKS_LIMIT}; if equal, results may be truncated). "
         f"{tasks_on_labeled} on labeled nodes, {tasks_on_head} on head/unlabeled, "
+        f"{tasks_shuffle_helpers} shuffle helpers not checked, "
         f"{tasks_unscheduled} skipped with no node assignment."
     )
+    # Shows what grew if the task count ever approaches the limit again.
+    print(f"Scheduled tasks by function: {dict(tasks_by_function.most_common())}")
 
     if bad_on_labeled:
         print(
@@ -195,6 +222,7 @@ def verify_placement() -> dict:
         "tasks_on_labeled_nodes": tasks_on_labeled,
         "tasks_on_head_or_unlabeled": tasks_on_head,
         "tasks_unscheduled": tasks_unscheduled,
+        "tasks_shuffle_helpers": tasks_shuffle_helpers,
         "subcluster_mismatches": len(bad_on_labeled),
         "head_escapes": len(bad_on_head),
         "list_tasks_limit": LIST_TASKS_LIMIT,

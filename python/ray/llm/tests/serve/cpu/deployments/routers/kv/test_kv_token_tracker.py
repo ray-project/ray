@@ -24,8 +24,10 @@ from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.ingress.router import LLMRouter
 from ray.llm._internal.serve.routing_policies.kv_aware import kv_token_tracker
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DECODE_SELECTION_SVC_ENV,
     KV_LIFECYCLE_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
+    REQUEST_TOKEN_IDS_KWARG,
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
 )
@@ -35,7 +37,6 @@ from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
     build_kv_token_tracker,
     get_kv_token_tracker,
     get_worker_id,
-    set_kv_token_tracker,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
     LifecycleEvent,
@@ -43,9 +44,11 @@ from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import TokenSender
 from ray.serve._private.common import (
+    DeploymentHandleSource,
     DeploymentID,
     DeploymentTargetInfo,
     ReplicaID,
+    RequestMetadata,
     RunningReplicaInfo,
 )
 from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
@@ -54,6 +57,8 @@ from ray.serve._private.long_poll import (
     LongPollNamespace,
     UpdatedObject,
 )
+from ray.serve._private.request_router import PendingRequest
+from ray.serve._private.test_utils import FakeRunningReplica
 from ray.serve.config import RequestRouterConfig
 from ray.serve.llm.request_router import KVAwareRouter
 
@@ -62,9 +67,12 @@ import psutil
 
 @pytest.fixture(autouse=True)
 def reset_process_global():
-    set_kv_token_tracker(None)
+    kv_token_tracker._KV_TOKEN_TRACKERS.clear()
     yield
-    set_kv_token_tracker(None)
+    kv_token_tracker._KV_TOKEN_TRACKERS.clear()
+
+
+_ENGINE_DEPLOYMENT_ID = DeploymentID(name="LLMServer", app_name="app")
 
 
 class _SpyTracker:
@@ -76,16 +84,19 @@ class _SpyTracker:
         indexer_threads,
         serve_deployment_id,
         session_affinity_ttl_s,
+        selection_svc_env,
     ):
         self.indexer_threads = indexer_threads
         self.serve_deployment_id = serve_deployment_id
         self.session_affinity_ttl_s = session_affinity_ttl_s
+        self.selection_svc_env = selection_svc_env
 
 
 class _StandaloneTracker(KVTokenTracker):
     """Supply the Serve context normally provided by the LLMRouter replica."""
 
     def __init__(self, *args, **kwargs):
+        kwargs.setdefault("serve_deployment_id", _ENGINE_DEPLOYMENT_ID)
         with patch.object(serve, "get_replica_context") as get_context:
             get_context.return_value.replica_id = _router_replica_id("standalone")
             super().__init__(*args, **kwargs)
@@ -118,11 +129,15 @@ def _llm_config(experimental_configs=None) -> LLMConfig:
 
 def test_build_registers_tracker(monkeypatch):
     """build_kv_token_tracker builds the tracker with the explicit deployment
-    id and registers it so the same-process router/ingress can reach it."""
+    id and selection service env, and registers it under that deployment so
+    the same-process router/ingress can reach it."""
     monkeypatch.setattr(kv_token_tracker, "KVTokenTracker", _SpyTracker)
-    tracker = build_kv_token_tracker(_llm_config(), "dep-id")
-    assert get_kv_token_tracker() is tracker
+    selection_svc_env = {"DYN_ROUTER_PREFILL_LOAD_SCALE": "2"}
+    tracker = build_kv_token_tracker(_llm_config(), "dep-id", selection_svc_env)
+    assert get_kv_token_tracker("dep-id") is tracker
+    assert get_kv_token_tracker("other-dep-id") is None
     assert tracker.serve_deployment_id == "dep-id"
+    assert tracker.selection_svc_env == selection_svc_env
 
 
 def test_indexer_threads_from_config(monkeypatch):
@@ -164,11 +179,43 @@ def test_session_ttl_config(monkeypatch, ttl_s, as_object):
     assert tracker.session_affinity_ttl_s == ttl_s
 
 
+@pytest.mark.parametrize(
+    "router_kwargs,expected_env",
+    [
+        ({}, DECODE_SELECTION_SVC_ENV),
+        (
+            {"kv_overlap_score_credit": 1.5, "active_request_weight": 2},
+            {
+                **DECODE_SELECTION_SVC_ENV,
+                "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "1.5",
+                "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT": "2",
+            },
+        ),
+    ],
+)
+def test_scoring_weights_config(monkeypatch, router_kwargs, expected_env):
+    """The scoring weights in a deployment's request_router_kwargs override
+    its P/D stage's defaults. KVAwareRouter accepts them too, since Serve
+    passes it the same kwargs."""
+    monkeypatch.setattr(kv_token_tracker, "KVTokenTracker", _SpyTracker)
+    config = _llm_config()
+    config.deployment_config["request_router_config"] = {
+        "request_router_class": KVAwareRouter,
+        "request_router_kwargs": router_kwargs,
+    }
+    tracker = build_kv_token_tracker(config, "dep-id", DECODE_SELECTION_SVC_ENV)
+    assert tracker.selection_svc_env == expected_env
+    router = KVAwareRouter.__new__(KVAwareRouter)
+    router._deployment_id = "dep-id"
+    router.initialize_state(**router_kwargs)
+
+
 def test_router_binds_tracker():
     """KVAwareRouter picks up the tracker the LLMRouter registered."""
     sentinel = object()
-    set_kv_token_tracker(sentinel)
+    kv_token_tracker._KV_TOKEN_TRACKERS["dep"] = sentinel
     router = KVAwareRouter.__new__(KVAwareRouter)
+    router._deployment_id = "dep"
     router.initialize_state()
     assert router._kv_token_tracker is sentinel
 
@@ -400,6 +447,63 @@ async def test_raising_autoscaling_callback_does_not_fail_selection():
         await tracker.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_full_replica_waits_and_books_once():
+    """While the picked replica is full, Serve keeps asking KVAwareRouter again,
+    backing off in between, until the caller gives up or a replica has room.
+    The request stays booked once."""
+    pytest.importorskip("dynamo.llm")
+    tracker = _NoLongPollTracker()
+    worker_ids = await _register_workers(tracker, ["full-r0", "full-r1"])
+    replicas = [
+        FakeRunningReplica("full-r0", max_ongoing_requests=1),
+        FakeRunningReplica("full-r1", max_ongoing_requests=1),
+    ]
+    router = KVAwareRouter(
+        deployment_id=_ENGINE_DEPLOYMENT_ID,
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        initial_backoff_s=0.05,
+        backoff_multiplier=1,
+        max_backoff_s=0.05,
+    )
+    router.initialize_state()
+    router._kv_token_tracker = tracker
+    router.update_replicas(replicas)
+    picks = 0
+    select_worker = tracker.select_worker
+
+    async def count_picks(*args, **kwargs):
+        nonlocal picks
+        picks += 1
+        return await select_worker(*args, **kwargs)
+
+    tracker.select_worker = count_picks
+    for replica in replicas:
+        replica.set_queue_len_response(1)
+    pending = PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: _turn(1)},
+        metadata=RequestMetadata(request_id="a", internal_request_id="a"),
+    )
+    try:
+        routing = asyncio.ensure_future(router._choose_replica_for_request(pending))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(routing), timeout=0.5)
+        # Without backoff, Serve picks thousands of times a second.
+        assert 2 <= picks <= 20
+        assert sum(_active_requests(tracker, w) for w in worker_ids) == 1
+
+        for replica in replicas:
+            replica.set_queue_len_response(0)
+        routed = await asyncio.wait_for(routing, timeout=5)
+        routed_worker = get_worker_id(routed.replica_id.unique_id)
+        assert _active_requests(tracker, routed_worker) == 1
+        assert _active_requests(tracker, _other(worker_ids, routed_worker)) == 0
+    finally:
+        await tracker.shutdown()
+
+
 def test_router_shutdown_closes_sockets():
     """Queued membership updates cannot reopen sockets during router shutdown."""
     pytest.importorskip("dynamo.llm")
@@ -425,9 +529,7 @@ async def _check_router_shutdown():
     for _ in range(6):
         # Keep the real LongPoll client; only the controller RPC is stubbed.
         with patch.object(ray, "get_actor"):
-            tracker = _StandaloneTracker(
-                serve_deployment_id=DeploymentID(name="LLMServer", app_name="app")
-            )
+            tracker = _StandaloneTracker()
         sender = TokenSender()
         tracker.subscribe_token_endpoints(sender.connect)
         tracker.set_autoscaling_metrics_callback(lambda snapshot: None)
@@ -470,7 +572,7 @@ async def _check_router_shutdown():
         finally:
             publisher.close()
             await LLMRouter.__del__(
-                SimpleNamespace(_kv_token_tracker=tracker, _token_sender=sender)
+                SimpleNamespace(_kv_token_trackers=[tracker], _token_sender=sender)
             )
         await asyncio.sleep(0)
         assert not tracker._pending_tasks
@@ -551,7 +653,7 @@ def _router_targets(endpoints_by_id):
                 actor_name=f"actor-{uid}",
                 max_ongoing_requests=1000,
                 routing_stats=(
-                    {"kv_replica_sync_metadata": {"endpoint": endpoint}}
+                    {"kv_replica_sync_metadata:app:LLMServer": {"endpoint": endpoint}}
                     if endpoint
                     else {}
                 ),
@@ -616,6 +718,23 @@ async def test_longpoll_drives_mesh_peers_and_lifecycle_sources():
             ("register", "tcp://e:3"),
         ],
     )
+
+
+def test_same_named_deployments_get_separate_mesh_keys():
+    """A router replica can track deployments with the same name from two apps.
+    Each tracker advertises its mesh endpoint under its own routing stats key, so
+    neither replaces the other's when the router merges them."""
+    stats = {}
+    for port, app_name in ((5001, "app-a"), (5002, "app-b")):
+        tracker = _NoServiceTracker(
+            serve_deployment_id=DeploymentID(name="LLMServer", app_name=app_name)
+        )
+        # Only the advertised endpoint matters here, not a running service.
+        tracker._svc = object()
+        tracker._replica_sync_port = port
+        stats.update(tracker.replica_sync_routing_stats())
+    endpoints = {entry["endpoint"].rsplit(":", 1)[1] for entry in stats.values()}
+    assert endpoints == {"5001", "5002"}
 
 
 @pytest.mark.asyncio
@@ -875,11 +994,13 @@ class _SlowResumeSelectionService:
         return selection
 
 
+@pytest.mark.parametrize("released_by_caller", [False, True])
 @pytest.mark.asyncio
-async def test_cancelled_selection_frees_its_booking():
+async def test_cancelled_selection_frees_its_booking(released_by_caller):
     """A route cancelled after the selection service booked it (HAProxy gave up
     on a slow router) must not leave untracked load booked, on this router or on
-    the peer the booking was replicated to."""
+    the peer the booking was replicated to. A caller that releases the request
+    itself gets there first, which isn't a failure."""
     pytest.importorskip("dynamo.llm")
     worker_id = get_worker_id("engine-replica-0")
     owner, peer = _NoLongPollTracker(), _NoLongPollTracker()
@@ -904,15 +1025,76 @@ async def test_cancelled_selection_frees_its_booking():
         select.cancel()
         with pytest.raises(asyncio.CancelledError):
             await select
-        owner._svc.release.set()
-        # Freeing the abandoned booking releases it on the peer too.
-        await async_wait_for_condition(
-            lambda: [_active_requests(t, worker_id) for t in (owner, peer)] == [0, 0],
-            timeout=10,
-        )
+        with patch.object(kv_token_tracker, "logger") as logger:
+            if released_by_caller:
+                owner.release_request("req-abandoned")
+                await async_wait_for_condition(
+                    lambda: _active_requests(owner, worker_id) == 0, timeout=10
+                )
+            owner._svc.release.set()
+            # Freeing the abandoned booking releases it on the peer too.
+            await async_wait_for_condition(
+                lambda: [_active_requests(t, worker_id) for t in (owner, peer)]
+                == [0, 0]
+                and not owner._pending_tasks,
+                timeout=10,
+            )
+        logger.warning.assert_not_called()
     finally:
         for tracker in (owner, peer):
             await tracker.shutdown()
+
+
+class _NotBookedError(Exception):
+    status_code = 404
+
+
+@pytest.mark.parametrize(
+    "error, warned", [(_NotBookedError(), False), (RuntimeError("down"), True)]
+)
+@pytest.mark.asyncio
+async def test_release_request_logs_unexpected_errors(error, warned):
+    """Releasing a request the engine already reported is expected. Any other
+    failure to free its booking is logged."""
+    tracker = _NoServiceTracker()
+
+    async def free_reservation(request_id):
+        raise error
+
+    tracker._svc = SimpleNamespace(free_reservation=free_reservation)
+    with patch.object(kv_token_tracker, "logger") as logger:
+        tracker.release_request("req")
+        await async_wait_for_condition(lambda: not tracker._pending_tasks)
+    assert logger.warning.called is warned
+
+
+class _AlreadyBookedError(Exception):
+    status_code = 409
+
+
+@pytest.mark.asyncio
+async def test_new_pick_books_when_first_booking_is_gone():
+    """When Serve picks a request's replica again, its first booking may
+    already be gone, e.g. expired. The request is still booked on the new pick."""
+    tracker = _NoServiceTracker()
+    picks = 0
+
+    async def select_and_reserve(request):
+        nonlocal picks
+        picks += 1
+        if picks == 1:
+            raise _AlreadyBookedError()
+        return {"worker_id": 1}
+
+    async def free_reservation(request_id):
+        raise _NotBookedError()
+
+    tracker._svc = SimpleNamespace(
+        select_and_reserve=select_and_reserve, free_reservation=free_reservation
+    )
+    assert await tracker._select_and_reserve({"selection_id": "req"}) == {
+        "worker_id": 1
+    }
 
 
 # ---- LongPoll replica-membership tracking -----------------------------------
@@ -958,7 +1140,7 @@ class ReplicaMeshDeployment:
     each other through routing stats like LLMRouter replicas."""
 
     async def __init__(self):
-        self._tracker = _RouterMeshTracker()
+        self._tracker = _RouterMeshTracker(serve_deployment_id=_ENGINE_DEPLOYMENT_ID)
         self._tracker._register_block_size(16, "replicated-engine-worker")
         await self._tracker._upsert_worker(
             _REPLICATION_WORKER_ID,
