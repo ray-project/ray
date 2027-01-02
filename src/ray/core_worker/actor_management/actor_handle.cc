@@ -76,6 +76,7 @@ rpc::ActorHandle CreateInnerActorHandleFromString(const std::string &serialized)
 
 rpc::ActorHandle CreateInnerActorHandleFromActorData(
     const rpc::ActorTableData &actor_table_data, const rpc::TaskSpec &task_spec) {
+  const ActorID actor_id = ActorID::FromBinary(actor_table_data.actor_id());
   // Options carried by neither ActorTableData nor ActorCreationTaskSpec have to come
   // from the creator's own handle, which it serialized into the spec. Miss that and a
   // handle obtained by name silently reports the option's default.
@@ -90,11 +91,9 @@ rpc::ActorHandle CreateInnerActorHandleFromActorData(
       created_handle.Clear();
       // Rate limited: the name cache is only populated on first task submission, so a
       // worker that only looks the actor up reparses on every call.
-      RAY_LOG_EVERY_MS(WARNING, 60000)
-              .WithField(ActorID::FromBinary(actor_table_data.actor_id()))
+      RAY_LOG_EVERY_MS(WARNING, 60000).WithField(actor_id)
           << "Could not parse the creator's serialized actor handle. Options carried "
-             "only "
-             "by that handle will fall back to their defaults.";
+             "only by that handle will fall back to their defaults.";
     }
   }
 
@@ -108,10 +107,7 @@ rpc::ActorHandle CreateInnerActorHandleFromActorData(
       actor_table_data.function_descriptor());
   inner.set_enable_task_events(task_spec.enable_task_events());
   inner.set_actor_cursor(
-      ObjectID::FromIndex(
-          TaskID::ForActorCreationTask(ActorID::FromBinary(actor_table_data.actor_id())),
-          1)
-          .Binary());
+      ObjectID::FromIndex(TaskID::ForActorCreationTask(actor_id), 1).Binary());
   inner.set_extension_data(task_spec.actor_creation_task_spec().extension_data());
   inner.set_max_task_retries(task_spec.actor_creation_task_spec().max_task_retries());
   inner.set_name(actor_table_data.name());
