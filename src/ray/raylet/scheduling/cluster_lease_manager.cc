@@ -225,6 +225,12 @@ void ClusterLeaseManager::ScheduleAndGrantLeases() {
                        << lease.GetLeaseSpecification().LeaseId() << " is infeasible?"
                        << is_infeasible;
 
+        // The other nodes' resource views are on their way; decide once they arrive.
+        if (cluster_resource_scheduler_.IsWaitingForClusterView(
+                lease.GetLeaseSpecification())) {
+          break;
+        }
+
         if (lease.GetLeaseSpecification().HasHardNodeAffinity()) {
           // This can only happen if the target node doesn't exist or is infeasible, or
           // if it is full and fail_on_unavailable was set. The lease should fail

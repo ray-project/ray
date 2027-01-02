@@ -64,6 +64,15 @@ message RaySyncMessage {
 message RaySyncMessageBatch {
   // Batch of RaySyncMessages.
   repeated RaySyncMessage messages = 1;
+  // Message types the sender starts receiving now. Sent by a client only for types it
+  // opened the stream lazy for (the "lazy_message_types" metadata); the server holds
+  // back messages of such a type until this arrives, then sends them for the rest of
+  // the stream. A client that reconnects subscribes again on the new stream.
+  repeated MessageType subscribe = 2;
+  // Message types whose subscription's initial data this batch completes: this batch
+  // and the ones before it carry every message of the type the sender had when the
+  // subscription arrived. Not just an acknowledgment that the subscribe was received.
+  repeated MessageType subscribe_done = 3;
 }
 
 service RaySyncer {

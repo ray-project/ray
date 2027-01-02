@@ -262,11 +262,53 @@ bool ClusterResourceScheduler::IsSchedulableOnNode(
   return IsSchedulable(resource_request, node_id);
 }
 
+void ClusterResourceScheduler::EnableLazyClusterView(
+    std::function<void()> request_cluster_view) {
+  RAY_CHECK(request_cluster_view);
+  cluster_view_ready_ = false;
+  request_cluster_view_ = std::move(request_cluster_view);
+}
+
+void ClusterResourceScheduler::SetClusterViewReady() { cluster_view_ready_ = true; }
+
+bool ClusterResourceScheduler::IsWaitingForClusterView(
+    const LeaseSpecification &lease_spec) const {
+  if (cluster_view_ready_) {
+    return false;
+  }
+  // A hard affinity to this node rules out the other nodes.
+  const std::string local_node_id = local_node_id_.Binary();
+  if (lease_spec.IsNodeAffinitySchedulingStrategy() &&
+      !lease_spec.GetNodeAffinitySchedulingStrategySoft() &&
+      lease_spec.GetNodeAffinitySchedulingStrategyNodeId().Binary() == local_node_id) {
+    return false;
+  }
+  if (const auto values = GetHardNodeAffinityValues(lease_spec.GetLabelSelector());
+      values.has_value() && values->size() == 1 &&
+      *values->begin() == NodeID::FromBinary(local_node_id).Hex()) {
+    return false;
+  }
+  // So does a specific bundle on this node: only the bundle's node has its resources.
+  if (lease_spec.PlacementGroupBundleId().second >= 0 &&
+      cluster_resource_manager_->HasFeasibleResources(
+          local_node_id_,
+          ResourceMapToResourceRequest(
+              lease_spec.GetRequiredPlacementResources().GetResourceMap(),
+              /*requires_object_store_memory=*/false))) {
+    return false;
+  }
+  return true;
+}
+
 NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     const LeaseSpecification &lease_spec,
     const std::string &preferred_node_id,
     bool exclude_local_node,
     bool requires_object_store_memory) {
+  if (IsWaitingForClusterView(lease_spec)) {
+    request_cluster_view_();
+    return NodeSchedulingResult::NoNodeAvailable();
+  }
   // Construct list of references to all LabelSelectors, from both the `label_selector`
   // and `fallback_strategy` arguments.
   std::vector<std::reference_wrapper<const LabelSelector>> label_selectors;

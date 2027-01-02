@@ -245,6 +245,12 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
       syncer::MessageType message_type,
       std::vector<std::shared_ptr<const syncer::RaySyncMessage>> messages) override;
 
+  // Subscribe to other Raylets' RESOURCE_VIEW through the GCS, for the rest of this
+  // Raylet's life. Only with raylet_lazy_resource_view_subscription; the scheduler
+  // calls it the first time it schedules a lease that isn't pinned to this node. A
+  // no-op after the first call.
+  void SubscribeResourceView();
+
   // Generate a RaySyncer sync message to be sent to other Raylets.
   //
   // This is currently only used to generate messages for the COMMANDS channel to request
@@ -1072,6 +1078,9 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// `version` for the RaySyncer COMMANDS channel. Monotonically incremented each time
   /// we issue a GC command so that none of the messages are dropped.
   int64_t gc_command_sync_version_ = 0;
+
+  /// Whether SubscribeResourceView has run.
+  bool resource_view_subscribed_ = false;
 
   // Controls the lifecycle of the CgroupManager. Declared before
   // `worker_killing_policy_`, `add_process_to_system_cgroup_hook_`, and

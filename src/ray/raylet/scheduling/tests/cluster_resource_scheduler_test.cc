@@ -2205,6 +2205,140 @@ TEST_F(ClusterResourceSchedulerTest,
   ASSERT_EQ(result.node_id, node_B);
 }
 
+// Tests which leases wait for other nodes' resource views while they're on their way:
+// all but those pinned to this node.
+TEST_F(ClusterResourceSchedulerTest, WaitingForClusterViewUnlessPinnedToThisNode) {
+  const NodeID local_node_id = NodeID::FromRandom();
+  const NodeID remote_node_id = NodeID::FromRandom();
+  const PlacementGroupID pg_id = PlacementGroupID::Of(JobID::FromInt(1));
+  // The resources of a placement group bundle, or of a lease for it, as Ray names them.
+  auto pg_resources = [&](int64_t bundle_index, double num_cpus, double bundle) {
+    std::unordered_map<std::string, double> resources{
+        {"CPU_group_" + pg_id.Hex(), num_cpus}, {"bundle_group_" + pg_id.Hex(), bundle}};
+    if (bundle_index >= 0) {
+      const std::string index = std::to_string(bundle_index);
+      resources["CPU_group_" + index + "_" + pg_id.Hex()] = num_cpus;
+      resources["bundle_group_" + index + "_" + pg_id.Hex()] = bundle;
+    }
+    return resources;
+  };
+  // This node holds bundle 0 of the placement group.
+  absl::flat_hash_map<std::string, double> local_resources{{"CPU", 4}};
+  for (const auto &[name, quantity] : pg_resources(0, 2, 1000)) {
+    local_resources[name] = quantity;
+  }
+  instrumented_io_context io_context;
+  ClusterResourceScheduler resource_scheduler(PeriodicalRunner::Create(io_context),
+                                              scheduling::NodeID(local_node_id.Binary()),
+                                              local_resources,
+                                              is_node_available_fn_,
+                                              fake_gauge_,
+                                              clock_);
+  auto make_lease_spec = [](std::unordered_map<std::string, double> resources,
+                            rpc::SchedulingStrategy scheduling_strategy,
+                            LabelSelector label_selector = {}) {
+    TaskSpecBuilder spec_builder;
+    spec_builder.SetCommonTaskSpec(RandomTaskId(),
+                                   "cluster_view_test_task",
+                                   Language::PYTHON,
+                                   FunctionDescriptorBuilder::BuildPython("", "", "", ""),
+                                   RandomJobId(),
+                                   rpc::JobConfig(),
+                                   TaskID::Nil(),
+                                   0,
+                                   TaskID::Nil(),
+                                   rpc::Address(),
+                                   0,
+                                   false,
+                                   false,
+                                   -1,
+                                   resources,
+                                   {},
+                                   "",
+                                   0,
+                                   TaskID::Nil(),
+                                   "",
+                                   nullptr,
+                                   "",
+                                   true,
+                                   {},
+                                   label_selector);
+    spec_builder.SetNormalTaskSpec(0, false, "", scheduling_strategy, ActorID::Nil());
+    return LeaseSpecification(std::move(spec_builder).ConsumeAndBuild().GetMessage());
+  };
+  auto cpus = [](double num_cpus) {
+    return std::unordered_map<std::string, double>{{"CPU", num_cpus}};
+  };
+  rpc::SchedulingStrategy default_strategy;
+  default_strategy.mutable_default_scheduling_strategy();
+  rpc::SchedulingStrategy spread;
+  spread.mutable_spread_scheduling_strategy();
+  auto affinity = [](const NodeID &node_id, bool soft) {
+    rpc::SchedulingStrategy strategy;
+    strategy.mutable_node_affinity_scheduling_strategy()->set_node_id(node_id.Binary());
+    strategy.mutable_node_affinity_scheduling_strategy()->set_soft(soft);
+    return strategy;
+  };
+  auto pinned_by_label = [](const NodeID &node_id) {
+    return LabelSelector(
+        std::unordered_map<std::string, std::string>{{kLabelKeyNodeID, node_id.Hex()}});
+  };
+  auto bundle = [&](int64_t bundle_index) {
+    rpc::SchedulingStrategy strategy;
+    strategy.mutable_placement_group_scheduling_strategy()->set_placement_group_id(
+        pg_id.Binary());
+    strategy.mutable_placement_group_scheduling_strategy()
+        ->set_placement_group_bundle_index(bundle_index);
+    return strategy;
+  };
+  auto bundle_lease = [&](int64_t bundle_index, double num_cpus) {
+    return make_lease_spec(pg_resources(bundle_index, num_cpus, 0.001),
+                           bundle(bundle_index));
+  };
+  auto waiting = [&](const LeaseSpecification &lease_spec) {
+    return resource_scheduler.IsWaitingForClusterView(lease_spec);
+  };
+  const auto too_big = make_lease_spec(cpus(8), default_strategy);
+
+  ASSERT_FALSE(waiting(too_big));
+
+  int cluster_view_requests = 0;
+  resource_scheduler.EnableLazyClusterView([&]() { ++cluster_view_requests; });
+  // Pinned to this node: other nodes can't change where it goes.
+  EXPECT_FALSE(waiting(make_lease_spec(cpus(8), affinity(local_node_id, false))));
+  EXPECT_FALSE(waiting(
+      make_lease_spec(cpus(8), default_strategy, pinned_by_label(local_node_id))));
+  EXPECT_FALSE(waiting(bundle_lease(0, 1)));
+  // Even when the bundle is too busy for it right now.
+  const auto bundle_in_use = pg_resources(0, 2, 0.001);
+  ASSERT_TRUE(resource_scheduler.GetLocalResourceManager().AllocateLocalTaskResources(
+      absl::flat_hash_map<std::string, double>(bundle_in_use.begin(),
+                                               bundle_in_use.end()),
+      std::make_shared<TaskResourceInstances>()));
+  EXPECT_FALSE(waiting(bundle_lease(0, 1)));
+  // Anything else waits, even when this node could run it.
+  EXPECT_TRUE(waiting(make_lease_spec(cpus(1), default_strategy)));
+  EXPECT_TRUE(waiting(too_big));
+  EXPECT_TRUE(waiting(make_lease_spec(cpus(1), spread)));
+  EXPECT_TRUE(waiting(make_lease_spec(cpus(1), affinity(local_node_id, true))));
+  EXPECT_TRUE(waiting(make_lease_spec(cpus(1), affinity(remote_node_id, false))));
+  EXPECT_TRUE(waiting(
+      make_lease_spec(cpus(1), default_strategy, pinned_by_label(remote_node_id))));
+  EXPECT_TRUE(waiting(bundle_lease(1, 1)));
+  EXPECT_TRUE(waiting(bundle_lease(-1, 1)));
+  EXPECT_EQ(cluster_view_requests, 0);
+
+  auto result = resource_scheduler.GetBestSchedulableNode(too_big, "", false, false);
+  EXPECT_TRUE(result.IsNoNodeAvailable());
+  EXPECT_EQ(cluster_view_requests, 1);
+
+  resource_scheduler.SetClusterViewReady();
+  EXPECT_FALSE(waiting(too_big));
+  result = resource_scheduler.GetBestSchedulableNode(too_big, "", false, false);
+  EXPECT_TRUE(result.IsInfeasible());
+  EXPECT_EQ(cluster_view_requests, 1);
+}
+
 TEST_F(ClusterResourceSchedulerTest, FallbackWaitsOnUnavailableHighestPriority) {
   auto local_node_id = scheduling::NodeID(NodeID::FromRandom().Binary());
   instrumented_io_context io_context;

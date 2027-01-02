@@ -407,6 +407,48 @@ def test_node_affinity_scheduling_strategy(monkeypatch, ray_start_cluster):
         ray.get(actor.get_node_id.remote())
 
 
+@pytest.mark.skipif(platform.system() == "Windows", reason="Multi node.")
+def test_lazy_resource_view_subscription(ray_start_cluster):
+    """Leases that need other nodes are scheduled once the raylet subscribes."""
+    cluster = ray_start_cluster
+    cluster.add_node(
+        num_cpus=1,
+        _system_config={"raylet_lazy_resource_view_subscription": True},
+    )
+    ray.init(address=cluster.address)
+    worker_node = cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    @ray.remote(num_cpus=0)
+    def get_node_id():
+        return ray.get_runtime_context().get_node_id()
+
+    head_node_id = ray.get(get_node_id.remote())
+    assert head_node_id != worker_node.node_id
+
+    # Only the worker node has the resource.
+    assert worker_node.node_id == ray.get(
+        get_node_id.options(resources={"worker": 1}).remote()
+    )
+    assert worker_node.node_id == ray.get(
+        get_node_id.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                worker_node.node_id, soft=False
+            )
+        ).remote()
+    )
+
+    # Still fails when the node doesn't exist.
+    with pytest.raises(ray.exceptions.TaskUnschedulableError):
+        ray.get(
+            get_node_id.options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(
+                    ray.NodeID.from_random().hex(), soft=False
+                )
+            ).remote()
+        )
+
+
 def test_node_affinity_scheduling_strategy_soft_spill_on_unavailable(ray_start_cluster):
     cluster = ray_start_cluster
     head_node = cluster.add_node(num_cpus=1, resources={"custom": 1})

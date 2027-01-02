@@ -1473,6 +1473,111 @@ TEST_F(ClusterLeaseManagerTest, TaskUnschedulableTest) {
   AssertNoLeaks();
 }
 
+// Tests that, while other nodes' resource views are on their way, a lease this node
+// can't place by itself asks for them and waits, instead of being marked infeasible or
+// failing its hard affinity; it spills once they arrive.
+TEST_F(ClusterLeaseManagerTest, LazyClusterViewHoldsLeasesThatNeedOtherNodes) {
+  int cluster_view_requests = 0;
+  scheduler_->EnableLazyClusterView([&]() { ++cluster_view_requests; });
+
+  rpc::RequestWorkerLeaseReply big_reply;
+  bool big_callback_called = false;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 16}}),
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            big_callback_called = true;
+          },
+          &big_reply)});
+
+  const NodeID remote_node_id = NodeID::FromRandom();
+  rpc::SchedulingStrategy affinity;
+  affinity.mutable_node_affinity_scheduling_strategy()->set_node_id(
+      remote_node_id.Binary());
+  affinity.mutable_node_affinity_scheduling_strategy()->set_soft(false);
+  rpc::RequestWorkerLeaseReply affinity_reply;
+  bool affinity_callback_called = false;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 1}}, 0, {}, nullptr, affinity),
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            affinity_callback_called = true;
+          },
+          &affinity_reply)});
+
+  ASSERT_FALSE(big_callback_called);
+  ASSERT_FALSE(affinity_callback_called);
+  ASSERT_GE(cluster_view_requests, 2);
+  ASSERT_EQ(announce_infeasible_lease_calls_, 0);
+  ASSERT_TRUE(lease_manager_.infeasible_leases_.empty());
+  ASSERT_EQ(lease_manager_.leases_to_schedule_.size(), 2);
+
+  AddNode(remote_node_id, 32);
+  scheduler_->SetClusterViewReady();
+  lease_manager_.ScheduleAndGrantLeases();
+
+  ASSERT_TRUE(big_callback_called);
+  ASSERT_EQ(big_reply.retry_at_raylet_address().node_id(), remote_node_id.Binary());
+  ASSERT_TRUE(affinity_callback_called);
+  ASSERT_EQ(affinity_reply.retry_at_raylet_address().node_id(), remote_node_id.Binary());
+  AssertNoLeaks();
+}
+
+// Tests that, while other nodes' resource views are on their way, a lease pinned to
+// this node doesn't ask for them: it's granted here, or fails right away when the node
+// can never run it.
+TEST_F(ClusterLeaseManagerTest, LazyClusterViewDecidesPinnedLeasesWithoutIt) {
+  int cluster_view_requests = 0;
+  scheduler_->EnableLazyClusterView([&]() { ++cluster_view_requests; });
+
+  rpc::SchedulingStrategy affinity;
+  affinity.mutable_node_affinity_scheduling_strategy()->set_node_id(id_.Binary());
+  affinity.mutable_node_affinity_scheduling_strategy()->set_soft(false);
+
+  std::shared_ptr<MockWorker> worker =
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_);
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(worker));
+  rpc::RequestWorkerLeaseReply reply;
+  bool callback_called = false;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 1}}, 0, {}, nullptr, affinity),
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            callback_called = true;
+          },
+          &reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_TRUE(callback_called);
+  ASSERT_EQ(leased_workers_.size(), 1);
+  local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
+  leased_workers_.clear();
+
+  rpc::RequestWorkerLeaseReply affinity_reply;
+  bool affinity_callback_called = false;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 16}}, 0, {}, nullptr, affinity),
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            affinity_callback_called = true;
+          },
+          &affinity_reply)});
+  ASSERT_TRUE(affinity_callback_called);
+  ASSERT_TRUE(affinity_reply.canceled());
+  ASSERT_EQ(affinity_reply.failure_type(),
+            rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_UNSCHEDULABLE);
+
+  ASSERT_EQ(cluster_view_requests, 0);
+  AssertNoLeaks();
+}
+
 TEST_F(ClusterLeaseManagerTest, TaskCancellationTest) {
   std::shared_ptr<MockWorker> worker =
       std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_);

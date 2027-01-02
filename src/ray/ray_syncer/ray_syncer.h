@@ -17,6 +17,8 @@
 #include <grpcpp/server.h>
 #include <gtest/gtest_prod.h>
 
+#include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -104,12 +106,15 @@ class RaySyncer {
   /// \param max_batch_size The max number of messages to be sent in a batch.
   /// \param max_batch_delay_ms The max delay in milliseconds to wait before sending a
   /// batch.
+  /// \param lazy_message_types Message types that nodes this syncer connects to send it
+  ///     only after Subscribe.
   RaySyncer(instrumented_io_context &io_context,
             std::shared_ptr<PeriodicalRunnerInterface> periodical_runner,
             const std::string &node_id,
             size_t max_batch_size,
             uint64_t max_batch_delay_ms,
-            MessagesReceivedCallback on_messages_received = {});
+            MessagesReceivedCallback on_messages_received = {},
+            std::vector<MessageType> lazy_message_types = {});
   ~RaySyncer();
 
   /// Connect to a node.
@@ -167,8 +172,30 @@ class RaySyncer {
 
   std::vector<std::string> GetAllConnectedNodeIDs() const;
 
+  /// Subscribe to `message_type` on every connection this syncer opens, now and after
+  /// reconnects. There is no unsubscribe. Only for a type in lazy_message_types; a
+  /// no-op if already subscribed to the type.
+  ///
+  /// \param message_type The lazy message type to subscribe to.
+  /// \param on_subscribe_done Called on the io context each time a connection has
+  ///     delivered every message of the type the remote had when the subscription
+  ///     reached it. A reconnect calls it again.
+  void Subscribe(MessageType message_type, std::function<void()> on_subscribe_done);
+
  private:
   void Connect(std::shared_ptr<RaySyncerBidiReactor> connection);
+
+  /// Consume messages received from a remote and forward the new ones to the other
+  /// connections. Must run on the io context.
+  void ConsumeAndBroadcastMessages(
+      std::vector<std::shared_ptr<const RaySyncMessage>> messages);
+
+  /// Reply to a remote's subscription to `message_type` on its connection.
+  void HandleSubscribe(RaySyncerBidiReactor *reactor, MessageType message_type);
+
+  /// Every message of `message_type` this node has.
+  std::vector<std::shared_ptr<const RaySyncMessage>> GetSnapshot(
+      MessageType message_type) const;
 
   std::shared_ptr<bool> stopped_;
 
@@ -199,6 +226,13 @@ class RaySyncer {
   /// MessagesReceivedCallback (see common.h), handed to every reactor this syncer
   /// creates.
   MessagesReceivedCallback on_messages_received_;
+
+  /// See the constructor.
+  const std::vector<MessageType> lazy_message_types_;
+
+  /// The callbacks given to Subscribe; set for the types subscribed to. Only accessed
+  /// on the io context.
+  std::array<std::function<void()>, kComponentArraySize> on_subscribe_done_;
 
   friend class RaySyncerService;
   /// Test purpose

@@ -223,6 +223,7 @@ class ClusterLeaseManager : public ClusterLeaseManagerInterface {
   friend class SchedulerStats;
   friend class ClusterLeaseManagerTest;
   FRIEND_TEST(ClusterLeaseManagerTest, FeasibleToNonFeasible);
+  FRIEND_TEST(ClusterLeaseManagerTest, LazyClusterViewHoldsLeasesThatNeedOtherNodes);
 };
 }  // namespace raylet
 }  // namespace ray

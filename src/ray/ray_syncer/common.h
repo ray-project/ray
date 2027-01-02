@@ -24,6 +24,8 @@
 
 namespace ray::syncer {
 
+class RaySyncerBidiReactor;
+
 inline constexpr size_t kComponentArraySize =
     static_cast<size_t>(ray::rpc::syncer::MessageType_ARRAYSIZE);
 
@@ -38,6 +40,17 @@ inline bool IsValidMessageType(int message_type) {
   return message_type >= 0 && static_cast<size_t>(message_type) < kComponentArraySize &&
          ray::rpc::syncer::MessageType_IsValid(message_type);
 }
+
+/// Client metadata key on a sync stream, listing the message types the client opens the
+/// stream lazy for, as comma-separated MessageType numbers. The server holds back
+/// messages of those types until the client subscribes. See subscribe in
+/// ray_syncer.proto.
+inline constexpr char kLazyMessageTypesMetadataKey[] = "lazy_message_types";
+
+/// Called on the io context with the stream's reactor when subscription control for a
+/// message type arrives on it, after the messages that came with the control.
+using SubscriptionControlCallback =
+    std::function<void(RaySyncerBidiReactor *, ray::rpc::syncer::MessageType)>;
 
 // TODO(hjiang): As of now, only ray syncer uses it so we put it under `ray_syncer`
 // folder, better to place it into other common folders if uses elsewhere.
