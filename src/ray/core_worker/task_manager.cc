@@ -646,6 +646,7 @@ void TaskManager::MarkGeneratorFailedAndResubmit(const TaskID &task_id) {
     // finished attempt's count before SetupTaskEntryForResubmit adds one for the new one.
     // The decrement stays here because ResubmitTask, its other caller, arrives with the
     // count already released.
+    RAY_CHECK_GT(num_pending_tasks_, 0u);
     num_pending_tasks_--;
     SetupTaskEntryForResubmit(task_entry);
     spec = task_entry.spec_;

@@ -5556,8 +5556,13 @@ TEST_F(TaskManagerLineageTest, MarkGeneratorFailedAndResubmitKeepsPendingCount) 
     ASSERT_EQ(num_retries_, cycle);
   }
 
+  bool shutdown_called = false;
+  manager_.DrainAndShutdown([&shutdown_called]() { shutdown_called = true; });
+  ASSERT_FALSE(shutdown_called);
+
   CompletePendingStreamingTask(spec, caller_address, 0);
   ASSERT_EQ(manager_.NumPendingTasks(), 0);
+  ASSERT_TRUE(shutdown_called);
 }
 
 TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReconstructableWhileLineageInScope) {
