@@ -6,7 +6,7 @@
 > 💡 Tip: Mark as draft if you want early feedback, or ready for review when it's complete.
 
 ## Description
-> Briefly describe what this PR accomplishes and why it's needed.
+> Briefly describe what problem this PR solves, how it solves it, and why it's needed. Give the PR a specific title, not "fix bug" or "update". Good examples: #59613, #57641, #56474, #59610, #52622.
 
 ## Related issues
 > Link related issues: "Fixes #1234", "Closes #1234", or "Related to #1234".

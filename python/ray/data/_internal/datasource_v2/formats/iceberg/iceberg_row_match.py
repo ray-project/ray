@@ -12,10 +12,12 @@ once per planned ``FileScanTask``. A file qualifies in one of two ways:
 - PyIceberg's ``_StrictMetricsEvaluator`` proves it from the file's column
   bounds and null and NaN counts.
 
-Both fail closed. Neither applies to a file with delete files, or when part
-of the filter runs in Ray after the read. Both need the filter to treat null
-the same way in Iceberg and PyArrow (``_nulls_match_arrow``): Iceberg plans
-``null != 3`` as true, but PyArrow drops the row.
+Both fail closed. Neither applies when part of the filter runs in Ray after
+the read, and a file with delete files is never ``fully_matched``: the
+reader's ``count()`` asks ``every_row_matches_before_deletes`` and subtracts
+the deletes. Both need the filter to treat null the same way in Iceberg and
+PyArrow (``_nulls_match_arrow``): Iceberg plans ``null != 3`` as true, but
+PyArrow drops the row.
 
 The strict evaluator treats a missing null or NaN count as zero, and PyIceberg
 writes no NaN counts, so it is trusted only for a file that has a null count
@@ -57,9 +59,13 @@ class RowMatchCheck:
 
     def every_row_matches(self, task: "FileScanTask") -> bool:
         """Whether ``task.file.record_count`` is the file's count after the filter."""
+        return not task.delete_files and self.every_row_matches_before_deletes(task)
+
+    def every_row_matches_before_deletes(self, task: "FileScanTask") -> bool:
+        """Whether every row the file holds, deleted or not, passes the filter."""
         from pyiceberg.expressions import AlwaysTrue
 
-        if not self._enabled or task.delete_files or task.file.record_count < 0:
+        if not self._enabled or task.file.record_count < 0:
             return False
         if isinstance(task.residual, AlwaysTrue):
             return True

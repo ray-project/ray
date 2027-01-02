@@ -1,10 +1,11 @@
 from datetime import datetime
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
-from ray.data._internal.planner.exchange.sort_task_spec import SortKey
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data.block import BlockAccessor, BlockColumnAccessor
 
 
@@ -156,6 +157,117 @@ def test_find_partitions_duplicates():
     assert partitions[1].to_pydict() == {"value": []}  # [1,2)
     assert partitions[2].to_pydict() == {"value": [2, 2, 2, 2, 2]}  # [2,3)
     assert partitions[3].to_pydict() == {"value": []}  # >=3
+
+
+def test_find_partitions_nulls_end_each_group_of_the_first_key():
+    """With two keys, the second key's nulls end each group of the first key,
+    not the block, so its null rows are found within the group."""
+    table = pa.table(
+        {
+            "a": [1, 1, 1, 2, 2, 2],
+            "b": pa.array([5, 6, None, 5, 6, None], pa.int64()),
+        }
+    )
+    sort_key = SortKey(key=["a", "b"], descending=[False, False])
+
+    partitions = BlockAccessor.for_block(table)._find_partitions_sorted(
+        [(1, None), (2, 6)], sort_key
+    )
+
+    assert [p["b"].to_pylist() for p in partitions] == [[5, 6], [None, 5], [6, None]]
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_find_partitions_large_ints_cut_the_same_with_nulls(descending):
+    """float64 cannot tell these keys apart, so a block with a null must not
+    fall back to it and be cut at different rows than a block without."""
+    keys = [2**60 + i for i in range(8)]
+    boundaries = [(2**60 + 3,), (2**60 + 6,)]
+    expected = [keys[:3], keys[3:6]]
+    if descending:
+        keys, boundaries = keys[::-1], boundaries[::-1]
+        expected = [keys[:2], keys[2:5]]
+    sort_key = SortKey(key=["value"], descending=[descending])
+
+    for values in (keys, keys + [None]):
+        table = pa.table({"value": pa.array(values, pa.int64())})
+        partitions = BlockAccessor.for_block(table)._find_partitions_sorted(
+            boundaries, sort_key
+        )
+        assert [p["value"].to_pylist() for p in partitions[:2]] == expected
+        assert partitions[2].num_rows == len(values) - sum(map(len, expected))
+
+
+def test_get_boundaries_from_numeric_samples_with_mixed_directions():
+    max_uint = 2**64 - 1
+    samples = [
+        pa.table(
+            {"id": pa.array([0, max_uint], type=pa.uint64()), "score": [1.0, -0.0]}
+        ),
+        pa.table(
+            {
+                "id": pa.array([max_uint, max_uint, 0], type=pa.uint64()),
+                "score": [0.0, -1.0, 0.0],
+            }
+        ),
+    ]
+
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey(["id", "score"], descending=[True, False]), num_reducers=4
+    )
+
+    assert boundaries == [(max_uint, -0.0), (max_uint, 0.0), (0, 0.0)]
+    assert np.signbit([score for _, score in boundaries]).tolist() == [
+        True,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.parametrize(
+    "samples,sort_key,expected",
+    [
+        pytest.param(
+            [pa.table({"score": [1.5, -2.5, 0.5, 4.5, 3.5, -1.5]})],
+            SortKey("score", descending=True),
+            [(3.5,), (1.5,), (0.5,)],
+            id="arrow_descending_float",
+        ),
+        pytest.param(
+            [pa.table({"flag": [False, True, False, True, False, True]})],
+            SortKey("flag", descending=True),
+            [(True,), (True,), (False,)],
+            id="arrow_descending_bool",
+        ),
+        pytest.param(
+            [
+                pd.DataFrame({"score": [1.5, -2.5, 0.5]}),
+                pd.DataFrame({"score": [4.5, 3.5, -1.5]}),
+            ],
+            SortKey("score", descending=True),
+            [(3.5,), (1.5,), (0.5,)],
+            id="pandas_descending_float",
+        ),
+    ],
+)
+def test_get_boundaries_from_numeric_samples(samples, sort_key, expected):
+    assert (
+        SortTaskSpec.get_boundaries_from_samples(samples, sort_key, num_reducers=4)
+        == expected
+    )
+
+
+def test_get_boundaries_from_numeric_samples_with_null():
+    samples = [pa.table({"score": [None, 1.0, 1.0, 2.0], "id": [3, 1, 2, 1]})]
+
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        samples, SortKey(["score", "id"], descending=[True, True]), num_reducers=4
+    )
+
+    # Preserve the Python sort's NaN placement for descending sample keys.
+    assert np.isnan(boundaries[0][0])
+    assert boundaries[0][1] == 3
+    assert boundaries[1:] == [(2.0, 1), (1.0, 2)]
 
 
 if __name__ == "__main__":
