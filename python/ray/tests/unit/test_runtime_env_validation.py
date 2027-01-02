@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from ray import job_config
-from ray._private.runtime_env import validation
+from ray._private.runtime_env import pip, uv, validation
 from ray._private.runtime_env.pip import _get_pip_hash
 from ray._private.runtime_env.plugin_schema_manager import RuntimeEnvPluginSchemaManager
 from ray._private.runtime_env.validation import (
@@ -625,6 +625,68 @@ class TestValidatePip:
             )
 
         assert "pip_install_options" in str(e) and "must be of type list[str]" in str(e)
+
+
+class TestLocalFileUri:
+    """The URI of a pip or uv environment covers the local files it installs."""
+
+    @pytest.mark.parametrize("plugin", [pip, uv])
+    @pytest.mark.parametrize(
+        "requirement",
+        [
+            "{path}",
+            "{path}[extra] ; python_version > '3'",
+            "{path} # comment",
+            "file://{path}",
+            "demo[extra] @ file://{path}#sha256=abc",
+        ],
+    )
+    def test_changes_with_file_contents(self, tmp_path, plugin, requirement):
+        wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+        packages = [requirement.format(path=wheel), "requests"]
+        runtime_env = {plugin.__name__.split(".")[-1]: packages}
+
+        wheel.write_bytes(b"first")
+        first = plugin.get_uri(runtime_env)
+        wheel.write_bytes(b"second")
+        assert plugin.get_uri(runtime_env) != first
+
+        # Rebuilding identical contents reuses the environment.
+        wheel.write_bytes(b"first")
+        os.utime(wheel, (1, 1))
+        assert plugin.get_uri(runtime_env) == first
+
+    def test_changes_with_file_listed_in_requirements_file(self, tmp_path):
+        wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text(f"{wheel}\n")
+        runtime_env = {"pip": [f"-r {requirements}"]}
+
+        wheel.write_bytes(b"first")
+        first = pip.get_uri(runtime_env)
+        wheel.write_bytes(b"second")
+        assert pip.get_uri(runtime_env) != first
+
+    @pytest.mark.parametrize("plugin", [pip, uv])
+    def test_missing_file_does_not_raise(self, tmp_path, plugin):
+        name = plugin.__name__.split(".")[-1]
+        assert plugin.get_uri({name: [str(tmp_path / "missing.whl")]})
+
+    def test_pip_changes_with_referenced_working_dir(self):
+        packages = ["${RAY_RUNTIME_ENV_CREATE_WORKING_DIR}/demo-1.0-py3-none-any.whl"]
+        first = {"pip": packages, "working_dir": "gcs://first.zip"}
+        second = {"pip": packages, "working_dir": "gcs://second.zip"}
+        assert pip.get_uri(first) != pip.get_uri(second)
+
+        # A working_dir that the packages don't use has no effect.
+        first["pip"] = second["pip"] = ["requests"]
+        assert pip.get_uri(first) == pip.get_uri(second)
+
+    def test_key_is_unchanged_without_local_files(self):
+        # Hashes of {"packages": ["requests"]}.
+        expected = "9708adbbea746779cef83ce9193cdfda15acbdf0"
+        assert pip.get_uri({"pip": ["requests"]}) == f"pip://{expected}"
+        assert uv.get_uri({"uv": ["requests"]}) == f"uv://{expected}"
 
 
 class TestGetPipHash:

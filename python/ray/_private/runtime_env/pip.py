@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 from ray._common.runtime_env_uri import parse_uri
 from ray._common.utils import try_to_create_directory
+from ray._private import ray_constants
 from ray._private.runtime_env import dependency_utils, virtualenv_utils
 from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 from ray._private.runtime_env.protocol import Protocol
@@ -40,7 +41,7 @@ def _parse_requirements_file(file_path: str) -> List[str]:
     return packages
 
 
-def _get_pip_hash(pip_dict: Dict) -> str:
+def _get_pip_hash(pip_dict: Dict, working_dir: Optional[str] = None) -> str:
     pip_dict_copy = pip_dict.copy()
     # Using a list as a stack for iterative processing to handle nested requirements.
     # Each item is a tuple (package_spec, parent_dir), where parent_dir is the directory
@@ -99,6 +100,16 @@ def _get_pip_hash(pip_dict: Dict) -> str:
                 [(p, file_dir) for p in reversed(packages_from_file)]
             )
     pip_dict_copy["packages"] = expanded_packages
+
+    # Only add keys that affect the install, to keep other cache keys unchanged.
+    local_files = dependency_utils.get_local_file_hashes(expanded_packages)
+    if local_files:
+        pip_dict_copy["local_files"] = local_files
+    working_dir_var = ray_constants.RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR
+    if working_dir and any(f"${{{working_dir_var}}}" in p for p in expanded_packages):
+        # The URI identifies the contents, which aren't on this node yet.
+        pip_dict_copy["working_dir"] = working_dir
+
     serialized_pip_spec = json.dumps(pip_dict_copy, sort_keys=True)
     hash_val = hashlib.sha1(serialized_pip_spec.encode("utf-8")).hexdigest()
     return hash_val
@@ -107,11 +118,12 @@ def _get_pip_hash(pip_dict: Dict) -> str:
 def get_uri(runtime_env: Dict) -> Optional[str]:
     """Return `"pip://<hashed_dependencies>"`, or None if no GC required."""
     pip = runtime_env.get("pip")
+    working_dir = runtime_env.get("working_dir")
     if pip is not None:
         if isinstance(pip, dict):
-            uri = "pip://" + _get_pip_hash(pip_dict=pip)
+            uri = "pip://" + _get_pip_hash(pip, working_dir)
         elif isinstance(pip, list):
-            uri = "pip://" + _get_pip_hash(pip_dict=dict(packages=pip))
+            uri = "pip://" + _get_pip_hash(dict(packages=pip), working_dir)
         else:
             raise TypeError(
                 "pip field received by RuntimeEnvAgent must be "

@@ -71,9 +71,15 @@ def _get_uv_hash_env_vars(uv_dict: Dict, runtime_env: Dict) -> Dict[str, str]:
 def _get_uv_hash(uv_dict: Dict, env_vars: Optional[Mapping[str, str]] = None) -> str:
     """Get a deterministic hash value for `uv` related runtime envs."""
     hash_input = uv_dict
-    if env_vars:
-        # Keep existing cache keys unchanged when no expanded value affects install.
-        hash_input = {"uv": uv_dict, "env_vars": dict(env_vars)}
+    local_files = dependency_utils.get_local_file_hashes(uv_dict.get("packages", []))
+    if env_vars or local_files:
+        # Keep existing cache keys unchanged when no expanded value or local file
+        # affects install.
+        hash_input = {"uv": uv_dict}
+        if env_vars:
+            hash_input["env_vars"] = dict(env_vars)
+        if local_files:
+            hash_input["local_files"] = local_files
     serialized_uv_spec = json.dumps(hash_input, sort_keys=True)
     hash_val = hashlib.sha1(serialized_uv_spec.encode("utf-8")).hexdigest()
     return hash_val

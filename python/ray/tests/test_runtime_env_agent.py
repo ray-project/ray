@@ -100,6 +100,32 @@ def test_reference_table():
     assert not expected_unused_runtime_env
 
 
+def test_reference_table_releases_counted_uris():
+    """A URI can change while a runtime env is in use, e.g. if a wheel is rebuilt."""
+    current_uri = "pip://first"
+    unused_uris = []
+    reference_table = ReferenceTable(
+        lambda runtime_env: [(current_uri, "pip")],
+        unused_uris.extend,
+        lambda unused_runtime_env: None,
+    )
+    runtime_env = RuntimeEnv(pip=["/demo-1.0-py3-none-any.whl"])
+    args = (runtime_env, runtime_env.serialize(), "raylet")
+
+    reference_table.increase_reference(*args)
+    current_uri = "pip://second"
+    reference_table.increase_reference(*args)
+    reference_table.decrease_reference(*args)
+    assert unused_uris == []
+    reference_table.decrease_reference(*args)
+    assert unused_uris == [("pip://first", "pip")]
+
+    # Once released, the next use counts the current URI.
+    reference_table.increase_reference(*args)
+    reference_table.decrease_reference(*args)
+    assert unused_uris == [("pip://first", "pip"), ("pip://second", "pip")]
+
+
 def search_agent(processes):
     for p in processes:
         try:
