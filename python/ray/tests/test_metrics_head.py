@@ -250,21 +250,31 @@ def test_default_dashboard_utilizes_global_filters():
                 assert "{global_filters}" in target.expr
 
 
-def test_cluster_npu_utilization_averages_reported_samples():
-    cluster_utilization = next(
-        panel
-        for panel in OVERVIEW_AND_HEALTH_PANELS
-        if panel.title == "Cluster Utilization"
-    )
-    npu_target = next(
-        target
-        for target in cluster_utilization.targets
-        if target.legend == "NPU AI Core (physical)"
-    )
-
-    assert npu_target.expr == (
-        'avg(ray_node_npus_utilization{{instance=~"$Instance",{global_filters}}})'
-    )
+@pytest.mark.parametrize(
+    "panels, legend, expected_expr",
+    [
+        (
+            OVERVIEW_AND_HEALTH_PANELS,
+            "GPU (physical)",
+            'avg(ray_node_gpus_utilization{{instance=~"$Instance",{global_filters}}})',
+        ),
+        (
+            SERVE_GRAFANA_PANELS,
+            "GPU (physical)",
+            "avg(ray_node_gpus_utilization{{{global_filters}}})",
+        ),
+        (
+            OVERVIEW_AND_HEALTH_PANELS,
+            "NPU AI Core (physical)",
+            'avg(ray_node_npus_utilization{{instance=~"$Instance",{global_filters}}})',
+        ),
+    ],
+    ids=["default-gpu", "serve-gpu", "default-npu"],
+)
+def test_cluster_utilization_averages_reported_samples(panels, legend, expected_expr):
+    panel = next(p for p in panels if p.title == "Cluster Utilization")
+    target = next(t for t in panel.targets if t.legend == legend)
+    assert target.expr == expected_expr
 
 
 def test_cluster_npu_hbm_utilization_uses_reported_capacity():

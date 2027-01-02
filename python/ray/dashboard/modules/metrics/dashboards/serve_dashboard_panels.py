@@ -21,7 +21,7 @@ SERVE_GRAFANA_PANELS = [
             ),
             # GPU
             Target(
-                expr="sum(ray_node_gpus_utilization{{{global_filters}}}) / on() (sum(autoscaler_cluster_resources{{resource='GPU',{global_filters}}}) or vector(0))",
+                expr="avg(ray_node_gpus_utilization{{{global_filters}}})",
                 legend="GPU (physical)",
             ),
             # Memory
