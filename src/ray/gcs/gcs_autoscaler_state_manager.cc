@@ -91,7 +91,7 @@ void GcsAutoscalerStateManager::HandleReportAutoscalingState(
   } else {
     // We should overwrite the cache version.
     if (autoscaling_state_->infeasible_resource_requests_size() <
-        request.mutable_autoscaling_state()->infeasible_resource_requests_size()) {
+        request.autoscaling_state().infeasible_resource_requests_size()) {
       has_new_infeasible_requests = true;
     }
     autoscaling_state_ = std::move(*request.mutable_autoscaling_state());

@@ -1452,6 +1452,7 @@ TEST_F(GcsAutoscalerStateManagerTest, ReportStateSuccessCallbackSurvivesHandlerR
   auto send_reply_callback = [&success_callback](ray::Status status,
                                                  std::function<void()> f1,
                                                  std::function<void()> f2) {
+    EXPECT_TRUE(status.ok());
     success_callback = std::move(f1);
   };
 
@@ -1477,10 +1478,22 @@ TEST_F(GcsAutoscalerStateManagerTest, ReportStateSuccessCallbackSurvivesHandlerR
   success_callback();
   ASSERT_EQ(publish_calls.size(), 1);
 
+  // A newer report whose infeasible request count did not grow must not publish.
+  rpc::autoscaler::ReportAutoscalingStateRequest same_infeasible_request;
+  auto *same_state = same_infeasible_request.mutable_autoscaling_state();
+  same_state->set_autoscaler_state_version(3);
+  same_state->add_infeasible_resource_requests();
+  success_callback = nullptr;
+  manager.HandleReportAutoscalingState(
+      same_infeasible_request, &reply, send_reply_callback);
+  ASSERT_TRUE(static_cast<bool>(success_callback));
+  success_callback();
+  ASSERT_EQ(publish_calls.size(), 1);
+
   // An outdated report must not publish, even one with more infeasible requests.
   rpc::autoscaler::ReportAutoscalingStateRequest outdated_request;
   auto *outdated_state = outdated_request.mutable_autoscaling_state();
-  outdated_state->set_autoscaler_state_version(1);
+  outdated_state->set_autoscaler_state_version(2);
   outdated_state->add_infeasible_resource_requests();
   outdated_state->add_infeasible_resource_requests();
   success_callback = nullptr;
@@ -1488,6 +1501,28 @@ TEST_F(GcsAutoscalerStateManagerTest, ReportStateSuccessCallbackSurvivesHandlerR
   ASSERT_TRUE(static_cast<bool>(success_callback));
   success_callback();
   ASSERT_EQ(publish_calls.size(), 1);
+
+  // A first report that already carries infeasible requests must also publish once.
+  GcsAutoscalerStateManager fresh_manager("fake_cluster",
+                                          *gcs_node_manager_,
+                                          *gcs_actor_manager_,
+                                          *gcs_placement_group_manager_,
+                                          *client_pool_,
+                                          kv_manager_->GetInstance(),
+                                          io_service_,
+                                          /*gcs_publisher=*/nullptr,
+                                          &observability_publisher,
+                                          clock_);
+  rpc::autoscaler::ReportAutoscalingStateRequest first_with_infeasible;
+  auto *first_state = first_with_infeasible.mutable_autoscaling_state();
+  first_state->set_autoscaler_state_version(1);
+  first_state->add_infeasible_resource_requests();
+  success_callback = nullptr;
+  fresh_manager.HandleReportAutoscalingState(
+      first_with_infeasible, &reply, send_reply_callback);
+  ASSERT_TRUE(static_cast<bool>(success_callback));
+  success_callback();
+  ASSERT_EQ(publish_calls.size(), 2);
 }
 
 }  // namespace gcs
