@@ -233,6 +233,22 @@ def test_global_tabular_std(ray_start_regular_shared_2_cpus, ds_format, num_part
 
 @pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
 @pytest.mark.parametrize("num_blocks", [1, 2])
+def test_mean_large_integer_sum(
+    ray_start_regular_shared_2_cpus, configure_shuffle_method, dtype, num_blocks
+):
+    # Each value fits in float64 exactly, but their sum is above 2**53, where a
+    # checked cast to float64 raises.
+    values = [2**52, 2**52 + 2, 2**52 + 4]
+    table = pa.table({"k": [0, 0, 0], "A": pa.array(values, type=dtype)})
+    ds = ray.data.from_arrow(table).repartition(num_blocks)
+    expected = float(2**52 + 2)
+
+    assert ds.mean("A") == expected
+    assert ds.groupby("k").mean("A").take_all() == [{"k": 0, "mean(A)": expected}]
+
+
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
+@pytest.mark.parametrize("num_blocks", [1, 2])
 def test_std_large_integers(ray_start_regular_shared_2_cpus, dtype, num_blocks):
     # Integers beyond 2**53 cannot be cast to float64 with a checked cast.
     values = [2**53 + 2, 2**53 + 6]

@@ -140,7 +140,10 @@ def _finalize_mean(merged: "pa.Table", component_cols: Tuple[str, ...]):
     denominator = pc.cast(merged[count_col], pa.float64())
     # count 0 -> null (empty / all-null group has no mean).
     denominator = pc.if_else(pc.equal(denominator, 0.0), _NULL_FLOAT, denominator)
-    return pc.divide(pc.cast(merged[sum_col], pa.float64()), denominator)
+    total = merged[sum_col]
+    # A checked cast rejects integers beyond 2**53; float64 rounding is fine here.
+    total = pc.cast(total, pa.float64(), safe=not pa.types.is_integer(total.type))
+    return pc.divide(total, denominator)
 
 
 def _finalize_pct(merged: "pa.Table", component_cols: Tuple[str, ...]):
