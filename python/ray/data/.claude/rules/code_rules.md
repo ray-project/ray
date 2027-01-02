@@ -1,6 +1,6 @@
 ---
 paths:
-  - "python/ray/data/**/*.py"
+  - "**/*.py"
 ---
 <!-- General Ray Data code rules, distilled from code reviews. Add a rule by PR: general, one line, merged into an existing rule when one covers it. Rules for one module or format go in their own file. -->
 

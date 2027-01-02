@@ -16,7 +16,7 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
-    Active      blocked by its consumer some of the time,
+    Active      blocked by a full consumer some of the time,
                 the allocation has settled, and a short
                 upscaler fits where it frees              DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
@@ -48,7 +48,11 @@ straight back into an upscale.
 free capacity in priority order: min sizes first, then ops leaving Held this
 tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
-downscale frees.
+downscale frees. A bottleneck or busy upscale gets at most half of the actors
+that still fit when its turn comes (``_STEP_UPSCALE_PLACEABLE_FRACTION``), so
+the ops after it in the order still find room that tick. See
+``ConstraintAwareCapacityLedger._actor_upscale_cap`` for how the actors that
+fit are counted.
 """
 
 from __future__ import annotations
@@ -64,7 +68,7 @@ from ray.data._internal.execution.execution_flags import (
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
-    blocked_by_consumer_share,
+    blocked_by_full_consumer_share,
     why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -146,6 +150,18 @@ _RULE_RANK = {
     OpRule.RELEASE_POOL: 6,
     OpRule.NONE: 7,
 }
+
+# A step upscale gets at most this fraction of the op's actors that still fit
+# in the tick (``ConstraintAwareCapacityLedger._actor_upscale_cap``). A step can
+# double an op, so without this cap the first op in priority order could take all
+# the free room and leave none for the next.
+_STEP_UPSCALE_PLACEABLE_FRACTION = 0.5
+# ``_STEP_UPSCALE_PLACEABLE_FRACTION`` caps every step upscale. It does not cap a
+# min size, a released hold or a warmup share: those rules take no step, and the
+# op is owed each of them in full.
+_CAPPED_UPSCALE_RULES = frozenset(
+    rule for rule, direction in STEP_RULE_DIRECTION.items() if direction is Direction.UP
+)
 
 
 class SizingPolicy:
@@ -303,8 +319,9 @@ class SizingPolicy:
         *,
         landed: LandedUpscales,
     ) -> None:
-        """Adapt each op's upscale step to the actors that actually started,
-        as op -> ``SizeChange`` from ``OpStatusMachine.on_tick``."""
+        """Record each op's upscale step once its actors started, as op ->
+        ``SizeChange`` from ``OpStatusMachine.on_tick``. An upscale whose
+        actors all expired records nothing."""
         for op, change in landed.items():
             self.steps.record(
                 op=op,
@@ -404,13 +421,13 @@ class SizingPolicy:
                 reason=f"busy {shares.busy:.2f} with no bottleneck named",
                 ctx=ctx,
             )
-        blocked = blocked_by_consumer_share(
+        # A consumer with room in its queue still needs this op's actors.
+        blocked = blocked_by_full_consumer_share(
             op=op,
-            shares=bottleneck_snapshot.shares,
+            snapshot=bottleneck_snapshot,
             next_ops=next_ops,
-            edge_shares=bottleneck_snapshot.edge_shares,
         )
-        is_blocked = blocked >= _WASTED_SHARE_MIN
+        is_blocked_by_full_consumer = blocked >= _WASTED_SHARE_MIN
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
@@ -421,11 +438,11 @@ class SizingPolicy:
         feeds_starving_op = self._feeds_starving_op(
             op=op, bottleneck_snapshot=bottleneck_snapshot
         )
-        if is_blocked and allocation_settled and not feeds_starving_op:
+        if is_blocked_by_full_consumer and allocation_settled and not feeds_starving_op:
             decision = self._step(
                 op=op,
                 rule=OpRule.DOWNSCALE_BLOCKED,
-                reason=f"blocked by its consumer {blocked:.2f}",
+                reason=f"blocked by a full consumer {blocked:.0%} of the time",
                 ctx=ctx,
                 floor=_downscale_floor(op=op, wasted=blocked),
             )
@@ -622,12 +639,20 @@ def _grant_upscale(
     """``decision`` with its upscale cut to what still fits and granted in the
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
     actors on, and the part that did not fit kept as ``unmet``. An upscale
-    with no room left keeps its rule but drops its request."""
+    with no room left keeps its rule but drops its request. A step upscale
+    takes at most ``_STEP_UPSCALE_PLACEABLE_FRACTION`` of the free room left."""
     want = decision.request
     if want is None:
         return decision
     assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
-    granted = ctx.capacity.grant_op_up_to(op, want)
+    fraction_of_placeable_actors = (
+        _STEP_UPSCALE_PLACEABLE_FRACTION
+        if decision.rule in _CAPPED_UPSCALE_RULES
+        else None
+    )
+    granted = ctx.capacity.grant_op_up_to(
+        op, want, fraction_of_placeable_actors=fraction_of_placeable_actors
+    )
     if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)
     return OpDecision(decision.rule, request=granted, unmet=want.delta - granted.delta)
