@@ -652,8 +652,8 @@ class ReferenceCounterInterface {
    * keep returning true.
    *
    * @param[in] object_id The object ID to check for.
-   * @return Whether the object is tracked and out of scope. False if it is still
-   * in scope, or not tracked at all.
+   * @return Whether the object has no in-scope references left (true if it is
+   * out of scope or not tracked at all).
    */
   virtual bool IsObjectOutOfScope(const ObjectID &object_id) const = 0;
 

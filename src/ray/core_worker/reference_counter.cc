@@ -1079,7 +1079,7 @@ bool ReferenceCounter::IsObjectOutOfScope(const ObjectID &object_id) const {
   absl::MutexLock lock(&mutex_);
   auto it = object_id_refs_.find(object_id);
   if (it == object_id_refs_.end()) {
-    return false;
+    return true;
   }
   return it->second.OutOfScope(lineage_pinning_enabled_);
 }
