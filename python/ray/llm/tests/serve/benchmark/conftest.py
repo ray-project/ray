@@ -53,6 +53,11 @@ async def mock_chat_handler(
         }
         await resp.write(make_sse_chunk(chunk))
 
+    if body["model"] == "stream-error":
+        await resp.write(make_sse_chunk({"error": {"message": "generation failed"}}))
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
     finish_chunk = {
         "id": "chatcmpl-test",
         "object": "chat.completion.chunk",
