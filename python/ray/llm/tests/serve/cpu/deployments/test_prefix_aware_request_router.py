@@ -363,6 +363,40 @@ class TestPrefixAwareLogic:
         chosen = await prefix_request_router._prefix_match_best_replicas(req, [r1, r2])
         assert chosen == [[r2]]
 
+    @pytest.mark.asyncio
+    async def test_shared_prefix_prefers_most_recently_routed_replica(
+        self, prefix_request_router
+    ):
+        """With multiple matching replicas, balanced routing prefers the latest copy."""
+        r1 = FakeRunningReplica("r1")
+        r1.set_queue_len_response(0)
+        r2 = FakeRunningReplica("r2")
+        r2.set_queue_len_response(0)
+        prefix_request_router.update_replicas([r1, r2])
+
+        ray.get(
+            prefix_request_router._tree_actor.insert.remote(
+                "hello world", r1.replica_id.to_full_id_str(), 1.0
+            )
+        )
+        ray.get(
+            prefix_request_router._tree_actor.insert.remote(
+                "hello world", r2.replica_id.to_full_id_str(), 2.0
+            )
+        )
+
+        req = fake_pending_request(prompt="hello world")
+        chosen = await prefix_request_router._prefix_match_best_replicas(req, [r1, r2])
+        assert chosen == [[r2]]
+
+        ray.get(
+            prefix_request_router._tree_actor.insert.remote(
+                "hello world", r1.replica_id.to_full_id_str(), 3.0
+            )
+        )
+        chosen = await prefix_request_router._prefix_match_best_replicas(req, [r1, r2])
+        assert chosen == [[r1]]
+
 
 class TestMultiplexedRouting:
     """Tests for multiplexed requests, e.g. ones for LoRA adapters."""
