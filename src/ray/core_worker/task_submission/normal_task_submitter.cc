@@ -832,7 +832,8 @@ ClusterSizeBasedLeaseRequestRateLimiter::ClusterSizeBasedLeaseRequestRateLimiter
 
 size_t ClusterSizeBasedLeaseRequestRateLimiter::
     GetMaxPendingLeaseRequestsPerSchedulingCategory() {
-  return std::max<size_t>(min_concurrent_lease_cap_, num_alive_nodes_.load());
+  return std::max<size_t>(min_concurrent_lease_cap_,
+                          num_alive_nodes_.load(std::memory_order_relaxed));
 }
 
 void ClusterSizeBasedLeaseRequestRateLimiter::OnNodeChanges(
@@ -844,8 +845,8 @@ void ClusterSizeBasedLeaseRequestRateLimiter::OnNodeChanges(
   } else {
     alive_nodes_.insert(node_id);
   }
-  num_alive_nodes_ = alive_nodes_.size();
-  RAY_LOG_EVERY_MS(INFO, 60000) << "Number of alive nodes:" << num_alive_nodes_.load();
+  num_alive_nodes_.store(alive_nodes_.size(), std::memory_order_relaxed);
+  RAY_LOG_EVERY_MS(INFO, 60000) << "Number of alive nodes:" << alive_nodes_.size();
 }
 
 }  // namespace core
