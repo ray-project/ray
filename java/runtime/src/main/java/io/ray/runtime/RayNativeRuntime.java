@@ -59,10 +59,9 @@ public final class RayNativeRuntime extends AbstractRayRuntime {
   public void start() {
     try {
       if (rayConfig.workerMode == WorkerType.DRIVER) {
-        // In order to remove redis dependency in Java lang, we use a temp dir to load library
-        // instead of getting session dir from redis.
-        String tmpDir = "/tmp/ray/".concat(String.valueOf(System.currentTimeMillis()));
-        JniUtils.loadLibrary(tmpDir, BinaryFileUtil.CORE_WORKER_JAVA_LIBRARY, true);
+        // The session dir isn't known yet, so load the library from a private temp dir. Don't use
+        // a dir under /tmp/ray: it's world-writable, so other users could plant a library there.
+        JniUtils.loadLibrary(BinaryFileUtil.CORE_WORKER_JAVA_LIBRARY, true);
       }
       if (rayConfig.workerMode == WorkerType.DRIVER && rayConfig.getBootstrapAddress() == null) {
         // Set it to true before `RunManager.startRayHead` so `Ray.shutdown()` can still kill

@@ -3722,6 +3722,16 @@ class Dataset:
 
         Joins require the ``polars`` package.
 
+        Before joining, Ray Data fills missing non-key columns in each shuffle
+        partition with nulls of their declared types. This applies to inputs with
+        a known Arrow schema, and to pandas inputs whose join keys have a known
+        scalar type. For pandas inputs, Ray Data doesn't fill columns with the
+        ``object`` dtype, or with a nested, extension, or unknown type. If a join
+        key has one of these types, it doesn't fill any column of that input.
+        Ray Data also casts join keys that are entirely null in a partition to their
+        declared type. For inputs with a known Arrow schema, it does the same for
+        non-key columns.
+
         .. tip::
 
             Joins hash-shuffle both input datasets by key. Under
@@ -3750,10 +3760,11 @@ class Dataset:
                 used as keys for the join operation. When none, `on` will
                 be assumed to be a list of columns to be used for the right dataset
                 as well.
-            left_suffix: (Optional) Suffix to be appended for columns of the left
-                operand.
-            right_suffix: (Optional) Suffix to be appended for columns of the right
-                operand.
+            left_suffix: Suffix for left non-key columns with overlapping names,
+                including list and struct columns. Semi and anti joins keep the
+                original names of the retained side.
+            right_suffix: Suffix for right output columns with overlapping names,
+                including list and struct columns.
             condition: (Optional) Additional join condition, as an expression over
                 the *input* column names of both operands (before any suffix is
                 applied). Every conjunct of the form ``col("a") == col("b")``
