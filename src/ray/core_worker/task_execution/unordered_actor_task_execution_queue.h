@@ -71,6 +71,10 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
 
   void RunRequestWithResolvedDependencies(TaskToExecute request);
 
+  /// If Stop() has run, remove the task's pending entry, cancel it outside mu_, and
+  /// return true.
+  bool CancelIfStopped(const TaskToExecute &request);
+
   /// Accept the given TaskToExecute or reject it if a task id is canceled via
   /// CancelTaskIfFound.
   void AcceptRequestOrRejectIfCanceled(TaskID task_id, TaskToExecute &request);
@@ -104,10 +108,16 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
   /// A map of actor task IDs -> is_canceled.
   // Pending means tasks are queued or running.
   absl::flat_hash_map<TaskID, bool> pending_task_id_to_is_canceled ABSL_GUARDED_BY(mu_);
+  /// Set by Stop(). Tasks that become runnable afterwards are canceled.
+  bool stopped_ ABSL_GUARDED_BY(mu_) = false;
 
   FRIEND_TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttempts);
   FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
               TestSameTaskMultipleAttemptsCancellation);
+  FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
+              StopCancelsQueuedRetryWhilePreviousAttemptRunning);
+  FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
+              EnqueueAfterStopWithPendingAttemptCancelsWithoutLeak);
 };
 
 }  // namespace core

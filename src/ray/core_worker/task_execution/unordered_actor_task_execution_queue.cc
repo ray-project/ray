@@ -73,6 +73,10 @@ void UnorderedActorTaskExecutionQueue::CancelAllQueuedTasks(const std::string &m
 }
 
 void UnorderedActorTaskExecutionQueue::Stop() {
+  {
+    absl::MutexLock lock(&mu_);
+    stopped_ = true;
+  }
   if (pool_manager_) {
     pool_manager_->Stop();
   }
@@ -95,11 +99,15 @@ void UnorderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
   // code can handle concurrent execution of the same actor method.
   RAY_CHECK(std::this_thread::get_id() == main_thread_id_);
   TaskID task_id = task.TaskID();
+  bool is_stopped = false;
   bool run_task = true;
   std::optional<TaskToExecute> task_to_cancel;
   {
     absl::MutexLock lock(&mu_);
-    if (pending_task_id_to_is_canceled.contains(task_id)) {
+    if (stopped_) {
+      is_stopped = true;
+      run_task = false;
+    } else if (pending_task_id_to_is_canceled.contains(task_id)) {
       // There is a previous attempt of the same task running,
       // queue the current attempt.
       run_task = false;
@@ -128,6 +136,13 @@ void UnorderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
     }
   }
 
+  if (is_stopped) {
+    cancel_task_(task,
+                 Status::SchedulingCancelled(
+                     "Actor task execution queue stopped; canceling all queued tasks."));
+    return;
+  }
+
   if (run_task) {
     RunRequest(std::move(task));
   }
@@ -151,9 +166,28 @@ bool UnorderedActorTaskExecutionQueue::CancelTaskIfFound(TaskID task_id) {
   }
 }
 
+bool UnorderedActorTaskExecutionQueue::CancelIfStopped(const TaskToExecute &request) {
+  {
+    absl::MutexLock lock(&mu_);
+    if (!stopped_) {
+      return false;
+    }
+    pending_task_id_to_is_canceled.erase(request.TaskID());
+  }
+  cancel_task_(request,
+               Status::SchedulingCancelled(
+                   "Actor task execution queue stopped; canceling all queued tasks."));
+  return true;
+}
+
 void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
     TaskToExecute request) {
   RAY_CHECK(request.DependenciesResolved());
+  // After Stop() the executors are closed (EnqueueFiber would fail its RAY_CHECK),
+  // so a task that becomes runnable now is canceled.
+  if (CancelIfStopped(request)) {
+    return;
+  }
   const auto task_id = request.TaskID();
   if (is_asyncio_) {
     // Process async actor task.
@@ -178,6 +212,9 @@ void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
 }
 
 void UnorderedActorTaskExecutionQueue::RunRequest(TaskToExecute request) {
+  if (CancelIfStopped(request)) {
+    return;
+  }
   const TaskSpecification &task_spec = request.TaskSpec();
   if (!request.PendingDependencies().empty()) {
     RAY_UNUSED(task_event_buffer_.RecordTaskStatusEventIfNeeded(
@@ -269,18 +306,29 @@ void UnorderedActorTaskExecutionQueue::AcceptRequestOrRejectIfCanceled(
   }
 
   std::optional<TaskToExecute> request_to_run;
+  std::optional<TaskToExecute> request_to_cancel;
   {
     absl::MutexLock lock(&mu_);
     auto it = queued_actor_tasks_.find(task_id);
     if (it != queued_actor_tasks_.end()) {
-      request_to_run = std::move(it->second);
-      queued_actor_tasks_.erase(it);
+      if (stopped_) {
+        request_to_cancel = std::move(it->second);
+        queued_actor_tasks_.erase(it);
+        pending_task_id_to_is_canceled.erase(task_id);
+      } else {
+        request_to_run = std::move(it->second);
+        queued_actor_tasks_.erase(it);
+      }
     } else {
       pending_task_id_to_is_canceled.erase(task_id);
     }
   }
 
-  if (request_to_run.has_value()) {
+  if (request_to_cancel.has_value()) {
+    cancel_task_(*request_to_cancel,
+                 Status::SchedulingCancelled(
+                     "Actor task execution queue stopped; canceling all queued tasks."));
+  } else if (request_to_run.has_value()) {
     task_execution_service_.post(
         [this, request = std::move(*request_to_run)]() mutable {
           RunRequest(std::move(request));
