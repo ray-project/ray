@@ -6,6 +6,7 @@ import os
 import pickle
 import time
 from abc import ABC, abstractmethod
+from contextlib import aclosing
 from typing import (
     Any,
     AsyncGenerator,
@@ -15,6 +16,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    Union,
     cast,
 )
 
@@ -141,6 +143,29 @@ INITIAL_BACKOFF_PERIOD_SEC = 0.05
 MAX_BACKOFF_PERIOD_SEC = 5
 
 DRAINING_MESSAGE = "This node is being drained."
+
+
+def _terminal_status_from_asgi_message(message: Any) -> Optional["ResponseStatus"]:
+    """Return a ResponseStatus for a terminal WebSocket close/disconnect message, else None."""
+    if not isinstance(message, dict):
+        return None
+    if message.get("type") in ("websocket.close", "websocket.disconnect"):
+        code = str(message["code"])
+        return ResponseStatus(code=code, is_error=code not in ["1000", "1001"])
+    return None
+
+
+def _client_disconnect_status(request_type: str) -> "ResponseStatus":
+    """Return the status to record when a client drops before a terminal status is seen."""
+    if request_type == "grpc":
+        return ResponseStatus(
+            code=grpc.StatusCode.CANCELLED,
+            is_error=True,
+            message="Client disconnected.",
+        )
+    return ResponseStatus(
+        code="1006" if request_type == "websocket" else "499", is_error=True
+    )
 
 
 class GenericProxy(ABC):
@@ -464,22 +489,49 @@ class GenericProxy(ABC):
         if response_handler_info.should_increment_ongoing_requests:
             self._ongoing_requests_start()
 
+        # The final message yielded must always be the `ResponseStatus`.
+        status: Optional[ResponseStatus] = None
         try:
-            # The final message yielded must always be the `ResponseStatus`.
-            status: Optional[ResponseStatus] = None
             async for message in response_handler_info.response_generator:
                 if isinstance(message, ResponseStatus):
                     status = message
+                elif status is None:
+                    # Record a mid-stream disconnect code; trailing ResponseStatus overrides it.
+                    status = _terminal_status_from_asgi_message(message)
 
                 yield message
 
             assert status is not None and isinstance(status, ResponseStatus)
+        except GeneratorExit:
+            # GeneratorExit skips the post-finally recording below, so record here.
+            if status is None:
+                status = _client_disconnect_status(proxy_request.request_type)
+            try:
+                self._record_request_completion_metrics(
+                    proxy_request, response_handler_info, status, start_time
+                )
+            except Exception:
+                # A metrics error must not supplant the in-flight GeneratorExit.
+                logger.exception("Failed to record metrics on client disconnect.")
+            raise
         finally:
             # If anything during the request failed, we still want to ensure the ongoing
             # request counter is decremented.
             if response_handler_info.should_increment_ongoing_requests:
                 self._ongoing_requests_end()
 
+        self._record_request_completion_metrics(
+            proxy_request, response_handler_info, status, start_time
+        )
+
+    def _record_request_completion_metrics(
+        self,
+        proxy_request: ProxyRequest,
+        response_handler_info: ResponseHandlerInfo,
+        status: ResponseStatus,
+        start_time: float,
+    ) -> None:
+        """Emit the access log and request / latency / error metrics."""
         latency_ms = (time.time() - start_time) * 1000.0
         status_code = (
             status.code.name  # type: ignore[union-attr]  # pyrefly: ignore[missing-attribute]
@@ -918,13 +970,17 @@ class gRPCProxy(GenericProxy):
             isinstance(proxy_request, gRPCProxyRequest)
             and proxy_request.has_input_stream
         ):
-            async for message in self._send_streaming_request_to_replica(
-                request_id=request_id,
-                internal_request_id=internal_request_id,
-                handle=handle,
-                proxy_request=proxy_request,
-            ):
-                yield message
+            # Close the inner generator here so it finalizes before the span ends.
+            async with aclosing(
+                self._send_streaming_request_to_replica(
+                    request_id=request_id,
+                    internal_request_id=internal_request_id,
+                    handle=handle,
+                    proxy_request=proxy_request,
+                )
+            ) as messages:
+                async for message in messages:
+                    yield message
             return
 
         # Standard server-unary/server-streaming path
@@ -936,13 +992,19 @@ class gRPCProxy(GenericProxy):
             timeout_s=self.request_timeout_s,
         )
         status = None
-        exc = None
+        exc: Optional[BaseException] = None
         try:
             async for context, result in response_generator:
                 context._set_on_grpc_context(proxy_request.context)
                 yield result
 
             status = ResponseStatus(code=grpc.StatusCode.OK)
+        except GeneratorExit as e:
+            # Re-raise: an async generator must not yield while handling GeneratorExit.
+            response_generator.cancel()
+            status = _client_disconnect_status(proxy_request.request_type)
+            exc = e
+            raise
         except BaseException as e:
             status = get_grpc_response_status(e, self.request_timeout_s, request_id)
             exc = e
@@ -959,7 +1021,7 @@ class gRPCProxy(GenericProxy):
         internal_request_id: str,
         handle: DeploymentHandle,
         proxy_request: "gRPCProxyRequest",
-    ) -> ResponseGenerator:
+    ) -> AsyncGenerator[Union[Any, ResponseStatus], None]:
         """Handle sending a streaming request (client/bidi) to replica.
 
         For client streaming (stream_unary), we create a streaming session that
@@ -980,7 +1042,7 @@ class gRPCProxy(GenericProxy):
         )
 
         status = None
-        exc = None
+        exc: Optional[BaseException] = None
         try:
             # Get the proxy actor name for callback
             proxy_actor_name = ray.get_runtime_context().get_actor_name()
@@ -1006,6 +1068,12 @@ class gRPCProxy(GenericProxy):
                     yield result
 
                 status = ResponseStatus(code=grpc.StatusCode.OK)
+            except GeneratorExit as e:
+                # Re-raise: an async generator must not yield while handling GeneratorExit.
+                response_generator.cancel()
+                status = _client_disconnect_status(proxy_request.request_type)
+                exc = e
+                raise
             except BaseException as e:
                 status = get_grpc_response_status(e, self.request_timeout_s, request_id)
                 exc = e
@@ -1337,7 +1405,7 @@ class HTTPProxy(GenericProxy):
         status: Optional[ResponseStatus] = None
         response_started = False
         expecting_trailers = False
-        exc = None
+        exc: Optional[BaseException] = None
         status_code = None
         try:
             async for asgi_message_batch in response_generator:
@@ -1376,17 +1444,20 @@ class HTTPProxy(GenericProxy):
                         "websocket.close",
                         "websocket.disconnect",
                     ]:
-                        status_code = str(asgi_message["code"])
-                        status = ResponseStatus(
-                            code=status_code,
-                            # All status codes are considered errors aside from:
-                            # 1000 (CLOSE_NORMAL), 1001 (CLOSE_GOING_AWAY).
-                            is_error=status_code not in ["1000", "1001"],
-                        )
+                        status = _terminal_status_from_asgi_message(asgi_message)
+                        assert status is not None
+                        status_code = status.code
                         response_generator.stop_checking_for_disconnect()
 
                     yield asgi_message
                     response_started = True
+        except GeneratorExit as e:
+            # Re-raise: an async generator must not yield while handling GeneratorExit.
+            # A started HTTP response is still a disconnect, not its start status.
+            if status is None or proxy_request.request_type != "websocket":
+                status = _client_disconnect_status(proxy_request.request_type)
+            exc = e
+            raise
         except BaseException as e:
             error_status = get_http_response_status(e, request_timeout_s, request_id)
             if status is None:
