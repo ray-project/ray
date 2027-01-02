@@ -1373,7 +1373,69 @@ def test_combine_sort_sort(ray_start_regular_shared_2_cpus, capsys):
     assert expected_optimized_plan in captured
 
 
+def test_no_fuse_map_with_task_kwargs_into_all_to_all(
+    ray_start_regular_shared_2_cpus, restore_data_context, tmp_path
+):
+    """Regression test for #69694: AllToAllOperator must not fuse an upstream
+    MapOperator that carries `_map_task_kwargs_fns` (e.g. DropCommittedRows),
+    otherwise the lazy partial masks are lost and committed rows are reprocessed.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data.checkpoint import CheckpointConfig
+
+    in_dir = tmp_path / "in"
+    out_dir_1 = tmp_path / "out1"
+    out_dir_2 = tmp_path / "out2"
+    ckpt_dir = tmp_path / "ckpt"
+    in_dir.mkdir()
+
+    for i in range(4):
+        rows = list(range(i * 12, i * 12 + 12))
+        pq.write_table(pa.table({"row": rows}), in_dir / f"{i}.parquet")
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.use_disk_based_hash_shuffle = False
+    ctx.checkpoint_config = CheckpointConfig(
+        generated_id_column="gid",
+        checkpoint_path=str(ckpt_dir),
+        delete_checkpoint_on_success=False,
+    )
+
+    # First run commits 24 of 48 rows across partly done row groups.
+    ray.data.read_parquet(str(in_dir)).random_shuffle(seed=5).limit(24).write_parquet(
+        str(out_dir_1)
+    )
+    first_rows = sorted(pq.read_table(str(out_dir_1))["row"].to_pylist())
+    assert len(first_rows) == 24
+
+    # Resumed run must skip the 24 already-committed rows.
+    ray.data.read_parquet(str(in_dir)).random_shuffle(seed=5).write_parquet(
+        str(out_dir_2)
+    )
+    second_rows = sorted(pq.read_table(str(out_dir_2))["row"].to_pylist())
+    assert len(second_rows) == 24
+    assert set(first_rows).isdisjoint(second_rows)
+    assert sorted(first_rows + second_rows) == list(range(48))
+
+
+def test_drop_committed_rows_raises_when_partial_masks_missing():
+    """Fail loudly if `_PARTIAL_MASKS_KWARG_NAME` is dropped from TaskContext.kwargs."""
+    import pyarrow as pa
+
+    from ray.data._internal.execution.interfaces.task_context import TaskContext
+    from ray.data._internal.planner.checkpoint.plan_generated_id_ops import (
+        _drop_committed_rows_in_blocks,
+    )
+
+    ctx = TaskContext(task_idx=0, op_name="DropCommittedRows", kwargs={})
+    with pytest.raises(RuntimeError, match="generated_id_partial_masks"):
+        list(_drop_committed_rows_in_blocks([pa.table({"a": [1]})], ctx, id_column="gid"))
+
+
 if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main(["-v", __file__]))
+

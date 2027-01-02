@@ -63,7 +63,13 @@ def plan_list_files_op_with_done_read_units(
 def _drop_committed_rows_in_blocks(
     blocks: Iterable[Block], ctx: TaskContext, *, id_column: str
 ) -> Iterable[Block]:
-    masks_table = ctx.kwargs.get(_PARTIAL_MASKS_KWARG_NAME)
+    if _PARTIAL_MASKS_KWARG_NAME not in ctx.kwargs:
+        raise RuntimeError(
+            f"Missing required task kwarg {_PARTIAL_MASKS_KWARG_NAME!r} in "
+            "DropCommittedRows. This indicates an operator fusion or planning "
+            "bug dropped map_task_kwargs_fns."
+        )
+    masks_table = ctx.kwargs[_PARTIAL_MASKS_KWARG_NAME]
     # Index the masks once per task, not once per block.
     partial_masks = (
         _partial_mask_lookup(masks_table)
