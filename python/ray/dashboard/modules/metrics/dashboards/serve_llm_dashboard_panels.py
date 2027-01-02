@@ -33,6 +33,27 @@ _VLLM_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", {global_f
 # that also carry model_name / WorkerId labels).
 _VLLM_DEPLOYMENT_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", deployment=~"$deployment", deployment!~"LLMRouter.*", {global_filters}'
 
+
+def _deployment_ratio(numerator_metrics: Sequence[str], denominator_metric: str) -> str:
+    """Ratio of summed rates per deployment, so busy replicas weigh more.
+
+    Each replica's counters are added before the division, which gives the
+    deployment's ratio over all of its traffic instead of an average of
+    per-replica ratios.
+    """
+
+    def per_deployment(metric: str) -> str:
+        return (
+            "sum by(deployment) (\n"
+            f"  sum by(WorkerId) (rate({metric}{{{{{_VLLM_FILTER}}}}}[$interval]))"
+            + _WORKER_JOIN
+            + "\n)"
+        )
+
+    numerator = "\n+\n".join(per_deployment(m) for m in numerator_metrics)
+    return f"(\n{numerator}\n)\n/\n{per_deployment(denominator_metric)}"
+
+
 # Legend used by most per-worker panels
 _DEP_REPLICA = "{{deployment}}: {{replica}}"
 
@@ -304,7 +325,7 @@ _cache_panels = [
     Panel(
         id=17,
         title="GPU KV Cache Hit Rate",
-        description="",
+        description="Prompt tokens served from the GPU prefix cache, per replica and per deployment. The deployment line divides the deployment's hit tokens by its queried tokens, so it is the rate over all of its traffic; a quiet replica's line swings with a few requests.",
         unit="percent",
         targets=[
             Target(
@@ -317,6 +338,14 @@ _cache_panels = [
                     + _WORKER_JOIN
                 ),
                 legend=_DEP_REPLICA,
+            ),
+            Target(
+                expr="100 * "
+                + _deployment_ratio(
+                    ["ray_vllm_prefix_cache_hits_total"],
+                    "ray_vllm_prefix_cache_queries_total",
+                ),
+                legend="{{deployment}} (all replicas)",
             ),
         ],
         fill=1,
@@ -765,6 +794,17 @@ _kv_offload_panels = [
                     )
                 ),
                 legend="GPU only — " + _DEP_REPLICA,
+            ),
+            Target(
+                expr="100 * "
+                + _deployment_ratio(
+                    [
+                        "ray_vllm_prefix_cache_hits_total",
+                        "ray_vllm_external_prefix_cache_hits_total",
+                    ],
+                    "ray_vllm_prefix_cache_queries_total",
+                ),
+                legend="overall: {{deployment}} (all replicas)",
             ),
         ],
         fill=1,
