@@ -143,6 +143,7 @@ void OrderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
          task_id = task_spec.TaskId(),
          attempt_number = task_spec.AttemptNumber(),
          group]() {
+          RAY_CHECK_EQ(std::this_thread::get_id(), main_thread_id_);
           // The queued task may already be gone by the time its args arrive, and
           // nothing deregisters this callback.
           auto &group_state_in = group_states_.at(group);

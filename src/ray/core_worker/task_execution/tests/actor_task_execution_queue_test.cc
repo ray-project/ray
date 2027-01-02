@@ -13,6 +13,7 @@
 // limitations under the License.
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -729,9 +730,13 @@ TEST(OrderedActorTaskExecutionQueueTest, TestConcurrentRetryArgsReadyOutOfOrder)
       std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(concurrency_groups);
 
   std::vector<int64_t> accept_seq_nos;
+  std::mutex accept_mutex;
   std::atomic<int> n_accept = 0;
-  auto execute_task = [&accept_seq_nos, &n_accept](TaskToExecute &task) {
-    accept_seq_nos.push_back(task.TaskSpec().ConcurrencyGroupSequenceNumber());
+  auto execute_task = [&accept_seq_nos, &accept_mutex, &n_accept](TaskToExecute &task) {
+    {
+      std::lock_guard<std::mutex> lock(accept_mutex);
+      accept_seq_nos.push_back(task.TaskSpec().ConcurrencyGroupSequenceNumber());
+    }
     n_accept++;
   };
   auto cancel_task = [](const TaskToExecute &, const Status &) { FAIL(); };
@@ -754,19 +759,22 @@ TEST(OrderedActorTaskExecutionQueueTest, TestConcurrentRetryArgsReadyOutOfOrder)
     spec.GetMutableMessage().set_task_id(TaskID::FromRandom(job_id).Binary());
     EnqueueWithFetch(queue, waiter, seq_no, -1, MakeTaskToExecute(spec));
   }
-  ASSERT_EQ(n_accept, 0);
+  EXPECT_EQ(n_accept, 0);
 
   // The middle entry first, so a lookup on the attempt number alone fails, from either
   // end of the list.
   waiter.Complete(1);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 1; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 1; }, 1000));
   waiter.Complete(0);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 2; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 2; }, 1000));
   waiter.Complete(2);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 3; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 3; }, 1000));
 
   pool_manager->GetDefaultExecutor()->Join();
-  ASSERT_EQ(accept_seq_nos, (std::vector<int64_t>{1, 0, 2}));
+  {
+    std::lock_guard<std::mutex> lock(accept_mutex);
+    EXPECT_EQ(accept_seq_nos, (std::vector<int64_t>{1, 0, 2}));
+  }
 
   queue.Stop();
 }
@@ -783,9 +791,13 @@ TEST(OrderedActorTaskExecutionQueueTest, TestRetryAttemptsOfOneTaskArgsReadyOutO
       std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(concurrency_groups);
 
   std::vector<int32_t> accept_attempts;
+  std::mutex accept_mutex;
   std::atomic<int> n_accept = 0;
-  auto execute_task = [&accept_attempts, &n_accept](TaskToExecute &task) {
-    accept_attempts.push_back(task.TaskSpec().AttemptNumber());
+  auto execute_task = [&accept_attempts, &accept_mutex, &n_accept](TaskToExecute &task) {
+    {
+      std::lock_guard<std::mutex> lock(accept_mutex);
+      accept_attempts.push_back(task.TaskSpec().AttemptNumber());
+    }
     n_accept++;
   };
   auto cancel_task = [](const TaskToExecute &, const Status &) { FAIL(); };
@@ -806,19 +818,22 @@ TEST(OrderedActorTaskExecutionQueueTest, TestRetryAttemptsOfOneTaskArgsReadyOutO
     spec.GetMutableMessage().set_attempt_number(attempt);
     EnqueueWithFetch(queue, waiter, attempt - 1, -1, MakeTaskToExecute(spec));
   }
-  ASSERT_EQ(n_accept, 0);
+  EXPECT_EQ(n_accept, 0);
 
   // The middle attempt first, so a lookup on the task id alone fails, from either end of
   // the list.
   waiter.Complete(1);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 1; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 1; }, 1000));
   waiter.Complete(0);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 2; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 2; }, 1000));
   waiter.Complete(2);
-  ASSERT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 3; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_accept]() { return n_accept == 3; }, 1000));
 
   pool_manager->GetDefaultExecutor()->Join();
-  ASSERT_EQ(accept_attempts, (std::vector<int32_t>{2, 1, 3}));
+  {
+    std::lock_guard<std::mutex> lock(accept_mutex);
+    EXPECT_EQ(accept_attempts, (std::vector<int32_t>{2, 1, 3}));
+  }
 
   queue.Stop();
 }
