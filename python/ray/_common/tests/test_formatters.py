@@ -1,3 +1,4 @@
+import datetime
 import json
 import logging
 import logging.config
@@ -73,6 +74,15 @@ class TestJSONFormatter:
         assert record_dict["user"] == "ray"
         assert len(record_dict) == len(should_exist)
         assert "exc_text" not in record_dict
+
+    def test_record_with_non_json_serializable_value(self, shutdown_only):
+        formatter = JSONFormatter()
+        record = logging.makeLogRecord(
+            {"msg": "hello", "when": datetime.datetime(2026, 1, 1)}
+        )
+        record_dict = json.loads(formatter.format(record))
+        assert record_dict["message"] == "hello"
+        assert record_dict["when"] == "2026-01-01 00:00:00"
 
     def test_record_with_flatten_keys_invalid_value(self, shutdown_only):
         formatter = JSONFormatter()
