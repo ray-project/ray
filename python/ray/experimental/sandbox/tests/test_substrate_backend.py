@@ -179,7 +179,7 @@ def test_env_var_selects_substrate_without_an_image_manager(fake):
 def test_sdk_missing_is_a_clear_error(monkeypatch):
     monkeypatch.delenv(sb._CLIENT_FACTORY_ENV, raising=False)
     monkeypatch.setattr(sb.importlib.util, "find_spec", lambda name: None)
-    with pytest.raises(ImportError, match="pip install ate-env-rl"):
+    with pytest.raises(ImportError, match="gke-labs/env-rl"):
         SandboxRuntime(backend="substrate")
 
 
@@ -204,7 +204,7 @@ def test_gvisor_default_does_not_import_the_sdk_or_backend():
         # A server without ForkEnvironment.
         (("SUBSTRATE_FAKE_FEATURES", "egress_policy"), "'fork_environment' feature"),
         # An SDK without it: names what to install.
-        (("SUBSTRATE_FAKE_FORKLESS", "1"), r"no Client\.fork.*newer than 0\.2\.1"),
+        (("SUBSTRATE_FAKE_FORKLESS", "1"), r"no Client\.fork.*0\.3\.0 or later"),
     ],
 )
 def test_without_fork(fake, tmp_path, monkeypatch, knob, match):

@@ -151,6 +151,26 @@ See {doc}`Multi-LoRA deployment <multi-lora>` for the full workflow.
 | `stream_batching_interval_ms` | How long to batch streaming responses before flushing them. Defaults to `50`. |
 | `num_ingress_replicas` | Number of ingress (router) replicas. |
 
+## Browser access
+
+The OpenAI-compatible endpoints reject requests that a browser sends from a page on another origin, so a website you visit can't call a deployment that only your machine or network can reach. Clients that aren't browsers, such as the OpenAI SDKs and `curl`, and pages served from the deployment's own origin are unaffected.
+
+To call the endpoints from a web application on a different origin, list its origin in the `RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS` environment variable on the Ray cluster and in the process that builds the application:
+
+```bash
+export RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS="https://chat.example.com,http://localhost:3000"
+```
+
+With {doc}`direct streaming <direct-streaming>`, the engine's own application answers requests, and Ray Serve LLM merges the environment variable into vLLM's `allowed_origins`. Origins that you already set in `engine_kwargs.allowed_origins` stay allowed, so you only need one of the two settings. Other vLLM CORS settings, such as `allow_credentials`, apply as you configured them.
+
+:::{warning}
+Setting either one to `*` turns the protection off: any website that a user visits can then call the deployment from their browser, including a deployment that listens only on `localhost` or a private network. If you also set vLLM's `allow_credentials`, those websites can send the user's cookies with the request. Only use `*` for a deployment that you intend to expose to every website.
+:::
+
+:::{note}
+Direct streaming with the SGLang engine serves SGLang's own application, which doesn't have this protection yet. Don't rely on it there.
+:::
+
 ## YAML equivalent
 
 A config-file (YAML) deployment. `LLMConfig` fields map one to one onto YAML keys:
