@@ -170,15 +170,50 @@ TEST(GcsInternalKVManagerInvalidKeyTest, InvalidKeyRepliesExactlyOnce) {
   request.set_key("@namespace_invalid");
   ray::rpc::InternalKVExistsReply reply;
   int reply_count = 0;
-  auto send_reply_callback = [&reply_count](const ray::Status &,
+  auto send_reply_callback = [&reply_count](const ray::Status &status,
                                             std::function<void()>,
-                                            std::function<void()>) { reply_count++; };
+                                            std::function<void()>) {
+    EXPECT_TRUE(status.ok());
+    reply_count++;
+  };
 
   manager.HandleInternalKVExists(request, &reply, send_reply_callback);
   // The KeyError reply is sent synchronously by the handler.
   ASSERT_EQ(reply_count, 1);
   ASSERT_EQ(reply.status().code(), static_cast<int>(ray::StatusCode::KeyError));
   // Drain any posted work: the lookup's callback must never send a second reply.
-  io_context.poll();
+  ASSERT_EQ(io_context.poll(), 0u);
   ASSERT_EQ(reply_count, 1);
+}
+
+TEST(GcsInternalKVManagerInvalidKeyTest, ValidKeyRepliesWithExistsResult) {
+  instrumented_io_context io_context;
+  auto fake_kv = std::make_unique<ray::gcs::FakeInternalKV>();
+  fake_kv->kv_store_["ns_present"] = "val";
+  ray::gcs::GcsInternalKVManager manager(std::move(fake_kv), "", io_context);
+
+  auto check_exists = [&](const std::string &key, bool expected_exists) {
+    ray::rpc::InternalKVExistsRequest request;
+    request.set_namespace_("ns_");
+    request.set_key(key);
+    ray::rpc::InternalKVExistsReply reply;
+    int reply_count = 0;
+    manager.HandleInternalKVExists(
+        request,
+        &reply,
+        [&reply_count](
+            const ray::Status &status, std::function<void()>, std::function<void()>) {
+          EXPECT_TRUE(status.ok());
+          reply_count++;
+        });
+    ASSERT_EQ(reply_count, 0);
+    io_context.restart();
+    ASSERT_EQ(io_context.poll(), 1u);
+    ASSERT_EQ(reply_count, 1);
+    ASSERT_EQ(reply.status().code(), static_cast<int>(ray::StatusCode::OK));
+    ASSERT_EQ(reply.exists(), expected_exists);
+  };
+
+  check_exists("missing", false);
+  check_exists("present", true);
 }
