@@ -114,6 +114,10 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
   FRIEND_TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttempts);
   FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
               TestSameTaskMultipleAttemptsCancellation);
+  FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
+              StopCancelsQueuedRetryWhilePreviousAttemptRunning);
+  FRIEND_TEST(UnorderedActorTaskExecutionQueueTest,
+              EnqueueAfterStopWithPendingAttemptCancelsWithoutLeak);
 };
 
 }  // namespace core

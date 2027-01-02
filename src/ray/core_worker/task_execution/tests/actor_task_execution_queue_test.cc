@@ -1154,5 +1154,142 @@ TEST(UnorderedActorTaskExecutionQueueTest,
   ASSERT_FALSE(queue.CancelTaskIfFound(task_spec.TaskId()));
 }
 
+TEST(UnorderedActorTaskExecutionQueueTest,
+     StopCancelsQueuedRetryWhilePreviousAttemptRunning) {
+  // When Stop() runs while attempt 1 is executing and attempt 2 is queued behind it,
+  // attempt 2 must be canceled rather than posted to RunRequest or leaked.
+  instrumented_io_context io_service;
+  FakeWaiter waiter;
+  FakeTaskEventBuffer task_event_buffer;
+  [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
+
+  std::promise<void> attempt_1_started;
+  std::promise<void> allow_attempt_1_finish;
+  std::atomic<int> n_executed = 0;
+  std::atomic<int> n_canceled = 0;
+  auto execute_task = [&](TaskToExecute &task) {
+    if (task.TaskSpec().AttemptNumber() == 1) {
+      attempt_1_started.set_value();
+      allow_attempt_1_finish.get_future().wait();
+    }
+    n_executed++;
+  };
+  auto cancel_task = [&n_canceled](const TaskToExecute &task, const Status &status) {
+    EXPECT_TRUE(status.IsSchedulingCancelled());
+    n_canceled++;
+  };
+
+  auto pool_manager = std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(
+      std::vector<ConcurrencyGroup>(),
+      /*max_concurrency_for_default_concurrency_group=*/100);
+  UnorderedActorTaskExecutionQueue queue(io_service,
+                                         waiter,
+                                         task_event_buffer,
+                                         ray_task_event_recorder,
+                                         pool_manager,
+                                         /*fiber_state_manager=*/nullptr,
+                                         /*is_asyncio=*/false,
+                                         /*fiber_max_concurrency=*/1,
+                                         /*concurrency_groups=*/{},
+                                         execute_task,
+                                         cancel_task);
+
+  const TaskID task_id = TaskID::FromRandom(JobID::FromInt(1));
+  TaskSpecification task_spec_1;
+  task_spec_1.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec_1.GetMutableMessage().set_task_id(task_id.Binary());
+  task_spec_1.GetMutableMessage().set_attempt_number(1);
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec_1));
+  attempt_1_started.get_future().wait();
+
+  TaskSpecification task_spec_2;
+  task_spec_2.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec_2.GetMutableMessage().set_task_id(task_id.Binary());
+  task_spec_2.GetMutableMessage().set_attempt_number(2);
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec_2));
+
+  // Stop() blocks until attempt 1 drains, so start Stop() on a second thread, wait
+  // until stopped_ is set, then release attempt 1.
+  std::thread stopper([&queue]() { queue.Stop(); });
+  EXPECT_TRUE(WaitForCondition(
+      [&queue]() {
+        absl::MutexLock lock(&queue.mu_);
+        return queue.stopped_;
+      },
+      5000));
+  allow_attempt_1_finish.set_value();
+  stopper.join();
+  io_service.poll();
+
+  EXPECT_EQ(n_executed.load(), 1);
+  EXPECT_EQ(n_canceled.load(), 1);
+  {
+    absl::MutexLock lock(&queue.mu_);
+    EXPECT_TRUE(queue.queued_actor_tasks_.empty());
+    EXPECT_TRUE(queue.pending_task_id_to_is_canceled.empty());
+  }
+}
+
+TEST(UnorderedActorTaskExecutionQueueTest,
+     EnqueueAfterStopWithPendingAttemptCancelsWithoutLeak) {
+  // Enqueuing a second attempt after Stop() while an earlier attempt is still waiting
+  // for args must cancel the new attempt immediately without leaving entries behind.
+  instrumented_io_context io_service;
+  FakeWaiter waiter;
+  FakeTaskEventBuffer task_event_buffer;
+  [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
+
+  int n_executed = 0;
+  int n_canceled = 0;
+  auto execute_task = [&n_executed](TaskToExecute &task) { n_executed++; };
+  auto cancel_task = [&n_canceled](const TaskToExecute &task, const Status &status) {
+    EXPECT_TRUE(status.IsSchedulingCancelled());
+    n_canceled++;
+  };
+
+  auto pool_manager = std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(
+      std::vector<ConcurrencyGroup>(),
+      /*max_concurrency_for_default_concurrency_group=*/100);
+  UnorderedActorTaskExecutionQueue queue(io_service,
+                                         waiter,
+                                         task_event_buffer,
+                                         ray_task_event_recorder,
+                                         pool_manager,
+                                         /*fiber_state_manager=*/nullptr,
+                                         /*is_asyncio=*/false,
+                                         /*fiber_max_concurrency=*/1,
+                                         /*concurrency_groups=*/{},
+                                         execute_task,
+                                         cancel_task);
+
+  const TaskID task_id = TaskID::FromRandom(JobID::FromInt(1));
+  TaskSpecification task_spec_1;
+  task_spec_1.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec_1.GetMutableMessage().set_task_id(task_id.Binary());
+  task_spec_1.GetMutableMessage().set_attempt_number(1);
+  task_spec_1.GetMutableMessage().add_args()->mutable_object_ref()->set_object_id(
+      ObjectID::FromRandom().Binary());
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec_1));
+
+  queue.Stop();
+
+  TaskSpecification task_spec_2;
+  task_spec_2.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec_2.GetMutableMessage().set_task_id(task_id.Binary());
+  task_spec_2.GetMutableMessage().set_attempt_number(2);
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec_2));
+
+  EXPECT_EQ(n_canceled, 1);
+  waiter.Complete(0);
+
+  EXPECT_EQ(n_executed, 0);
+  EXPECT_EQ(n_canceled, 2);
+  {
+    absl::MutexLock lock(&queue.mu_);
+    EXPECT_TRUE(queue.queued_actor_tasks_.empty());
+    EXPECT_TRUE(queue.pending_task_id_to_is_canceled.empty());
+  }
+}
+
 }  // namespace core
 }  // namespace ray

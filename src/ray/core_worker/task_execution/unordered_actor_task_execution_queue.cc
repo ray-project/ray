@@ -99,11 +99,15 @@ void UnorderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
   // code can handle concurrent execution of the same actor method.
   RAY_CHECK(std::this_thread::get_id() == main_thread_id_);
   TaskID task_id = task.TaskID();
+  bool is_stopped = false;
   bool run_task = true;
   std::optional<TaskToExecute> task_to_cancel;
   {
     absl::MutexLock lock(&mu_);
-    if (pending_task_id_to_is_canceled.contains(task_id)) {
+    if (stopped_) {
+      is_stopped = true;
+      run_task = false;
+    } else if (pending_task_id_to_is_canceled.contains(task_id)) {
       // There is a previous attempt of the same task running,
       // queue the current attempt.
       run_task = false;
@@ -130,6 +134,13 @@ void UnorderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
       pending_task_id_to_is_canceled.emplace(task_id, false);
       run_task = true;
     }
+  }
+
+  if (is_stopped) {
+    cancel_task_(task,
+                 Status::SchedulingCancelled(
+                     "Actor task execution queue stopped; canceling all queued tasks."));
+    return;
   }
 
   if (run_task) {
@@ -295,11 +306,16 @@ void UnorderedActorTaskExecutionQueue::AcceptRequestOrRejectIfCanceled(
   }
 
   std::optional<TaskToExecute> request_to_run;
+  std::optional<TaskToExecute> request_to_cancel;
   {
     absl::MutexLock lock(&mu_);
     auto it = queued_actor_tasks_.find(task_id);
     if (it != queued_actor_tasks_.end()) {
-      if (!stopped_) {
+      if (stopped_) {
+        request_to_cancel = std::move(it->second);
+        queued_actor_tasks_.erase(it);
+        pending_task_id_to_is_canceled.erase(task_id);
+      } else {
         request_to_run = std::move(it->second);
         queued_actor_tasks_.erase(it);
       }
@@ -308,7 +324,11 @@ void UnorderedActorTaskExecutionQueue::AcceptRequestOrRejectIfCanceled(
     }
   }
 
-  if (request_to_run.has_value()) {
+  if (request_to_cancel.has_value()) {
+    cancel_task_(*request_to_cancel,
+                 Status::SchedulingCancelled(
+                     "Actor task execution queue stopped; canceling all queued tasks."));
+  } else if (request_to_run.has_value()) {
     task_execution_service_.post(
         [this, request = std::move(*request_to_run)]() mutable {
           RunRequest(std::move(request));
