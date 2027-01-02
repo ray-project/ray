@@ -5,6 +5,8 @@ import gymnasium as gym
 import numpy as np
 
 from ray.rllib.utils.serialization import (
+    _deserialize_ndarray,
+    _serialize_ndarray,
     convert_numpy_to_python_primitives,
     gym_space_from_dict,
     gym_space_to_dict,
@@ -224,6 +226,22 @@ class TestGymCheckEnv(unittest.TestCase):
             ValueError, "Unknown space type for de-serialization: made-up-space"
         ):
             gym_space_from_dict({"space": "made-up-space"})
+
+
+class TestNdarraySerialization(unittest.TestCase):
+    def test_ndarray_round_trip(self):
+        arrays = [
+            np.array([-1.5, 0.0, 2.25], dtype=np.float32),
+            np.array([-np.inf, np.inf], dtype=np.float64),
+            np.zeros((2, 3), dtype=np.float16),
+            np.array([[3, 4], [5, 6]], dtype=np.int64),
+            np.array([0, 255], dtype=np.uint8),
+            np.array([True, False]),
+        ]
+        for array in arrays:
+            restored = _deserialize_ndarray(_serialize_ndarray(array))
+            self.assertEqual(restored.dtype, array.dtype)
+            np.testing.assert_array_equal(restored, array)
 
 
 class TestConvertNumpyToPythonPrimitives(unittest.TestCase):
