@@ -496,10 +496,11 @@ class ReplicaSelection:
         """Returns the replica address in host:port format.
 
         An IPv6 host is enclosed in brackets, for example ``[::1]:8000``.
+        Empty for a replica with no node IP and no port (a Java replica).
         """
         if self.port:
-            return build_address(self.node_ip, self.port)
-        return self.node_ip
+            return build_address(self.node_ip or "", self.port)
+        return self.node_ip or ""
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize public fields to a dictionary."""

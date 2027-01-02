@@ -691,13 +691,20 @@ class TestReplicaAddress:
         )
         self._create_stub(replica_info)
 
-    @pytest.mark.parametrize("node_ip,expected", REPLICA_ADDRESS_CASES)
-    def test_replica_selection_address(self, node_ip: str, expected: str):
+    @pytest.mark.parametrize(
+        "node_ip,port,expected",
+        [(node_ip, 50051, expected) for node_ip, expected in REPLICA_ADDRESS_CASES]
+        # A Java replica has no node IP and no port.
+        + [(None, None, "")],
+    )
+    def test_replica_selection_address(
+        self, node_ip: Optional[str], port: Optional[int], expected: str
+    ):
         """ReplicaSelection.address puts an IPv6 node IP in brackets."""
         selection = ReplicaSelection(
             replica_id="fake-replica",
             node_ip=node_ip,
-            port=50051,
+            port=port,
             node_id="fake-node",
             availability_zone=None,
             replica_metadata={},
