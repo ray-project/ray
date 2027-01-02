@@ -832,22 +832,21 @@ ClusterSizeBasedLeaseRequestRateLimiter::ClusterSizeBasedLeaseRequestRateLimiter
 
 size_t ClusterSizeBasedLeaseRequestRateLimiter::
     GetMaxPendingLeaseRequestsPerSchedulingCategory() {
-  return std::max<size_t>(min_concurrent_lease_cap_, num_alive_nodes_.load());
+  return std::max<size_t>(min_concurrent_lease_cap_,
+                          num_alive_nodes_.load(std::memory_order_relaxed));
 }
 
 void ClusterSizeBasedLeaseRequestRateLimiter::OnNodeChanges(
     const rpc::GcsNodeAddressAndLiveness &data) {
+  const NodeID node_id = NodeID::FromBinary(data.node_id());
+  absl::MutexLock lock(&mu_);
   if (data.state() == rpc::GcsNodeInfo::DEAD) {
-    if (num_alive_nodes_ != 0) {
-      num_alive_nodes_--;
-    } else {
-      RAY_LOG(WARNING) << "Node" << data.node_manager_address()
-                       << " change state to DEAD but num_alive_node is 0.";
-    }
+    alive_nodes_.erase(node_id);
   } else {
-    num_alive_nodes_++;
+    alive_nodes_.insert(node_id);
   }
-  RAY_LOG_EVERY_MS(INFO, 60000) << "Number of alive nodes:" << num_alive_nodes_.load();
+  num_alive_nodes_.store(alive_nodes_.size(), std::memory_order_relaxed);
+  RAY_LOG_EVERY_MS(INFO, 60000) << "Number of alive nodes:" << alive_nodes_.size();
 }
 
 }  // namespace core
