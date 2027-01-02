@@ -99,27 +99,29 @@ TEST(ActorHandleTest, NamedLookupKeepsTensorTransportDisabledWhenNotRequested) {
   EXPECT_FALSE(ActorHandle(actor_table_data, task_spec).EnableTensorTransport());
 }
 
-// Also passes without the fix. An empty string parses as a default handle, so this takes
-// the success path. Every production writer whose spec reaches the GCS sets
-// serialized_actor_handle.
+// When serialized_actor_handle is empty, skip parsing and fall back to
+// ActorCreationTaskSpec::max_pending_calls.
 TEST(ActorHandleTest, NamedLookupToleratesMissingSerializedHandle) {
   auto created = CreatedHandle(/*enable_tensor_transport=*/true);
   auto [actor_table_data, task_spec] = NamedLookupResult(created);
   task_spec.mutable_actor_creation_task_spec()->clear_serialized_actor_handle();
+  task_spec.mutable_actor_creation_task_spec()->set_max_pending_calls(5);
 
   const ActorHandle from_lookup(actor_table_data, task_spec);
   EXPECT_FALSE(from_lookup.EnableTensorTransport());
-  EXPECT_EQ(from_lookup.MaxPendingCalls(), 0);
+  EXPECT_EQ(from_lookup.MaxPendingCalls(), 5);
   EXPECT_EQ(from_lookup.GetActorID(), kActorId);
 }
 
-// Also passes without the fix. Fails if the failure path stops clearing the message.
+// Discards partially parsed fields when serialized_actor_handle is malformed and falls
+// back to ActorCreationTaskSpec::max_pending_calls.
 TEST(ActorHandleTest, NamedLookupDiscardsUnparseableSerializedHandle) {
   auto created = CreatedHandle(/*enable_tensor_transport=*/true, /*max_pending_calls=*/7);
   auto [actor_table_data, task_spec] = NamedLookupResult(created);
   // Append a truncated length-delimited field (field 1 declaring 127 bytes with 0 bytes
   // left) after the valid serialized handle. ParseFromString fails only at the trailing
-  // bytes, so the parsed fields survive in the message unless the failure path clears it.
+  // bytes, so the parsed fields survive in the message unless the failure path ignores
+  // and clears it.
   std::string corrupted = task_spec.actor_creation_task_spec().serialized_actor_handle();
   corrupted.append("\x0a\x7f", 2);
   rpc::ActorHandle probe;
@@ -127,10 +129,11 @@ TEST(ActorHandleTest, NamedLookupDiscardsUnparseableSerializedHandle) {
   ASSERT_TRUE(probe.enable_tensor_transport());
   ASSERT_EQ(probe.max_pending_calls(), 7);
   task_spec.mutable_actor_creation_task_spec()->set_serialized_actor_handle(corrupted);
+  task_spec.mutable_actor_creation_task_spec()->set_max_pending_calls(3);
 
   const ActorHandle from_lookup(actor_table_data, task_spec);
   EXPECT_FALSE(from_lookup.EnableTensorTransport());
-  EXPECT_EQ(from_lookup.MaxPendingCalls(), 0);
+  EXPECT_EQ(from_lookup.MaxPendingCalls(), 3);
   EXPECT_EQ(from_lookup.GetActorID(), kActorId);
 }
 
