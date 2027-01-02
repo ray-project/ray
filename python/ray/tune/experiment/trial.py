@@ -890,7 +890,20 @@ class Trial:
         Args:
             checkpoint_result: Training result containing the checkpoint taken.
         """
-        self.run_metadata.checkpoint_manager.register_checkpoint(checkpoint_result)
+        manager = self.run_metadata.checkpoint_manager
+        previous = manager.latest_checkpoint_result
+        registered = False
+        try:
+            manager.register_checkpoint(checkpoint_result)
+            registered = True
+        finally:
+            # Cleanup can fail after the manager replaces the latest result.
+            # Compare results, not checkpoints: a checkpoint can be reused and
+            # the manager may create a new result with only the score metric.
+            if registered or manager.latest_checkpoint_result is not previous:
+                self.run_metadata.latest_checkpoint_iteration = (
+                    checkpoint_result.metrics or {}
+                ).get(TRAINING_ITERATION)
         # Update the checkpoint index to keep the checkpoint index in sync.
         # This index will get restored when the trial is restored and will
         # be passed to the Trainable as the starting checkpoint index.

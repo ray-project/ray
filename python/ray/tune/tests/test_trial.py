@@ -1,5 +1,6 @@
 import logging
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -7,9 +8,12 @@ from ray.exceptions import RayActorError, RayTaskError
 from ray.tests.conftest import propagate_logs  # noqa
 from ray.train._internal.session import _TrainingResult
 from ray.train._internal.storage import StorageContext
-from ray.train.constants import RAY_TRAIN_COUNT_PREEMPTION_AS_FAILURE
+from ray.train.constants import (
+    RAY_TRAIN_COUNT_PREEMPTION_AS_FAILURE,
+    TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE,
+)
 from ray.train.tests.util import mock_storage_context
-from ray.tune import Checkpoint
+from ray.tune import Checkpoint, CheckpointConfig
 from ray.tune.experiment import Trial
 
 
@@ -70,6 +74,55 @@ def test_load_trial_from_json_state():
     json_state, _ = trial.get_json_state()
     new_trial = Trial.from_json_state(json_state, stub=True)
     assert new_trial.get_json_state()[0] == json_state
+
+
+@pytest.mark.parametrize("score_only", ["0", "1"])
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_checkpoint_iteration_after_registration_error(
+    tmp_path, monkeypatch, score_only, fail_cleanup
+):
+    monkeypatch.setenv(TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE, score_only)
+    trial = Trial(
+        "mock",
+        stub=True,
+        storage=mock_storage_context(storage_path=str(tmp_path)),
+        checkpoint_config=CheckpointConfig(
+            num_to_keep=1, checkpoint_score_attribute="score"
+        ),
+    )
+
+    def result(step):
+        return _TrainingResult(
+            checkpoint=Checkpoint.from_directory(str(tmp_path / str(step))),
+            metrics={"training_iteration": step, "score": step},
+        )
+
+    old, new = result(4), result(5)
+    trial.on_checkpoint(old)
+    trial.run_metadata.get_json_state()  # Cache the previous checkpoint.
+    if fail_cleanup:
+        # Cleanup runs after the manager has selected the new checkpoint.
+        failure = patch(
+            "ray.train._internal.checkpoint_manager._delete_fs_path",
+            side_effect=OSError,
+        )
+        expected = new
+    else:
+        failure = patch.object(
+            trial.run_metadata.checkpoint_manager,
+            "register_checkpoint",
+            side_effect=OSError,
+        )
+        expected = old
+    with failure, pytest.raises(OSError):
+        trial.on_checkpoint(new)
+
+    expected_step = expected.metrics["training_iteration"]
+    assert trial.checkpoint.path == expected.checkpoint.path
+    assert trial.run_metadata.latest_checkpoint_iteration == expected_step
+    trial.restore_run_metadata(trial.run_metadata.get_json_state())
+    assert trial.checkpoint.path == expected.checkpoint.path
+    assert trial.run_metadata.latest_checkpoint_iteration == expected_step
 
 
 def test_set_storage(tmp_path):

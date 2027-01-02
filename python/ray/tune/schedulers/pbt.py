@@ -256,7 +256,7 @@ class PopulationBasedTraining(FIFOScheduler):
     In {LOG_DIR}/{MY_EXPERIMENT_NAME}/, all mutations are logged in
     `pbt_global.txt` and individual policy perturbations are recorded
     in pbt_policy_{i}.txt. Tune logs: [target trial tag, clone trial tag,
-    target trial iteration, clone trial iteration, old config, new config]
+    target trial iteration, cloned checkpoint iteration, old config, new config]
     on each perturbation step.
 
     Args:
@@ -756,11 +756,12 @@ class PopulationBasedTraining(FIFOScheduler):
         trial: Trial,
         trial_to_clone: Trial,
         new_config: Dict,
+        clone_iteration: int,
     ):
         """Logs transition during exploit/exploit step.
 
         For each step, logs: [target trial tag, clone trial tag, target trial
-        iteration, clone trial iteration, old config, new config].
+        iteration, cloned checkpoint iteration, old config, new config].
         """
         trial_name, trial_to_clone_name = (trial_state.orig_tag, new_state.orig_tag)
         trial_id = trial.trial_id
@@ -771,11 +772,12 @@ class PopulationBasedTraining(FIFOScheduler):
         trial_to_clone_path = os.path.join(
             trial_to_clone.local_dir, "pbt_policy_" + trial_to_clone_id + ".txt"
         )
+        # Trial.last_result is updated only after the scheduler callback.
         policy = [
             trial_name,
             trial_to_clone_name,
-            trial.last_result.get(TRAINING_ITERATION, 0),
-            trial_to_clone.last_result.get(TRAINING_ITERATION, 0),
+            (trial_state.last_result or {}).get(TRAINING_ITERATION, 0),
+            clone_iteration,
             trial_to_clone.config,
             new_config,
         ]
@@ -933,9 +935,25 @@ class PopulationBasedTraining(FIFOScheduler):
         )
         logger.info(explore_info_str)
 
+        # A paused donor may reuse a checkpoint older than its PBT report.
+        # For a scheduled save, last_result holds the resolved save metrics.
+        clone_iteration = None
+        latest = trial_to_clone.latest_checkpoint_result
+        if latest and latest.checkpoint is new_state.last_checkpoint:
+            clone_iteration = trial_to_clone.run_metadata.latest_checkpoint_iteration
+            if clone_iteration is None:  # Older experiment metadata.
+                clone_iteration = (latest.metrics or {}).get(TRAINING_ITERATION)
+        if clone_iteration is None:
+            clone_iteration = (new_state.last_result or {}).get(TRAINING_ITERATION)
+
         if self._log_config:
             self._log_config_on_step(
-                trial_state, new_state, trial, trial_to_clone, new_config
+                trial_state,
+                new_state,
+                trial,
+                trial_to_clone,
+                new_config,
+                clone_iteration if clone_iteration is not None else 0,
             )
 
         new_tag = _make_experiment_tag(
@@ -965,6 +983,8 @@ class PopulationBasedTraining(FIFOScheduler):
                 checkpoint=checkpoint_to_exploit, metrics=new_state.last_result
             )
         )
+        # The copied checkpoint can itself be cloned before another save.
+        trial.run_metadata.latest_checkpoint_iteration = clone_iteration
 
         self._num_perturbations += 1
         # Transfer over the last perturbation time as well
@@ -1221,6 +1241,11 @@ class PopulationBasedTrainingReplay(FIFOScheduler):
         training_result = result.resolve()
         trial.run_metadata.checkpoint_manager._latest_checkpoint_result = (
             training_result
+        )
+        trial.run_metadata.latest_checkpoint_iteration = (
+            (training_result.metrics or {}).get(TRAINING_ITERATION)
+            if training_result
+            else None
         )
 
         new_tag = _make_experiment_tag(self.experiment_tag, new_config, new_config)

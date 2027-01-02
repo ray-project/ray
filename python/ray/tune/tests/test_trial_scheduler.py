@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -1698,8 +1698,8 @@ class PopulationBasedTestingSuite(unittest.TestCase):
             self.assertIsInstance(policy[3], int)
             self.assertIn(policy[0], ["0tag", "2tag", "3tag", "4tag"])
             self.assertIn(policy[1], ["0tag", "2tag", "3tag", "4tag"])
-            self.assertIn(policy[2], [0, 2, 3, 4])
-            self.assertIn(policy[3], [0, 2, 3, 4])
+            self.assertEqual(policy[2], 20)
+            self.assertEqual(policy[3], 10)
             for i in [4, 5]:
                 self.assertIsInstance(policy[i], dict)
                 for key in ["const_factor", "int_factor", "float_factor", "id_factor"]:
@@ -1713,9 +1713,17 @@ class PopulationBasedTestingSuite(unittest.TestCase):
 
         pbt, runner = self.basicSetup(log_config=True)
         trials = runner.get_trials()
-        for i, trial in enumerate(trials):
-            trial.run_metadata.last_result = {TRAINING_ITERATION: i}
         self.on_trial_result(pbt, runner, trials[0], result(15, -100))
+        # The controller hasn't recorded the targets' current result yet,
+        # and the donors have newer checkpoints than the ones PBT selected.
+        for i in [0, 2]:
+            trials[i].run_metadata.last_result = {TRAINING_ITERATION: 19}
+        for i in [3, 4]:
+            trial = trials[i]
+            trial.run_metadata.last_result = result(11, i)
+            trial.on_checkpoint(
+                runner._schedule_trial_save(trial, result(11, i)).resolve()
+            )
         self.on_trial_result(pbt, runner, trials[0], result(20, -100))
         self.on_trial_result(pbt, runner, trials[2], result(20, 40))
         log_files = ["pbt_global.txt", "pbt_policy_0.txt", "pbt_policy_2.txt"]
@@ -1731,14 +1739,22 @@ class PopulationBasedTestingSuite(unittest.TestCase):
             for line in raw_policy:
                 check_policy(json.loads(line))
 
+    @patch.dict(os.environ, TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE="0")
     def testLogConfigSynch(self):
+        self._check_log_config_synch(score_only=False)
+
+    @patch.dict(os.environ, TUNE_ONLY_STORE_CHECKPOINT_SCORE_ATTRIBUTE="1")
+    def testLogConfigSynchScoreOnly(self):
+        self._check_log_config_synch(score_only=True)
+
+    def _check_log_config_synch(self, score_only):
         def check_policy(policy):
             self.assertIsInstance(policy[2], int)
             self.assertIsInstance(policy[3], int)
             self.assertIn(policy[0], ["0tag", "1tag"])
             self.assertIn(policy[1], ["3tag", "4tag"])
-            self.assertIn(policy[2], [0, 1])
-            self.assertIn(policy[3], [3, 4])
+            self.assertEqual(policy[2], 12)
+            self.assertEqual(policy[3], 10)
             for i in [4, 5]:
                 self.assertIsInstance(policy[i], dict)
                 for key in ["const_factor", "int_factor", "float_factor", "id_factor"]:
@@ -1752,9 +1768,24 @@ class PopulationBasedTestingSuite(unittest.TestCase):
 
         pbt, runner = self.basicSetup(log_config=True, synch=True, step_once=False)
         trials = runner.get_trials()
-        for i, trial in enumerate(trials):
-            trial.run_metadata.last_result = {TRAINING_ITERATION: i}
-            self.on_trial_result(pbt, runner, trials[i], result(10, i))
+        # Both possible donors pause at 11 with a checkpoint from iteration 10.
+        for i in [3, 4]:
+            trial = trials[i]
+            trial.on_checkpoint(
+                runner._schedule_trial_save(trial, result(10, i)).resolve()
+            )
+            if score_only:
+                # The checkpoint iteration must survive experiment restoration.
+                trial.restore_run_metadata(trial.run_metadata.get_json_state())
+                self.assertEqual(
+                    trial.latest_checkpoint_result.metrics, {"episode_reward_mean": i}
+                )
+            action = self.on_trial_result(pbt, runner, trial, result(11, i))
+            trial.run_metadata.last_result = result(11, i)
+            runner.process_action(trial, action)
+        for i in [0, 1, 2]:
+            trials[i].run_metadata.last_result = result(11, i)
+            self.on_trial_result(pbt, runner, trials[i], result(12, i))
         log_files = ["pbt_global.txt", "pbt_policy_0.txt", "pbt_policy_1.txt"]
         for log_file in log_files:
             self.assertTrue(

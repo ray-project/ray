@@ -41,6 +41,7 @@ class _TrainingRunMetadata:
 
         # Checkpoints
         self.checkpoint_manager: Optional[_CheckpointManager] = None
+        self.latest_checkpoint_iteration: Optional[int] = None
 
         self._cached_json = None
 
