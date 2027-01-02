@@ -1,3 +1,8 @@
+import io
+import json
+import os
+import time
+
 import pandas as pd
 import pytest
 from datasets import Dataset
@@ -396,6 +401,72 @@ def test_e2e_dict_eval_ray_data(ray_start_6_cpus_2_gpus, config_id):
     assert len(result.best_checkpoints) == num_iterations
     assert "eval_eval_1_loss" in result.metrics
     assert "eval_eval_2_loss" in result.metrics
+
+
+def test_report_callback_waits_for_rank_0_save(ray_start_6_cpus_2_gpus, tmp_path):
+    """Non-zero ranks must not report a checkpoint that rank 0 is still writing.
+
+    Transformers saves the checkpoint on rank 0 only and then calls ``on_save`` on
+    every rank. With a shared ``output_dir``, ``RayTrainReportCallback`` on other
+    ranks used to copy a partially written checkpoint, which could leave an empty
+    ``config.json`` in the reported Ray Train checkpoint.
+    """
+    output_dir = str(tmp_path / "hf_output")
+
+    def train_func():
+        class SlowSaveTrainer(Trainer):
+            def save_model(self, output_dir=None, _internal_call=False):
+                # Rank 0 starts the checkpoint with an empty `config.json` and
+                # takes a while to finish, so other ranks see it half written.
+                if self.args.should_save and output_dir is not None:
+                    os.makedirs(output_dir, exist_ok=True)
+                    open(os.path.join(output_dir, "config.json"), "w").close()
+                    time.sleep(5)
+                super().save_model(output_dir, _internal_call=_internal_call)
+
+        report = ray.train.report
+
+        def report_with_config_check(metrics, checkpoint=None, **kwargs):
+            assert checkpoint is not None
+            with checkpoint.as_directory() as checkpoint_dir:
+                config_path = os.path.join(
+                    checkpoint_dir,
+                    RayTrainReportCallback.CHECKPOINT_NAME,
+                    "config.json",
+                )
+                with open(config_path) as f:
+                    json.load(f)
+            report(metrics, checkpoint=checkpoint, **kwargs)
+
+        ray.train.report = report_with_config_check
+
+        model_config = AutoConfig.from_pretrained(MODEL_NAME)
+        model = AutoModelForCausalLM.from_config(model_config)
+        training_args = TrainingArguments(
+            output_dir,
+            save_strategy="steps",
+            save_steps=1,
+            max_steps=2,
+            per_device_train_batch_size=BATCH_SIZE_PER_WORKER,
+            disable_tqdm=True,
+            use_cpu=True,
+            report_to="none",
+        )
+        trainer = SlowSaveTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=Dataset.from_pandas(pd.read_json(io.StringIO(train_data))),
+        )
+        trainer.add_callback(RayTrainReportCallback())
+        trainer = prepare_trainer(trainer)
+        trainer.train()
+
+    trainer = TorchTrainer(
+        train_func,
+        scaling_config=ScalingConfig(num_workers=NUM_WORKERS, use_gpu=False),
+    )
+    result = trainer.fit()
+    assert result.checkpoint
 
 
 if __name__ == "__main__":

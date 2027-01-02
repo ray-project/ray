@@ -304,6 +304,17 @@ class TaskManagerTest : public ::testing::Test {
     manager_.CompletePendingTask(spec.TaskId(), reply, caller_address, false);
   }
 
+  bool ReportPlasmaReturn(const TaskSpecification &spec, int64_t item_index) {
+    return manager_.HandleReportGeneratorItemReturns(
+        GetIntermediateTaskReturn(item_index,
+                                  /*finished=*/false,
+                                  /*generator_id=*/spec.ReturnId(0),
+                                  /*dynamic_return_id=*/spec.ReturnId(item_index + 1),
+                                  GenerateRandomBuffer(),
+                                  /*set_in_plasma=*/true),
+        /*execution_signal_callback=*/[](Status) {});
+  }
+
   // Records every task status passed to the task event buffer into `out` so a
   // test can assert whether the task ended up FAILED vs FINISHED. Call once at
   // the start of a test, before any status event is emitted.
@@ -3108,6 +3119,8 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorReplayMismatchWithEmptyReturnsFail
       CreateTaskHelper(1, {}, /*dynamic_returns=*/true, /*streaming_generator=*/true);
   manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/1);
 
+  ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/0));
+  ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/1));
   CompletePendingStreamingTask(spec,
                                caller_address,
                                /*num_streaming_generator_returns=*/2,
@@ -5614,6 +5627,190 @@ TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReconstructableWhileLineage
   // The downstream task's return object goes out of scope, releasing the
   // generator return object's lineage.
   reference_counter_->RemoveLocalReference(downstream_return_id, nullptr);
+  ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+  ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReturnReleasedBeforeCompletion) {
+  // A plasma return the caller frees while a retryable generator still runs
+  // must not pin the generator's lineage, and its arguments, once it finishes.
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+  TaskSpecification spec = CreateTaskHelper(1,
+                                            {dep},
+                                            /*dynamic_returns=*/true,
+                                            /*is_streaming_generator=*/true,
+                                            /*generator_backpressure_num_objects=*/1);
+  ObjectID generator_id = spec.ReturnId(0);
+  manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+  ObjectID return_id = spec.ReturnId(1);
+  rpc::ReportGeneratorItemReturnsRequest req = GetIntermediateTaskReturn(
+      /*idx*/ 0,
+      /*finished*/ false,
+      generator_id,
+      /*dynamic_return_id*/ return_id,
+      /*data*/ GenerateRandomBuffer(),
+      /*set_in_plasma*/ true);
+  ASSERT_TRUE(manager_.HandleReportGeneratorItemReturns(
+      req, /*execution_signal_callback*/ [](Status) {}));
+  ObjectID read_id;
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  ASSERT_EQ(read_id, return_id);
+  reference_counter_->RemoveLocalReference(return_id, nullptr);
+  ASSERT_TRUE(manager_.IsTaskPending(spec.TaskId()));
+
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/1,
+                               /*set_in_plasma=*/true);
+  reference_counter_->RemoveLocalReference(generator_id, nullptr);
+
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_FALSE(reference_counter_->HasReference(dep));
+  ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+  ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorRetryReportsReleasedReturn) {
+  // A retry reports every item again. A return the caller already freed must stay
+  // out of the lineage, and one it still holds must stay reconstructable.
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+  TaskSpecification spec = CreateTaskHelper(
+      1, {dep}, /*dynamic_returns=*/true, /*is_streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  ObjectID return_id1 = spec.ReturnId(1);
+  ObjectID return_id2 = spec.ReturnId(2);
+  manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/2);
+
+  ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/0));
+  ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/1));
+  ObjectID read_id;
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  reference_counter_->RemoveLocalReference(return_id1, nullptr);
+
+  ASSERT_TRUE(
+      manager_.FailOrRetryPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED));
+  ReportPlasmaReturn(spec, /*item_index=*/0);
+  ReportPlasmaReturn(spec, /*item_index=*/1);
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/2,
+                               /*set_in_plasma=*/true);
+  reference_counter_->RemoveLocalReference(generator_id, nullptr);
+
+  ASSERT_TRUE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_TRUE(reference_counter_->HasReference(dep));
+  reference_counter_->RemoveLocalReference(return_id2, nullptr);
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_FALSE(reference_counter_->HasReference(dep));
+  ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+  ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorDeletedBeforeReturnReported) {
+  // Returns reported after the caller deleted the generator are freed without ever
+  // being referenced, so they must not pin the generator's lineage.
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+  TaskSpecification spec = CreateTaskHelper(
+      1, {dep}, /*dynamic_returns=*/true, /*is_streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  ObjectID return_id1 = spec.ReturnId(1);
+  manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+
+  ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/0));
+  ObjectID read_id;
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  reference_counter_->RemoveLocalReference(return_id1, nullptr);
+  ASSERT_FALSE(manager_.TryDelObjectRefStream(generator_id));
+  reference_counter_->RemoveLocalReference(generator_id, nullptr);
+
+  ASSERT_FALSE(ReportPlasmaReturn(spec, /*item_index=*/1));
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/2,
+                               /*set_in_plasma=*/true);
+
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_FALSE(reference_counter_->HasReference(dep));
+  ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+  ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorDeletedWithUnconsumedReturns) {
+  // Deleting the generator releases its reported but unconsumed returns, which must
+  // release the lineage of a retryable generator whether it is deleted while the
+  // task runs or after it finishes.
+  for (bool delete_before_completion : {true, false}) {
+    rpc::Address caller_address;
+    ObjectID dep = ObjectID::FromRandom();
+    TaskSpecification spec = CreateTaskHelper(
+        1, {dep}, /*dynamic_returns=*/true, /*is_streaming_generator=*/true);
+    ObjectID generator_id = spec.ReturnId(0);
+    manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+    ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/0));
+    ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/1));
+
+    auto complete_task = [&]() {
+      CompletePendingStreamingTask(spec,
+                                   caller_address,
+                                   /*num_streaming_generator_returns=*/2,
+                                   /*set_in_plasma=*/true);
+    };
+    if (!delete_before_completion) {
+      complete_task();
+      ASSERT_TRUE(manager_.IsTaskSubmissible(spec.TaskId()));
+    }
+    manager_.TryDelObjectRefStream(generator_id);
+    reference_counter_->RemoveLocalReference(generator_id, nullptr);
+    if (delete_before_completion) {
+      complete_task();
+    }
+
+    ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()))
+        << "delete_before_completion=" << delete_before_completion;
+    ASSERT_FALSE(reference_counter_->HasReference(dep));
+    ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+    ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+  }
+}
+
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReturnBulkReadBeforeReport) {
+  // Reports can arrive out of order, so a bulk read can consume a return before it
+  // is reported. The return must still be reconstructable while the caller holds it.
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+  TaskSpecification spec = CreateTaskHelper(
+      1, {dep}, /*dynamic_returns=*/true, /*is_streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  ObjectID return_id1 = spec.ReturnId(1);
+  ObjectID return_id2 = spec.ReturnId(2);
+  manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+
+  ASSERT_EQ(manager_.PeekObjectRefStreamN(generator_id, 2).size(), 2UL);
+  reference_counter_->AddLocalReference(return_id1, "");
+  reference_counter_->AddLocalReference(return_id2, "");
+  ReportPlasmaReturn(spec, /*item_index=*/1);
+  ASSERT_TRUE(manager_.TryReadObjectRefStreamN(generator_id, 2).ok());
+  ReportPlasmaReturn(spec, /*item_index=*/0);
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/2,
+                               /*set_in_plasma=*/true);
+  reference_counter_->RemoveLocalReference(generator_id, nullptr);
+
+  reference_counter_->RemoveLocalReference(return_id2, nullptr);
+  ASSERT_TRUE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_TRUE(reference_counter_->HasReference(dep));
+  reference_counter_->RemoveLocalReference(return_id1, nullptr);
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_FALSE(reference_counter_->HasReference(dep));
   ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
 }
