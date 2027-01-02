@@ -3,7 +3,7 @@
 <!-- Example:
 ---
 paths:
-  - "python/ray/data/**/*.py"
+  - "**/*.py"
 ---
 - Use logical operators from ray.data._internal.logical.operators
 -->

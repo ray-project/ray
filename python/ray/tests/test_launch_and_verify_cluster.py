@@ -1,8 +1,10 @@
 """Unit tests for `ray.autoscaler.launch_and_verify_cluster`."""
+import os
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 # Needs boto3, botocore and google-cloud-storage, which test-requirements.txt
 # installs for the core tests.
@@ -69,6 +71,78 @@ def test_get_docker_image_uses_job_python(docker_override, expected, monkeypatch
     assert launcher.get_docker_image(docker_override) == (
         expected and expected.format(py=py)
     )
+
+
+@pytest.mark.parametrize(
+    "provider, expected",
+    [
+        # The instance role of the AWS tests only manages clusters whose name
+        # starts this way.
+        ("aws", "ray-launcher-test-my-cluster-1700000000"),
+        ("gcp", "my-cluster-1700000000"),
+    ],
+)
+def test_unique_cluster_name(provider, expected, monkeypatch):
+    monkeypatch.setattr(launcher.time, "time", lambda: 1700000000.5)
+    config = {"cluster_name": "my-cluster", "provider": {"type": provider}}
+
+    assert launcher.unique_cluster_name(config) == expected
+
+
+@pytest.mark.parametrize(
+    "config_file",
+    ["tests/aws_cluster.yaml", "example-minimal.yaml", "example-full.yaml"],
+)
+def test_set_aws_head_instance_profile(config_file):
+    """The configurations that the AWS release tests launch."""
+    aws_dir = os.path.join(os.path.dirname(launcher.__file__), "aws")
+    with open(os.path.join(aws_dir, config_file)) as f:
+        config = yaml.safe_load(f)
+
+    launcher.set_aws_head_instance_profile(config)
+
+    profiles = {
+        name: node_type["node_config"].get("IamInstanceProfile")
+        for name, node_type in config["available_node_types"].items()
+    }
+    # Only the head node, which launches and terminates the worker nodes.
+    assert profiles == {
+        "ray.head.default": {"Name": "ray-cluster-launcher-test"},
+        "ray.worker.default": None,
+    }
+    # `ray up` takes the head node's profile from here, and only looks for
+    # its default one when there is none.
+    filled = launcher.fillout_defaults(config)
+    head_node_config = filled["available_node_types"][filled["head_node_type"]][
+        "node_config"
+    ]
+    assert head_node_config["IamInstanceProfile"] == {
+        "Name": "ray-cluster-launcher-test"
+    }
+
+
+def test_set_aws_head_instance_profile_needs_head_node_type(capsys):
+    config = {"cluster_name": "c", "provider": {"type": "aws", "region": "us-west-2"}}
+
+    with pytest.raises(SystemExit):
+        launcher.set_aws_head_instance_profile(config)
+
+    assert "ray.head.default" in capsys.readouterr().out
+    assert "available_node_types" not in config
+
+
+def test_aws_compute_config_uses_the_tests_instance_profile():
+    """The node that runs the script has the profile it gives the head node."""
+    path = os.path.join(
+        os.path.dirname(launcher.__file__), "aws", "tests", "aws_compute.yaml"
+    )
+    with open(path) as f:
+        # The cloud ID is a template expression, which isn't YAML.
+        compute = yaml.safe_load(f.read().replace("{{", "'{{").replace("}}", "}}'"))
+
+    assert compute["advanced_configurations_json"]["IamInstanceProfile"] == {
+        "Name": launcher.AWS_INSTANCE_PROFILE
+    }
 
 
 @pytest.mark.parametrize("node_python_matches", [True, False])

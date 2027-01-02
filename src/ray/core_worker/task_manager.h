@@ -1085,6 +1085,13 @@ class TaskManager : public TaskManagerInterface {
       ABSL_LOCKS_EXCLUDED(mu_);
 
   /**
+   * Keep a plasma return reported by a streaming generator's first execution
+   * reconstructable for as long as it is referenced. No-op on later executions.
+   */
+  void AddReconstructableStreamingReturn(const ObjectID &object_id)
+      ABSL_LOCKS_EXCLUDED(mu_);
+
+  /**
    * See TemporarilyOwnGeneratorReturnRefIfNeeded for a docstring.
    */
   bool TemporarilyOwnGeneratorReturnRefIfNeededInternal(const ObjectID &object_id,
