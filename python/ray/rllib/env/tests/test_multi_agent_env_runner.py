@@ -5,6 +5,7 @@ import numpy as np
 
 import ray
 from ray.rllib.algorithms.ppo.ppo import PPOConfig
+from ray.rllib.connectors.env_to_module import FlattenObservations
 from ray.rllib.env.multi_agent_env import MultiAgentEnv
 from ray.rllib.env.multi_agent_env_runner import MultiAgentEnvRunner
 from ray.rllib.examples.envs.classes.multi_agent import MultiAgentCartPole
@@ -79,6 +80,35 @@ class ChangingNumAgentsEnv(MultiAgentEnv):
         # Only agents that were NOT removed this step get a new observation.
         obs = {aid: self.observation_spaces[aid].sample() for aid in self.agents}
         return obs, rewards, terminateds, truncateds, {}
+
+
+class TurnsEnv(MultiAgentEnv):
+    """Two agents act in turns and end after 6 env steps.
+
+    The last env step returns no observations or, with `final_obs=True`, repeats the
+    previous ones of both agents.
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self._final_obs = config["final_obs"]
+        self.agents = self.possible_agents = ["a0", "a1"]
+        self.observation_spaces = dict.fromkeys(self.agents, gym.spaces.Discrete(6))
+        self.action_spaces = dict.fromkeys(self.agents, gym.spaces.Discrete(2))
+
+    def reset(self, *, seed=None, options=None):
+        self._t = 0
+        return {"a0": 0}, {}
+
+    def step(self, action_dict):
+        self._t += 1
+        done = self._t == 6
+        if not done:
+            obs = {f"a{self._t % 2}": self._t}
+        else:
+            obs = {"a0": 4, "a1": 5} if self._final_obs else {}
+        rewards = dict.fromkeys(self.agents, 1.0)
+        return obs, rewards, {"__all__": done}, {"__all__": False}, {}
 
 
 class TestMultiAgentEnvRunner(unittest.TestCase):
@@ -282,6 +312,39 @@ class TestMultiAgentEnvRunner(unittest.TestCase):
         )
 
         return config
+
+    def test_agents_end_without_final_observations(self):
+        """Agents that end without an observation keep their last steps.
+
+        The last observation gets repeated as the env sent it, not as changed by a
+        connector.
+        """
+
+        def sample(final_obs):
+            env_runner = MultiAgentEnvRunner(
+                config=PPOConfig()
+                .environment(TurnsEnv, env_config={"final_obs": final_obs})
+                .env_runners(
+                    env_to_module_connector=lambda env, spaces, device: (
+                        FlattenObservations(multi_agent=True)
+                    )
+                )
+                .multi_agent(
+                    policies={"p0"}, policy_mapping_fn=lambda aid, *a, **kw: "p0"
+                )
+            )
+            # Cut the episodes after 5, 4, 3, 2, and 1 env steps.
+            return [
+                {
+                    agent_id: (sa_episode.get_observations(), sa_episode.is_terminated)
+                    for agent_id, sa_episode in episode.agent_episodes.items()
+                }
+                for _ in range(6)
+                for episode in env_runner.sample(num_timesteps=5)
+            ]
+
+        # `check` only notices a missing agent in its second argument.
+        check(sample(final_obs=True), sample(final_obs=False))
 
     def test_module_metrics_returns_equal_sum_of_agent_returns(self):
         """Check if module metrics returns equals sum of returns of agents assigned to that module.

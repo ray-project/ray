@@ -638,7 +638,10 @@ class MultiAgentEpisode:
                     truncated=_truncated,
                     extra_model_outputs=_extra_model_outputs,
                 )
-                # Update the env- to agent-step mapping.
+                # Update the env- to agent-step mapping. An agent that ends without an
+                # observation already has a skip tag for this env step -> Replace it.
+                if agent_id not in stepped_agent_ids:
+                    self.env_t_to_agent_t[agent_id].pop()
                 self.env_t_to_agent_t[agent_id].append(
                     len(sa_episode) + self.agent_t_started[agent_id]
                 )
@@ -1009,6 +1012,13 @@ class MultiAgentEpisode:
         # Copy over the hanging (end) values into the hanging (begin) caches of the
         # successor.
         successor._hanging_rewards_begin = self._hanging_rewards_end.copy()
+
+        # Hand over the last observations as sent by the env. Connectors may have changed
+        # the ones in the episode.
+        for agent_id, sa_episode in successor.agent_episodes.items():
+            prev = self.agent_episodes[agent_id]
+            sa_episode._last_added_observation = prev._last_added_observation
+            sa_episode._last_added_infos = prev._last_added_infos
 
         # Deepcopy all custom data in `self` to be continued in the cut episode.
         successor._custom_data = copy.deepcopy(self.custom_data)

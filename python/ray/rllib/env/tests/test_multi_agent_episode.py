@@ -523,6 +523,38 @@ class TestMultiAgentEpisode(unittest.TestCase):
         check(episode._hanging_rewards_end["agent_3"], 2.2)
         check(episode._hanging_rewards_begin["agent_5"], 1.0)
 
+    def test_agents_end_without_final_observations(self):
+        """Agents that end without an observation must keep their last steps."""
+
+        def run(cut=None):
+            # The agents act in turns. The last env step returns no observation.
+            episode = MultiAgentEpisode()
+            episode.add_env_reset(observations={"a0": 0})
+            for t in range(1, 7):
+                episode.add_env_step(
+                    observations={f"a{t % 2}": t} if t < 6 else {},
+                    actions={f"a{(t - 1) % 2}": t},
+                    rewards={"a0": -1.0, "a1": 1.0} if t == 6 else {},
+                    terminateds={"__all__": t == 6},
+                )
+                if t == cut:
+                    episode = episode.cut(len_lookback_buffer=1)
+            return episode
+
+        self.assertEqual(run().get_actions(-1), {"a1": 6})
+
+        for episode, actions in [
+            (run()[0:6], {"a0": [1, 3, 5], "a1": [2, 4, 6]}),
+            (run()[3:6], {"a0": [5], "a1": [4, 6]}),
+            # The last steps are the first ones after the cut.
+            (run(cut=5), {"a0": [5], "a1": [6]}),
+        ]:
+            for agent_id, final_reward in {"a0": -1.0, "a1": 1.0}.items():
+                sa_episode = episode.agent_episodes[agent_id]
+                check(sa_episode.get_actions(), actions[agent_id])
+                check(sa_episode.get_rewards(-1), final_reward)
+                check(sa_episode.is_terminated, True)
+
     def test_add_env_step_all_agents_done_terminated_vs_truncated(self):
         """Tests the episode's and agents' done flags once all agents are done.
 
