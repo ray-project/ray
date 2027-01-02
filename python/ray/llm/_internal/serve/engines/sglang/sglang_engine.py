@@ -348,8 +348,8 @@ class SGLangServer:
 
     @staticmethod
     def _extract_usage(meta: dict[str, Any]) -> dict[str, int]:
-        prompt_tokens = int(meta.get("prompt_tokens", 0))
-        completion_tokens = int(meta.get("completion_tokens", 0))
+        prompt_tokens = int(meta.get("prompt_tokens") or 0)
+        completion_tokens = int(meta.get("completion_tokens") or 0)
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
