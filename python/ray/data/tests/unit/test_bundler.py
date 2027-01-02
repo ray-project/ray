@@ -454,10 +454,12 @@ def test_estimate_size_bundler_uniform(
     assert flat_out == list(range(n))
 
 
-def test_estimate_bytes_bundler():
+@pytest.mark.parametrize("max_bundles", [None, 2])
+def test_estimate_bytes_bundler(max_bundles):
     bundles, _ = _make_ref_bundles_for_unit_test([[[1]], [[2]], [[3]]])
     first_two_bytes = bundles[0].size_bytes() + bundles[1].size_bytes()
-    bundler = RebundleQueue(EstimateBytes(first_two_bytes))
+    target = first_two_bytes if max_bundles is None else first_two_bytes * 10
+    bundler = RebundleQueue(EstimateBytes(target, max_bundles=max_bundles))
 
     bundler.add(bundles[0])
     assert not bundler.has_next()

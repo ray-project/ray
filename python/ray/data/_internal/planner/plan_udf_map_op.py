@@ -28,8 +28,17 @@ import pyarrow as pa
 
 import ray
 from ray._common.utils import env_integer, get_or_create_event_loop
-from ray.data._internal.compute import ActorPoolStrategy, ComputeStrategy, get_compute
-from ray.data._internal.execution.bundle_queue import ExactMultipleSize, RebundleQueue
+from ray.data._internal.compute import (
+    ActorPoolStrategy,
+    ComputeStrategy,
+    TaskPoolStrategy,
+    get_compute,
+)
+from ray.data._internal.execution.bundle_queue import (
+    EstimateBytes,
+    ExactMultipleSize,
+    RebundleQueue,
+)
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -204,6 +213,29 @@ def plan_project_op(
     if partitioning is not None and op.preserves_columns(partitioning.columns):
         output_partitioning = partitioning
 
+    from ray.data._internal.execution.operators.actor_pool_map_operator import (
+        ActorPoolMapOperator,
+    )
+    from ray.data.expressions import ColumnExpr
+
+    # A task projection cannot fuse into an actor map. Batch small outputs
+    # here so the upstream UDF keeps its original input parallelism.
+    ref_bundler = None
+    if (
+        isinstance(input_physical_dag, ActorPoolMapOperator)
+        and isinstance(compute, TaskPoolStrategy)
+        and projection_exprs
+        and all(isinstance(expr, ColumnExpr) for expr in op.get_all_exprs())
+        and partitioning is None
+        and data_context.max_errored_blocks == 0
+        and data_context.checkpoint_config is None
+    ):
+        target = data_context.target_min_block_size
+        if data_context.target_max_block_size is not None:
+            target = min(target, data_context.target_max_block_size)
+        # Bound the wait for tiny outputs that may never reach the byte target.
+        ref_bundler = RebundleQueue(EstimateBytes(target, max_bundles=16))
+
     return MapOperator.create(
         map_transformer,
         input_physical_dag,
@@ -213,6 +245,7 @@ def plan_project_op(
         ray_remote_args=op.ray_remote_args,
         ray_remote_args_fn=op.ray_remote_args_fn,
         output_partitioning=output_partitioning,
+        ref_bundler=ref_bundler,
     )
 
 
