@@ -557,6 +557,29 @@ class PrefixTree:
                 if count == min_count
             ]
 
+    # Sub-block suffix overlap (~16 tokens = 64 chars) does not yield a real KV-cache
+    # block hit, so treat ancestor matches within this margin as equivalent when
+    # breaking ties in favor of the most recently used replica.
+    _MRU_MATCH_TOLERANCE_MAX_CHARS: int = 64
+    _MRU_MATCH_TOLERANCE_DIVISOR: int = 32
+
+    def _get_mru_candidate_node(
+        self, matched_text: str, min_depth: int
+    ) -> Optional[Node]:
+        """Return the shallowest node along matched_text at or beyond min_depth."""
+        curr_node: Node = self.root
+        i: int = 0
+        text_len: int = len(matched_text)
+        while i < text_len:
+            child = curr_node.edge_label_to_child.get(matched_text[i])
+            if child is None or not child.text:
+                return None
+            curr_node = child
+            i += len(child.text)
+            if i >= min_depth:
+                return curr_node
+        return curr_node
+
     def prefix_match_or_smallest_tenants(
         self,
         text: str,
@@ -567,7 +590,10 @@ class PrefixTree:
         """Match text against the tree, falling back to the smallest tenants on a weak match.
 
         Combines prefix_match and get_smallest_tenants, so a caller that routes on the
-        result makes one call instead of two.
+        result makes one call instead of two. When multiple tenants hold the same
+        effective longest match (ignoring sub-block suffix overlap), prefers the
+        tenant(s) that accessed that prefix most recently so duplicate copies created
+        during load spikes can age out instead of all staying warm.
 
         Args:
             text: Text to match
@@ -578,9 +604,9 @@ class PrefixTree:
                 matched before the text but doesn't count toward the match rate.
 
         Returns:
-            The tenants that own the matched prefix, or the tenants with the smallest
-            character count if the match rate is below match_rate_threshold. None if
-            there are no such tenants.
+            The most recently accessed tenant(s) that own the matched prefix, or the
+            tenants with the smallest character count if the match rate is below
+            match_rate_threshold. None if there are no such tenants.
         """
         with self.lock:
             matched_text, matched_tenants = self.prefix_match(
@@ -593,6 +619,26 @@ class PrefixTree:
             match_rate = matched_chars / len(text) if text else 0.0
             if match_rate < match_rate_threshold:
                 return self.get_smallest_tenants(available_tenants)
+            if matched_chars > 0 and matched_tenants:
+                tol = min(
+                    self._MRU_MATCH_TOLERANCE_MAX_CHARS,
+                    matched_chars // self._MRU_MATCH_TOLERANCE_DIVISOR,
+                )
+                min_depth = len(key_prefix) + max(1, matched_chars - tol)
+                candidate_node = self._get_mru_candidate_node(matched_text, min_depth)
+                if candidate_node is not None:
+                    tenant_times = candidate_node.tenant_to_last_access_time
+                    if available_tenants is not None:
+                        candidates = [
+                            t for t in available_tenants if t in tenant_times
+                        ]
+                    else:
+                        candidates = list(tenant_times.keys())
+                    if candidates:
+                        latest_time = max(tenant_times[t] for t in candidates)
+                        return [
+                            t for t in candidates if tenant_times[t] == latest_time
+                        ]
             return matched_tenants
 
     def start_eviction_loop(

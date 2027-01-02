@@ -697,6 +697,86 @@ class TestPrefixTreePrefixMatchOrSmallestTenants:
                 text, match_rate_threshold=0.1, key_prefix=key_prefix
             ) == ["tenant_2"]
 
+    def test_tied_prefix_match_prefers_most_recently_accessed(
+        self, tree: PrefixTree
+    ) -> None:
+        """When multiple tenants hold the same longest match, prefer the most recent."""
+        tree.add_tenants(["tenant_1", "tenant_2", "tenant_3"], 0)
+        tree.insert("hello world", "tenant_1", 1)
+        tree.insert("hello there", "tenant_2", 2)
+        tree.insert("hello friend", "tenant_3", 3)
+
+        # prefix_match still returns every tenant holding the matched node.
+        matched_text, matched_tenants = tree.prefix_match("hello again")
+        assert matched_text == "hello "
+        assert set(matched_tenants) == {"tenant_1", "tenant_2", "tenant_3"}
+
+        # prefix_match_or_smallest_tenants narrows to the most recently used copy.
+        assert tree.prefix_match_or_smallest_tenants(
+            "hello again", match_rate_threshold=0.1
+        ) == ["tenant_3"]
+        # Respects available_tenants when picking the most recent copy.
+        assert tree.prefix_match_or_smallest_tenants(
+            "hello again", ["tenant_1", "tenant_2"], match_rate_threshold=0.1
+        ) == ["tenant_2"]
+
+        # Partial match inside a leaf node also prefers the most recently used tenant.
+        tree.insert("hello world", "tenant_2", 4)
+        assert tree.prefix_match_or_smallest_tenants(
+            "hello wor", match_rate_threshold=0.1
+        ) == ["tenant_2"]
+
+        # Refreshing tenant_1 makes it the preferred copy.
+        tree.insert("hello world", "tenant_1", 5)
+        assert tree.prefix_match_or_smallest_tenants(
+            "hello world", match_rate_threshold=0.1
+        ) == ["tenant_1"]
+
+    def test_tied_prefix_match_with_equal_timestamps_returns_all(
+        self, tree: PrefixTree
+    ) -> None:
+        """Tenants tied on both longest match and last access time are all returned."""
+        tree.add_tenants(["tenant_1", "tenant_2"], 0)
+        tree.insert("hello world", "tenant_1", 1)
+        tree.insert("hello world", "tenant_2", 1)
+        assert set(
+            tree.prefix_match_or_smallest_tenants(
+                "hello world", match_rate_threshold=0.1
+            )
+        ) == {"tenant_1", "tenant_2"}
+
+    def test_zero_threshold_does_not_narrow_unmatched_prefix(
+        self, tree: PrefixTree
+    ) -> None:
+        """With threshold 0.0, a 0-char match does not collapse to one tenant."""
+        tree.add_tenants(["tenant_1", "tenant_2"], 0)
+        tree.insert("aaa", "tenant_1", 1)
+        tree.insert("bbb", "tenant_2", 2)
+        assert set(
+            tree.prefix_match_or_smallest_tenants("zzz", match_rate_threshold=0.0)
+        ) == {"tenant_1", "tenant_2"}
+
+    def test_long_shared_prefix_ignores_sub_block_suffix_noise(
+        self, tree: PrefixTree
+    ) -> None:
+        """Sub-block suffix overlap on a stale copy should not beat a newer copy."""
+        tree.add_tenants(["tenant_1", "tenant_2"], 0)
+        shared_doc = "a" * 4000
+        tree.insert(shared_doc + "xyz_old_suffix", "tenant_1", 1)
+        tree.insert(shared_doc + "uvw_new_suffix", "tenant_2", 2)
+
+        # Query accidentally shares "xy" (2 chars) with stale tenant_1's suffix,
+        # but tenant_2 holds the same 4000-char prefix more recently.
+        assert tree.prefix_match_or_smallest_tenants(
+            shared_doc + "xy_different_question", match_rate_threshold=0.15
+        ) == ["tenant_2"]
+
+        # A genuinely longer match (>64 chars beyond the shared doc) still wins.
+        tree.insert(shared_doc + "b" * 200 + "_turn1", "tenant_1", 1)
+        assert tree.prefix_match_or_smallest_tenants(
+            shared_doc + "b" * 200 + "_turn2", match_rate_threshold=0.15
+        ) == ["tenant_1"]
+
 
 class TestPrefixTreeComprehensive:
     """Comprehensive tests for the PrefixTree"""
