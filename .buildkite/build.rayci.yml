@@ -285,6 +285,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -335,32 +336,10 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
-    depends_on:
-      - ray-image-cpu-build($)
-      - ray-image-cuda-build($)
-    tags:
-      - python_dependencies
-      - docker
-      - oss
-      - skip-on-premerge
-
-  # Python 3.15 only has cpu images for now: no CUDA until cupy ships cp315
-  # wheels, and no TPU yet.
-  - label: ":crane: publish: ray py{{array.python}} (x86_64)"
-    key: ray_images_py315_push
-    instance_type: small
-    commands:
-      - bazel run //.buildkite:copy_files -- --destination docker_login
-      - bazel run //ci/ray_ci/automation:push_ray_image --
-        --python-version {{array.python}}
-        --platform cpu
-        --image-type ray
-        --architecture x86_64
-    array:
-      python:
         - "3.15"
     depends_on:
       - ray-image-cpu-build($)
+      - ray-image-cuda-build($)
     tags:
       - python_dependencies
       - docker
@@ -402,6 +381,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -423,6 +403,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -515,6 +496,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     depends_on:
       - ray-extra-image-cpu-build($)
       - ray-extra-image-cuda-build($)

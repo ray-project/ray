@@ -21,12 +21,17 @@ from ray._common.test_utils import async_wait_for_condition
 from ray.serve._private.test_utils import get_application_url
 from ray.serve.llm.request_router import KVAwareRouter
 
-from utils import MODEL_ID, build_kv_app, build_kv_config, patch_ingress
+from utils import (
+    BLOCK_SIZE,
+    MODEL_ID,
+    build_kv_app,
+    build_kv_config,
+    patch_ingress,
+)
 
 APP_NAME = "token_load_test"
 KV_EVENTS_PORT_BASE = 21800
 MAX_TOKENS = 16
-BLOCK_SIZE = 16
 # A multi-block prompt so the engine caches retrievable KV blocks.
 PROMPT_TEXT = (
     "Repeat the following instruction carefully and then answer it in full "
