@@ -273,11 +273,6 @@ class _ExperimentalActorState:
     max_num_outputs: float
     max_num_output_bytes: float
 
-    # Per-actor input admission (see
-    # ``_ExperimentalActorPool._is_available_for_scheduling``): the actor
-    # accepts another task while ``num_tasks_in_flight < max_tasks_in_flight``.
-    max_tasks_in_flight: int
-
     latest_task_submission_ts: float
 
     status: ActorStatus

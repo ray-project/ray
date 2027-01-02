@@ -14,6 +14,7 @@ from ray.serve.llm import LLMConfig, LoraConfig, ModelLoadingConfig
 from ray.serve.llm.request_router import KVAwareRouter
 
 from utils import (
+    BLOCK_SIZE,
     build_kv_app,
     discover_replica_endpoints,
     patch_ingress,
@@ -21,7 +22,6 @@ from utils import (
 
 APP_NAME = "lora_kv_routing_test"
 NUM_REPLICAS = 2
-BLOCK_SIZE = 16
 MAX_TOKENS = 4
 
 BASE_MODEL_ID = "llama-216m-dummy"
@@ -146,6 +146,7 @@ class TestLoraKvRouting:
                 ),
             ),
             engine_kwargs=dict(
+                block_size=BLOCK_SIZE,
                 enable_lora=True,
                 max_lora_rank=MAX_LORA_RANK,
                 max_loras=2,

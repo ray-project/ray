@@ -591,7 +591,13 @@ The `runtime_env` is a Python dictionary or a {class}`ray.runtime_env.RuntimeEnv
   - Install Podman and make sure the `podman` command is on the `PATH` of the Ray process, including the raylet and runtime environment subprocesses.
   - Configure rootful Podman. Ray requires this mode because it uses the host network, PID, and IPC namespaces for worker containers.
   - If Ray runs as a non-root user, configure a `podman` wrapper that invokes rootful Podman with narrowly scoped `sudo` permission and removes the rootless-only `--userns=keep-id` argument. The wrapper must preserve all other arguments exactly.
+  - If the wrapper limits which `podman` subcommands `sudo` allows, also allow `podman ps` and `podman rm`. Ray removes the container of any worker process that doesn't register with the raylet within `RAY_worker_register_timeout_seconds`, which defaults to 60 seconds. When Ray starts on a node, it also removes the worker containers that earlier Ray sessions left there.
   - Allow outbound network access from the worker so Podman can pull the requested image.
+  - Run one Ray cluster per node.
+
+  :::{warning}
+  When Ray starts on a node, it removes every worker container from other Ray sessions in the same Podman container store, including the containers of another Ray cluster running on that node.
+  :::
 
 - `config` (dict | {class}`ray.runtime_env.RuntimeEnvConfig <ray.runtime_env.RuntimeEnvConfig>`): Configuration for the runtime environment, as either a dict or a `RuntimeEnvConfig`. It supports the following fields:
 
@@ -868,6 +874,8 @@ Remote URIs support `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz` archive formats. Su
 :::{caution}
 The `smart_open`, `boto3`, `google-cloud-storage`, `azure-storage-blob`, and `azure-identity` packages aren't installed by default, and specifying them in the `pip` section of your `runtime_env` isn't sufficient. The relevant packages must already be installed on all nodes of the cluster when Ray starts.
 :::
+
+For private HTTP or HTTPS packages, see {ref}`Kerberos authentication <runtime-env-kerberos>` and {ref}`other authentication methods <runtime-env-auth>`.
 
 ## Hosting a dependency on a remote Git provider: Step-by-step guide
 

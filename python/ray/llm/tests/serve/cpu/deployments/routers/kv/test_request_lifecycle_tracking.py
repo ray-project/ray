@@ -1,5 +1,7 @@
 import contextlib
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from vllm.outputs import CompletionOutput, RequestOutput
@@ -7,6 +9,7 @@ from vllm.sampling_params import SamplingParams
 
 from ray import serve
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
+from ray.llm._internal.serve.engines.vllm.vllm_engine import VLLMEngine
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
     is_kv_aware,
 )
@@ -18,6 +21,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.vllm.token_tracking impor
 )
 from ray.llm.tests.serve.mocks.mock_vllm_engine import MockAsyncLLM
 from ray.serve.llm.request_router import KVAwareRouter
+from ray.serve.schema import ReplicaRank
 
 # A pre-tokenized prompt, as vLLM's serving layer always passes to generate.
 PROMPT = {"prompt_token_ids": [1, 2, 3]}
@@ -152,6 +156,22 @@ def test_is_kv_aware(request_router_config, expected):
         deployment_config=deployment_config,
     )
     assert is_kv_aware(llm_config) is expected
+
+
+def test_kv_aware_engine_without_dynamo(llm_config, monkeypatch):
+    """A KV-aware engine skips the lifecycle publisher when ai-dynamo is missing."""
+    monkeypatch.setitem(sys.modules, "dynamo", None)
+    monkeypatch.setitem(sys.modules, "dynamo.llm", None)
+    llm_config = llm_config.model_copy(deep=True)
+    llm_config.deployment_config["request_router_config"] = {
+        "request_router_class": KVAwareRouter
+    }
+    replica_context = SimpleNamespace(
+        rank=ReplicaRank(rank=0, node_rank=0, local_rank=0)
+    )
+    with patch("ray.serve.get_replica_context", return_value=replica_context):
+        engine = VLLMEngine(llm_config)
+    assert engine._lifecycle_publisher is None
 
 
 if __name__ == "__main__":

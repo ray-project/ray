@@ -51,6 +51,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     TranscriptionResponse,
 )
 from ray.llm._internal.serve.core.engine.protocol import LLMEngine
+from ray.llm._internal.serve.core.ingress.middleware import get_allowed_origins
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
 from ray.llm._internal.serve.engines.vllm.model_express import (
     is_model_express,
@@ -98,6 +99,9 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.engine.protocol import EngineClient
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest as VLLMChatCompletionRequest,
+    )
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
     from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
     from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -360,7 +364,9 @@ class VLLMEngine(LLMEngine):
             init_tokenization_bypass_counter()
         # Publishes request lifecycle events to every LLMRouter.
         self._lifecycle_publisher = (
-            LifecyclePublisher() if is_kv_aware(self.llm_config) else None
+            LifecyclePublisher()
+            if is_kv_aware(self.llm_config) and try_import("dynamo.llm")
+            else None
         )
 
         # vLLM Integration points. Will be set through .start()
@@ -380,11 +386,16 @@ class VLLMEngine(LLMEngine):
         if hasattr(self._engine_client, "get_supported_tasks"):
             supported_tasks = await self._engine_client.get_supported_tasks()
 
+        # vLLM answers CORS itself, so it also needs the origins that are
+        # trusted through RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS.
+        args = argparse.Namespace(**vars(self._vllm_args))
+        args.allowed_origins = get_allowed_origins([self.llm_config])
+
         # Pass model_config so vLLM mounts the pooling routers (/pooling, /classify,
         # /embed, /score) on the native ASGI app to enable direct streaming for pooling
         # classify, embed, and score.
         app = build_app(
-            self._vllm_args,
+            args,
             supported_tasks=supported_tasks,
             model_config=self._engine_client.model_config,
         )
@@ -715,6 +726,22 @@ class VLLMEngine(LLMEngine):
             return ErrorResponse(error=ErrorInfo(**vllm_error.error.model_dump()))
         except Exception:
             raise exc  # re-raise the original so it surfaces as a 500
+
+    async def messages_to_chat_request(
+        self, payload: Dict[str, Any]
+    ) -> "VLLMChatCompletionRequest":
+        """The chat request vLLM's ``/v1/messages`` handler converts an
+        Anthropic messages body to."""
+        from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+
+        serving = self._app_state.anthropic_serving_messages
+        request = AnthropicMessagesRequest.model_validate(payload)
+        effort = await serving.disabled_thinking_effort_resolver.resolve_for(request)
+        return serving.to_chat_completion_request(
+            request,
+            merge_inline_system=serving._merge_inline_system,
+            disabled_thinking_effort=effort,
+        )
 
     async def chat(
         self,

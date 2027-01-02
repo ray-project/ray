@@ -15,6 +15,7 @@ from ray.serve.llm import LLMConfig, LLMServer, ModelLoadingConfig, build_openai
 from ray.serve.llm.request_router import KVAwareRouter
 
 from utils import (
+    BLOCK_SIZE,
     _TestKVAwareRouter,
     build_kv_app,
     discover_replica_endpoints,
@@ -25,7 +26,6 @@ MODEL_ID = "qwen3-0.6b"
 MODEL_SOURCE = "Qwen/Qwen3-0.6B"
 APP_NAME = "kv_events_gpu_test"
 NUM_REPLICAS = 2
-BLOCK_SIZE = 16
 MAX_TOKENS = 50
 
 # MESSAGES and FLUSH_MESSAGES share a long prefix (two full 16-token blocks) so
@@ -140,6 +140,7 @@ class TestKvEvents:
                 ),
             ),
             engine_kwargs=dict(
+                block_size=BLOCK_SIZE,
                 max_model_len=2048,
                 enforce_eager=True,
                 gpu_memory_utilization=0.4,  # small model on a shared GPU
@@ -324,6 +325,7 @@ class TestKvOffload:
                 ),
             ),
             engine_kwargs=dict(
+                block_size=BLOCK_SIZE,
                 enable_prefix_caching=True,
                 enable_prompt_tokens_details=True,
                 enable_force_include_usage=True,
