@@ -30,6 +30,7 @@ from ray.tune.schedulers import (
     PopulationBasedTraining,
     TrialScheduler,
 )
+from ray.tune.schedulers.hyperband import _Bracket
 from ray.tune.schedulers.pbt import PopulationBasedTrainingReplay, _explore
 from ray.tune.schedulers.util import (
     _set_search_properties_backwards_compatible,
@@ -377,6 +378,29 @@ class HyperbandSuite(unittest.TestCase):
             t = Trial(MOCK_TRAINABLE_NAME, trial_id=f"ft_{i:04d}", stub=True)
             runner.add_trial(t)
         return sched, runner
+
+    def testBracketTotalWorkUsesIncrementalMilestones(self):
+        cases = [
+            (5, 81, 0, 81, 3, 405),
+            (8, 27, 1, 81, 3, 378),
+            (15, 9, 2, 81, 3, 333),
+            (34, 3, 3, 81, 3, 354),
+            (81, 1, 4, 81, 3, 297),
+            (7, 5, 2, 81, 3, 95),
+            (7, 5, 3, 50, 3, 100),
+            (10, 1, 3, 7, 2, 27),
+        ]
+        for n, r, s, max_t, eta, expected in cases:
+            with self.subTest(n=n, r=r, s=s, max_t=max_t, eta=eta):
+                bracket = _Bracket(
+                    time_attr="training_iteration",
+                    max_trials=n,
+                    init_t_attr=r,
+                    max_t_attr=max_t,
+                    eta=eta,
+                    s=s,
+                )
+                self.assertEqual(bracket._total_work, expected)
 
     def default_statistics(self):
         """Default statistics for HyperBand."""
