@@ -3946,5 +3946,38 @@ TEST(DistributedReferenceCountTest, TestAddNestedObjectIdsIdempotency) {
   }
 }
 
+TEST_F(ReferenceCountLineageEnabledTest, TestIsObjectOutOfScope) {
+  auto object_id = ObjectID::FromRandom();
+  auto consumer_return_id = ObjectID::FromRandom();
+
+  // Untracked objects are out of scope.
+  EXPECT_TRUE(rc->IsObjectOutOfScope(object_id));
+
+  rpc::Address owner_address;
+  rc->AddOwnedObject(object_id,
+                     {},
+                     owner_address,
+                     "",
+                     0,
+                     LineageReconstructionEligibility::ELIGIBLE,
+                     /*add_local_ref=*/true);
+  EXPECT_FALSE(rc->IsObjectOutOfScope(object_id));
+
+  // Keep a lineage reference after the last in-scope reference is removed.
+  rc->UpdateSubmittedTaskReferences({consumer_return_id}, {object_id});
+  std::vector<ObjectID> deleted;
+  rc->UpdateFinishedTaskReferences({consumer_return_id},
+                                   {object_id},
+                                   /*release_lineage=*/false,
+                                   rpc::Address(),
+                                   {},
+                                   &deleted);
+  EXPECT_FALSE(rc->IsObjectOutOfScope(object_id));
+
+  rc->RemoveLocalReference(object_id, &deleted);
+  EXPECT_TRUE(rc->HasReference(object_id));
+  EXPECT_TRUE(rc->IsObjectOutOfScope(object_id));
+}
+
 }  // namespace core
 }  // namespace ray
