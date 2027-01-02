@@ -146,7 +146,11 @@ void OrderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
           RAY_CHECK_EQ(std::this_thread::get_id(), main_thread_id_);
           // The queued task may already be gone by the time its args arrive, and
           // nothing deregisters this callback.
-          auto &group_state_in = group_states_.at(group);
+          auto group_it = group_states_.find(group);
+          if (group_it == group_states_.end()) {
+            return;
+          }
+          auto &group_state_in = group_it->second;
           TaskToExecute *ready_task = nullptr;
           if (is_retry) {
             auto it =
