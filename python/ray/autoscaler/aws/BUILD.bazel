@@ -9,7 +9,10 @@ filegroup(
 filegroup(
     name = "test_configs",
     data = glob(["tests/*.yaml"]),
-    visibility = ["//release:__pkg__"],
+    visibility = [
+        "//python/ray/tests:__pkg__",
+        "//release:__pkg__",
+    ],
 )
 
 filegroup(

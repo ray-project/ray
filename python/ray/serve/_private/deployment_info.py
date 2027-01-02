@@ -25,6 +25,8 @@ class DeploymentInfo:
         target_capacity: Optional[float] = None,
         target_capacity_direction: Optional[TargetCapacityDirection] = None,
         router_application: bool = False,
+        router_application_target: bool = False,
+        router_route_timeout_s: Optional[float] = None,
     ):
         self.deployment_config = deployment_config
         self.replica_config = replica_config
@@ -43,6 +45,8 @@ class DeploymentInfo:
         self.ingress = ingress
         self.ingress_request_router = ingress_request_router
         self.router_application = router_application
+        self.router_application_target = router_application_target
+        self.router_route_timeout_s = router_route_timeout_s
 
         self.target_capacity = target_capacity
         self.target_capacity_direction = target_capacity_direction
@@ -54,6 +58,8 @@ class DeploymentInfo:
 
     def __setstate__(self, d: Dict[Any, Any]) -> None:
         d.setdefault("router_application", False)
+        d.setdefault("router_application_target", False)
+        d.setdefault("router_route_timeout_s", None)
         self.__dict__ = d
         self._cached_actor_def = None
 
@@ -78,6 +84,8 @@ class DeploymentInfo:
             target_capacity=self.target_capacity,
             target_capacity_direction=self.target_capacity_direction,
             router_application=self.router_application,
+            router_application_target=self.router_application_target,
+            router_route_timeout_s=self.router_route_timeout_s,
         )
 
     def set_target_capacity(
@@ -152,6 +160,12 @@ class DeploymentInfo:
             "target_capacity_direction": target_capacity_direction,
             "ingress_request_router": proto.ingress_request_router,
             "router_application": proto.router_application,
+            "router_application_target": proto.router_application_target,
+            "router_route_timeout_s": (
+                proto.router_route_timeout_s
+                if proto.HasField("router_route_timeout_s")
+                else None
+            ),
         }
 
         return cls(**data)
@@ -177,6 +191,9 @@ class DeploymentInfo:
             data["target_capacity_direction"] = self.target_capacity_direction.name
         data["ingress_request_router"] = self.ingress_request_router
         data["router_application"] = self.router_application
+        data["router_application_target"] = self.router_application_target
+        if self.router_route_timeout_s is not None:
+            data["router_route_timeout_s"] = self.router_route_timeout_s
         return DeploymentInfoProto(**data)
 
     def to_dict(self):

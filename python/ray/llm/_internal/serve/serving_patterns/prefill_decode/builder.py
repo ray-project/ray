@@ -12,20 +12,40 @@ from ray.llm._internal.common.base_pydantic import BaseModelExtended
 from ray.llm._internal.common.dict_utils import (
     maybe_apply_llm_deployment_config_defaults,
 )
-from ray.llm._internal.serve.constants import RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING
+from ray.llm._internal.serve.constants import (
+    DEFAULT_MAX_ONGOING_REQUESTS,
+    RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING,
+    get_llm_serve_runtime_env,
+)
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.configs.openai_api_models import to_model_metadata
 from ray.llm._internal.serve.core.ingress.builder import (
     IngressClsConfig,
     _build_direct_streaming_llm_deployment,
     _build_openai_ingress_request_router,
+    _get_tokenizing_router_runtime_env,
     _validate_direct_streaming_ingress_config,
 )
 from ray.llm._internal.serve.core.ingress.ingress import (
     make_fastapi_ingress,
 )
-from ray.llm._internal.serve.core.server.builder import build_llm_deployment
+from ray.llm._internal.serve.core.server.builder import (
+    _get_deployment_name,
+    build_llm_deployment,
+)
+from ray.llm._internal.serve.engines.vllm.kv_transfer.factory import (
+    KVConnectorBackendFactory,
+)
 from ray.llm._internal.serve.observability.logging import get_logger
+from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DEFAULT_KV_EVENTS_PORT_BASE,
+    DEFAULT_KV_TOKEN_PORT_BASE,
+    KV_EVENTS_PORT_BASE_KEY,
+    KV_TOKEN_PORT_BASE_KEY,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
+    is_kv_aware,
+)
 from ray.llm._internal.serve.serving_patterns.data_parallel.builder import (
     build_dp_deployment,
 )
@@ -35,6 +55,7 @@ from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDDecodeServer,
     PDPrefillServer,
 )
+from ray.serve._private.constants import RAY_SERVE_ENABLE_HA_PROXY
 from ray.serve.deployment import Application
 
 logger = get_logger(__name__)
@@ -123,6 +144,18 @@ class PDServingArgs(BaseModelExtended):
         return self
 
     @model_validator(mode="after")
+    def _default_decode_kv_port_bases(self):
+        """Shift decode's KV event and token ports off prefill's defaults so
+        colocated KV-aware replicas don't collide."""
+        if is_kv_aware(self.decode_config):
+            configs = self.decode_config.experimental_configs
+            configs.setdefault(
+                KV_EVENTS_PORT_BASE_KEY, DEFAULT_KV_EVENTS_PORT_BASE + 100
+            )
+            configs.setdefault(KV_TOKEN_PORT_BASE_KEY, DEFAULT_KV_TOKEN_PORT_BASE + 100)
+        return self
+
+    @model_validator(mode="after")
     def _default_decode_moriio_port_base(self):
         """Shift decode's MoRIIO handshake/notify bases off prefill's defaults.
 
@@ -191,14 +224,24 @@ def build_pd_openai_app(pd_serving_args: dict) -> Application:
     )
 
     if RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING:
+        pd_router_target = is_kv_aware(pd_config.prefill_config) and is_kv_aware(
+            pd_config.decode_config
+        )
         # Direct streaming makes decode the ASGI ingress, so it must be built
         # with the ASGI wrapper while still receiving the prefill backend.
         decode_deployment = _build_direct_streaming_llm_deployment(
             pd_config.decode_config,
             name_prefix="Decode:",
-            bind_kwargs={"prefill_server": prefill_deployment},
+            bind_kwargs={
+                "prefill_server": prefill_deployment,
+                "pd_router_target": pd_router_target,
+            },
             deployment_cls=decode_cls,
         )
+        if pd_router_target:
+            # The router application from build_pd_router_app picks the prefill
+            # and decode replicas, so decode needs no ingress request router.
+            return decode_deployment._with_router_application_target()
         logger.info(
             "Direct streaming enabled for PD: "
             f"{decode_cls.__name__}=ingress, LLMRouter=ingress_request_router"
@@ -241,4 +284,122 @@ def build_pd_openai_app(pd_serving_args: dict) -> Application:
             else {}
         ),
         **ingress_cls_config.ingress_extra_kwargs,
+    )
+
+
+class PDRouterServingArgs(PDServingArgs):
+    """Schema for the KV-aware P/D router application's args: the P/D serving
+    args of its backend, plus the router's own options."""
+
+    backend_app_name: str = Field(
+        "pd-backend",
+        description="Name of the application that build_pd_openai_app deploys "
+        "from the same args. The router routes to it.",
+    )
+    route_timeout_s: float = Field(
+        600,
+        description="How long HAProxy waits for the router's decision, which "
+        "includes the request's prefill. It's also the router replicas' default "
+        "graceful_shutdown_timeout_s, so a router drain doesn't cut prefills.",
+    )
+
+
+def _get_pd_deployment_name(prefix: str, llm_config: LLMConfig) -> str:
+    name = llm_config.deployment_config.get("name", _get_deployment_name(llm_config))
+    return prefix + name
+
+
+def _get_pd_connector(llm_config: LLMConfig) -> Optional[str]:
+    """The connector whose P/D protocol the stage follows."""
+    kv_transfer_config = llm_config.engine_kwargs["kv_transfer_config"]
+    connector = kv_transfer_config.get("kv_connector")
+    if connector == "MultiConnector":
+        # The first sub-connector sets the group's protocol.
+        connectors = kv_transfer_config.get("kv_connector_extra_config", {}).get(
+            "connectors"
+        )
+        connector = connectors[0].get("kv_connector") if connectors else None
+    return connector
+
+
+def _validate_pd_router_args(config: PDRouterServingArgs) -> None:
+    for stage, llm_config in [
+        ("prefill", config.prefill_config),
+        ("decode", config.decode_config),
+    ]:
+        if not is_kv_aware(llm_config):
+            # The backend would then run prefill again for every request.
+            raise ValueError(
+                "build_pd_router_app requires KVAwareRouter in both stages. "
+                f"Set it in the {stage} config's request_router_config."
+            )
+        connector = _get_pd_connector(llm_config)
+        if (
+            connector
+            and KVConnectorBackendFactory.get_backend_class(
+                connector
+            ).requires_peer_binding
+        ):
+            raise ValueError(
+                f"build_pd_router_app doesn't support {connector} yet. Use a "
+                "connector that hands off the KV cache after prefill, such as "
+                "NixlConnector."
+            )
+
+
+def build_pd_router_app(pd_serving_args: dict) -> Application:
+    """Build the router application for a KV-aware P/D backend.
+
+    Deploy the backend built by ``build_pd_openai_app`` from the same args as
+    the application named ``backend_app_name``, which this router routes to.
+    """
+    from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_router import (
+        LLMPDRouter,
+    )
+
+    if not RAY_SERVE_ENABLE_HA_PROXY:
+        raise ValueError(
+            "build_pd_router_app requires HAProxy. Set "
+            "RAY_SERVE_ENABLE_HA_PROXY=1 on the Ray cluster."
+        )
+    if not RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING:
+        raise ValueError(
+            "build_pd_router_app requires direct streaming. Set "
+            "RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING=1 on the Ray cluster."
+        )
+    config = PDRouterServingArgs.model_validate(pd_serving_args)
+    _validate_pd_router_args(config)
+    options = maybe_apply_llm_deployment_config_defaults(
+        {
+            # A route call stays open while prefill runs, so leave the number
+            # of concurrent calls effectively uncapped.
+            "max_ongoing_requests": DEFAULT_MAX_ONGOING_REQUESTS,
+            # A draining router replica waits for its route calls to finish.
+            "graceful_shutdown_timeout_s": config.route_timeout_s,
+            "ray_actor_options": {
+                "num_cpus": 0,
+                # The router tokenizes like the engines do, so it gets their
+                # env vars. Prefill's win where both configs set one.
+                "runtime_env": get_llm_serve_runtime_env(
+                    _get_tokenizing_router_runtime_env(
+                        config.decode_config, config.prefill_config
+                    )
+                ),
+            },
+        },
+        config.ingress_deployment_config,
+    )
+    options.setdefault("name", "LLMRouter")
+    return (
+        serve.deployment(LLMPDRouter, **options)
+        .bind(
+            backend_app_name=config.backend_app_name,
+            prefill_deployment=_get_pd_deployment_name(
+                "Prefill:", config.prefill_config
+            ),
+            decode_deployment=_get_pd_deployment_name("Decode:", config.decode_config),
+            prefill_config=config.prefill_config,
+            decode_config=config.decode_config,
+        )
+        ._with_router_route_timeout(config.route_timeout_s)
     )

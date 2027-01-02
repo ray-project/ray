@@ -232,9 +232,9 @@ anyio==4.16.0 \
     #   starlette
     #   taskiq
     #   watchfiles
-anyscale==0.26.110 \
-    --hash=sha256:8216a4ac067afa874a6cc0bcabb4430cff48d061339ba5ef4e20f6d6ff4a4906 \
-    --hash=sha256:8472baef910d872dd8724115fe8fde433894a558985b55cfb8b68647cbf684dd
+anyscale==0.26.125 \
+    --hash=sha256:2613b5dfe36cc4b3f021817553127167de2fd009b1bfccf7b6f3faa725d7f520 \
+    --hash=sha256:d3b4558c18f3f46e7dacac4662274ea5be38e785444f518e63d56657ada569f6
     # via -r docker/base-extra/requirements.in
 argon2-cffi==25.1.0 \
     --hash=sha256:694ae5cc8a42f4c4e2bf2ca0e64e51e23a040c6a517a85074683d3959e1346c1 \
@@ -948,7 +948,7 @@ cuda-bindings==13.0.3 ; sys_platform == 'linux' \
     --hash=sha256:fb16a7f769c9c67469add7a1d9f6c14dd44637f6921cb6b9eb82cb5015b35c3d \
     --hash=sha256:fce6d6b162457475b35e1a259ab643e683d1d20a84459fea898782e2f1e10a3b
     # via torch
-cuda-pathfinder==1.8.3 ; (python_full_version < '3.15' and sys_platform != 'darwin') or sys_platform == 'linux' \
+cuda-pathfinder==1.8.3 ; sys_platform != 'darwin' \
     --hash=sha256:e29e59829c297a7a5233bd9cc71094fc5bddbd076951482670178f9eade39b1f
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.14.txt
