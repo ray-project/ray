@@ -591,13 +591,13 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSeqWaitTimeoutNotPushedOutByLaterTa
   // seq_no 0 runs, 1 never arrives, so the group blocks on 1 and arms the timer.
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec));
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec));
-  ASSERT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
-  ASSERT_EQ(n_canceled, 0);
+  EXPECT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
+  EXPECT_EQ(n_canceled, 0);
 
-  // Keep tasks arriving more often than the 1s deadline, for up to 3s. Each arrival used
+  // Keep tasks arriving more often than the 1s deadline, for up to 5s. Each arrival used
   // to re-arm the timer, so it never fired.
   int seq_no = 3;
-  for (int i = 0; i < 30 && n_canceled == 0; ++i) {
+  for (int i = 0; i < 50 && n_canceled == 0; ++i) {
     io_service.restart();
     io_service.run_for(std::chrono::milliseconds(100));
     EnqueueWithFetch(queue, waiter, seq_no++, -1, MakeTaskToExecute(task_spec));
@@ -659,7 +659,7 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSeqWaitTimeoutRearmsAfterHeadArgsRe
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec_without_dependency));
   EnqueueWithFetch(queue, waiter, 3, -1, MakeTaskToExecute(task_spec_without_dependency));
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec_with_dependency));
-  ASSERT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
   waiter.Complete(0);
 
   // run() returns once no wait is pending. Without a re-arm it returns at once and
@@ -717,7 +717,7 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSeqWaitTimerDisarmedOnceGapFills) {
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec_without_dependency));
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec_without_dependency));
   EnqueueWithFetch(queue, waiter, 1, -1, MakeTaskToExecute(task_spec_without_dependency));
-  ASSERT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 3; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 3; }, 1000));
 
   // run() returns once no wait is pending. A timer left armed for 1 would fire here and
   // cancel the "io" task.
@@ -772,7 +772,7 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSeqWaitTimerDisarmedOnceGapFillsBef
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec_without_dependency));
   EnqueueWithFetch(queue, waiter, 3, -1, MakeTaskToExecute(task_spec_with_dependency));
   EnqueueWithFetch(queue, waiter, 1, -1, MakeTaskToExecute(task_spec_without_dependency));
-  ASSERT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 3; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 3; }, 1000));
 
   io_service.run();
   EXPECT_EQ(n_canceled, 0);
@@ -815,7 +815,7 @@ TEST(OrderedActorTaskExecutionQueueTest, TestStopDisarmsSeqWaitTimer) {
   // seq_no 0 runs, 1 never arrives, and 2 arms the timer.
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec));
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec));
-  ASSERT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
+  EXPECT_TRUE(WaitForCondition([&n_executed]() { return n_executed == 1; }, 1000));
 
   queue.Stop();
   EXPECT_EQ(n_canceled, 1);

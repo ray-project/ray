@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <optional>
@@ -82,9 +83,11 @@ class OrderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
     explicit ConcurrencyGroupOrderingState(instrumented_io_context &io_context)
         : wait_timer_(io_context) {}
 
-    /// Clears the deadline together with the seq_no it was counting down for.
+    /// Clears the deadline together with the seq_no it was counting down for, and
+    /// invalidates any already-queued expiry callback.
     void DisarmTimer() {
       wait_timer_seq_no.reset();
+      ++wait_timer_generation;
       wait_timer_.cancel();
     }
 
@@ -99,6 +102,10 @@ class OrderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
     /// The seq_no `wait_timer_` is counting down for, or nullopt when it is not
     /// armed. Used to keep later arrivals from restarting the deadline.
     std::optional<int64_t> wait_timer_seq_no;
+    /// Monotonically incremented whenever `wait_timer_` is armed or disarmed, so an
+    /// already-queued expiry handler cannot fire after the timer is disarmed and re-armed
+    /// for the same `next_seq_no`.
+    uint64_t wait_timer_generation = 0;
     /// Waiting for an earlier seq no to arrive for this group. If this times out
     /// for any group, we will cancel all tasks across ALL groups for this client.
     boost::asio::deadline_timer wait_timer_;

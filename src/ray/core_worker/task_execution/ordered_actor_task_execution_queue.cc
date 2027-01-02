@@ -296,6 +296,7 @@ void OrderedActorTaskExecutionQueue::ExecuteQueuedTasks() {
       // out indefinitely, so the missing seq_no would never be skipped.
       if (group_state.wait_timer_seq_no != group_state.next_seq_no) {
         group_state.wait_timer_seq_no = group_state.next_seq_no;
+        const uint64_t timer_generation = ++group_state.wait_timer_generation;
         group_state.wait_timer_.expires_from_now(
             boost::posix_time::seconds(reorder_wait_seconds_));
 
@@ -303,19 +304,23 @@ void OrderedActorTaskExecutionQueue::ExecuteQueuedTasks() {
         // until C++20
         auto &group_name_in = group_name;
         auto next_seq_no = group_state.next_seq_no;
-        group_state.wait_timer_.async_wait([this, group_name_in, next_seq_no](
+        group_state.wait_timer_.async_wait([this,
+                                            group_name_in,
+                                            next_seq_no,
+                                            timer_generation](
                                                const boost::system::error_code &error) {
           if (error == boost::asio::error::operation_aborted) {
             return;  // Timer deadline was adjusted.
           }
-          // An expiry that is already queued cannot be cancelled, so return unless the
-          // timer is armed for this seq_no.
+          // An expiry that is already queued cannot be cancelled, so return unless
+          // this is still the active timer generation for this seq_no.
           auto it = group_states_.find(group_name_in);
-          if (it == group_states_.end() || it->second.wait_timer_seq_no != next_seq_no) {
+          if (it == group_states_.end() || it->second.wait_timer_seq_no != next_seq_no ||
+              it->second.wait_timer_generation != timer_generation) {
             return;
           }
-          // Only the seq_no here; the loop below disarms every group's timer, this one
-          // included.
+          // Only the seq_no here; the loop below disarms every group's timer, this
+          // one included.
           it->second.wait_timer_seq_no.reset();
           std::string error_message = absl::StrFormat(
               "Timed out waiting for seq_no %d in concurrency group %s, "
