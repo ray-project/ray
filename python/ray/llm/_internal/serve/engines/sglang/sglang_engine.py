@@ -347,6 +347,16 @@ class SGLangServer:
         return await self.engine.async_generate(**generate_kwargs)
 
     @staticmethod
+    def _extract_usage(meta: dict[str, Any]) -> dict[str, int]:
+        prompt_tokens = int(meta.get("prompt_tokens") or 0)
+        completion_tokens = int(meta.get("completion_tokens") or 0)
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+
+    @staticmethod
     def _extract_generation_metadata(raw: dict[str, Any]) -> dict[str, Any]:
         """Extract normalized generation metadata from one raw engine payload."""
         text: str = raw.get("text", "")
@@ -354,18 +364,12 @@ class SGLangServer:
         finish_reason_info = meta.get("finish_reason", {}) or {}
         finish_reason = SGLangServer._parse_finish_reason(finish_reason_info)
 
-        prompt_tokens = int(meta.get("prompt_tokens", 0))
-        completion_tokens = int(meta.get("completion_tokens", 0))
-        total_tokens = prompt_tokens + completion_tokens
-
         return {
             "text": text.strip(),
             "id": meta.get("id", f"sglang-gen-{uuid.uuid4().hex}"),
             "created": int(time.time()),
             "finish_reason": finish_reason,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
+            **SGLangServer._extract_usage(meta),
         }
 
     async def _generate_and_extract_metadata(
@@ -403,8 +407,8 @@ class SGLangServer:
         self,
         request: Any,
         prompt: Any,
-    ) -> AsyncGenerator[tuple[str, Optional[str]], None]:
-        """Stream from SGLang engine, yielding (delta_text, finish_reason) tuples.
+    ) -> AsyncGenerator[tuple[str, Optional[str], dict[str, Any]], None]:
+        """Yield (delta_text, finish_reason, meta_info) for each SGLang chunk.
 
         SGLang returns cumulative text in each chunk, so this method
         tracks the previous text and yields only the incremental delta.
@@ -426,7 +430,7 @@ class SGLangServer:
                 if finish_reason_info is not None
                 else None
             )
-            yield delta_text, finish_reason
+            yield delta_text, finish_reason, meta
 
     @staticmethod
     def _build_sse_chunk(
@@ -434,16 +438,21 @@ class SGLangServer:
         object_type: str,
         created: int,
         model: str,
-        choice: dict[str, Any],
+        choice: Optional[dict[str, Any]] = None,
+        *,
+        include_usage: bool = False,
+        usage: Optional[dict[str, int]] = None,
     ) -> str:
-        """Build an SSE-formatted chunk string from a single choice payload."""
+        """Build an SSE event for a single choice or a final usage summary."""
         chunk_data = {
             "id": gen_id,
             "object": object_type,
             "created": created,
             "model": model,
-            "choices": [choice],
+            "choices": [choice] if choice is not None else [],
         }
+        if include_usage or usage is not None:
+            chunk_data["usage"] = usage
         return f"data: {json.dumps(chunk_data)}\n\n"
 
     async def chat(
@@ -461,7 +470,11 @@ class SGLangServer:
             gen_id = f"sglang-gen-{uuid.uuid4().hex}"
             created = int(time.time())
             first_chunk = True
-            async for delta_text, finish_reason in self._stream_generate(
+            include_usage = bool(
+                request.stream_options and request.stream_options.include_usage
+            )
+            last_meta = None
+            async for delta_text, finish_reason, last_meta in self._stream_generate(
                 request, prompt
             ):
                 delta: dict[str, Any] = {"content": delta_text}
@@ -474,6 +487,16 @@ class SGLangServer:
                     created,
                     request.model,
                     {"index": 0, "delta": delta, "finish_reason": finish_reason},
+                    include_usage=include_usage,
+                )
+            # SGLang reports cumulative counts, so only use the final chunk.
+            if include_usage and last_meta is not None:
+                yield self._build_sse_chunk(
+                    gen_id,
+                    "chat.completion.chunk",
+                    created,
+                    request.model,
+                    usage=self._extract_usage(last_meta),
                 )
             return
 
@@ -523,7 +546,7 @@ class SGLangServer:
             gen_id = f"sglang-gen-{uuid.uuid4().hex}"
             created = int(time.time())
             for i, prompt_string in enumerate(prompts_to_process):
-                async for delta_text, finish_reason in self._stream_generate(
+                async for delta_text, finish_reason, _ in self._stream_generate(
                     request, prompt_string
                 ):
                     yield self._build_sse_chunk(

@@ -83,6 +83,7 @@ def test_sglang_serve_e2e(sglang_client):
         temperature=0.0,
     )
     assert chat_resp.choices[0].message.content.strip()
+    assert chat_resp.usage.total_tokens > 0
 
     comp_resp = sglang_client.completions.create(
         model=RAY_MODEL_ID,
@@ -93,18 +94,53 @@ def test_sglang_serve_e2e(sglang_client):
     assert comp_resp.choices[0].text.strip()
 
 
-def test_sglang_streaming_chat(sglang_client):
-    """Verify streaming chat completions produce incremental chunks."""
+@pytest.mark.parametrize(
+    "prompt_tokens,completion_tokens,expected_prompt,expected_completion",
+    [(None, 3, 0, 3), (7, None, 7, 0), (None, None, 0, 0)],
+)
+def test_sglang_extract_usage_with_none_counts(
+    prompt_tokens, completion_tokens, expected_prompt, expected_completion
+):
+    usage = SGLangServer._extract_usage(
+        {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+    )
+
+    assert usage == {
+        "prompt_tokens": expected_prompt,
+        "completion_tokens": expected_completion,
+        "total_tokens": expected_prompt + expected_completion,
+    }
+
+
+@pytest.mark.parametrize("include_usage", [None, False, True])
+def test_sglang_streaming_chat(sglang_client, include_usage):
+    """Only requests that opt in should receive a final usage-only chunk."""
+    kwargs = {}
+    if include_usage is not None:
+        kwargs["stream_options"] = {"include_usage": include_usage}
+
     stream = sglang_client.chat.completions.create(
         model=RAY_MODEL_ID,
         messages=[{"role": "user", "content": "Count to 5"}],
         max_tokens=64,
         temperature=0.0,
         stream=True,
+        **kwargs,
     )
 
     chunks = list(stream)
     assert len(chunks) > 1, "Expected multiple streaming chunks"
+
+    if include_usage:
+        usage_chunk = chunks.pop()
+        usage = usage_chunk.usage
+        assert usage is not None, "Expected a final usage chunk for include_usage=True"
+        assert usage_chunk.choices == []
+        assert usage.prompt_tokens > 0
+        assert usage.completion_tokens > 0
+        assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+
+    assert all(chunk.usage is None for chunk in chunks)
 
     # First chunk must include the assistant role.
     first_delta = chunks[0].choices[0].delta
