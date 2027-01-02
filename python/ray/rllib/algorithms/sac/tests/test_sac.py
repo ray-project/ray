@@ -154,8 +154,8 @@ class TestSAC(unittest.TestCase):
                 lambda learner: convert_to_numpy(learner.module.get_state())
             )
         ]
-        check(learner_0_weights, learner_1_weights)
         algo.stop()
+        check(learner_0_weights, learner_1_weights)
 
     def test_sac_dict_obs_order(self):
         dict_space = Dict(
