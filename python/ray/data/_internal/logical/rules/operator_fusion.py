@@ -175,6 +175,12 @@ class FuseOperators(Rule):
         ):
             return False
 
+        # Don't fuse a map with per-task kwargs or kwargs factories: the fused
+        # shuffle reduce task only invokes the MapTransformer and does not
+        # forward `_map_task_kwargs` or `_map_task_kwargs_fns`.
+        if dag._map_task_kwargs or dag._map_task_kwargs_fns:
+            return False
+
         # The sole upstream must be a hash-shuffle reduce (object-store or disk-based)
         # that hasn't already fused with a map.
         upstream_ops = dag.input_dependencies
@@ -339,10 +345,17 @@ class FuseOperators(Rule):
         # unfused (e.g. incompatible compute strategies). The fused transform fn
         # also carries a single `ctx.upstream_map_transformer`, so a second fusion
         # would overwrite the first and silently drop that map.
-        if isinstance(down_op, AllToAllOperator) and any(
-            isinstance(op, AbstractMap) for op in down_op._logical_operators
-        ):
-            return False
+        if isinstance(down_op, AllToAllOperator):
+            if any(isinstance(op, AbstractMap) for op in down_op._logical_operators):
+                return False
+            # `_get_fused_all_to_all_operator` only forwards the upstream
+            # `MapTransformer` and `ray_remote_args`; it does not forward
+            # `_map_task_kwargs` or `_map_task_kwargs_fns` (e.g. lazy
+            # checkpoint partial masks on `DropCommittedRows`).
+            if isinstance(up_op, MapOperator) and (
+                up_op._map_task_kwargs or up_op._map_task_kwargs_fns
+            ):
+                return False
 
         if up_op.get_additional_split_factor() > 1:
             return False
