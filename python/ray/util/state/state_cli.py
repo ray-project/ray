@@ -584,6 +584,8 @@ def ray_list(
         resource: The type of the resource to query.
         format: Output format; one of the values from `AvailableFormat`.
         filter: Filter expressions in the form ``key=val`` or ``key!=val``.
+            Both operators require valid numeric or boolean values for columns
+            of those types, including optional columns such as actor PID.
         limit: Max number of entries to return.
         detail: When True, include detail-only columns.
         timeout: Max timeout for the state API request.

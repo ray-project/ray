@@ -59,7 +59,11 @@ from ray.core.generated.runtime_env_common_pb2 import (
     RuntimeEnvState as RuntimeEnvStateProto,
 )
 from ray.dashboard.state_aggregator import StateAPIManager
-from ray.dashboard.state_api_utils import convert_filters_type
+from ray.dashboard.state_api_utils import (
+    convert_filters_type,
+    do_filter,
+    handle_summary_api,
+)
 from ray.dashboard.utils import ray_address_to_api_server_url
 from ray.job_submission import JobSubmissionClient
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -83,10 +87,12 @@ from ray.util.state.common import (
     ActorState,
     Humanify,
     ObjectState,
+    PlacementGroupState,
     RuntimeEnvState,
     StateResource,
     StateSchema,
     TaskState,
+    WorkerState,
     filter_fields,
     state_column,
 )
@@ -606,6 +612,97 @@ def test_type_conversion():
         r = convert_filters_type([("pid", "=", "abc")], ObjectState)
 
     # currently, there's no schema that has float column.
+
+
+@pytest.mark.parametrize(
+    "schema, column, value, matching, other",
+    [
+        (ActorState, "pid", "123", 123, 456),
+        (TaskState, "worker_pid", "0", 0, 123),
+        (WorkerState, "debugger_port", "5678", 5678, 5679),
+        (PlacementGroupState, "is_detached", "false", False, True),
+        (TaskState, "is_debugger_paused", "1", True, False),
+    ],
+)
+def test_optional_column_filters(schema, column, value, matching, other):
+    rows = [{column: matching}, {column: other}, {column: None}, {}]
+
+    def filtered(predicate):
+        result = do_filter(rows, [(column, predicate, value)], schema, detail=True)
+        return [row[column] for row in result]
+
+    assert filtered("=") == [matching]
+    # A missing column matches neither predicate. An explicit None differs
+    # from a non-null filter value.
+    assert filtered("!=") == [other, None]
+
+
+def test_optional_filter_key_case():
+    filters = [("PID", "!=", "123"), ("name", "=", "123")]
+    assert convert_filters_type(filters, ActorState) == [
+        ("PID", "!=", 123),
+        ("name", "=", "123"),
+    ]
+
+
+@pytest.mark.parametrize("predicate", ["=", "!="])
+def test_invalid_optional_filters(predicate):
+    with pytest.raises(ValueError, match="pid"):
+        convert_filters_type([("pid", predicate, "1.5")], ActorState)
+    with pytest.raises(ValueError, match="is_detached"):
+        convert_filters_type([("is_detached", predicate, "maybe")], PlacementGroupState)
+
+
+def test_non_filterable_optional_column():
+    # Only placement groups support filtering by is_detached.
+    with pytest.raises(ValueError, match="is_detached is not supported"):
+        do_filter([{}], [("is_detached", "=", "maybe")], ActorState, detail=True)
+
+
+@pytest.mark.parametrize("rows", [[], [{"name": "actor"}]])
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_filter_type_validation_before_matching(rows, invalid_first):
+    # num_restarts is a non-filterable int. Its type check must still run
+    # before a row or an earlier predicate can short-circuit matching.
+    filters = [("name", "=", "never-matches"), ("num_restarts", "=", "bad")]
+    if invalid_first:
+        filters.reverse()
+    with pytest.raises(ValueError, match="Invalid filter.*num_restarts"):
+        do_filter(rows, filters, ActorState, detail=False)
+
+
+@pytest.mark.parametrize(
+    "schema, column, predicate, value, values, expected",
+    [
+        (ActorState, "pid", "=", 123.5, [123, 456], []),
+        (ActorState, "pid", "!=", 123.5, [123, 456], [123, 456]),
+        (PlacementGroupState, "is_detached", "=", 0, [False, True], [False]),
+        (PlacementGroupState, "is_detached", "!=", 1, [False, True], [False]),
+    ],
+)
+def test_optional_filter_numeric_values(
+    schema, column, predicate, value, values, expected
+):
+    # StateAPIManager can receive numbers directly, without an HTTP round trip.
+    rows = [{column: item} for item in values]
+    result = do_filter(rows, [(column, predicate, value)], schema, detail=True)
+    assert [row[column] for row in result] == expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_optional_summary_filter(state_api_manager):
+    from aiohttp.test_utils import make_mocked_request
+
+    state_api_manager.data_source_client.get_all_actor_info.return_value = (
+        GetAllActorInfoReply(actor_table_data=[generate_actor_data(b"1234")], total=1)
+    )
+    request = make_mocked_request(
+        "GET",
+        "/api/v0/actors/summarize?filter_keys=pid&filter_predicates=!=&filter_values=abc",
+    )
+    response = await handle_summary_api(state_api_manager.summarize_actors, request)
+    assert response.status == 400
+    assert "pid!=abc" in json.loads(response.text)["msg"]
 
 
 def test_humanify():
@@ -1243,6 +1340,11 @@ def test_filter(shutdown_only):
     assert alive_actor_id not in result.output
 
     result = runner.invoke(ray_list, ["actors", "--filter", "state!=DEAD"])
+    assert result.exit_code == 0
+    assert dead_actor_id not in result.output
+    assert alive_actor_id in result.output
+
+    result = runner.invoke(ray_list, ["actors", "--filter", f"pid!={b_pid}"])
     assert result.exit_code == 0
     assert dead_actor_id not in result.output
     assert alive_actor_id in result.output
