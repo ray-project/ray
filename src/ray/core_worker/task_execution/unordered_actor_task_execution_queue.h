@@ -71,6 +71,10 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
 
   void RunRequestWithResolvedDependencies(TaskToExecute request);
 
+  /// If Stop() has run, remove the task's pending entry, cancel it outside mu_, and
+  /// return true.
+  bool CancelIfStopped(const TaskToExecute &request);
+
   /// Accept the given TaskToExecute or reject it if a task id is canceled via
   /// CancelTaskIfFound.
   void AcceptRequestOrRejectIfCanceled(TaskID task_id, TaskToExecute &request);

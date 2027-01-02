@@ -155,23 +155,29 @@ bool UnorderedActorTaskExecutionQueue::CancelTaskIfFound(TaskID task_id) {
   }
 }
 
+bool UnorderedActorTaskExecutionQueue::CancelIfStopped(const TaskToExecute &request) {
+  {
+    absl::MutexLock lock(&mu_);
+    if (!stopped_) {
+      return false;
+    }
+    pending_task_id_to_is_canceled.erase(request.TaskID());
+  }
+  cancel_task_(request,
+               Status::SchedulingCancelled(
+                   "Actor task execution queue stopped; canceling all queued tasks."));
+  return true;
+}
+
 void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
     TaskToExecute request) {
   RAY_CHECK(request.DependenciesResolved());
-  const auto task_id = request.TaskID();
-  {
-    // After Stop() the executors are closed (EnqueueFiber would fail its RAY_CHECK),
-    // so a task that becomes runnable now is canceled.
-    absl::MutexLock lock(&mu_);
-    if (stopped_) {
-      pending_task_id_to_is_canceled.erase(task_id);
-      cancel_task_(
-          request,
-          Status::SchedulingCancelled(
-              "Actor task execution queue stopped; canceling all queued tasks."));
-      return;
-    }
+  // After Stop() the executors are closed (EnqueueFiber would fail its RAY_CHECK),
+  // so a task that becomes runnable now is canceled.
+  if (CancelIfStopped(request)) {
+    return;
   }
+  const auto task_id = request.TaskID();
   if (is_asyncio_) {
     // Process async actor task.
     auto fiber = fiber_state_manager_->GetExecutor(request.ConcurrencyGroupName(),
@@ -195,6 +201,9 @@ void UnorderedActorTaskExecutionQueue::RunRequestWithResolvedDependencies(
 }
 
 void UnorderedActorTaskExecutionQueue::RunRequest(TaskToExecute request) {
+  if (CancelIfStopped(request)) {
+    return;
+  }
   const TaskSpecification &task_spec = request.TaskSpec();
   if (!request.PendingDependencies().empty()) {
     RAY_UNUSED(task_event_buffer_.RecordTaskStatusEventIfNeeded(
@@ -290,8 +299,10 @@ void UnorderedActorTaskExecutionQueue::AcceptRequestOrRejectIfCanceled(
     absl::MutexLock lock(&mu_);
     auto it = queued_actor_tasks_.find(task_id);
     if (it != queued_actor_tasks_.end()) {
-      request_to_run = std::move(it->second);
-      queued_actor_tasks_.erase(it);
+      if (!stopped_) {
+        request_to_run = std::move(it->second);
+        queued_actor_tasks_.erase(it);
+      }
     } else {
       pending_task_id_to_is_canceled.erase(task_id);
     }
