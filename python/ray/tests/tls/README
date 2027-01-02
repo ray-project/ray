@@ -20,6 +20,7 @@ openssl req \
         -CAserial {str(tmp_path)}/tls/ca.txt \
         -CAcreateserial \
         -days 3650 \
+        -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n') \
         -out {str(tmp_path)}/tls/redis.crt
 openssl dhparam -out {str(tmp_path)}/tls/redis.dh 2048
 

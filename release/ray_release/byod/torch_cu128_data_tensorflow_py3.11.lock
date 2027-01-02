@@ -244,9 +244,9 @@ anyio==4.16.0 \
     #   starlette
     #   taskiq
     #   watchfiles
-anyscale==0.26.110 \
-    --hash=sha256:8216a4ac067afa874a6cc0bcabb4430cff48d061339ba5ef4e20f6d6ff4a4906 \
-    --hash=sha256:8472baef910d872dd8724115fe8fde433894a558985b55cfb8b68647cbf684dd
+anyscale==0.26.125 \
+    --hash=sha256:2613b5dfe36cc4b3f021817553127167de2fd009b1bfccf7b6f3faa725d7f520 \
+    --hash=sha256:d3b4558c18f3f46e7dacac4662274ea5be38e785444f518e63d56657ada569f6
     # via
     #   -c python/deplocks/ray-torch/ray-torch-cu128_base_py3.11.lock
     #   -r docker/base-extra/requirements.in
@@ -1018,7 +1018,7 @@ cuda-pathfinder==1.8.2 ; sys_platform == 'linux' \
     # via
     #   -c python/deplocks/ray-torch/ray-torch-cu128_base_py3.11.lock
     #   cuda-bindings
-cupy-cuda12x==13.6.0 ; python_full_version < '3.15' and sys_platform != 'darwin' \
+cupy-cuda12x==13.6.0 ; sys_platform != 'darwin' \
     --hash=sha256:297b4268f839de67ef7865c2202d3f5a0fb8d20bd43360bc51b6e60cb4406447 \
     --hash=sha256:4d2dfd9bb4705d446f542739a3616b4c9eea98d674fce247402cc9bcec89a1e4 \
     --hash=sha256:52d9e7f83d920da7d81ec2e791c2c2c747fdaa1d7b811971b34865ce6371e98a \
@@ -1243,7 +1243,7 @@ fastjsonschema==2.21.2 \
     #   -c /tmp/ray-deps/requirements_compiled_py3.11.txt
     #   -c python/deplocks/ray-torch/ray-torch-cu128_base_py3.11.lock
     #   nbformat
-fastrlock==0.8.3 ; python_full_version < '3.15' and sys_platform != 'darwin' \
+fastrlock==0.8.3 ; sys_platform != 'darwin' \
     --hash=sha256:001fd86bcac78c79658bac496e8a17472d64d558cd2227fdc768aa77f877fe40 \
     --hash=sha256:04bb5eef8f460d13b8c0084ea5a9d3aab2c0573991c880c0a34a56bb14951d30 \
     --hash=sha256:05029d7080c0c61a81d5fee78e842c9a1bf22552cd56129451a252655290dcef \

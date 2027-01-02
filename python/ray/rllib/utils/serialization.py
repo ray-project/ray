@@ -77,7 +77,9 @@ def _serialize_ndarray(array: np.ndarray) -> str:
 def _deserialize_ndarray(b64_string: str) -> np.ndarray:
     """Unpack b64 escaped string into numpy ndarray.
 
-    This function assumes the unescaped bytes are of npy format.
+    This function assumes the unescaped bytes are of npy format. Only arrays
+    with a plain (non-object) dtype are supported, which covers every array
+    written by `_serialize_ndarray` in RLlib.
 
     Args:
         b64_string: Base64 escaped string.
@@ -86,7 +88,7 @@ def _deserialize_ndarray(b64_string: str) -> np.ndarray:
         numpy ndarray.
     """
     return np.load(
-        io.BytesIO(zlib.decompress(base64.b64decode(b64_string))), allow_pickle=True
+        io.BytesIO(zlib.decompress(base64.b64decode(b64_string))), allow_pickle=False
     )
 
 

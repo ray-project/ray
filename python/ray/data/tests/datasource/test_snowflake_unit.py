@@ -3,7 +3,7 @@ account. `test_snowflake.py` has the tests that run against Snowflake."""
 
 import os
 from datetime import datetime
-from typing import Any, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from unittest import mock
 
 import pandas as pd
@@ -39,6 +39,13 @@ class FakeResultBatch(ArrowResultBatch):
     @property
     def rowcount(self) -> int:  # pyrefly: ignore[bad-override]
         return self._table.num_rows
+
+    # Connector 5.x pickles its own protobuf state, which this fake doesn't have.
+    def __getstate__(self) -> Dict[str, Any]:
+        return {"table": self._table}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self._table = state["table"]
 
     def to_arrow(
         self,
