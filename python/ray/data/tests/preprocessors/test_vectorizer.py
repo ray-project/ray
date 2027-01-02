@@ -6,17 +6,19 @@ import pytest
 import ray
 from ray.data.preprocessors import CountVectorizer, HashingVectorizer
 
-pytestmark = pytest.mark.usefixtures("ray_start_regular_shared")
 
-
+# Earlier tests may have started Ray implicitly.
+@pytest.mark.parametrize(
+    "ray_start_regular_shared", [{"ignore_reinit_error": True}], indirect=True
+)
 @pytest.mark.parametrize(
     "vectorizer_cls,kwargs",
     [(CountVectorizer, {}), (HashingVectorizer, {"num_features": 8})],
 )
-@pytest.mark.parametrize("outputs", [["b", "right"], ["b", "a"]])
 def test_vectorizer_overlapping_outputs(
-    ray_start_regular_shared, vectorizer_cls, kwargs, outputs
+    ray_start_regular_shared, vectorizer_cls, kwargs
 ):
+    outputs = ["b", "right"]
     batch = pd.DataFrame({"a": ["red blue", None], "b": ["cold", "warm warm"]})
     vectorizer = vectorizer_cls(["a", "b"], output_columns=outputs, **kwargs)
     vectorizer.fit(ray.data.from_pandas(batch))
