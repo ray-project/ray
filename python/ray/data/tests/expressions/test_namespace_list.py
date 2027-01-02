@@ -8,6 +8,7 @@ import pyarrow as pa
 import pytest
 
 import ray
+from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
 from ray.data._internal.util import rows_same
 from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
@@ -169,6 +170,60 @@ class TestListNamespace:
             names=["flattened"],
         )
         assert result_table.select(["flattened"]).combine_chunks().equals(expected)
+
+
+@pytest.mark.parametrize("dataset_format", DATASET_FORMATS)
+def test_list_min_max(dataset_format):
+    data = {"items": [[4, None, -2], [], None, [None], [7]]}
+    block = pa.table(data) if dataset_format == "arrow" else pd.DataFrame(data)
+    items = col("items").list
+    for expr, expected in [
+        (items.min(), [-2, None, None, None, 7]),
+        (items.max(), [4, None, None, None, 7]),
+    ]:
+        result = eval_expr(expr, block)
+        if dataset_format == "arrow":
+            assert result.to_pylist() == expected
+        else:
+            pd.testing.assert_series_equal(
+                result, pd.Series(expected), check_names=False
+            )
+
+
+@pytest.mark.parametrize("rows", [[1, 2], [[[1]], [[2]]]])
+def test_list_min_max_invalid_input(rows):
+    block = pa.table({"items": rows})
+    items = col("items").list
+    for expr in (items.min(), items.max()):
+        with pytest.raises(TypeError, match=r"list\.(min|max)\(\) requires"):
+            eval_expr(expr, block)
+
+
+@pytest.mark.parametrize("rows", [[], [None, [], [None]]])
+def test_list_min_max_no_values(rows):
+    block = pa.table({"items": pa.array(rows, type=pa.list_(pa.string()))})
+    items = col("items").list
+    for expr in (items.min(), items.max()):
+        result = eval_expr(expr, block)
+        assert result.type == pa.string()
+        assert result.to_pylist() == [None] * len(rows)
+
+
+@pytest.mark.parametrize("dtype", [pa.list_(pa.int16(), 2), pa.large_list(pa.int16())])
+def test_list_min_max_null_spans(dtype):
+    # The null row has two physical children that must not enter either group.
+    values = pa.array([0, 1, 7, 3, -99, 99, None, 4], type=pa.int16())
+    mask = pa.array([False, False, True, False])
+    if pa.types.is_fixed_size_list(dtype):
+        arr = pa.FixedSizeListArray.from_arrays(values, 2, mask=mask)
+    else:
+        arr = pa.LargeListArray.from_arrays([0, 2, 4, 6, 8], values, mask=mask)
+    table = pa.table({"items": pa.chunked_array([arr.slice(1, 2), arr.slice(3)])})
+    items = col("items").list
+    for expr, expected in [(items.min(), [3, None, 4]), (items.max(), [7, None, 4])]:
+        result = eval_expr(expr, table)
+        assert result.type == pa.int16()
+        assert result.to_pylist() == expected
 
 
 if __name__ == "__main__":
