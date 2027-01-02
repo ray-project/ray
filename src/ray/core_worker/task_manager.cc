@@ -630,8 +630,10 @@ void TaskManager::MarkGeneratorFailedAndResubmit(const TaskID &task_id) {
     auto it = submissible_tasks_.find(task_id);
     RAY_CHECK(it != submissible_tasks_.end());
     auto &task_entry = it->second;
-    // The attempt has to still be counted as pending, since below we release its count
-    // and hand it to the new attempt.
+    // Only invoked by the submitter's task reply callback in place of CompletePendingTask
+    // or FailPendingTask (never concurrently from an object-loss notification), so the
+    // attempt must still be counted as pending before we release its count and hand it to
+    // the new attempt.
     RAY_CHECK(task_entry.IsPending())
         << "Tried to resubmit a generator whose attempt already finished " << task_id;
 
