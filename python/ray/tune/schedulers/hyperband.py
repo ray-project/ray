@@ -639,13 +639,13 @@ class _Bracket:
 
     def _calculate_total_work(self, n: int, r: float, s: int):
         work = 0
-        cumulative_r = r
+        cumulative_r = 0
         for _ in range(s + 1):
-            work += int(n) * int(r)
-            n /= self._eta
-            n = int(np.ceil(n))
+            work += int(n) * (int(r) - cumulative_r)
+            cumulative_r = int(r)
+            n = int(np.ceil(n / self._eta))
             r *= self._eta
-            r = int(min(r, self._max_t_attr - cumulative_r))
+            r = int(min(r, self._max_t_attr))
         return work
 
     def __repr__(self) -> str:

@@ -870,6 +870,32 @@ class HyperbandSuite(unittest.TestCase):
     def testSmallMaxTOverstepContinue(self, stop_last_trials=True):
         self.testSmallMaxTOverstepStop(stop_last_trials=False)
 
+    def testBracketTotalWork(self):
+        """Verify _Bracket._total_work matches actual incremental work across stages."""
+        stats = self.default_statistics()
+        sched, mock_runner = self.schedulerSetup(stats["max_trials"])
+
+        expected_total_work = [405, 378, 333, 354, 297]
+        brackets = sched._hyperbands[0]
+        self.assertEqual([b._total_work for b in brackets], expected_total_work)
+
+        # Drive the s=4 bracket through all stages and confirm _completed_progress
+        # equals _total_work exactly upon reaching the final milestone.
+        big_bracket = brackets[-1]
+        cur_units = stats[str(stats["s_max"])]["r"]
+        for _ in range(stats["brack_count"]):
+            trials = big_bracket.current_trials()
+            for i, trl in enumerate(trials):
+                if trl.status != Trial.RUNNING:
+                    mock_runner._launch_trial(trl)
+                action = sched.on_trial_result(mock_runner, trl, result(cur_units, i))
+                mock_runner.process_action(trl, action)
+            cur_units = int(min(cur_units * sched._eta, sched._max_t_attr))
+
+        self.assertEqual(big_bracket._completed_progress, big_bracket._total_work)
+        self.assertEqual(big_bracket._completed_progress, 297)
+        self.assertEqual(big_bracket.completion_percentage(), 1.0)
+
 
 class BOHBSuite(unittest.TestCase):
     def setUp(self):
