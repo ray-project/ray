@@ -149,7 +149,8 @@ class OrdinalEncoder(SerializablePreprocessorBase):
         output_columns: The names of the transformed columns. If None, the transformed
             columns will be the same as the input columns. If not None, the length of
             ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+            will be raised. Each column is transformed from its original input,
+            even if an output column has the same name as another input column.
 
     .. seealso::
 
@@ -271,8 +272,9 @@ class OrdinalEncoder(SerializablePreprocessorBase):
                 result_df = self._transform_pandas(df)
                 return pa.Table.from_pandas(result_df, preserve_index=False)
 
+        input_table = table
         for input_col, output_col in zip(self._columns, self._output_columns):
-            column = table.column(input_col)
+            column = input_table.column(input_col)
             encoded_column = self._encode_column_vectorized(column, input_col)
 
             table = BlockAccessor.for_block(table).upsert_column(
@@ -426,7 +428,8 @@ class OneHotEncoder(SerializablePreprocessorBase):
         output_columns: The names of the transformed columns. If None, the transformed
             columns will be the same as the input columns. If not None, the length of
             ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+            will be raised. Each column is transformed from its original input,
+            even if an output column has the same name as another input column.
 
     .. seealso::
 
@@ -529,13 +532,16 @@ class OneHotEncoder(SerializablePreprocessorBase):
     def _transform_pandas(self, df: pd.DataFrame):
         _validate_df(df, *self._columns)
 
-        # Compute new one-hot encoded columns
-        for column, output_column in zip(self._columns, self._output_columns):
+        # Capture inputs before any output can overwrite a later input.
+        input_columns = [df[column] for column in self._columns]
+        for column, output_column, input_series in zip(
+            self._columns, self._output_columns, input_columns
+        ):
             stats = self.stats_[f"unique_values({column})"]
             num_categories = len(stats)
             one_hot = np.zeros((len(df), num_categories), dtype=np.uint8)
             # Integer indices for each category in the column
-            codes = df[column].apply(lambda v: self.safe_get(v, stats)).to_numpy()
+            codes = input_series.apply(lambda v: self.safe_get(v, stats)).to_numpy()
             # Filter to only the rows that have a valid category
             valid_category_mask = codes != -1
             # Dimension should be (num_rows, ) - 1D boolean array
@@ -569,8 +575,9 @@ class OneHotEncoder(SerializablePreprocessorBase):
                 result_df = self._transform_pandas(df)
                 return pa.Table.from_pandas(result_df, preserve_index=False)
 
+        input_table = table
         for input_col, output_col in zip(self._columns, self._output_columns):
-            column = table.column(input_col)
+            column = input_table.column(input_col)
             encoded_column = self._encode_column_one_hot(column, input_col)
 
             table = BlockAccessor.for_block(table).upsert_column(
@@ -732,7 +739,8 @@ class MultiHotEncoder(SerializablePreprocessorBase):
         output_columns: The names of the transformed columns. If None, the transformed
             columns will be the same as the input columns. If not None, the length of
             ``output_columns`` must match the length of ``columns``, othwerwise an error
-            will be raised.
+            will be raised. Each column is transformed from its original input,
+            even if an output column has the same name as another input column.
 
     .. seealso::
 
@@ -821,8 +829,11 @@ class MultiHotEncoder(SerializablePreprocessorBase):
             counter = Counter(element)
             return [counter.get(x, 0) for x in stats]
 
-        for column, output_column in zip(self._columns, self._output_columns):
-            df[output_column] = df[column].map(partial(encode_list, name=column))
+        input_columns = [df[column] for column in self._columns]
+        for column, output_column, input_series in zip(
+            self._columns, self._output_columns, input_columns
+        ):
+            df[output_column] = input_series.map(partial(encode_list, name=column))
 
         return df
 
