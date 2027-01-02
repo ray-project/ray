@@ -1,6 +1,7 @@
 import atexit
 import json
 import logging
+import os
 import socket
 import sys
 import time
@@ -27,6 +28,7 @@ from ray._common.network_utils import (
 )
 from ray._common.tls_utils import add_port_to_grpc_server
 from ray._common.utils import env_integer
+from ray._private import ray_constants
 from ray._private.authentication.http_token_authentication import (
     format_authentication_http_error,
     get_auth_headers_if_auth_enabled,
@@ -75,6 +77,13 @@ class SpecificServer:
     port: int
     process_handle_future: futures.Future
     channel: "grpc._channel.Channel"
+    stderr_log_path: Optional[str] = None
+
+    @property
+    def stderr_log_filename(self) -> str:
+        if self.stderr_log_path:
+            return os.path.basename(self.stderr_log_path)
+        return f"ray_client_server_{self.port}.err"
 
     def is_ready(self) -> bool:
         """Check if the server is ready or not (doesn't block)."""
@@ -116,9 +125,27 @@ def _match_running_client_server(command: List[str]) -> bool:
     """Detects if the main process in the given command is the RayClient Server.
     This works by ensuring that the command is of the form:
         <py_executable> -m ray.util.client.server <args>
+    and is not still running the setup_worker.py shim process.
     """
+    if any(
+        os.path.basename(part) == ray_constants.SETUP_WORKER_FILENAME
+        for arg in command
+        for part in arg.split()
+    ):
+        return False
     flattened = " ".join(command)
     return "-m ray.util.client.server" in flattened
+
+
+def _format_startup_failure_message(server: SpecificServer) -> str:
+    returncode = server.poll()
+    exit_info = f" (exit code {returncode})" if returncode is not None else ""
+    return (
+        f"Starting Ray client server failed{exit_info}. See "
+        f"`ray_client_server.err` and `{server.stderr_log_filename}` on the "
+        "head node of the cluster for detailed logs. "
+        "By default these are located at /tmp/ray/session_latest/logs."
+    )
 
 
 class ProxyManager:
@@ -345,6 +372,8 @@ class ProxyManager:
         output, error = self.node.get_log_file_handles(
             f"ray_client_server_{specific_server.port}", unique=True
         )
+        if error is not None and isinstance(getattr(error, "name", None), str):
+            specific_server.stderr_log_path = error.name
 
         serialized_runtime_env = job_config._get_serialized_runtime_env()
         runtime_env_config = job_config._get_proto_runtime_env_config()
@@ -376,25 +405,48 @@ class ProxyManager:
         # to the actual RayClient Server.
         pid = proc.process.pid
         if sys.platform != "win32":
-            psutil_proc = psutil.Process(pid)
+            try:
+                psutil_proc = psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                psutil_proc = None
         else:
             psutil_proc = None
         # Don't use `psutil` on Win32
         while psutil_proc is not None:
             if proc.process.poll() is not None:
-                logger.error(f"SpecificServer startup failed for client: {client_id}")
+                logger.error(
+                    f"SpecificServer startup failed for client: {client_id} "
+                    f"(exit code: {proc.process.returncode})"
+                )
                 break
-            cmd = psutil_proc.cmdline()
+            try:
+                cmd = psutil_proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                if proc.process.poll() is not None:
+                    logger.error(
+                        f"SpecificServer startup failed for client: {client_id} "
+                        f"(exit code: {proc.process.returncode})"
+                    )
+                    break
+                time.sleep(0.05)
+                continue
             if _match_running_client_server(cmd):
                 break
             logger.debug("Waiting for Process to reach the actual client server.")
-            time.sleep(0.5)
+            time.sleep(0.1)
         specific_server.set_result(proc)
+        if proc.process.poll() is not None:
+            logger.error(
+                f"SpecificServer on port: {specific_server.port} "
+                f"with PID: {pid} for client: {client_id} "
+                f"exited during startup with exit code: {proc.process.returncode}"
+            )
+            return False
         logger.info(
             f"SpecificServer started on port: {specific_server.port} "
             f"with PID: {pid} for client: {client_id}"
         )
-        return proc.process.poll() is None
+        return True
 
     def _get_server_for_client(self, client_id: str) -> Optional[SpecificServer]:
         with self.server_lock:
@@ -422,14 +474,27 @@ class ProxyManager:
             return None
         # Wait for the SpecificServer to become ready.
         server.wait_ready()
-        try:
-            grpc.channel_ready_future(server.channel).result(
-                timeout=CHECK_CHANNEL_TIMEOUT_S
-            )
-            return server.channel
-        except grpc.FutureTimeoutError:
-            logger.exception(f"Timeout waiting for channel for {client_id}")
-            return None
+        ready_future = grpc.channel_ready_future(server.channel)
+        deadline = time.monotonic() + CHECK_CHANNEL_TIMEOUT_S
+        while True:
+            returncode = server.poll()
+            if returncode is not None:
+                ready_future.cancel()
+                logger.error(
+                    f"SpecificServer for {client_id} exited prematurely "
+                    f"with exit code {returncode}"
+                )
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                ready_future.cancel()
+                logger.error(f"Timeout waiting for channel for {client_id}")
+                return None
+            try:
+                ready_future.result(timeout=min(0.5, remaining))
+                return server.channel
+            except grpc.FutureTimeoutError:
+                continue
 
     def _check_processes(self):
         """Keeps the internal servers dictionary up-to-date with running servers."""
@@ -754,18 +819,16 @@ class DataServicerProxy(ray_client_pb2_grpc.RayletDataStreamerServicer):
                             f"Server startup failed for client: {client_id}, "
                             f"using JobConfig: {job_config}!"
                         )
-                        raise RuntimeError(
-                            "Starting Ray client server failed. See "
-                            f"ray_client_server_{server.port}.err for "
-                            "detailed logs."
-                        )
+                        raise RuntimeError(_format_startup_failure_message(server))
                     channel = self.proxy_manager.get_channel(client_id)
                     if channel is None:
                         logger.error(f"Channel not found for {client_id}")
+                        if server.poll() is not None:
+                            raise RuntimeError(_format_startup_failure_message(server))
                         raise RuntimeError(
                             "Proxy failed to Connect to backend! Check "
                             "`ray_client_server.err` and "
-                            f"`ray_client_server_{server.port}.err` on the "
+                            f"`{server.stderr_log_filename}` on the "
                             "head node of the cluster for the relevant logs. "
                             "By default these are located at "
                             "/tmp/ray/session_latest/logs."
