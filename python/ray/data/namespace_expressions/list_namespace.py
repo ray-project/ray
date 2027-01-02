@@ -132,19 +132,76 @@ class _ListNamespace:
         Returns:
             Expression that extracts the element at the given index.
         """
-        return_dtype = DataType(object)
-        if self._expr.data_type.is_arrow_type():
-            arrow_type = self._expr.data_type.to_arrow_dtype()
-            if (
-                pyarrow.types.is_list(arrow_type)
-                or pyarrow.types.is_large_list(arrow_type)
-                or pyarrow.types.is_fixed_size_list(arrow_type)
-            ):
-                return_dtype = DataType.from_arrow(arrow_type.value_type)
-
-        return _create_pyarrow_compute_udf(pc.list_element, return_dtype)(
+        return _create_pyarrow_compute_udf(pc.list_element, self._element_dtype())(
             self._expr, index
         )
+
+    def _element_dtype(self) -> DataType:
+        if self._expr.data_type.is_arrow_type():
+            arrow_type = self._expr.data_type.to_arrow_dtype()
+            if _is_list_like(arrow_type):
+                return DataType.from_arrow(arrow_type.value_type)
+        return DataType(object)
+
+    def min(self) -> "UDFExpr":
+        """Return the smallest non-null element of each list.
+
+        Null, empty, and all-null lists produce null. Elements must be scalar
+        types supported by Arrow's grouped aggregation.
+
+        Returns:
+            An expression that computes the minimum for each list.
+
+        Example:
+            >>> from ray.data.expressions import col
+            >>> expr = col("scores").list.min()
+        """
+        return self._reduce("min")
+
+    def max(self) -> "UDFExpr":
+        """Return the largest non-null element of each list.
+
+        Null, empty, and all-null lists produce null. Elements must be scalar
+        types supported by Arrow's grouped aggregation.
+
+        Returns:
+            An expression that computes the maximum for each list.
+
+        Example:
+            >>> from ray.data.expressions import col
+            >>> expr = col("scores").list.max()
+        """
+        return self._reduce("max")
+
+    def _reduce(self, op: Literal["min", "max"]) -> "UDFExpr":
+        @pyarrow_udf(return_dtype=self._element_dtype())
+        def _list_reduce(arr: pyarrow.Array) -> pyarrow.Array:
+            if pyarrow.types.is_null(arr.type):
+                return pyarrow.nulls(len(arr))
+            if not _is_list_like(arr.type):
+                raise TypeError(f"list.{op}() requires a list column.")
+
+            if pyarrow.types.is_nested(arr.type.value_type):
+                raise TypeError(f"list.{op}() requires scalar list elements.")
+
+            values = pc.list_flatten(arr)
+            if len(values) == 0 or pyarrow.types.is_null(values.type):
+                return pyarrow.nulls(len(arr), type=values.type)
+
+            # Use logical lengths because null lists can span hidden child values
+            # that list_flatten skips. Parent indices must skip them too.
+            lengths = pc.fill_null(pc.list_value_length(arr), 0)
+            rows = np.arange(len(arr), dtype=np.int64)
+            parents = np.repeat(rows, lengths.to_numpy(zero_copy_only=False))
+            pairs = pyarrow.table({"row": parents, "value": values})
+            grouped = pairs.group_by("row", use_threads=False).aggregate(
+                [("value", op)]
+            )
+            # Restore input order and nulls for rows absent from the groups.
+            indices = pc.index_in(pyarrow.array(rows), value_set=grouped["row"])
+            return _ensure_array(pc.take(grouped[1], indices))
+
+        return _list_reduce(self._expr)
 
     def slice(
         self, start: int | None = None, stop: int | None = None, step: int | None = None
