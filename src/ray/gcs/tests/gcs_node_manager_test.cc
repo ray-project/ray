@@ -333,13 +333,15 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
   node_manager.HandleUnregisterNode(
       unregister_request,
       &first_reply,
-      [&first_replies](ray::Status, std::function<void()>, std::function<void()>) {
+      [&first_replies](ray::Status status, std::function<void()>, std::function<void()>) {
+        EXPECT_TRUE(status.ok());
         first_replies++;
       },
       "");
   while (io_context_->poll() > 0) {
   }
   ASSERT_EQ(first_replies, 1);
+  ASSERT_EQ(first_reply.status().code(), static_cast<int>(StatusCode::OK));
 
   // Unregistering again: the node is already removed, but the reply must still
   // be sent, or the raylet waits until its liveness self-check crashes it.
@@ -348,7 +350,9 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
   node_manager.HandleUnregisterNode(
       unregister_request,
       &second_reply,
-      [&second_replies](ray::Status, std::function<void()>, std::function<void()>) {
+      [&second_replies](
+          ray::Status status, std::function<void()>, std::function<void()>) {
+        EXPECT_TRUE(status.ok());
         second_replies++;
       },
       "");
@@ -369,13 +373,16 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
   node_manager.HandleUnregisterNode(
       unregister_request,
       &failed_node_reply,
-      [&failed_node_replies](ray::Status, std::function<void()>, std::function<void()>) {
+      [&failed_node_replies](
+          ray::Status status, std::function<void()>, std::function<void()>) {
+        EXPECT_TRUE(status.ok());
         failed_node_replies++;
       },
       "");
   while (io_context_->poll() > 0) {
   }
   ASSERT_EQ(failed_node_replies, 1);
+  ASSERT_EQ(failed_node_reply.status().code(), static_cast<int>(StatusCode::OK));
 }
 
 TEST_F(GcsNodeManagerTest, TestManagement) {
