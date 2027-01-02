@@ -1705,6 +1705,88 @@ def test_isolate_read_workers_propagated_for_datasource_v2(
     pytest.fail("Expected a ReadFiles TaskPoolMapOperator in the physical plan")
 
 
+@pytest.mark.parametrize("enforce_schemas", [True, False])
+def test_map_batches_schema_change_within_single_task(
+    ray_start_regular_shared, restore_data_context, enforce_schemas
+):
+    """Schema changes across multiple UDF invocations within one map task
+    must be reported so enforce_schemas=True reconciles them (issue #68855)."""
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = enforce_schemas
+    ctx.target_max_block_size = 128 * 1024
+    ctx.execution_options.preserve_order = True
+
+    def transform(batch):
+        n = 20_000
+        seed = batch.column("seed")[0].as_py()
+        return pa.table(
+            {
+                "id": np.arange(seed * n, (seed + 1) * n, dtype=np.int64),
+                "score": [None] * n if seed == 0 else [0.8] * n,
+            }
+        )
+
+    ds = ray.data.from_arrow(pa.table({"seed": [0, 1]})).map_batches(
+        transform,
+        batch_format="pyarrow",
+        batch_size=1,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    batches = list(ds.iter_batches(batch_size=None, batch_format="pyarrow"))
+    assert len(batches) >= 2
+
+    reported = ds.schema().base_schema
+    if enforce_schemas:
+        assert reported.field("score").type == pa.float64()
+    else:
+        assert reported.field("score").type == pa.null()
+
+
+def test_map_batches_generator_schema_change_within_single_task(
+    ray_start_regular_shared, restore_data_context
+):
+    """Generator UDF yielding blocks with different schemas in one task
+    must reconcile to the unified schema when enforce_schemas=True."""
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = True
+    ctx.target_max_block_size = 128 * 1024
+    ctx.execution_options.preserve_order = True
+
+    def gen_transform(batch):
+        n = 20_000
+        yield pa.table(
+            {
+                "id": np.arange(0, n, dtype=np.int64),
+                "score": [None] * n,
+            }
+        )
+        yield pa.table(
+            {
+                "id": np.arange(n, 2 * n, dtype=np.int64),
+                "score": [0.8] * n,
+            }
+        )
+        yield pa.table(
+            {
+                "id": np.arange(2 * n, 3 * n, dtype=np.int64),
+                "score": [None] * n,
+            }
+        )
+
+    ds = ray.data.from_arrow(pa.table({"seed": [0]})).map_batches(
+        gen_transform,
+        batch_format="pyarrow",
+        batch_size=1,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    batches = list(ds.iter_batches(batch_size=None, batch_format="pyarrow"))
+    assert len(batches) >= 3
+    reported = ds.schema().base_schema
+    assert reported.field("score").type == pa.float64()
+
+
 if __name__ == "__main__":
     import sys
 

@@ -1123,12 +1123,11 @@ def _map_task(
 
         retry_on = data_context.retried_map_errors
 
-        # NOTE: We avoid the cost of deduping schemas in the task because
-        # each yielded block should have the same schema, since each one
-        # is a slice of the UDF's single output block, and we know that
-        # slicing preserves the schema (so all yielded blocks will have
-        # the same schema)
-        yielded_schema: bool = False
+        # Track the last schema emitted by this task so unchanged schemas are
+        # omitted (avoiding repeated schema serialization), while schema changes
+        # across batches or generator outputs within the same task are still
+        # reported to the executor.
+        last_yielded_schema = None
 
         # Defines a reporter a transform calls to report its ``CustomOpStats``
         # which are recorded during the task execution on the worker.
@@ -1194,6 +1193,11 @@ def _map_task(
             for block, stats_override in block_iter:
                 block_meta = BlockAccessor.for_block(block).get_metadata()
                 block_schema = BlockAccessor.for_block(block).schema()
+                schema_to_yield = (
+                    block_schema
+                    if block_schema is not None and block_schema != last_yielded_schema
+                    else None
+                )
 
                 # Finish processing before yielding the block!
                 blk_exec_stats_builder.finish()
@@ -1227,13 +1231,14 @@ def _map_task(
                             ),
                             stats_override=stats_override,
                         ),
-                        schema=block_schema if not yielded_schema else None,
+                        schema=schema_to_yield,
                     )
 
                 yield from yield_block_with_stats(block, build_metadata)
 
                 # Reset trackers
-                yielded_schema = True
+                if schema_to_yield is not None:
+                    last_yielded_schema = schema_to_yield
                 blk_exec_stats_builder = BlockExecStats.builder()
 
             # Each block takes the override reported before it, so one left
