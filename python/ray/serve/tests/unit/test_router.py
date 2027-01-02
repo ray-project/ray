@@ -642,6 +642,81 @@ class TestRunningReplicaSlotReservation:
         assert released_token == reserved_token
 
 
+REPLICA_ADDRESS_CASES = [
+    ("192.0.2.1", "192.0.2.1:50051"),
+    ("node-1.example.com", "node-1.example.com:50051"),
+    ("::1", "[::1]:50051"),
+    ("2001:db8::1", "[2001:db8::1]:50051"),
+]
+
+
+class TestReplicaAddress:
+    @staticmethod
+    def _create_stub(replica_info: RunningReplicaInfo) -> Mock:
+        """Builds the replica's gRPC stub and returns the mocked channel helper."""
+        with patch.object(
+            RunningReplicaInfo, "get_actor_handle", return_value=Mock()
+        ), patch(
+            "ray.serve._private.request_router.replica_wrapper.init_grpc_channel"
+        ) as mock_init_grpc_channel:
+            assert RunningReplica(replica_info).stub is not None
+
+        mock_init_grpc_channel.assert_called_once()
+        return mock_init_grpc_channel
+
+    @pytest.mark.parametrize("node_ip,expected", REPLICA_ADDRESS_CASES)
+    def test_grpc_channel_target(self, node_ip: str, expected: str):
+        """The gRPC channel target puts an IPv6 node IP in brackets."""
+        replica_info = replace(
+            running_replica_info(
+                ReplicaID("abc123", deployment_id=DeploymentID(name="d"))
+            ),
+            node_ip=node_ip,
+            port=50051,
+        )
+        mock_init_grpc_channel = self._create_stub(replica_info)
+        assert mock_init_grpc_channel.call_args.args[0] == expected
+
+    def test_stub_without_node_ip(self):
+        """A replica with no node IP (a Java replica) still gets a stub.
+
+        The stub is built on a replica's first request, even a by-reference one.
+        """
+        replica_info = replace(
+            running_replica_info(
+                ReplicaID("abc123", deployment_id=DeploymentID(name="d"))
+            ),
+            node_ip=None,
+            is_cross_language=True,
+        )
+        self._create_stub(replica_info)
+
+    @pytest.mark.parametrize(
+        "node_ip,port,expected",
+        [(node_ip, 50051, expected) for node_ip, expected in REPLICA_ADDRESS_CASES]
+        # A Java replica has no node IP and no port.
+        + [(None, None, "")],
+    )
+    def test_replica_selection_address(
+        self, node_ip: Optional[str], port: Optional[int], expected: str
+    ):
+        """ReplicaSelection.address puts an IPv6 node IP in brackets."""
+        selection = ReplicaSelection(
+            replica_id="fake-replica",
+            node_ip=node_ip,
+            port=port,
+            node_id="fake-node",
+            availability_zone=None,
+            replica_metadata={},
+            _replica=None,
+            _deployment_id=None,
+            _request_metadata=None,
+            _method_name="",
+            _slot_token=None,
+        )
+        assert selection.address == expected
+
+
 @pytest.mark.asyncio
 class TestBroadcast:
     async def test_unavailable_fails_without_waiting_for_router_init(self):
