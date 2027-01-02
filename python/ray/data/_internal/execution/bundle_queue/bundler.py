@@ -21,6 +21,7 @@ class PendingBundleState:
 
     num_rows: int
     size_bytes: int
+    num_bundles: int
 
 
 class RebundlingStrategy(abc.ABC):
@@ -98,9 +99,11 @@ class EstimateSize(RebundlingStrategy):
 class EstimateBytes(RebundlingStrategy):
     """Rebundle inputs near a target byte size."""
 
-    def __init__(self, min_bytes_per_bundle: int):
+    def __init__(self, min_bytes_per_bundle: int, *, max_bundles: Optional[int] = None):
         assert min_bytes_per_bundle >= 0, "Min bytes per bundle has to be non-negative"
+        assert max_bundles is None or max_bundles > 0
         self._min_bytes_per_bundle = min_bytes_per_bundle
+        self._max_bundles = max_bundles
 
     @property
     @override
@@ -110,7 +113,12 @@ class EstimateBytes(RebundlingStrategy):
 
     @override
     def can_build_ready_bundle(self, state: PendingBundleState) -> bool:
-        return state.num_rows > 0 and state.size_bytes >= self._min_bytes_per_bundle
+        return state.num_rows > 0 and (
+            state.size_bytes >= self._min_bytes_per_bundle
+            or (
+                self._max_bundles is not None and state.num_bundles >= self._max_bundles
+            )
+        )
 
     @override
     def rows_needed_from_last_pending_bundle(
@@ -226,6 +234,7 @@ class RebundleQueue(BaseBundleQueue):
         pending_state = PendingBundleState(
             num_rows=self._total_pending_rows,
             size_bytes=self._total_pending_bytes,
+            num_bundles=len(self._pending_bundles),
         )
         if self._pending_bundles and self._strategy.can_build_ready_bundle(
             pending_state

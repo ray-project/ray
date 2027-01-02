@@ -43,6 +43,37 @@ from ray.data.tests.util import column_udf, extract_values
 from ray.tests.conftest import *  # noqa
 
 
+@pytest.mark.parametrize("max_errored_blocks,expected_blocks", [(0, 2), (1, 17)])
+def test_bundle_projection_after_actor_map(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    max_errored_blocks,
+    expected_blocks,
+):
+    restore_data_context.max_errored_blocks = max_errored_blocks
+
+    class Predict:
+        def __call__(self, batch):
+            assert len(batch) == 1
+            return batch
+
+    blocks = [pa.table({"id": [i], "payload": ["x"]}) for i in range(17)]
+    result = (
+        ray.data.from_arrow(blocks)
+        .map_batches(
+            Predict,
+            compute=ray.data.ActorPoolStrategy(size=1),
+            batch_size=None,
+            batch_format="pyarrow",
+        )
+        .select_columns(["id"])
+        .materialize()
+    )
+
+    assert result.num_blocks() == expected_blocks
+    assert sorted(row["id"] for row in result.take_all()) == list(range(17))
+
+
 def test_read_map_batches_operator_fusion(ray_start_regular_shared_2_cpus):
     ctx = DataContext.get_current()
 
