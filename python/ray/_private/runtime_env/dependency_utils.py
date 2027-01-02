@@ -1,16 +1,71 @@
 """Util functions to manage dependency requirements."""
 
+import hashlib
 import logging
 import os
+import re
 import tempfile
 from contextlib import asynccontextmanager
-from typing import List, Optional, Tuple
+from functools import lru_cache
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from ray._private.runtime_env import virtualenv_utils
 from ray._private.runtime_env.utils import check_output_cmd
 
 INTERNAL_PIP_FILENAME = "ray_runtime_env_internal_pip_requirements.txt"
 MAX_INTERNAL_PIP_FILENAME_TRIES = 100
+
+# The "name[extras] @ " prefix of a direct reference requirement.
+_DIRECT_REFERENCE_PREFIX = re.compile(r"^[\w.-]+\s*(\[[^\]]*\])?\s*@\s*")
+# What may follow a path or URL: an environment marker, a comment or an option.
+_REQUIREMENT_SUFFIX = re.compile(r"\s*;.*$|\s+#.*$|\s+--?[a-zA-Z].*$")
+_TRAILING_EXTRAS = re.compile(r"\[[^\]]*\]$")
+
+
+def _get_local_file(requirement: str) -> Optional[str]:
+    """Return the absolute path of the file a requirement installs, if any.
+
+    Relative paths are ignored: packages are installed from an empty directory, so
+    they never resolve to a file the user provided.
+    """
+    target = _DIRECT_REFERENCE_PREFIX.sub("", requirement.strip())
+    target = _REQUIREMENT_SUFFIX.sub("", target)
+    if target.startswith("file:"):
+        target = url2pathname(urlparse(target).path)
+    target = _TRAILING_EXTRAS.sub("", target)
+    if os.path.isabs(target) and os.path.isfile(target):
+        return target
+    return None
+
+
+@lru_cache(maxsize=128)
+def _hash_file(path: str, size: int, mtime_ns: int) -> str:
+    """Hash a file's contents. `size` and `mtime_ns` only key the cache."""
+    file_hash = hashlib.sha1()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            file_hash.update(chunk)
+    return file_hash.hexdigest()
+
+
+def get_local_file_hashes(requirements: List[str]) -> Dict[str, str]:
+    """Map each local file that `requirements` install to a hash of its contents.
+
+    Files that can't be read are left out, so that installing them reports the error.
+    """
+    hashes = {}
+    for requirement in requirements:
+        path = _get_local_file(requirement)
+        if path is None:
+            continue
+        try:
+            stat = os.stat(path)
+            hashes[path] = _hash_file(path, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            continue
+    return hashes
 
 
 def gen_requirements_txt(requirements_file: str, pip_packages: List[str]):

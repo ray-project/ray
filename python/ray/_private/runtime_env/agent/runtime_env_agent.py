@@ -236,6 +236,10 @@ class ReferenceTable:
         # URI reference table. The key is URI parsed from runtime env and the value
         # is reference count.
         self._uri_reference: Dict[str, int] = defaultdict(int)
+        # The URIs counted for each referenced runtime env. A URI can depend on the
+        # contents of local files, so parsing the runtime env again when releasing it
+        # could return different URIs.
+        self._runtime_env_uris: Dict[str, List[Tuple[str, UriType]]] = {}
         self._uris_parser = uris_parser
         self._unused_uris_callback = unused_uris_callback
         self._unused_runtime_env_callback = unused_runtime_env_callback
@@ -304,8 +308,9 @@ class ReferenceTable:
         if source_process in self._reference_exclude_sources:
             return
         self._increase_reference_for_runtime_env(serialized_env)
-        uris = self._uris_parser(runtime_env)
-        self._increase_reference_for_uris(uris)
+        if serialized_env not in self._runtime_env_uris:
+            self._runtime_env_uris[serialized_env] = self._uris_parser(runtime_env)
+        self._increase_reference_for_uris(self._runtime_env_uris[serialized_env])
 
     def decrease_reference(
         self, runtime_env: RuntimeEnv, serialized_env: str, source_process: str
@@ -314,7 +319,9 @@ class ReferenceTable:
         if source_process in self._reference_exclude_sources:
             return
         self._decrease_reference_for_runtime_env(serialized_env)
-        uris = self._uris_parser(runtime_env)
+        uris = self._runtime_env_uris[serialized_env]
+        if serialized_env not in self._runtime_env_reference:
+            del self._runtime_env_uris[serialized_env]
         self._decrease_reference_for_uris(uris)
 
     @property
