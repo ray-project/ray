@@ -474,6 +474,24 @@ def test_prepare_runtime_init_req_modified_job():
         (["ipython -m", "ray.util.client.server"], True),
         (["bash", "-c", "ipython -m ray.util.client.server"], True),
         (["python", "-m", "bash", "ipython"], False),
+        (
+            [
+                "python",
+                "/path/to/ray/_private/workers/setup_worker.py",
+                "-m",
+                "ray.util.client.server",
+            ],
+            False,
+        ),
+        (["python", "setup_worker.py", "-m", "ray.util.client.server"], False),
+        (
+            [
+                "bash",
+                "-c",
+                "python /path/to/setup_worker.py -m ray.util.client.server",
+            ],
+            False,
+        ),
     ],
 )
 def test_match_running_client_server(test_case):
@@ -631,6 +649,133 @@ def test_proxy_cancelled_grpc_request_stream():
 
     assert context.set_code.called, "grpc error should be set"
     assert context.set_details.called, "grpc error should be set"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Uses bash launcher script and psutil."
+)
+@pytest.mark.parametrize(
+    ("script_body", "expected_exit_code"),
+    [
+        ("#!/bin/bash\nexit 43\n", 43),
+        ("#!/bin/bash\nsleep 0.4\necho 'uv error' >&2\nexit 44\n", 44),
+    ],
+)
+@patch("ray.util.client.server.proxier.CHECK_CHANNEL_TIMEOUT_S", 10)
+def test_datapath_surfaces_exit_code_and_log_filename(
+    tmp_path, script_body, expected_exit_code
+):
+    """Verify Datapath surfaces the child exit code and actual per-client
+    stderr log filename promptly when the SpecificServer launcher exits
+    (including silent exits and delayed exits after setup_worker exec).
+    """
+    from ray._private.runtime_env.context import RuntimeEnvContext
+
+    launcher = tmp_path / f"fail_{expected_exit_code}.sh"
+    launcher.write_text(script_body)
+    launcher.chmod(0o755)
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    pm = proxier.ProxyManager(
+        address="127.0.0.1:6379",
+        runtime_env_agent_address="http://127.0.0.1:12345",
+    )
+    opened_files = []
+    expected_err_names = []
+
+    def get_log_file_handles(name, unique=False):
+        out_path = log_dir / f"{name}.1.out"
+        err_path = log_dir / f"{name}.1.err"
+        expected_err_names.append(err_path.name)
+        out_f = open(out_path, "w")
+        err_f = open(err_path, "w")
+        opened_files.extend([out_f, err_f])
+        return out_f, err_f
+
+    mock_node = MagicMock()
+    mock_node.get_log_file_handles.side_effect = get_log_file_handles
+    pm._node = mock_node
+    pm._create_runtime_env = MagicMock(
+        return_value=RuntimeEnvContext(py_executable=f"bash {launcher}").serialize()
+    )
+
+    servicer = proxier.DataServicerProxy(pm)
+    job_config = JobConfig(runtime_env={"py_executable": f"bash {launcher}"})
+    init_req = ray_client_pb2.DataRequest(
+        req_id=1,
+        init=ray_client_pb2.InitRequest(
+            job_config=pickle.dumps(job_config),
+            ray_init_kwargs=json.dumps({}),
+            reconnect_grace_period=0,
+        ),
+    )
+    context = MagicMock()
+    context.invocation_metadata.return_value = [
+        ("client_id", f"client_{expected_exit_code}"),
+        ("reconnecting", "False"),
+    ]
+
+    try:
+        start = time.monotonic()
+        responses = list(servicer.Datapath(iter([init_req]), context))
+        elapsed = time.monotonic() - start
+    finally:
+        for f in opened_files:
+            f.close()
+
+    assert len(responses) == 1
+    assert responses[0].init.ok is False
+    assert "Starting Ray client server failed" in responses[0].init.msg
+    assert f"exit code {expected_exit_code}" in responses[0].init.msg
+    assert expected_err_names[0] in responses[0].init.msg
+    assert elapsed < 5.0
+
+
+@patch("ray.util.client.server.proxier.CHECK_CHANNEL_TIMEOUT_S", 0.2)
+def test_datapath_timeout_when_process_still_alive(tmp_path):
+    """Verify Datapath reports the connect-timeout error with the actual
+    per-client stderr log filename when the backend process is still running.
+    """
+    pm = proxier.ProxyManager(
+        address="127.0.0.1:6379",
+        runtime_env_agent_address="http://127.0.0.1:12345",
+    )
+    servicer = proxier.DataServicerProxy(pm)
+
+    fake_proc = MagicMock()
+    fake_proc.process.poll.return_value = None
+
+    def fake_start_specific_server(client_id, job_config):
+        server = pm._get_server_for_client(client_id)
+        server.stderr_log_path = str(
+            tmp_path / f"ray_client_server_{server.port}.2.err"
+        )
+        server.set_result(fake_proc)
+        return True
+
+    pm.start_specific_server = fake_start_specific_server
+
+    init_req = ray_client_pb2.DataRequest(
+        req_id=1,
+        init=ray_client_pb2.InitRequest(
+            job_config=pickle.dumps(JobConfig()),
+            ray_init_kwargs=json.dumps({}),
+            reconnect_grace_period=0,
+        ),
+    )
+    context = MagicMock()
+    context.invocation_metadata.return_value = [
+        ("client_id", "client_alive"),
+        ("reconnecting", "False"),
+    ]
+
+    responses = list(servicer.Datapath(iter([init_req]), context))
+    assert len(responses) == 1
+    assert responses[0].init.ok is False
+    assert "Proxy failed to Connect to backend!" in responses[0].init.msg
+    assert ".2.err" in responses[0].init.msg
 
 
 if __name__ == "__main__":
