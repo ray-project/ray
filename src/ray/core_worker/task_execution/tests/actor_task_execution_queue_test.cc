@@ -441,17 +441,17 @@ TEST(OrderedActorTaskExecutionQueueTest, CancelTaskIfFoundCancelsRemainingAttemp
   EnqueueWithFetch(queue, waiter, 2, 1, MakeTaskToExecute(task_spec_attempt_1));
 
   // ray.cancel must still find the queued attempt.
-  ASSERT_TRUE(queue.CancelTaskIfFound(task_id));
+  EXPECT_TRUE(queue.CancelTaskIfFound(task_id));
 
   // Attempt 1's dependencies arrive; it must be rejected as canceled, not run.
   waiter.Complete(1);
   auto default_executor = pool_manager->GetDefaultExecutor();
   default_executor->Join();
 
-  ASSERT_EQ(n_executed.load(), 0);
-  ASSERT_EQ(n_rejected.load(), 1);
+  EXPECT_EQ(n_executed.load(), 0);
+  EXPECT_EQ(n_rejected.load(), 1);
   // The rejected attempt was the last one pending, so nothing is left to cancel.
-  ASSERT_FALSE(queue.CancelTaskIfFound(task_id));
+  EXPECT_FALSE(queue.CancelTaskIfFound(task_id));
 
   queue.Stop();
 }
@@ -497,7 +497,7 @@ TEST(OrderedActorTaskExecutionQueueTest, CancelTaskIfFoundMarksLaterAttempt) {
   task_spec_attempt_0.GetMutableMessage().add_args()->mutable_object_ref()->set_object_id(
       ObjectID::FromRandom().Binary());
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec_attempt_0));
-  ASSERT_TRUE(queue.CancelTaskIfFound(task_id));
+  EXPECT_TRUE(queue.CancelTaskIfFound(task_id));
 
   // A retry of the same task arrives after the cancel.
   TaskSpecification task_spec_attempt_1;
@@ -515,9 +515,9 @@ TEST(OrderedActorTaskExecutionQueueTest, CancelTaskIfFoundMarksLaterAttempt) {
   auto default_executor = pool_manager->GetDefaultExecutor();
   default_executor->Join();
 
-  ASSERT_EQ(n_executed.load(), 0);
-  ASSERT_EQ(n_rejected.load(), 2);
-  ASSERT_FALSE(queue.CancelTaskIfFound(task_id));
+  EXPECT_EQ(n_executed.load(), 0);
+  EXPECT_EQ(n_rejected.load(), 2);
+  EXPECT_FALSE(queue.CancelTaskIfFound(task_id));
 
   queue.Stop();
 }
@@ -572,16 +572,16 @@ TEST(OrderedActorTaskExecutionQueueTest,
 
   // The timeout cancels attempt 0. The retry is not in the in-order queue, so it stays.
   io_service.run();
-  ASSERT_TRUE(queue.CancelTaskIfFound(task_id));
+  EXPECT_TRUE(queue.CancelTaskIfFound(task_id));
 
   // Attempt 1's dependencies arrive; it must be rejected as canceled, not run.
   waiter.Complete(0);
   auto default_executor = pool_manager->GetDefaultExecutor();
   default_executor->Join();
 
-  ASSERT_EQ(n_executed.load(), 0);
-  ASSERT_EQ(n_rejected.load(), 1);
-  ASSERT_FALSE(queue.CancelTaskIfFound(task_id));
+  EXPECT_EQ(n_executed.load(), 0);
+  EXPECT_EQ(n_rejected.load(), 1);
+  EXPECT_FALSE(queue.CancelTaskIfFound(task_id));
 
   queue.Stop();
 }
