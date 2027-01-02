@@ -404,7 +404,9 @@ class SACTorchLearner(DQNTorchLearner, SACLearner):
         self, loss_per_module: Dict[ModuleID, TensorType], **kwargs
     ) -> ParamDict:
         grads = {}
-        for module_id in set(loss_per_module.keys()) - {ALL_MODULES}:
+        # Each module has its own all-reduce, so all Learners must go through the modules
+        # in the same order.
+        for module_id in sorted(set(loss_per_module.keys()) - {ALL_MODULES}, key=str):
             # Loop through optimizers registered for this module.
             for optim_name, optim in self.get_optimizers_for_module(module_id):
                 # Zero the gradients. Note, we need to reset the gradients b/c

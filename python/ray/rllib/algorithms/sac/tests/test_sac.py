@@ -8,10 +8,12 @@ import ray
 from ray import tune
 from ray.rllib.algorithms import sac
 from ray.rllib.connectors.env_to_module.flatten_observations import FlattenObservations
+from ray.rllib.examples.envs.classes.multi_agent import MultiAgentCartPole
 from ray.rllib.examples.envs.classes.random_env import RandomEnv
 from ray.rllib.utils.framework import try_import_tf, try_import_torch
+from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces.simplex import Simplex
-from ray.rllib.utils.test_utils import check_train_results_new_api_stack
+from ray.rllib.utils.test_utils import check, check_train_results_new_api_stack
 
 tf1, tf, tfv = try_import_tf()
 torch, _ = try_import_torch()
@@ -122,6 +124,38 @@ class TestSAC(unittest.TestCase):
                 print(results)
 
             algo.stop()
+
+    def test_learners_keep_equal_weights_with_several_modules(self):
+        """Each module's gradients must be averaged with those of the same module."""
+        config = (
+            sac.SACConfig()
+            .environment(MultiAgentCartPole, env_config={"num_agents": 6})
+            .multi_agent(
+                policies={f"p{i}" for i in range(6)},
+                policy_mapping_fn=lambda agent_id, *args, **kwargs: f"p{agent_id}",
+            )
+            .learners(num_learners=2, num_gpus_per_learner=0)
+            .training(
+                replay_buffer_config={
+                    "type": "MultiAgentPrioritizedEpisodeReplayBuffer",
+                    "capacity": 1000,
+                    "alpha": 0.6,
+                    "beta": 0.4,
+                },
+                num_steps_sampled_before_learning_starts=0,
+                train_batch_size_per_learner=16,
+            )
+        )
+        algo = config.build_algo()
+        algo.train()
+        learner_0_weights, learner_1_weights = [
+            result.get()
+            for result in algo.learner_group.foreach_learner(
+                lambda learner: convert_to_numpy(learner.module.get_state())
+            )
+        ]
+        algo.stop()
+        check(learner_0_weights, learner_1_weights)
 
     def test_sac_dict_obs_order(self):
         dict_space = Dict(
